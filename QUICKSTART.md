@@ -44,10 +44,10 @@ What happens, in order (you'll see each step tick with millisecond timings):
 1. `.drover/` is initialized — config, roles, teams, loadouts, and the `/drover`
    slash command for your AI CLIs
 2. the herdr server is booted if it's down
-3. panes spawn inside herdr: **dashboard + manager + worker-1 + worker-2 + inspector**,
+3. panes spawn inside herdr: **dashboard + orchestrator + worker-1 + worker-2 + reviewer**,
    each armed with its class loadout
 4. `/drover <role> <id>` is injected into each pane; agents self-register
-5. the manager is briefed with your goal and starts decomposing it into tasks
+5. the orchestrator is briefed with your goal and starts decomposing it into tasks
 
 Then attach and watch:
 
@@ -57,8 +57,8 @@ herdr          # attach to the live herd (all panes)
 drover dash
 ```
 
-Workers claim tasks, the inspector reviews, the drover (supervisor) nudges anyone
-who stalls. When the manager declares the goal done you get the 🏁 banner.
+Workers claim tasks, the reviewer signs off, the drover (supervisor) nudges anyone
+who stalls. When the orchestrator declares the goal done you get the 🏁 banner.
 
 ## 4. The dashboard
 
@@ -162,7 +162,8 @@ Claims carry a 15-minute lease — abandoned work requeues automatically.
 Quick variants:
 
 ```bash
-drover up --team duo --goal "..."      # manager + 1 worker
+drover up --team duo --goal "..."      # orchestrator + 1 worker
+drover up --team full --goal "..."     # dev + researcher
 drover up --workers 4 --goal "..."     # override worker count
 drover up --host tmux ...              # legacy escape hatch (no herdr)
 ```

@@ -37,6 +37,76 @@ pub fn ensure_supervisor_registered(store: &Store) -> Result<()> {
     Ok(())
 }
 
+/// Compose the mode-aware brief and send it to the orchestrator if one is
+/// online. Returns whether it was sent. Shared by `drover up` (stage 6) and
+/// the `plan`/`create` goal-mode verbs, so the brief text never drifts
+/// between the two call sites.
+pub fn brief_orchestrator(store: &Store, workspace: &Path) -> Result<bool> {
+    let Some(orch) = store
+        .list_agents(false)?
+        .into_iter()
+        .find(|a| crate::roles::canonical_role(&a.role) == "orchestrator")
+        .map(|a| a.id)
+    else {
+        return Ok(false);
+    };
+    let mode = store.goal_mode()?;
+    let goal_line = store
+        .goal()?
+        .map(|g| format!("GOAL ({mode} mode): {g}"))
+        .unwrap_or_else(|| {
+            "No goal set yet — ask the human, then `drover goal set \"...\"`.".to_string()
+        });
+    let roster: Vec<String> = store
+        .list_agents(false)?
+        .iter()
+        .filter(|a| a.id != SUPERVISOR_ID)
+        .map(|a| format!("{} ({})", a.id, a.role))
+        .collect();
+    let mode_brief = match mode.as_str() {
+        "plan" => "PLAN MODE: materialize the COMPLETE roadmap first — `drover task create` for every step with dependencies noted — BEFORE any dispatch. Then assign it all and drive to completion without stopping.",
+        _ => "Decompose the goal into small parallel tasks and assign them now. Keep every agent saturated.",
+    };
+    let brief = format!("{goal_line}\nTeam: {}. {mode_brief}", roster.join(", "));
+    store.send_message(SUPERVISOR_ID, &orch, &brief, KIND_SYSTEM, None, None)?;
+    let _ = workspace; // reserved for future per-workspace brief additions
+    Ok(true)
+}
+
+/// Set the goal (in the given mode) and brief the orchestrator — shared by
+/// `drover plan`/`drover create` and the palette's `plan`/`create` arms,
+/// which differ only in mode. Returns whether the orchestrator was briefed.
+pub fn set_goal_and_brief(store: &Store, workspace: &Path, goal: &str, mode: &str) -> Result<bool> {
+    ensure_supervisor_registered(store)?;
+    store.set_goal(SUPERVISOR_ID, goal)?;
+    store.set_goal_mode(mode)?;
+    store.delete_meta("goal_done_at")?;
+    store.delete_meta("goal_summary")?;
+    brief_orchestrator(store, workspace)
+}
+
+/// Send a scoped directive straight to the online orchestrator — no goal
+/// change, no replanning, exactly the task(s) the directive names. Shared by
+/// `drover prompt` and the palette's `prompt` arm. Returns the orchestrator's
+/// agent id.
+pub fn send_prompt_directive(store: &Store, text: &str) -> Result<String> {
+    ensure_supervisor_registered(store)?;
+    let orch = store
+        .list_agents(false)?
+        .into_iter()
+        .find(|a| crate::roles::canonical_role(&a.role) == "orchestrator")
+        .map(|a| a.id);
+    let Some(orch) = orch else {
+        anyhow::bail!("no orchestrator online — start the herd with `drover up`, then re-run");
+    };
+    let directive = format!(
+        "DIRECTIVE (prompt mode): {text}\nCreate exactly the task(s) this needs, see them through review and integration, then stop there — no goal-scale replanning."
+    );
+    store.send_message(SUPERVISOR_ID, &orch, &directive, KIND_SYSTEM, None, None)?;
+    store.log_event("prompt", Some(&orch), None, Some(text))?;
+    Ok(orch)
+}
+
 #[derive(Debug, Clone)]
 pub struct Policy {
     /// No heartbeat for this long → agent counts as stale.
@@ -47,6 +117,10 @@ pub struct Policy {
     pub max_nudges_before_restart: i64,
     /// Minimum gap between respawns of the same agent.
     pub restart_cooldown_ms: i64,
+    /// After this many identical-fingerprint nudges, escalate to the orchestrator instead of nudging forever.
+    pub loop_break_after: i64,
+    /// Minimum gap between momentum nudges (queue-unclaimed / review-bottleneck) sent to the same role.
+    pub momentum_cooldown_ms: i64,
 }
 
 impl Default for Policy {
@@ -56,8 +130,22 @@ impl Default for Policy {
             nudge_cooldown_ms: 90_000,
             max_nudges_before_restart: 2,
             restart_cooldown_ms: 300_000,
+            loop_break_after: 2,
+            momentum_cooldown_ms: 300_000,
         }
     }
+}
+
+/// Hash a pane's trailing output so the loop-breaker can tell "still
+/// working" apart from "stuck printing the same thing" without storing the
+/// raw tail. Trailing whitespace is trimmed so a redrawn prompt (trailing
+/// newline churn) doesn't look like new output.
+fn pane_fingerprint(tail: &str) -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    tail.trim_end().hash(&mut h);
+    format!("{:016x}", h.finish())
 }
 
 pub struct Herder {
@@ -78,6 +166,8 @@ impl Herder {
                 nudge_cooldown_ms: cfg.nudge_cooldown_s * 1000,
                 max_nudges_before_restart: cfg.max_nudges_before_restart,
                 restart_cooldown_ms: cfg.restart_cooldown_s * 1000,
+                loop_break_after: cfg.loop_break_after,
+                momentum_cooldown_ms: cfg.momentum_cooldown_s * 1000,
             },
             all_done_notified: false,
         }
@@ -89,7 +179,7 @@ impl Herder {
         let mut actions = Vec::new();
         let _ = store.touch_agent(SUPERVISOR_ID);
 
-        // 1. Expired leases → requeue and tell the manager (by role, not name).
+        // 1. Expired leases → requeue and tell the orchestrator (by role, not name).
         if let Ok(expired) = store.expired_leases() {
             for task in expired {
                 let owner = task.assigned_to.clone().unwrap_or_default();
@@ -99,10 +189,10 @@ impl Herder {
                         "Task {} ({}) sat claimed past its lease on {owner}. It is requeued — reassign if {owner} is gone.",
                         task.id, task.title
                     );
-                    if let Some(manager) = self.find_by_role(store, "manager") {
+                    if let Some(orchestrator) = self.find_by_role(store, "orchestrator") {
                         let _ = store.send_message(
                             SUPERVISOR_ID,
-                            &manager,
+                            &orchestrator,
                             &notice,
                             KIND_SYSTEM,
                             Some(&task.id),
@@ -110,7 +200,7 @@ impl Herder {
                         );
                     } else {
                         actions.push(format!(
-                            "%DROVER-4-LEASE: no manager online to notify about {}",
+                            "%DROVER-4-LEASE: no orchestrator online to notify about {}",
                             task.id
                         ));
                     }
@@ -171,6 +261,23 @@ impl Herder {
                     continue;
                 }
 
+                // Loop-breaker: a stuck pane, not a silent one — nudging
+                // it again just burns another cooldown.
+                if let (Some(pane), Some(host)) = (agent.pane_id.as_deref(), self.host.as_ref()) {
+                    if pane_alive {
+                        if let Some(action) = self.loop_break_check(
+                            store,
+                            &agent.id,
+                            pane,
+                            host.as_ref(),
+                            nudges_since_seen,
+                        ) {
+                            actions.push(action);
+                            continue;
+                        }
+                    }
+                }
+
                 // Nudge: DB message (they'll see it on next receive) + pane
                 // injection (wakes a CLI that stopped receiving entirely).
                 let nudge_text = format!(
@@ -187,8 +294,7 @@ impl Herder {
                     None,
                     None,
                 );
-                if let (Some(pane), Some(host)) = (agent.pane_id.as_deref(), self.host.as_ref())
-                {
+                if let (Some(pane), Some(host)) = (agent.pane_id.as_deref(), self.host.as_ref()) {
                     if pane_alive {
                         let _ = host.inject(pane, &nudge_text);
                     }
@@ -203,7 +309,7 @@ impl Herder {
             }
         }
 
-        // 3. All tasks settled → remind the manager to close the goal out.
+        // 3. All tasks settled → remind the orchestrator to close the goal out.
         if !self.all_done_notified {
             if let (Ok(counts), Ok(goal), Ok(done_at)) = (
                 store.task_counts(),
@@ -217,10 +323,10 @@ impl Herder {
                     && counts.claimed == 0
                     && counts.review == 0
                 {
-                    if let Some(manager) = self.find_by_role(store, "manager") {
+                    if let Some(orchestrator) = self.find_by_role(store, "orchestrator") {
                         let _ = store.send_message(
                             SUPERVISOR_ID,
-                            &manager,
+                            &orchestrator,
                             "Every task is settled. If the goal is met, run `drover goal done \"<summary>\"` — otherwise assign what's missing.",
                             KIND_SYSTEM,
                             None,
@@ -229,13 +335,16 @@ impl Herder {
                     }
                     let _ = store.log_event("herd_settled", None, None, None);
                     actions.push(
-                        "%DROVER-5-SETTLED: all tasks settled; asked manager to close out the goal"
+                        "%DROVER-5-SETTLED: all tasks settled; asked orchestrator to close out the goal"
                             .to_string(),
                     );
                     self.all_done_notified = true;
                 }
             }
         }
+
+        // 4. Momentum: prod whoever is the bottleneck when work exists but nobody's moving it.
+        actions.extend(self.momentum_pass(store).unwrap_or_default());
 
         actions
     }
@@ -245,8 +354,123 @@ impl Herder {
             .list_agents(false)
             .ok()?
             .into_iter()
-            .find(|a| a.role == role)
+            .find(|a| crate::roles::canonical_role(&a.role) == role)
             .map(|a| a.id)
+    }
+
+    /// Compare a stalled pane's tail fingerprint against the one recorded
+    /// at its last nudge. Identical past `loop_break_after` nudges means the
+    /// pane is stuck, not silent — escalate to the orchestrator instead of
+    /// nudging forever. Escalation is throttled by fingerprint, not time: it
+    /// fires once per stuck fingerprint (recorded under the `loop_break`
+    /// event kind) and stays quiet on repeat ticks until the pane's output
+    /// actually changes. Returns the escalation/quiet action line, or records
+    /// the fresh fingerprint and returns `None` so the caller proceeds to nudge.
+    fn loop_break_check(
+        &self,
+        store: &Store,
+        agent_id: &str,
+        pane: &str,
+        host: &dyn PaneHost,
+        nudges_since_seen: i64,
+    ) -> Option<String> {
+        let tail = host.read_tail(pane, 12).unwrap_or_default();
+        let fp = pane_fingerprint(&tail);
+        let seen_before = store.last_event_detail("nudge_fp", agent_id).ok().flatten();
+        if seen_before.as_deref() == Some(fp.as_str())
+            && nudges_since_seen >= self.policy.loop_break_after
+        {
+            // Already escalated on this exact fingerprint — stay quiet (no
+            // repeat orchestrator ping, no repeat event) until the pane's
+            // output actually changes. Still skip the nudge below so a
+            // known-stuck pane isn't nudged either.
+            let already_escalated = store
+                .last_event_detail("loop_break", agent_id)
+                .ok()
+                .flatten();
+            if already_escalated.as_deref() == Some(fp.as_str()) {
+                return Some(format!(
+                    "%DROVER-2-LOOP: {agent_id} still looping (already escalated); waiting for output change"
+                ));
+            }
+            let notice = format!(
+                "{agent_id} is looping — same pane output across {nudges_since_seen} nudges. Requeue its work or wait for restart."
+            );
+            if let Some(orchestrator) = self.find_by_role(store, "orchestrator") {
+                let _ = store.send_message(
+                    SUPERVISOR_ID,
+                    &orchestrator,
+                    &notice,
+                    KIND_SYSTEM,
+                    None,
+                    None,
+                );
+            }
+            let _ = store.log_event("loop_break", Some(agent_id), None, Some(&fp));
+            return Some(format!(
+                "%DROVER-2-LOOP: {agent_id} output unchanged across nudges; escalated"
+            ));
+        }
+        let _ = store.log_event("nudge_fp", Some(agent_id), None, Some(&fp));
+        None
+    }
+
+    /// Prod the bottleneck when the herd has work but nobody's moving it:
+    /// the orchestrator when the queue is loaded and nothing is claimed, the
+    /// reviewer when reviews are the only work left. Cooldowns live in meta
+    /// (not memory) so dash + headless herd never double-nudge.
+    fn momentum_pass(&self, store: &Store) -> Result<Vec<String>> {
+        let mut actions = Vec::new();
+        let counts = store.task_counts()?;
+        let now = now_ms();
+        let cooldown_ms = self.policy.momentum_cooldown_ms;
+        let last = |key: &str| -> i64 {
+            store
+                .get_meta(key)
+                .ok()
+                .flatten()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0)
+        };
+        // Queue is loaded but nobody is claiming — prod the orchestrator.
+        if counts.queued > 0 && counts.claimed == 0 && now - last("momentum_orch_at") > cooldown_ms
+        {
+            if let Some(orch) = self.find_by_role(store, "orchestrator") {
+                let _ = store.send_message(
+                    SUPERVISOR_ID,
+                    &orch,
+                    "Queue has work but nothing is claimed. Assign or re-assign now — keep the herd saturated.",
+                    KIND_SYSTEM,
+                    None,
+                    None,
+                );
+                let _ = store.set_meta("momentum_orch_at", &now.to_string());
+                let _ = store.log_event("momentum", Some(&orch), None, Some("queued_unclaimed"));
+                actions
+                    .push("%DROVER-5-MOMENTUM: queue unclaimed — prodded the orchestrator".into());
+            }
+        }
+        // Only reviews left — prod the reviewer.
+        if counts.review > 0
+            && counts.claimed == 0
+            && counts.queued == 0
+            && now - last("momentum_rev_at") > cooldown_ms
+        {
+            if let Some(rev) = self.find_by_role(store, "reviewer") {
+                let _ = store.send_message(
+                    SUPERVISOR_ID,
+                    &rev,
+                    "Reviews are the only work left and they're the bottleneck — clear the review queue now.",
+                    KIND_SYSTEM,
+                    None,
+                    None,
+                );
+                let _ = store.set_meta("momentum_rev_at", &now.to_string());
+                let _ = store.log_event("momentum", Some(&rev), None, Some("review_bottleneck"));
+                actions.push("%DROVER-5-MOMENTUM: review bottleneck — prodded the reviewer".into());
+            }
+        }
+        Ok(actions)
     }
 
     /// Archive the dead registration and respawn the agent's pane; the fresh
@@ -272,10 +496,42 @@ impl Herder {
             let _ = store.log_event("loadout_warn", Some(agent_id), None, Some(&warning));
         }
 
+        // Same isolation rule as `up()`: writing roles get a worktree; a
+        // deleted-but-still-branched worktree is transparently recreated by
+        // `provision` (the herder re-provision requirement).
+        let config_git = crate::config::load(&self.workspace).git;
+        let isolate =
+            config_git.isolation != "off" && crate::gitspace::is_git_repo(&self.workspace);
+        let worktree = if isolate && crate::gitspace::writing_role(role) {
+            match crate::gitspace::provision(&self.workspace, agent_id) {
+                Ok(dir) => {
+                    let _ = store.log_event(
+                        "workspace_provisioned",
+                        Some(agent_id),
+                        None,
+                        Some(&crate::gitspace::branch_name(agent_id)),
+                    );
+                    Some(dir)
+                }
+                Err(e) => {
+                    let _ = store.log_event(
+                        "workspace_provision_failed",
+                        Some(agent_id),
+                        None,
+                        Some(&e.to_string()),
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let cwd = worktree.clone().unwrap_or_else(|| self.workspace.clone());
+
         let _ = store.unregister_agent(agent_id);
         let spec = SpawnSpec {
             agent_id: agent_id.to_string(),
-            cwd: self.workspace.clone(),
+            cwd,
             command: runtime.command,
             args: runtime.args,
         };
@@ -294,6 +550,13 @@ impl Herder {
             if let Ok(Some(rec)) = store.get_agent(agent_id) {
                 if rec.status == "active" {
                     store.set_agent_pane(agent_id, &pane)?;
+                    if let Some(wt_path) = &worktree {
+                        let _ = store.set_agent_workspace(
+                            agent_id,
+                            &crate::gitspace::branch_name(agent_id),
+                            &wt_path.to_string_lossy(),
+                        );
+                    }
                     return Ok(true);
                 }
             }
@@ -385,6 +648,8 @@ pub struct UpOptions {
     pub host: Option<String>,
     pub fresh: bool,
     pub attach: bool,
+    /// Skip git worktree isolation for writing agents (spawn in the shared tree).
+    pub no_isolation: bool,
 }
 
 /// Meta key remembering the dashboard's pane, so --fresh can clear it.
@@ -393,7 +658,10 @@ const META_DASH_PANE: &str = "dash_pane";
 pub fn up(workspace: &Path, opts: UpOptions) -> Result<()> {
     let t0 = Instant::now();
     let stage = |label: &str, start: Instant| {
-        println!("  \x1b[32m✓\x1b[0m {label} \x1b[2m({} ms)\x1b[0m", start.elapsed().as_millis());
+        println!(
+            "  \x1b[32m✓\x1b[0m {label} \x1b[2m({} ms)\x1b[0m",
+            start.elapsed().as_millis()
+        );
     };
 
     println!();
@@ -438,6 +706,7 @@ pub fn up(workspace: &Path, opts: UpOptions) -> Result<()> {
     store.set_meta(META_TEAM, &serde_yaml::to_string(&team)?)?;
     if let Some(goal) = &opts.goal {
         store.set_goal(SUPERVISOR_ID, goal)?;
+        store.set_goal_mode("create")?;
         store.delete_meta("goal_done_at")?;
         store.delete_meta("goal_summary")?;
     }
@@ -531,6 +800,9 @@ pub fn up(workspace: &Path, opts: UpOptions) -> Result<()> {
 
     // 5. Spawn agents (armed with their class loadout), inject joins, wait.
     let mcp_dir = crate::loadout::mcp_dir(workspace);
+    let is_repo = crate::gitspace::is_git_repo(workspace);
+    let isolate = !opts.no_isolation && config.git.isolation != "off" && is_repo;
+    let mut isolation_off_logged = false;
     for agent in &team.agents {
         let s = Instant::now();
         // Clear any leftover active registration so the ID is reclaimable.
@@ -550,9 +822,47 @@ pub fn up(workspace: &Path, opts: UpOptions) -> Result<()> {
         for warning in &warnings {
             println!("  \x1b[33m⚠\x1b[0m {warning}");
         }
+        // Writing roles (worker/coder) get their own worktree so no two
+        // agents ever mutate the same tree — the orchestrator alone
+        // integrates (doctrine, not this code). Isolation off (config/flag)
+        // or a provisioning failure falls back to the shared workspace with
+        // a briefed warning.
+        let mut worktree: Option<PathBuf> = None;
+        let mut shared_tree_warning = false;
+        let cwd = if isolate && crate::gitspace::writing_role(&agent.role) {
+            match crate::gitspace::provision(workspace, &agent.id) {
+                Ok(dir) => {
+                    let _ = store.log_event(
+                        "workspace_provisioned",
+                        Some(&agent.id),
+                        None,
+                        Some(&crate::gitspace::branch_name(&agent.id)),
+                    );
+                    worktree = Some(dir.clone());
+                    dir
+                }
+                Err(e) => {
+                    println!(
+                        "  \x1b[33m⚠\x1b[0m {}: worktree provisioning failed ({e}); spawning in shared tree",
+                        agent.id
+                    );
+                    shared_tree_warning = true;
+                    workspace.to_path_buf()
+                }
+            }
+        } else {
+            if !isolate && is_repo && crate::gitspace::writing_role(&agent.role) {
+                shared_tree_warning = true;
+            }
+            workspace.to_path_buf()
+        };
+        if shared_tree_warning && !isolation_off_logged {
+            let _ = store.log_event("isolation_off", None, None, None);
+            isolation_off_logged = true;
+        }
         let spec = SpawnSpec {
             agent_id: agent.id.clone(),
-            cwd: workspace.to_path_buf(),
+            cwd,
             command: runtime.command,
             args: runtime.args,
         };
@@ -581,6 +891,23 @@ pub fn up(workspace: &Path, opts: UpOptions) -> Result<()> {
         }
         if joined {
             store.set_agent_pane(&agent.id, &pane)?;
+            if let Some(wt_path) = &worktree {
+                let _ = store.set_agent_workspace(
+                    &agent.id,
+                    &crate::gitspace::branch_name(&agent.id),
+                    &wt_path.to_string_lossy(),
+                );
+            }
+            if shared_tree_warning {
+                let _ = store.send_message(
+                    SUPERVISOR_ID,
+                    &agent.id,
+                    "WARNING: shared working tree — coordinate file ownership through the orchestrator; do not touch files outside your assigned task.",
+                    KIND_SYSTEM,
+                    None,
+                    None,
+                );
+            }
             stage(&format!("{} joined (role: {})", agent.id, agent.role), s);
         } else {
             // Late joiners keep working; remember the pane so the herder can
@@ -598,37 +925,13 @@ pub fn up(workspace: &Path, opts: UpOptions) -> Result<()> {
         }
     }
 
-    // 6. Brief the manager.
-    if team.agents.iter().any(|a| a.role == "manager") {
+    // 6. Brief the orchestrator.
+    {
         let s = Instant::now();
-        let manager_id = team
-            .agents
-            .iter()
-            .find(|a| a.role == "manager")
-            .map(|a| a.id.clone())
-            .unwrap_or_else(|| "manager".to_string());
-        let goal_line = store
-            .goal()?
-            .map(|g| format!("GOAL: {g}"))
-            .unwrap_or_else(|| {
-                "No goal set yet — ask the human, then `drover goal set \"...\"`.".to_string()
-            });
-        let roster: Vec<String> = team
-            .agents
-            .iter()
-            .map(|a| format!("{} ({})", a.id, a.role))
-            .collect();
-        let brief = format!(
-            "{goal_line}\nTeam: {}. Decompose the goal into small parallel tasks and assign them now. Keep every worker saturated.",
-            roster.join(", ")
-        );
-        if store
-            .send_message(SUPERVISOR_ID, &manager_id, &brief, KIND_SYSTEM, None, None)
-            .is_ok()
-        {
-            stage("manager briefed", s);
+        if brief_orchestrator(&store, workspace)? {
+            stage("orchestrator briefed", s);
         } else {
-            println!("  \x1b[33m⚠\x1b[0m manager never joined — brief it manually once it's up");
+            println!("  \x1b[33m⚠\x1b[0m orchestrator never joined — brief it manually");
         }
     }
 
@@ -656,12 +959,160 @@ pub fn herd_loop(workspace: &Path, interval_secs: u64) -> Result<()> {
     let host = observer_host(workspace);
     let mut herder = Herder::new(workspace, host);
     ensure_supervisor_registered(&store)?;
-    println!("drover herd: watching (stale after {}s, tick {}s) — Ctrl-C to stop",
-        herder.policy.stale_after_ms / 1000, interval_secs);
+    println!(
+        "drover herd: watching (stale after {}s, tick {}s) — Ctrl-C to stop",
+        herder.policy.stale_after_ms / 1000,
+        interval_secs
+    );
     loop {
         for line in herder.tick(&store) {
             println!("{} {line}", crate::util::fmt_clock(now_ms()));
         }
         std::thread::sleep(std::time::Duration::from_secs(interval_secs));
+    }
+}
+
+#[cfg(test)]
+mod herder_tests {
+    use super::*;
+
+    fn tmp_store() -> crate::store::Store {
+        // uuid, not now_ms(): parallel tests landing in the same
+        // millisecond would collide on one db file (see store_p1_tests).
+        let dir = std::env::temp_dir().join(format!("drover-herd-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::store::Store::open(&dir.join("herd.db")).unwrap()
+    }
+
+    #[test]
+    fn fingerprint_is_stable_hash() {
+        assert_eq!(pane_fingerprint("abc\n"), pane_fingerprint("abc\n"));
+        assert_ne!(pane_fingerprint("abc"), pane_fingerprint("abd"));
+    }
+
+    #[test]
+    fn momentum_prods_orchestrator_when_idle_with_queue() {
+        let store = tmp_store();
+        store
+            .register_agent_unique("orchestrator", Some("orchestrator"), None, None)
+            .unwrap();
+        store
+            .register_agent_unique("worker-1", Some("worker"), None, None)
+            .unwrap();
+        store.set_goal("drover", "g").unwrap();
+        store
+            .create_task("orchestrator", "worker-1", "t", "b", 1)
+            .unwrap();
+        let herder = Herder::new(std::path::Path::new("/tmp"), None);
+        // cooldown meta is unset, so the check fires regardless of wall-clock cooldowns.
+        let actions = herder.momentum_pass(&store).unwrap();
+        assert!(
+            actions.iter().any(|a| a.contains("MOMENTUM")),
+            "{actions:?}"
+        );
+    }
+
+    /// Minimal PaneHost stub for loop-breaker tests — only read_tail matters.
+    struct FixedTailHost {
+        tail: String,
+    }
+
+    impl PaneHost for FixedTailHost {
+        fn name(&self) -> &'static str {
+            "fixed-tail-test-host"
+        }
+        fn spawn_agent(&self, _spec: &crate::host::SpawnSpec) -> Result<String> {
+            unimplemented!("not exercised by loop-breaker tests")
+        }
+        fn inject(&self, _pane_id: &str, _text: &str) -> Result<()> {
+            Ok(())
+        }
+        fn is_alive(&self, _pane_id: &str) -> Result<bool> {
+            Ok(true)
+        }
+        fn close(&self, _pane_id: &str) -> Result<()> {
+            Ok(())
+        }
+        fn read_tail(&self, _pane_id: &str, _lines: u32) -> Result<String> {
+            Ok(self.tail.clone())
+        }
+        fn is_ready(&self, _pane_id: &str) -> Result<bool> {
+            Ok(true)
+        }
+        fn attach_hint(&self) -> String {
+            String::new()
+        }
+    }
+
+    #[test]
+    fn loop_break_escalates_once_per_fingerprint_then_stays_quiet() {
+        let store = tmp_store();
+        store
+            .register_agent_unique("orchestrator", Some("orchestrator"), None, None)
+            .unwrap();
+        store
+            .register_agent_unique("worker-1", Some("worker"), None, Some("pane-1"))
+            .unwrap();
+        let herder = Herder::new(std::path::Path::new("/tmp"), None);
+        let host = FixedTailHost {
+            tail: "stuck output\n".to_string(),
+        };
+        let fp = pane_fingerprint(&host.tail);
+        // Prime nudge_fp as if the previous nudge already saw this exact tail,
+        // so the very first check below lands straight in the stuck branch.
+        store
+            .log_event("nudge_fp", Some("worker-1"), None, Some(&fp))
+            .unwrap();
+
+        let nudges_since_seen = herder.policy.loop_break_after;
+        let first = herder.loop_break_check(&store, "worker-1", "pane-1", &host, nudges_since_seen);
+        assert!(
+            first.as_deref().is_some_and(|a| a.contains("escalated")),
+            "{first:?}"
+        );
+        let sent_after_first = store.all_messages(Some("orchestrator")).unwrap().len();
+        assert_eq!(sent_after_first, 1, "first stuck tick must escalate once");
+
+        // Same fingerprint, another tick: must stay quiet — no second
+        // orchestrator message, no second loop_break event — while still
+        // returning Some so the caller keeps skipping the nudge.
+        let second =
+            herder.loop_break_check(&store, "worker-1", "pane-1", &host, nudges_since_seen);
+        assert!(second.is_some(), "must still skip nudging: {second:?}");
+        let sent_after_second = store.all_messages(Some("orchestrator")).unwrap().len();
+        assert_eq!(
+            sent_after_second, 1,
+            "must not re-send the escalation while the pane is unchanged: {second:?}"
+        );
+
+        // Output changes — new fingerprint must be free to escalate again.
+        let host2 = FixedTailHost {
+            tail: "different output\n".to_string(),
+        };
+        // The stuck fingerprint is frozen (never re-logged as nudge_fp while
+        // stuck), so a changed tail no longer matches `seen_before` and the
+        // check falls through to "proceed to nudge" (None) rather than
+        // escalating immediately — nudging resumes until it loops again.
+        let third =
+            herder.loop_break_check(&store, "worker-1", "pane-1", &host2, nudges_since_seen);
+        assert!(
+            third.is_none(),
+            "changed output should resume nudging, not escalate: {third:?}"
+        );
+    }
+
+    #[test]
+    fn set_goal_and_brief_sets_goal_and_logs_goal_set_once() {
+        let store = tmp_store();
+        set_goal_and_brief(&store, std::path::Path::new("/tmp"), "ship it", "plan").unwrap();
+        assert_eq!(store.goal().unwrap(), Some("ship it".to_string()));
+        assert_eq!(store.goal_mode().unwrap(), "plan");
+        let goal_set_count = store
+            .recent_events(50)
+            .unwrap()
+            .iter()
+            .filter(|e| e.kind == "goal_set")
+            .count();
+        assert_eq!(goal_set_count, 1, "goal_set must be logged exactly once");
     }
 }

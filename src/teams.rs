@@ -41,12 +41,12 @@ fn default_args() -> Vec<String> {
 pub struct TeamAgent {
     pub id: String,
     pub role: String,
-    /// Per-agent runtime override (e.g. run the inspector on a different CLI).
+    /// Per-agent runtime override (e.g. run the reviewer on a different CLI).
     #[serde(default)]
     pub runtime: Option<Runtime>,
 }
 
-pub const BUILTIN_TEAMS: &[&str] = &["dev", "duo"];
+pub const BUILTIN_TEAMS: &[&str] = &["dev", "duo", "full"];
 
 pub fn default_team(name: &str) -> Option<TeamConfig> {
     let agent = |id: &str, role: &str| TeamAgent {
@@ -59,16 +59,30 @@ pub fn default_team(name: &str) -> Option<TeamConfig> {
             name: "dev".to_string(),
             runtime: Runtime::default(),
             agents: vec![
-                agent("manager", "manager"),
+                agent("orchestrator", "orchestrator"),
                 agent("worker-1", "worker"),
                 agent("worker-2", "worker"),
-                agent("inspector", "inspector"),
+                agent("reviewer", "reviewer"),
             ],
         }),
         "duo" => Some(TeamConfig {
             name: "duo".to_string(),
             runtime: Runtime::default(),
-            agents: vec![agent("manager", "manager"), agent("worker-1", "worker")],
+            agents: vec![
+                agent("orchestrator", "orchestrator"),
+                agent("worker-1", "worker"),
+            ],
+        }),
+        "full" => Some(TeamConfig {
+            name: "full".to_string(),
+            runtime: Runtime::default(),
+            agents: vec![
+                agent("orchestrator", "orchestrator"),
+                agent("worker-1", "worker"),
+                agent("worker-2", "worker"),
+                agent("reviewer", "reviewer"),
+                agent("researcher", "researcher"),
+            ],
         }),
         _ => None,
     }
@@ -79,19 +93,26 @@ pub fn load_team(workspace: &Path, name: &str) -> Result<TeamConfig> {
         .join(".drover")
         .join("teams")
         .join(format!("{name}.yaml"));
-    if custom_path.exists() {
+    let mut config = if custom_path.exists() {
         let content = std::fs::read_to_string(&custom_path)
             .with_context(|| format!("failed to read team: {}", custom_path.display()))?;
-        let config: TeamConfig = serde_yaml::from_str(&content)
-            .with_context(|| format!("failed to parse team: {}", custom_path.display()))?;
-        return Ok(config);
+        serde_yaml::from_str(&content)
+            .with_context(|| format!("failed to parse team: {}", custom_path.display()))?
+    } else {
+        default_team(name).with_context(|| {
+            format!(
+                "unknown team: {name}. Available: {}",
+                list_teams(workspace).join(", ")
+            )
+        })?
+    };
+    // `load_team`'s contract is "returns canonical roles" regardless of source —
+    // both the custom-YAML branch and the built-in default_team() fallback must
+    // be normalized so callers (e.g. herd.rs stage-6 brief) can match on canonical names.
+    for a in &mut config.agents {
+        a.role = crate::roles::canonical_role(&a.role).to_string();
     }
-    default_team(name).with_context(|| {
-        format!(
-            "unknown team: {name}. Available: {}",
-            list_teams(workspace).join(", ")
-        )
-    })
+    Ok(config)
 }
 
 pub fn list_teams(workspace: &Path) -> Vec<String> {
@@ -112,4 +133,33 @@ pub fn list_teams(workspace: &Path) -> Vec<String> {
     }
     teams.sort();
     teams
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_teams_use_new_roles() {
+        let dev = default_team("dev").unwrap();
+        let roles: Vec<&str> = dev.agents.iter().map(|a| a.role.as_str()).collect();
+        assert_eq!(roles, vec!["orchestrator", "worker", "worker", "reviewer"]);
+        let full = default_team("full").unwrap();
+        assert_eq!(full.agents.len(), 5);
+        assert!(full.agents.iter().any(|a| a.role == "researcher"));
+        assert!(BUILTIN_TEAMS.contains(&"full"));
+    }
+
+    #[test]
+    fn full_matches_dev_plus_researcher() {
+        // Guard against dev/full silently drifting apart: full must be
+        // exactly dev's roster plus a trailing researcher.
+        let dev = default_team("dev").unwrap();
+        let dev_roles: Vec<&str> = dev.agents.iter().map(|a| a.role.as_str()).collect();
+        let full = default_team("full").unwrap();
+        let full_roles: Vec<&str> = full.agents.iter().map(|a| a.role.as_str()).collect();
+        let mut expected = dev_roles.clone();
+        expected.push("researcher");
+        assert_eq!(full_roles, expected);
+    }
 }

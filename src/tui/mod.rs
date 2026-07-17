@@ -80,7 +80,11 @@ fn spawn_herd_thread(workspace: &Path) -> HerdHandle {
             }
         }
     });
-    HerdHandle { actions: rx, paused, stop }
+    HerdHandle {
+        actions: rx,
+        paused,
+        stop,
+    }
 }
 
 pub fn run(workspace: &Path, herd_enabled: bool) -> Result<()> {
@@ -95,7 +99,13 @@ pub fn run(workspace: &Path, herd_enabled: bool) -> Result<()> {
     };
 
     let mut terminal = ratatui::init();
-    let result = event_loop(&mut terminal, &store, nudge_host.as_deref(), herd.as_ref(), workspace);
+    let result = event_loop(
+        &mut terminal,
+        &store,
+        nudge_host.as_deref(),
+        herd.as_ref(),
+        workspace,
+    );
     if let Some(herd) = &herd {
         herd.stop.store(true, Ordering::Relaxed);
     }
@@ -111,7 +121,7 @@ fn event_loop(
     workspace: &Path,
 ) -> Result<()> {
     let mut app = App {
-        snapshot: Snapshot::load(store)?,
+        snapshot: Snapshot::load(store, workspace)?,
         selected: 0,
         herd_enabled: herd.is_some(),
         herd_paused: false,
@@ -132,7 +142,7 @@ fn event_loop(
         let version_now = store.data_version()?;
         if version_now != data_version || last_refresh.elapsed() > Duration::from_secs(1) {
             data_version = version_now;
-            app.snapshot = Snapshot::load(store)?;
+            app.snapshot = Snapshot::load(store, workspace)?;
             last_refresh = Instant::now();
             if app.selected >= app.snapshot.agents.len() {
                 app.selected = app.snapshot.agents.len().saturating_sub(1);
@@ -169,8 +179,7 @@ fn event_loop(
                     {
                         return Ok(());
                     }
-                    let celebrating =
-                        app.celebrated_at.is_some() && !app.celebration_dismissed;
+                    let celebrating = app.celebrated_at.is_some() && !app.celebration_dismissed;
                     if celebrating {
                         if key.code == KeyCode::Char('q') {
                             return Ok(());
@@ -347,11 +356,17 @@ fn draw(f: &mut Frame, app: &App) {
 fn draw_palette(f: &mut Frame, input_area: Rect, palette: &Palette, frame: usize) {
     // Prompt line replaces the footer.
     f.render_widget(Clear, input_area);
-    let cursor = if (frame / 8).is_multiple_of(2) { "▌" } else { " " };
+    let cursor = if (frame / 8).is_multiple_of(2) {
+        "▌"
+    } else {
+        " "
+    };
     let prompt = Line::from(vec![
         Span::styled(
             " drover# ",
-            Style::default().fg(theme::ACCENT).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(theme::ACCENT)
+                .add_modifier(Modifier::BOLD),
         ),
         Span::styled(palette.input.clone(), Style::default().fg(theme::TEXT)),
         Span::styled(cursor, Style::default().fg(theme::ACCENT)),
@@ -366,10 +381,7 @@ fn draw_palette(f: &mut Frame, input_area: Rect, palette: &Palette, frame: usize
             .iter()
             .map(|(word, help)| {
                 Line::from(vec![
-                    Span::styled(
-                        format!("  {word:<18}"),
-                        Style::default().fg(theme::ACCENT),
-                    ),
+                    Span::styled(format!("  {word:<18}"), Style::default().fg(theme::ACCENT)),
                     Span::styled(help.clone(), Style::default().fg(theme::DIM)),
                 ])
             })
@@ -393,7 +405,9 @@ fn draw_palette(f: &mut Frame, input_area: Rect, palette: &Palette, frame: usize
             .collect();
         (" CONSOLE ", lines)
     };
-    let height = (lines.len() as u16 + 2).clamp(3, 14).min(full.height.saturating_sub(1));
+    let height = (lines.len() as u16 + 2)
+        .clamp(3, 14)
+        .min(full.height.saturating_sub(1));
     let area = Rect {
         x: full.x,
         y: input_area.y.saturating_sub(height),
@@ -415,7 +429,11 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
 
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Length(11), Constraint::Min(20), Constraint::Length(30)])
+        .constraints([
+            Constraint::Length(11),
+            Constraint::Min(20),
+            Constraint::Length(30),
+        ])
         .split(inner);
 
     let logo = Paragraph::new(Line::from(vec![Span::styled(
@@ -429,12 +447,20 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
     let goal_line = match (&snap.goal, snap.goal_done_at) {
         (Some(goal), Some(_)) => Line::from(vec![
             Span::styled("🏁 ", Style::default()),
-            Span::styled(goal.as_str(), Style::default().fg(theme::OK).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                goal.as_str(),
+                Style::default().fg(theme::OK).add_modifier(Modifier::BOLD),
+            ),
             Span::styled("  — complete", Style::default().fg(theme::OK)),
         ]),
         (Some(goal), None) => Line::from(vec![
             Span::styled("GOAL ", Style::default().fg(theme::DIM)),
-            Span::styled(goal.as_str(), Style::default().fg(theme::TEXT).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                goal.as_str(),
+                Style::default()
+                    .fg(theme::TEXT)
+                    .add_modifier(Modifier::BOLD),
+            ),
         ]),
         (None, _) => Line::from(Span::styled(
             "no goal set — drover goal set \"…\"",
@@ -483,10 +509,7 @@ fn draw_roster(f: &mut Frame, area: Rect, app: &App) {
 
         // Heartbeat glyph: pulsing when fresh, hollow when stale.
         let (dot, dot_color) = if silent < 15_000 {
-            (
-                theme::PULSE[(app.frame / 4) % theme::PULSE.len()],
-                color,
-            )
+            (theme::PULSE[(app.frame / 4) % theme::PULSE.len()], color)
         } else if silent < 120_000 {
             ("◐", theme::DIM)
         } else {
@@ -501,9 +524,9 @@ fn draw_roster(f: &mut Frame, area: Rect, app: &App) {
                     && (t.status == "claimed" || t.status == "review")
             })
             .or_else(|| {
-                snap.tasks.iter().find(|t| {
-                    t.assigned_to.as_deref() == Some(&agent.id) && t.status == "queued"
-                })
+                snap.tasks
+                    .iter()
+                    .find(|t| t.assigned_to.as_deref() == Some(&agent.id) && t.status == "queued")
             });
         let task_line = match current_task {
             Some(t) => {
@@ -544,7 +567,7 @@ fn draw_roster(f: &mut Frame, area: Rect, app: &App) {
                 Style::default().fg(color).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                format!("  {}", agent.role),
+                format!("  {} · {}", snap.persona_of(&agent.role), agent.role),
                 Style::default().fg(theme::DIM),
             ),
         ]);
@@ -717,7 +740,10 @@ fn draw_activity(f: &mut Frame, area: Rect, app: &App) {
         entries.push((
             *ts,
             Line::from(vec![
-                Span::styled(format!("{} ", fmt_clock(*ts)), Style::default().fg(theme::FAINT)),
+                Span::styled(
+                    format!("{} ", fmt_clock(*ts)),
+                    Style::default().fg(theme::FAINT),
+                ),
                 Span::styled(line.clone(), Style::default().fg(color)),
             ]),
         ));
@@ -740,7 +766,10 @@ fn draw_activity(f: &mut Frame, area: Rect, app: &App) {
         entries.push((
             event.ts,
             Line::from(vec![
-                Span::styled(format!("{} ", fmt_clock(event.ts)), Style::default().fg(theme::FAINT)),
+                Span::styled(
+                    format!("{} ", fmt_clock(event.ts)),
+                    Style::default().fg(theme::FAINT),
+                ),
                 Span::styled(format!("{:<12} ", event.kind), Style::default().fg(color)),
                 Span::styled(format!("{who} "), Style::default().fg(theme::TEXT)),
                 Span::styled(detail, Style::default().fg(theme::DIM)),
@@ -763,7 +792,10 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         Span::styled(" ⏸ PAUSED ", Style::default().fg(theme::WARN))
     } else {
         Span::styled(
-            format!(" {} HERDING ", theme::SHIMMER[(app.frame / 3) % theme::SHIMMER.len()]),
+            format!(
+                " {} HERDING ",
+                theme::SHIMMER[(app.frame / 3) % theme::SHIMMER.len()]
+            ),
             Style::default().fg(theme::DROVER),
         )
     };
@@ -796,7 +828,9 @@ fn draw_help(f: &mut Frame) {
         Line::from(""),
         Line::from(Span::styled(
             "  drover dash — keys",
-            Style::default().fg(theme::ACCENT).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(theme::ACCENT)
+                .add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
         Line::from("  :                 command palette (IOS-style exec)"),
@@ -845,7 +879,12 @@ fn draw_celebration(f: &mut Frame, app: &App) {
         Line::from(""),
         Line::from(vec![
             Span::styled("  ⏱ ", Style::default().fg(theme::DIM)),
-            Span::styled(elapsed, Style::default().fg(theme::TEXT).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                elapsed,
+                Style::default()
+                    .fg(theme::TEXT)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled(
                 format!("   ✓ {} tasks", snap.counts.done),
                 Style::default().fg(theme::OK),
@@ -874,7 +913,9 @@ fn draw_celebration(f: &mut Frame, app: &App) {
         .border_type(ratatui::widgets::BorderType::Double)
         .border_style(Style::default().fg(theme::OK));
     f.render_widget(
-        Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false }).block(block),
+        Paragraph::new(Text::from(lines))
+            .wrap(Wrap { trim: false })
+            .block(block),
         area,
     );
 }

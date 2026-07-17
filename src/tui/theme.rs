@@ -11,8 +11,8 @@ pub const OK: Color = Color::Rgb(74, 222, 128);
 pub const WARN: Color = Color::Rgb(251, 191, 36);
 pub const DANGER: Color = Color::Rgb(248, 113, 113);
 
-pub const MANAGER: Color = Color::Rgb(245, 158, 11);
-pub const INSPECTOR: Color = Color::Rgb(232, 121, 249);
+pub const ORCHESTRATOR: Color = Color::Rgb(245, 158, 11);
+pub const REVIEWER: Color = Color::Rgb(232, 121, 249);
 pub const DROVER: Color = Color::Rgb(74, 222, 128);
 pub const WORKER_SHADES: &[Color] = &[
     Color::Rgb(34, 211, 238),
@@ -29,9 +29,9 @@ pub const DONE: Color = OK;
 
 /// Stable role/agent color: fixed for the named roles, hashed shade for the rest.
 pub fn agent_color(id: &str, role: &str) -> Color {
-    match role {
-        "manager" => MANAGER,
-        "inspector" => INSPECTOR,
+    match crate::roles::canonical_role(role) {
+        "orchestrator" => ORCHESTRATOR,
+        "reviewer" => REVIEWER,
         "drover" => DROVER,
         _ => {
             let mut hash: u32 = 2166136261;

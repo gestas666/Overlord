@@ -28,6 +28,8 @@ pub struct AgentRecord {
     pub archived_at: Option<i64>,
     pub client_type: Option<String>,
     pub pane_id: Option<String>,
+    pub branch: Option<String>,
+    pub worktree: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -114,7 +116,10 @@ impl Drop for ImmediateTx<'_> {
 pub fn validate_name(kind: &str, name: &str) -> Result<()> {
     let ok = !name.is_empty()
         && name.len() <= 64
-        && name.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
@@ -123,6 +128,23 @@ pub fn validate_name(kind: &str, name: &str) -> Result<()> {
         bail!(
             "invalid {kind} '{name}': use letters, digits, '-', '_', '.' (start with a letter or digit, max 64 chars)"
         );
+    }
+    Ok(())
+}
+
+/// Additive column migration: adds `column` to `table` if not already present,
+/// so existing databases upgrade in place without a destructive rebuild.
+fn ensure_column(conn: &Connection, table: &str, column: &str, ddl: &str) -> Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let cols: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .filter_map(|r| r.ok())
+        .collect();
+    if !cols.iter().any(|c| c == column) {
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {ddl}"),
+            [],
+        )?;
     }
     Ok(())
 }
@@ -192,6 +214,8 @@ impl Store {
              );
              CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);",
         )?;
+        ensure_column(&conn, "agents", "branch", "TEXT")?;
+        ensure_column(&conn, "agents", "worktree", "TEXT")?;
         Ok(Self { conn })
     }
 
@@ -250,6 +274,20 @@ impl Store {
         self.get_meta("goal")
     }
 
+    pub fn set_goal_mode(&self, mode: &str) -> Result<()> {
+        anyhow::ensure!(
+            matches!(mode, "plan" | "create" | "prompt"),
+            "invalid mode: {mode}"
+        );
+        self.set_meta("goal_mode", mode)
+    }
+
+    pub fn goal_mode(&self) -> Result<String> {
+        Ok(self
+            .get_meta("goal_mode")?
+            .unwrap_or_else(|| "create".to_string()))
+    }
+
     // --- events ---
 
     pub fn log_event(
@@ -264,6 +302,20 @@ impl Store {
             params![now_ms(), kind, agent, task_id, detail],
         )?;
         Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Latest `detail` logged for `kind` on `agent` — the herder's
+    /// loop-breaker uses this to compare a stalled pane's tail fingerprint
+    /// against the one recorded at the last nudge.
+    pub fn last_event_detail(&self, kind: &str, agent: &str) -> Result<Option<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT detail FROM events WHERE kind = ?1 AND agent = ?2 ORDER BY id DESC LIMIT 1",
+        )?;
+        let mut rows = stmt.query(params![kind, agent])?;
+        match rows.next()? {
+            Some(row) => Ok(row.get(0)?),
+            None => Ok(None),
+        }
     }
 
     pub fn events_after(&self, after_id: i64, limit: i64) -> Result<Vec<EventRecord>> {
@@ -384,7 +436,10 @@ impl Store {
             Some("archived") => {
                 bail!("{id} is already archived. Re-join with `drover join {id}` to reactivate.")
             }
-            _ => bail!("{id} does not exist. Online agents: {}", self.agent_names()?.join(", ")),
+            _ => bail!(
+                "{id} does not exist. Online agents: {}",
+                self.agent_names()?.join(", ")
+            ),
         }
     }
 
@@ -416,7 +471,10 @@ impl Store {
             Some("archived") => {
                 bail!("{id} is archived. Re-join with `drover join {id}` to reactivate.")
             }
-            _ => bail!("{id} does not exist. Online agents: {}", self.agent_names()?.join(", ")),
+            _ => bail!(
+                "{id} does not exist. Online agents: {}",
+                self.agent_names()?.join(", ")
+            ),
         }
     }
 
@@ -432,10 +490,10 @@ impl Store {
 
     pub fn list_agents(&self, include_archived: bool) -> Result<Vec<AgentRecord>> {
         let sql = if include_archived {
-            "SELECT id, role, joined_at, last_seen, status, archived_at, client_type, pane_id
+            "SELECT id, role, joined_at, last_seen, status, archived_at, client_type, pane_id, branch, worktree
              FROM agents ORDER BY joined_at"
         } else {
-            "SELECT id, role, joined_at, last_seen, status, archived_at, client_type, pane_id
+            "SELECT id, role, joined_at, last_seen, status, archived_at, client_type, pane_id, branch, worktree
              FROM agents WHERE status = 'active' ORDER BY joined_at"
         };
         let mut stmt = self.conn.prepare(sql)?;
@@ -449,7 +507,7 @@ impl Store {
         let agent = self
             .conn
             .query_row(
-                "SELECT id, role, joined_at, last_seen, status, archived_at, client_type, pane_id
+                "SELECT id, role, joined_at, last_seen, status, archived_at, client_type, pane_id, branch, worktree
                  FROM agents WHERE id = ?1",
                 [id],
                 map_agent_row,
@@ -475,6 +533,15 @@ impl Store {
         Ok(())
     }
 
+    pub fn set_agent_workspace(&self, id: &str, branch: &str, worktree: &str) -> Result<()> {
+        let updated = self.conn.execute(
+            "UPDATE agents SET branch = ?2, worktree = ?3 WHERE id = ?1",
+            params![id, branch, worktree],
+        )?;
+        anyhow::ensure!(updated > 0, "no such agent: {id}");
+        Ok(())
+    }
+
     /// Nudge/restart history derived from the event log — shared state, so
     /// concurrent supervisors (dash + herd) respect each other's cooldowns.
     /// Returns (last_nudge_ms, nudges_since_last_seen, last_restart_ms).
@@ -497,7 +564,7 @@ impl Store {
     pub fn stale_agents(&self, stale_after_ms: i64) -> Result<Vec<AgentRecord>> {
         let cutoff = now_ms() - stale_after_ms;
         let mut stmt = self.conn.prepare(
-            "SELECT id, role, joined_at, last_seen, status, archived_at, client_type, pane_id
+            "SELECT id, role, joined_at, last_seen, status, archived_at, client_type, pane_id, branch, worktree
              FROM agents
              WHERE status = 'active' AND (last_seen IS NULL OR last_seen < ?1)
              ORDER BY last_seen",
@@ -539,7 +606,12 @@ impl Store {
         )?;
         let id = self.conn.last_insert_rowid();
         let preview: String = content.chars().take(120).collect();
-        self.log_event("send", Some(from), task_id, Some(&format!("→ {to}: {preview}")))?;
+        self.log_event(
+            "send",
+            Some(from),
+            task_id,
+            Some(&format!("→ {to}: {preview}")),
+        )?;
         Ok(id)
     }
 
@@ -797,10 +869,22 @@ impl Store {
         let updated = self.conn.execute(
             "UPDATE tasks SET status = ?1, lease_expires_at = ?2, updated_at = ?3
              WHERE id = ?4 AND status = ?5 AND assigned_to = ?6",
-            params![TASK_CLAIMED, now + TASK_LEASE_MS, now, task_id, TASK_QUEUED, agent_id],
+            params![
+                TASK_CLAIMED,
+                now + TASK_LEASE_MS,
+                now,
+                task_id,
+                TASK_QUEUED,
+                agent_id
+            ],
         )?;
         ensure_updated(updated, task_id)?;
-        self.log_event("task_claim", Some(agent_id), Some(task_id), Some(&task.title))?;
+        self.log_event(
+            "task_claim",
+            Some(agent_id),
+            Some(task_id),
+            Some(&task.title),
+        )?;
         Ok(())
     }
 
@@ -860,7 +944,10 @@ impl Store {
             params![TASK_DONE, note, now, task_id, TASK_REVIEW],
         )?;
         ensure_updated(updated, task_id)?;
-        let verdict = format!("PASSED {task_id}{}", note.map(|n| format!(": {n}")).unwrap_or_default());
+        let verdict = format!(
+            "PASSED {task_id}{}",
+            note.map(|n| format!(": {n}")).unwrap_or_default()
+        );
         let mut recipients: Vec<&str> = vec![task.created_by.as_str()];
         if let Some(worker) = task.assigned_to.as_deref() {
             if !recipients.contains(&worker) {
@@ -914,7 +1001,9 @@ impl Store {
                 ],
             )?;
         }
-        if task.created_by != agent_id && task.created_by.as_str() != task.assigned_to.as_deref().unwrap_or("") {
+        if task.created_by != agent_id
+            && task.created_by.as_str() != task.assigned_to.as_deref().unwrap_or("")
+        {
             self.conn.execute(
                 "INSERT INTO messages (from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to)
                  VALUES (?1, ?2, ?3, ?4, NULL, 'note', ?5, NULL)",
@@ -956,7 +1045,14 @@ impl Store {
             "UPDATE tasks SET assigned_to = ?1, status = ?2, lease_expires_at = NULL,
                     result_summary = NULL, updated_at = ?3
              WHERE id = ?4 AND status = ?5 AND updated_at = ?6",
-            params![assignee, TASK_QUEUED, now, task_id, task.status, task.updated_at],
+            params![
+                assignee,
+                TASK_QUEUED,
+                now,
+                task_id,
+                task.status,
+                task.updated_at
+            ],
         )?;
         ensure_updated(updated, task_id)?;
         if let (Some(to), true) = (assignee.as_deref(), new_assignee.is_some()) {
@@ -1007,7 +1103,9 @@ impl Store {
             .conn
             .prepare("SELECT status, COUNT(*) FROM tasks GROUP BY status")?;
         let rows = stmt
-            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?
             .collect::<Result<Vec<_>, _>>()?;
         let mut counts = TaskCounts::default();
         for (status, n) in rows {
@@ -1083,6 +1181,8 @@ fn map_agent_row(row: &rusqlite::Row) -> rusqlite::Result<AgentRecord> {
         archived_at: row.get(5)?,
         client_type: row.get(6)?,
         pane_id: row.get(7)?,
+        branch: row.get(8)?,
+        worktree: row.get(9)?,
     })
 }
 
@@ -1124,5 +1224,39 @@ fn ensure_updated(updated: usize, task_id: &str) -> Result<()> {
         Ok(())
     } else {
         bail!("stale task state for {task_id} — someone else changed it first; re-check with `drover task show {task_id}`")
+    }
+}
+
+#[cfg(test)]
+mod store_p1_tests {
+    use super::*;
+
+    fn open_tmp() -> Store {
+        // uuid, not now_ms(): cargo runs tests in parallel and two tests
+        // landing in the same millisecond would collide on one db file.
+        let dir = std::env::temp_dir().join(format!("drover-store-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Store::open(&dir.join("herd.db")).unwrap()
+    }
+
+    #[test]
+    fn agent_workspace_roundtrip() {
+        let s = open_tmp();
+        let (id, _, _) = s
+            .register_agent_unique("worker-1", Some("worker"), None, None)
+            .unwrap();
+        s.set_agent_workspace(&id, "drover/worker-1", "/tmp/wt/worker-1")
+            .unwrap();
+        let rec = s.get_agent(&id).unwrap().unwrap();
+        assert_eq!(rec.branch.as_deref(), Some("drover/worker-1"));
+        assert_eq!(rec.worktree.as_deref(), Some("/tmp/wt/worker-1"));
+    }
+
+    #[test]
+    fn goal_mode_defaults_to_create() {
+        let s = open_tmp();
+        assert_eq!(s.goal_mode().unwrap(), "create");
+        s.set_goal_mode("plan").unwrap();
+        assert_eq!(s.goal_mode().unwrap(), "plan");
     }
 }

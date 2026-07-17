@@ -15,6 +15,28 @@ fn init_workspace(dir: &Path) {
     drover(dir).arg("init").assert().success();
 }
 
+/// A workspace that is both a drover workspace AND a git repo — isolation
+/// (`gitspace::provision`) requires a real `.git`, so plain `tempdir()` +
+/// `init_workspace()` (used by every other test) is not enough here.
+fn temp_git_workspace() -> tempfile::TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    for args in [
+        vec!["init", "-b", "main"],
+        vec!["config", "user.email", "t@t"],
+        vec!["config", "user.name", "t"],
+        vec!["commit", "--allow-empty", "-m", "root"],
+    ] {
+        assert!(std::process::Command::new("git")
+            .current_dir(tmp.path())
+            .args(&args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    init_workspace(tmp.path());
+    tmp
+}
+
 fn join(dir: &Path, id: &str, role: &str) {
     drover(dir)
         .args(["join", id, "--role", role])
@@ -25,7 +47,9 @@ fn join(dir: &Path, id: &str, role: &str) {
 
 fn create_task(dir: &Path, from: &str, to: &str, title: &str) -> String {
     let output = drover(dir)
-        .args(["task", "create", from, to, "--title", title, "--body", "body"])
+        .args([
+            "task", "create", from, to, "--title", title, "--body", "body",
+        ])
         .output()
         .unwrap();
     assert!(output.status.success());
@@ -42,7 +66,7 @@ fn create_task(dir: &Path, from: &str, to: &str, title: &str) -> String {
 fn init_creates_workspace_layout() {
     let tmp = tempfile::tempdir().unwrap();
     init_workspace(tmp.path());
-    assert!(tmp.path().join(".drover/roles/manager.md").exists());
+    assert!(tmp.path().join(".drover/roles/orchestrator.md").exists());
     assert!(tmp.path().join(".drover/teams/dev.yaml").exists());
     assert!(tmp.path().join(".gitignore").exists());
     let gitignore = std::fs::read_to_string(tmp.path().join(".gitignore")).unwrap();
@@ -187,7 +211,14 @@ fn failed_review_requeues_with_attempt_bump() {
         .assert()
         .success();
     drover(tmp.path())
-        .args(["task", "fail", "inspector", &task_id, "--reason", "no tests"])
+        .args([
+            "task",
+            "fail",
+            "inspector",
+            &task_id,
+            "--reason",
+            "no tests",
+        ])
         .assert()
         .success();
 
@@ -281,7 +312,9 @@ fn leave_archives_and_rejoin_reclaims_id() {
         .args(["join", "worker-1"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("Joined as worker-1 (role: worker)"));
+        .stdout(predicate::str::contains(
+            "Joined as worker-1 (role: worker)",
+        ));
 }
 
 #[test]
@@ -305,7 +338,10 @@ fn done_tasks_cannot_be_requeued() {
     join(tmp.path(), "manager", "manager");
     join(tmp.path(), "worker-1", "worker");
     let task_id = create_task(tmp.path(), "manager", "worker-1", "feature");
-    drover(tmp.path()).args(["task", "claim", "worker-1", &task_id]).assert().success();
+    drover(tmp.path())
+        .args(["task", "claim", "worker-1", &task_id])
+        .assert()
+        .success();
     drover(tmp.path())
         .args(["task", "done", "worker-1", &task_id, "--summary", "ok"])
         .assert()
@@ -326,9 +362,18 @@ fn goal_reopen_clears_completion() {
     let tmp = tempfile::tempdir().unwrap();
     init_workspace(tmp.path());
     join(tmp.path(), "manager", "manager");
-    drover(tmp.path()).args(["goal", "set", "first"]).assert().success();
-    drover(tmp.path()).args(["goal", "done", "shipped"]).assert().success();
-    drover(tmp.path()).args(["goal", "set", "second"]).assert().success();
+    drover(tmp.path())
+        .args(["goal", "set", "first"])
+        .assert()
+        .success();
+    drover(tmp.path())
+        .args(["goal", "done", "shipped"])
+        .assert()
+        .success();
+    drover(tmp.path())
+        .args(["goal", "set", "second"])
+        .assert()
+        .success();
     // The new goal must NOT report complete (and never complete-in-1970).
     drover(tmp.path())
         .args(["goal"])
@@ -339,12 +384,43 @@ fn goal_reopen_clears_completion() {
 }
 
 #[test]
+fn plan_sets_goal_and_mode() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    drover(tmp.path())
+        .args(["plan", "ship the demo"])
+        .assert()
+        .success();
+    let out = drover(tmp.path()).args(["goal"]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("ship the demo"));
+    assert!(
+        text.contains("mode: plan"),
+        "goal should print its mode: {text}"
+    );
+}
+
+#[test]
+fn prompt_without_orchestrator_fails_helpfully() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    drover(tmp.path())
+        .args(["prompt", "fix the login flow"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no orchestrator online"));
+}
+
+#[test]
 fn archived_agent_cannot_act() {
     let tmp = tempfile::tempdir().unwrap();
     init_workspace(tmp.path());
     join(tmp.path(), "manager", "manager");
     join(tmp.path(), "worker-1", "worker");
-    drover(tmp.path()).args(["leave", "worker-1"]).assert().success();
+    drover(tmp.path())
+        .args(["leave", "worker-1"])
+        .assert()
+        .success();
     drover(tmp.path())
         .args(["send", "worker-1", "manager", "hi"])
         .assert()
@@ -384,7 +460,10 @@ fn init_creates_config_and_loadouts() {
     init_workspace(tmp.path());
     assert!(tmp.path().join(".drover/drover.yml").exists());
     assert!(tmp.path().join(".drover/loadouts/worker.yml").exists());
-    assert!(tmp.path().join(".drover/loadouts/manager.yml").exists());
+    assert!(tmp
+        .path()
+        .join(".drover/loadouts/orchestrator.yml")
+        .exists());
     drover(tmp.path())
         .arg("config")
         .assert()
@@ -435,4 +514,45 @@ fn loadout_rejects_traversal_class_names() {
             .assert()
             .failure();
     }
+}
+
+#[test]
+fn join_normalizes_legacy_role_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    drover(tmp.path())
+        .args(["join", "m1", "--role", "manager"])
+        .assert()
+        .success();
+    let out = drover(tmp.path())
+        .args(["agents", "--json"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("\"role\":\"orchestrator\""), "got: {text}");
+}
+
+#[test]
+fn clean_prunes_worktrees_and_reports() {
+    let ws = temp_git_workspace();
+    // Provision directly through the library path `up()` uses for writing agents.
+    let dir = drover::gitspace::provision(ws.path(), "worker-1").unwrap();
+    assert!(dir.exists());
+    drover(ws.path())
+        .args(["clean", "--force"])
+        .assert()
+        .success();
+    assert!(!dir.exists(), "worktree must be pruned by clean");
+}
+
+#[test]
+fn doctor_prints_runtime_capability_table() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    drover(tmp.path())
+        .arg("doctor")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("RUNTIME CAPABILITIES"))
+        .stdout(predicate::str::contains("claude"));
 }

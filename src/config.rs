@@ -18,6 +18,9 @@ pub struct MainConfig {
     pub team: String,
     /// Supervision tuning for the drover.
     pub policy: PolicyConfig,
+    /// Git worktree isolation for writing agents.
+    #[serde(default)]
+    pub git: GitConfig,
 }
 
 impl Default for MainConfig {
@@ -26,6 +29,7 @@ impl Default for MainConfig {
             host: "herdr".to_string(),
             team: "dev".to_string(),
             policy: PolicyConfig::default(),
+            git: GitConfig::default(),
         }
     }
 }
@@ -41,6 +45,10 @@ pub struct PolicyConfig {
     pub max_nudges_before_restart: i64,
     /// Minimum gap between respawns of the same agent.
     pub restart_cooldown_s: i64,
+    /// After this many identical-fingerprint nudges, escalate to the orchestrator instead of nudging forever.
+    pub loop_break_after: i64,
+    /// Minimum gap between momentum nudges (queue-unclaimed / review-bottleneck) sent to the same role.
+    pub momentum_cooldown_s: i64,
 }
 
 impl Default for PolicyConfig {
@@ -50,6 +58,29 @@ impl Default for PolicyConfig {
             nudge_cooldown_s: 90,
             max_nudges_before_restart: 2,
             restart_cooldown_s: 300,
+            loop_break_after: 2,
+            momentum_cooldown_s: 300,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default)]
+pub struct GitConfig {
+    /// "auto" = isolate writing agents when the workspace is a git repo; "off" = never.
+    pub isolation: String,
+    /// "rebase" (rebase branch onto main, ff-merge) or "merge" (--no-ff). Doctrine-enforced.
+    pub integration: String,
+    /// Prune an agent's worktree+branch right after its task passes.
+    pub prune_on_pass: bool,
+}
+
+impl Default for GitConfig {
+    fn default() -> Self {
+        Self {
+            isolation: "auto".into(),
+            integration: "rebase".into(),
+            prune_on_pass: false,
         }
     }
 }
@@ -90,6 +121,8 @@ fn header_comment() -> String {
 # to the default. Per-class loadouts (runtime, model, perks, MCP gear) live
 # in .drover/loadouts/<class>.yml — edit them there or in the dash armory
 # (press `a` in `drover dash`).
+# `git.isolation` (auto|off) gives every worker/coder its own worktree.
+# `git.integration` (rebase|merge) picks how a finished branch folds back into main.
 "
     .to_string()
 }

@@ -1,13 +1,17 @@
 pub mod config;
+pub mod digest;
+pub mod gitspace;
 pub mod herd;
 pub mod host;
 pub mod init;
 pub mod loadout;
+pub mod personas;
 pub mod roles;
 pub mod session;
 pub mod setup;
 pub mod store;
 pub mod teams;
+#[cfg(feature = "tui")]
 pub mod tui;
 pub mod util;
 pub mod watch;
@@ -52,7 +56,13 @@ pub fn session_name(workspace: &Path) -> String {
         .unwrap_or_else(|| "herd".to_string());
     let safe: String = raw
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
         .collect();
     format!("drover-{safe}")
 }

@@ -14,14 +14,14 @@ and a per-class loadout armory.
 ╭──────────────────────────────────────────────────────────────────────────────────────╮
 │ ⚡ DROVER  GOAL Build the demo API                                  ⏱ 4m 12s  ⚡6ms  ◩ 4│
 ╰──────────────────────────────────────────────────────────────────────────────────────╯
-╭ HERD ──────────────╮╭ TASKS ──────────────────────────────╮╭ LIVE FEED ───────────────╮
-│● manager   manager ││QUEUED 1   CLAIMED 2  REVIEW 1  DONE 4││12:01:03 ▶ manager→worker-1│
-│   t-9fk2xq api spec││                                      ││12:01:07 ⚡ drover→worker-2 │
-│   seen 3s · 0✓     ││ !x2c auth  9fk api   k3j docs  ✓ ✓ ✓ ││12:01:09   worker-1→manager│
-│● worker-1  worker  ││    └ w-1      └ w-2                  ││12:01:11   inspector→manage│
-│   t-x2cave auth    ││                                      ││…                          │
-│   seen 1s · 2✓     ││                                      ││                           │
-╰────────────────────╯╰──────────────────────────────────────╯╰──────────────────────────╯
+╭ HERD ──────────────╮╭ TASKS ──────────────────────────────╮╭ LIVE FEED ─────────────────────╮
+│● orchestrator      ││QUEUED 1   CLAIMED 2  REVIEW 1  DONE 4││12:01:03 ▶ orchestrator→worker-1│
+│   t-9fk2xq api spec││                                      ││12:01:07 ⚡ drover→worker-2      │
+│   seen 3s · 0✓     ││ !x2c auth  9fk api   k3j docs  ✓ ✓ ✓ ││12:01:09   worker-1→orchestrator│
+│● worker-1  worker  ││    └ w-1      └ w-2                  ││12:01:11   reviewer→orchestrator│
+│   t-x2cave auth    ││                                      ││…                               │
+│   seen 1s · 2✓     ││                                      ││                                │
+╰────────────────────╯╰──────────────────────────────────────╯╰────────────────────────────────╯
 ╭ FLOW /2min ────────╮╭ DROVER LOG ──────────────────────────────────────────────────────╮
 │  ▂▃▅▂▇▆▃▂▁▂▅▇█▅▃▂  ││12:01:07 %DROVER-5-NUDGE: nudged worker-2 (silent 2m, nudge #1)   │
 ╰────────────────────╯╰──────────────────────────────────────────────────────────────────╯
@@ -62,13 +62,13 @@ That's it. `drover up`:
 
 1. initializes `.drover/` and installs the `/drover` slash command for every AI CLI on your machine
 2. boots the herdr server if it isn't running, then spawns herdr panes —
-   dashboard + manager + 2 workers + inspector — each armed with its class loadout
+   dashboard + orchestrator + 2 workers + reviewer — each armed with its class loadout
 3. injects `/drover <role>` into each pane; agents self-register and read their role
-4. briefs the manager with your goal
+4. briefs the orchestrator with your goal
 5. run `herdr` to attach to the live herd
 
-The manager decomposes the goal, assigns tasks, workers claim and build, the
-inspector reviews, and the drover supervises everyone. When the goal completes,
+The orchestrator decomposes the goal, assigns tasks, workers claim and build, the
+reviewer signs off, and the drover supervises everyone. When the goal completes,
 you get the banner.
 
 ### Watch and steer
@@ -113,6 +113,20 @@ Classes level up as they complete missions; pass rate is tracked per class.
 `s` saves to `.drover/loadouts/<class>.yml` — the next spawn or respawn arms
 with it. Same controls from the CLI: `drover loadout list|show|set|perk-add|gear-add`.
 
+## Goal modes
+
+Once a goal is set, the herd runs to completion — there's no approval gate to click
+through. Three ways to set one:
+
+- **`drover plan "<goal>"`** — the orchestrator roadmaps *every* task before dispatching
+  any of them.
+- **`drover create "<goal>"`** — the orchestrator decomposes and dispatches as it goes,
+  one task at a time.
+- **`drover prompt "<text>"`** — a scoped directive to the already-running orchestrator:
+  exactly the task(s) this needs, no goal-scale replanning.
+
+`drover goal` shows the goal **and** which mode it's running in.
+
 ## The task lifecycle
 
 ```
@@ -125,6 +139,31 @@ create ──▶ queued ──claim──▶ claimed ──done──▶ review 
 - A **fail** bounces the task back to the worker with the reviewer's reasons attached.
 - Every transition is an event; the dashboard and `drover tail` see everything live.
 
+## Git isolation
+
+Every writing agent (`worker`, `coder`) gets its own git worktree on its own branch
+`drover/<agent-id>` under `.drover/worktrees/<id>` the moment it spawns; non-writing
+roles (`orchestrator`, `reviewer`, `researcher`) stay in the shared root tree. The
+orchestrator is the **sole integrator** — on a passed task it rebases *inside* the
+agent's worktree, then fast-forwards `main`:
+
+```bash
+git -C .drover/worktrees/<id> rebase main
+git checkout main
+git merge --ff-only drover/<id>
+```
+
+Configure it under the `git:` block in `.drover/drover.yml`:
+
+- `isolation` — `auto` (default: isolate whenever the workspace is a git repo) or `off`
+- `integration` — `rebase` (default) or `merge` (`--no-ff`)
+- `prune_on_pass` — prune the worktree + branch right after the task passes (default `false`)
+
+`drover up --no-isolation` skips worktrees for that run. `drover clean --force` prunes
+worktrees for good — `clean` alone is safe by default and leaves any worktree with
+uncommitted work in place. `drover doctor` prints the runtime capability table (which
+CLIs are installed, whether each supports `--model` / MCP) alongside isolation status.
+
 ## The herder
 
 Every few seconds the drover checks the herd:
@@ -133,8 +172,8 @@ Every few seconds the drover checks the herd:
   straight into its pane (`herdr pane run` / tmux `paste-buffer`+Enter).
 - **Two nudges ignored + pane dead** → respawn the pane, re-join the agent under
   the same ID; unread work survives.
-- **Lease expired** → requeue the task and tell the manager.
-- **Everything settled** → remind the manager to declare `drover goal done`.
+- **Lease expired** → requeue the task and tell the orchestrator.
+- **Everything settled** → remind the orchestrator to declare `drover goal done`.
 
 All of it lands in the event log as `%DROVER-…` lines. Pause it any time with `p`.
 
@@ -148,9 +187,9 @@ drover join worker-1 --role worker    # register + print role instructions
 drover receive worker-1 --wait        # block until work arrives (~12ms wake)
 drover task claim worker-1 t-9fk2xq
 drover task done worker-1 t-9fk2xq --summary "shipped, tests green"
-drover task pass inspector t-9fk2xq --note "verified"
-drover send worker-1 manager "BLOCKED: need the API schema"
-drover send manager @all "rebase on main"
+drover task pass reviewer t-9fk2xq --note "verified"
+drover send worker-1 orchestrator "BLOCKED: need the API schema"
+drover send orchestrator @all "rebase on main"
 ```
 
 `drover <anything>` joins as that role: `drover cto` gets you a CTO agent.
@@ -162,12 +201,20 @@ drover send manager @all "rebase on main"
 - **Loadouts** — `.drover/loadouts/<class>.yml`: per-class runtime, model,
   doctrine, perks, MCP gear. Edit in the armory (`a`), via
   `drover loadout …`, or by hand.
-- **Roles** — edit `.drover/roles/<role>.md` (created on init, yours to rewrite).
-  New file = new role: `.drover/roles/researcher.md` + `drover join r1 --role researcher`.
-- **Teams** — edit `.drover/teams/dev.yaml`: agent ids, roles, per-agent runtime
-  (a team-level runtime override beats the class loadout's).
+- **Roles** — five builtins: `orchestrator`, `worker`, `coder`, `reviewer`, `researcher`
+  (legacy `manager` / `inspector` still work everywhere as aliases for
+  `orchestrator` / `reviewer`). Edit `.drover/roles/<role>.md` (created on init, yours
+  to rewrite) — new file = new role: `.drover/roles/researcher.md` +
+  `drover join r1 --role researcher`.
+- **Teams** — builtin presets: `dev` (orchestrator + worker-1 + worker-2 + reviewer),
+  `duo` (orchestrator + worker-1), `full` (`dev` + researcher). Edit
+  `.drover/teams/<name>.yaml` — agent ids, roles, per-agent runtime (a team-level
+  override beats the class loadout's).
 - **Workers** — `drover up --workers 4` overrides the count.
 - **Goal** — `drover goal set|show|done`.
+- **Personas** — display identity per role (name + image): Overlord (orchestrator),
+  Worker, Coder, Reviewer, Researcher, plus a staged Security placeholder. Override in
+  `.drover/personas.yml`; images live in `assets/personas/`.
 
 ```yaml
 # .drover/teams/dev.yaml
@@ -176,12 +223,12 @@ runtime:
   command: claude
   args: ["--dangerously-skip-permissions"]
 agents:
-  - id: manager
-    role: manager
+  - id: orchestrator
+    role: orchestrator
   - id: worker-1
     role: worker
-  - id: inspector
-    role: inspector
+  - id: reviewer
+    role: reviewer
     runtime:
       command: codex
       args: []

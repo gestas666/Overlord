@@ -154,7 +154,13 @@ impl PaneHost for HerdrHost {
     fn spawn_agent(&self, spec: &SpawnSpec) -> Result<String> {
         let cwd = spec.cwd.to_string_lossy().into_owned();
         let mut args: Vec<&str> = vec![
-            "agent", "start", &spec.agent_id, "--cwd", &cwd, "--no-focus", "--",
+            "agent",
+            "start",
+            &spec.agent_id,
+            "--cwd",
+            &cwd,
+            "--no-focus",
+            "--",
             &spec.command,
         ];
         for a in &spec.args {
@@ -182,7 +188,15 @@ impl PaneHost for HerdrHost {
     fn read_tail(&self, pane_id: &str, lines: u32) -> Result<String> {
         run_ok(
             "herdr",
-            &["pane", "read", pane_id, "--source", "recent", "--lines", &lines.to_string()],
+            &[
+                "pane",
+                "read",
+                pane_id,
+                "--source",
+                "recent",
+                "--lines",
+                &lines.to_string(),
+            ],
         )
     }
 
@@ -219,7 +233,9 @@ pub struct TmuxHost {
 
 impl TmuxHost {
     pub fn available() -> bool {
-        run("tmux", &["-V"]).map(|o| o.status.success()).unwrap_or(false)
+        run("tmux", &["-V"])
+            .map(|o| o.status.success())
+            .unwrap_or(false)
     }
 
     pub fn new(session: &str) -> Self {
@@ -244,8 +260,20 @@ impl TmuxHost {
         let out = run_ok(
             "tmux",
             &[
-                "new-session", "-d", "-s", &self.session, "-c", &cwd, "-x", "250", "-y", "60",
-                "-P", "-F", "#{pane_id}", first_command,
+                "new-session",
+                "-d",
+                "-s",
+                &self.session,
+                "-c",
+                &cwd,
+                "-x",
+                "250",
+                "-y",
+                "60",
+                "-P",
+                "-F",
+                "#{pane_id}",
+                first_command,
             ],
         )?;
         Ok(out.trim().to_string())
@@ -257,8 +285,16 @@ impl TmuxHost {
         let out = run_ok(
             "tmux",
             &[
-                "split-window", "-d", "-t", &self.session, "-c", &cwd, "-P", "-F",
-                "#{pane_id}", command,
+                "split-window",
+                "-d",
+                "-t",
+                &self.session,
+                "-c",
+                &cwd,
+                "-P",
+                "-F",
+                "#{pane_id}",
+                command,
             ],
         )?;
         let pane = out.trim().to_string();
@@ -291,7 +327,13 @@ impl TmuxHost {
     fn pane_command(&self, pane_id: &str) -> Result<String> {
         Ok(run_ok(
             "tmux",
-            &["display-message", "-p", "-t", pane_id, "#{pane_current_command}"],
+            &[
+                "display-message",
+                "-p",
+                "-t",
+                pane_id,
+                "#{pane_current_command}",
+            ],
         )?
         .trim()
         .to_string())
@@ -330,7 +372,10 @@ impl PaneHost for TmuxHost {
 
     fn inject(&self, pane_id: &str, text: &str) -> Result<()> {
         if !self.pane_in_session(pane_id) {
-            bail!("pane {pane_id} is not part of session {} — refusing to inject", self.session);
+            bail!(
+                "pane {pane_id} is not part of session {} — refusing to inject",
+                self.session
+            );
         }
         // paste-buffer keeps the text literal (no key interpretation), then a
         // separate Enter submits — the same atomic recipe squad's launcher
@@ -377,7 +422,10 @@ impl PaneHost for TmuxHost {
 
     fn close(&self, pane_id: &str) -> Result<()> {
         if !self.pane_in_session(pane_id) {
-            bail!("pane {pane_id} is not part of session {} — refusing to close", self.session);
+            bail!(
+                "pane {pane_id} is not part of session {} — refusing to close",
+                self.session
+            );
         }
         run_ok("tmux", &["kill-pane", "-t", pane_id]).map(|_| ())
     }
@@ -387,16 +435,16 @@ impl PaneHost for TmuxHost {
             bail!("pane {pane_id} is not part of session {}", self.session);
         }
         let start = format!("-{lines}");
-        run_ok(
-            "tmux",
-            &["capture-pane", "-p", "-t", pane_id, "-S", &start],
-        )
+        run_ok("tmux", &["capture-pane", "-p", "-t", pane_id, "-S", &start])
     }
 
     fn is_ready(&self, pane_id: &str) -> Result<bool> {
         // Ready once the pane's foreground program is no longer a bare shell.
         let cmd = self.pane_command(pane_id)?;
-        Ok(!matches!(cmd.as_str(), "" | "bash" | "zsh" | "sh" | "fish" | "login"))
+        Ok(!matches!(
+            cmd.as_str(),
+            "" | "bash" | "zsh" | "sh" | "fish" | "login"
+        ))
     }
 
     fn attach_hint(&self) -> String {

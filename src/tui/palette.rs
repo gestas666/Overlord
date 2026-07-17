@@ -61,28 +61,136 @@ struct Cmd {
 }
 
 const COMMANDS: &[Cmd] = &[
-    Cmd { path: &["show", "agents"], args: &[], help: "roster with status and score" },
-    Cmd { path: &["show", "tasks"], args: &[], help: "every task and where it stands" },
-    Cmd { path: &["show", "goal"], args: &[], help: "the mission" },
-    Cmd { path: &["show", "stats"], args: &[], help: "counts, latency, leaderboard" },
-    Cmd { path: &["show", "events"], args: &[], help: "recent event log" },
-    Cmd { path: &["show", "loadouts"], args: &[], help: "class loadout summaries" },
-    Cmd { path: &["send"], args: &[Arg::AgentOrAll, Arg::Text], help: "message an agent (@all broadcasts)" },
-    Cmd { path: &["nudge"], args: &[Arg::Agent, Arg::OptText], help: "nudge an agent right now" },
-    Cmd { path: &["task", "create"], args: &[Arg::Agent, Arg::Text], help: "create + assign a task" },
-    Cmd { path: &["task", "pass"], args: &[Arg::Task, Arg::OptText], help: "approve a task in review" },
-    Cmd { path: &["task", "fail"], args: &[Arg::Task, Arg::Text], help: "reject with a reason (requeues)" },
-    Cmd { path: &["task", "requeue"], args: &[Arg::Task], help: "put a task back in the queue" },
-    Cmd { path: &["task", "cancel"], args: &[Arg::Task], help: "cancel a task" },
-    Cmd { path: &["goal", "set"], args: &[Arg::Text], help: "set the mission goal" },
-    Cmd { path: &["goal", "done"], args: &[Arg::Text], help: "declare victory (with summary)" },
-    Cmd { path: &["armory"], args: &[Arg::OptClass], help: "open the class loadout armory" },
-    Cmd { path: &["pause"], args: &[], help: "pause supervision" },
-    Cmd { path: &["resume"], args: &[], help: "resume supervision" },
-    Cmd { path: &["clear"], args: &[], help: "clear the console" },
-    Cmd { path: &["help"], args: &[], help: "list all commands" },
-    Cmd { path: &["exit"], args: &[], help: "close the palette" },
-    Cmd { path: &["quit"], args: &[], help: "quit the dashboard" },
+    Cmd {
+        path: &["show", "agents"],
+        args: &[],
+        help: "roster with status and score",
+    },
+    Cmd {
+        path: &["show", "tasks"],
+        args: &[],
+        help: "every task and where it stands",
+    },
+    Cmd {
+        path: &["show", "goal"],
+        args: &[],
+        help: "the mission",
+    },
+    Cmd {
+        path: &["show", "stats"],
+        args: &[],
+        help: "counts, latency, leaderboard",
+    },
+    Cmd {
+        path: &["show", "events"],
+        args: &[],
+        help: "recent event log",
+    },
+    Cmd {
+        path: &["show", "loadouts"],
+        args: &[],
+        help: "class loadout summaries",
+    },
+    Cmd {
+        path: &["send"],
+        args: &[Arg::AgentOrAll, Arg::Text],
+        help: "message an agent (@all broadcasts)",
+    },
+    Cmd {
+        path: &["nudge"],
+        args: &[Arg::Agent, Arg::OptText],
+        help: "nudge an agent right now",
+    },
+    Cmd {
+        path: &["task", "create"],
+        args: &[Arg::Agent, Arg::Text],
+        help: "create + assign a task",
+    },
+    Cmd {
+        path: &["task", "pass"],
+        args: &[Arg::Task, Arg::OptText],
+        help: "approve a task in review",
+    },
+    Cmd {
+        path: &["task", "fail"],
+        args: &[Arg::Task, Arg::Text],
+        help: "reject with a reason (requeues)",
+    },
+    Cmd {
+        path: &["task", "requeue"],
+        args: &[Arg::Task],
+        help: "put a task back in the queue",
+    },
+    Cmd {
+        path: &["task", "cancel"],
+        args: &[Arg::Task],
+        help: "cancel a task",
+    },
+    Cmd {
+        path: &["goal", "set"],
+        args: &[Arg::Text],
+        help: "set the mission goal",
+    },
+    Cmd {
+        path: &["goal", "done"],
+        args: &[Arg::Text],
+        help: "declare victory (with summary)",
+    },
+    Cmd {
+        path: &["plan"],
+        args: &[Arg::Text],
+        help: "goal — orchestrator roadmaps everything before dispatch",
+    },
+    Cmd {
+        path: &["create"],
+        args: &[Arg::Text],
+        help: "goal — orchestrator decomposes and dispatches as it goes",
+    },
+    Cmd {
+        path: &["prompt"],
+        args: &[Arg::Text],
+        help: "scoped directive straight to the orchestrator",
+    },
+    Cmd {
+        path: &["digest"],
+        args: &[],
+        help: "one-screen mission brief",
+    },
+    Cmd {
+        path: &["armory"],
+        args: &[Arg::OptClass],
+        help: "open the class loadout armory",
+    },
+    Cmd {
+        path: &["pause"],
+        args: &[],
+        help: "pause supervision",
+    },
+    Cmd {
+        path: &["resume"],
+        args: &[],
+        help: "resume supervision",
+    },
+    Cmd {
+        path: &["clear"],
+        args: &[],
+        help: "clear the console",
+    },
+    Cmd {
+        path: &["help"],
+        args: &[],
+        help: "list all commands",
+    },
+    Cmd {
+        path: &["exit"],
+        args: &[],
+        help: "close the palette",
+    },
+    Cmd {
+        path: &["quit"],
+        args: &[],
+        help: "quit the dashboard",
+    },
 ];
 
 fn min_args(cmd: &Cmd) -> usize {
@@ -96,7 +204,11 @@ fn min_args(cmd: &Cmd) -> usize {
 }
 
 fn max_args(cmd: &Cmd) -> usize {
-    if cmd.args.iter().any(|a| matches!(a, Arg::Text | Arg::OptText)) {
+    if cmd
+        .args
+        .iter()
+        .any(|a| matches!(a, Arg::Text | Arg::OptText))
+    {
         usize::MAX
     } else {
         cmd.args.len()
@@ -135,8 +247,7 @@ fn resolve<'t>(tokens: &[&'t str]) -> Result<(&'static Cmd, Vec<&'t str>), Strin
     let satisfied: Vec<&Cmd> = compat
         .iter()
         .filter(|cmd| {
-            tokens.len() >= cmd.path.len()
-                && tokens.len() - cmd.path.len() >= min_args(cmd)
+            tokens.len() >= cmd.path.len() && tokens.len() - cmd.path.len() >= min_args(cmd)
         })
         .copied()
         .collect();
@@ -258,8 +369,7 @@ impl Palette {
                 }
             } else {
                 let arg_idx = pos - cmd.path.len();
-                let Some(arg) = cmd.args.get(arg_idx.min(cmd.args.len().saturating_sub(1)))
-                else {
+                let Some(arg) = cmd.args.get(arg_idx.min(cmd.args.len().saturating_sub(1))) else {
                     continue;
                 };
                 if arg_idx >= cmd.args.len() {
@@ -360,7 +470,8 @@ impl Palette {
             KeyCode::Char('?') => {
                 self.help = self.candidates(ctx.snapshot);
                 if self.help.is_empty() {
-                    self.help.push(("% No matching commands".to_string(), String::new()));
+                    self.help
+                        .push(("% No matching commands".to_string(), String::new()));
                 }
                 self.show_help = true;
             }
@@ -504,7 +615,15 @@ impl Palette {
                 }
             }
             "show events" => {
-                for event in snap.events.iter().rev().take(12).collect::<Vec<_>>().iter().rev() {
+                for event in snap
+                    .events
+                    .iter()
+                    .rev()
+                    .take(12)
+                    .collect::<Vec<_>>()
+                    .iter()
+                    .rev()
+                {
                     self.say(format!(
                         "  {} {:<13} {}",
                         crate::util::fmt_clock(event.ts),
@@ -530,7 +649,9 @@ impl Palette {
                 crate::herd::ensure_supervisor_registered(ctx.store)?;
                 let (to, text) = (&args[0], &args[1]);
                 if to == "@all" {
-                    let n = ctx.store.broadcast_message(crate::herd::SUPERVISOR_ID, text)?;
+                    let n = ctx
+                        .store
+                        .broadcast_message(crate::herd::SUPERVISOR_ID, text)?;
                     self.say(format!("  → broadcast to {} agents", n.len()));
                 } else {
                     ctx.store.send_message(
@@ -545,30 +666,36 @@ impl Palette {
                 }
             }
             "nudge" => {
-                let msg = if args[1].is_empty() { None } else { Some(args[1].as_str()) };
+                let msg = if args[1].is_empty() {
+                    None
+                } else {
+                    Some(args[1].as_str())
+                };
                 crate::herd::nudge_now(ctx.store, ctx.host, &args[0], msg)?;
                 self.say(format!("  ⚡ nudged {}", args[0]));
             }
             "task create" => {
                 crate::herd::ensure_supervisor_registered(ctx.store)?;
-                let id = ctx.store.create_task(
-                    crate::herd::SUPERVISOR_ID,
-                    &args[0],
-                    &args[1],
-                    "",
-                    1,
-                )?;
+                let id =
+                    ctx.store
+                        .create_task(crate::herd::SUPERVISOR_ID, &args[0], &args[1], "", 1)?;
                 self.say(format!("  ✓ {id} → {}", args[0]));
             }
             "task pass" => {
                 crate::herd::ensure_supervisor_registered(ctx.store)?;
-                let note = if args[1].is_empty() { None } else { Some(args[1].as_str()) };
-                ctx.store.pass_task(crate::herd::SUPERVISOR_ID, &args[0], note)?;
+                let note = if args[1].is_empty() {
+                    None
+                } else {
+                    Some(args[1].as_str())
+                };
+                ctx.store
+                    .pass_task(crate::herd::SUPERVISOR_ID, &args[0], note)?;
                 self.say(format!("  ✓ {} passed", args[0]));
             }
             "task fail" => {
                 crate::herd::ensure_supervisor_registered(ctx.store)?;
-                ctx.store.fail_task(crate::herd::SUPERVISOR_ID, &args[0], &args[1])?;
+                ctx.store
+                    .fail_task(crate::herd::SUPERVISOR_ID, &args[0], &args[1])?;
                 self.say(format!("  ✗ {} failed → requeued", args[0]));
             }
             "task requeue" => {
@@ -591,11 +718,38 @@ impl Palette {
                 }
                 ctx.store.set_meta("goal_done_at", &now_ms().to_string())?;
                 ctx.store.set_meta("goal_summary", &args[0])?;
-                ctx.store.log_event("goal_complete", None, None, Some(&args[0]))?;
+                ctx.store
+                    .log_event("goal_complete", None, None, Some(&args[0]))?;
                 self.say("  🏁 goal complete");
             }
+            "plan" | "create" => {
+                let mode = cmd.path[0];
+                let briefed =
+                    crate::herd::set_goal_and_brief(ctx.store, ctx.workspace, &args[0], mode)?;
+                self.say(format!(
+                    "  goal set (mode: {mode}){}",
+                    if briefed {
+                        " — orchestrator briefed"
+                    } else {
+                        " — no orchestrator online yet"
+                    }
+                ));
+            }
+            "prompt" => {
+                let orch = crate::herd::send_prompt_directive(ctx.store, &args[0])?;
+                self.say(format!("  directive sent to {orch}"));
+            }
+            "digest" => {
+                for line in crate::digest::render(ctx.store)?.lines() {
+                    self.say(format!("  {line}"));
+                }
+            }
             "armory" => {
-                let class = if args[0].is_empty() { None } else { Some(args[0].clone()) };
+                let class = if args[0].is_empty() {
+                    None
+                } else {
+                    Some(args[0].clone())
+                };
                 return Ok(PaletteAction::OpenArmory(class));
             }
             "pause" => {
@@ -663,7 +817,9 @@ mod tests {
         // `show` alone is missing its subcommand.
         assert!(resolve(&["show"]).unwrap_err().contains("Incomplete"));
         // `task fail t-x` is missing the reason.
-        assert!(resolve(&["task", "fail", "t-x"]).unwrap_err().contains("Incomplete"));
+        assert!(resolve(&["task", "fail", "t-x"])
+            .unwrap_err()
+            .contains("Incomplete"));
         // Garbage.
         assert!(resolve(&["xyzzy"]).unwrap_err().contains("Invalid"));
     }
@@ -687,6 +843,19 @@ mod tests {
         let (cmd, raw) = resolve(&["nudge", "worker-1"]).unwrap();
         let args = split_args(cmd, &raw);
         assert_eq!(args, vec!["worker-1", ""]);
+    }
+
+    #[test]
+    fn goal_mode_verbs_resolve_by_prefix() {
+        let (cmd, args) = resolve(&["pl", "ship", "the", "demo"]).unwrap();
+        assert_eq!(cmd.path, &["plan"]);
+        assert_eq!(args, vec!["ship", "the", "demo"]);
+
+        let (cmd, _) = resolve(&["cr", "ship", "it"]).unwrap();
+        assert_eq!(cmd.path, &["create"]);
+
+        let (cmd, _) = resolve(&["pr", "fix", "the", "login"]).unwrap();
+        assert_eq!(cmd.path, &["prompt"]);
     }
 
     #[test]

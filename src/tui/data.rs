@@ -2,8 +2,10 @@
 //! `PRAGMA data_version` moves — animation frames render from this snapshot.
 
 use anyhow::Result;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 
+use crate::personas::Persona;
 use crate::store::{AgentRecord, EventRecord, MessageRecord, Store, TaskCounts, TaskRecord};
 use crate::util::now_ms;
 
@@ -22,10 +24,11 @@ pub struct Snapshot {
     pub events: Vec<EventRecord>,
     pub done_by_agent: HashMap<String, i64>,
     pub avg_delivery_ms: Option<f64>,
+    pub personas: BTreeMap<String, Persona>,
 }
 
 impl Snapshot {
-    pub fn load(store: &Store) -> Result<Self> {
+    pub fn load(store: &Store, workspace: &Path) -> Result<Self> {
         let goal_done_at = store
             .get_meta("goal_done_at")?
             .and_then(|s| s.parse::<i64>().ok())
@@ -48,6 +51,7 @@ impl Snapshot {
             events: store.recent_events(40)?,
             done_by_agent: store.completed_by_agent()?.into_iter().collect(),
             avg_delivery_ms: store.avg_delivery_ms()?,
+            personas: crate::personas::load(workspace),
         })
     }
 
@@ -57,5 +61,9 @@ impl Snapshot {
             .find(|a| a.id == agent_id)
             .map(|a| a.role.clone())
             .unwrap_or_else(|| "?".to_string())
+    }
+
+    pub fn persona_of(&self, role: &str) -> String {
+        crate::personas::resolve_name(&self.personas, role)
     }
 }
