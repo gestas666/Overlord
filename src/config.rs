@@ -45,6 +45,10 @@ pub struct PolicyConfig {
     pub max_nudges_before_restart: i64,
     /// Minimum gap between respawns of the same agent.
     pub restart_cooldown_s: i64,
+    /// After this many identical-fingerprint nudges, escalate to the orchestrator instead of nudging forever.
+    pub loop_break_after: i64,
+    /// Minimum gap between momentum nudges (queue-unclaimed / review-bottleneck) sent to the same role.
+    pub momentum_cooldown_s: i64,
 }
 
 impl Default for PolicyConfig {
@@ -54,6 +58,8 @@ impl Default for PolicyConfig {
             nudge_cooldown_s: 90,
             max_nudges_before_restart: 2,
             restart_cooldown_s: 300,
+            loop_break_after: 2,
+            momentum_cooldown_s: 300,
         }
     }
 }

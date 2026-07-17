@@ -304,6 +304,20 @@ impl Store {
         Ok(self.conn.last_insert_rowid())
     }
 
+    /// Latest `detail` logged for `kind` on `agent` — the herder's
+    /// loop-breaker uses this to compare a stalled pane's tail fingerprint
+    /// against the one recorded at the last nudge.
+    pub fn last_event_detail(&self, kind: &str, agent: &str) -> Result<Option<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT detail FROM events WHERE kind = ?1 AND agent = ?2 ORDER BY id DESC LIMIT 1",
+        )?;
+        let mut rows = stmt.query(params![kind, agent])?;
+        match rows.next()? {
+            Some(row) => Ok(row.get(0)?),
+            None => Ok(None),
+        }
+    }
+
     pub fn events_after(&self, after_id: i64, limit: i64) -> Result<Vec<EventRecord>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, ts, kind, agent, task_id, detail FROM events

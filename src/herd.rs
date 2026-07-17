@@ -83,6 +83,10 @@ pub struct Policy {
     pub max_nudges_before_restart: i64,
     /// Minimum gap between respawns of the same agent.
     pub restart_cooldown_ms: i64,
+    /// After this many identical-fingerprint nudges, escalate to the orchestrator instead of nudging forever.
+    pub loop_break_after: i64,
+    /// Minimum gap between momentum nudges (queue-unclaimed / review-bottleneck) sent to the same role.
+    pub momentum_cooldown_ms: i64,
 }
 
 impl Default for Policy {
@@ -92,8 +96,22 @@ impl Default for Policy {
             nudge_cooldown_ms: 90_000,
             max_nudges_before_restart: 2,
             restart_cooldown_ms: 300_000,
+            loop_break_after: 2,
+            momentum_cooldown_ms: 300_000,
         }
     }
+}
+
+/// Hash a pane's trailing output so the loop-breaker can tell "still
+/// working" apart from "stuck printing the same thing" without storing the
+/// raw tail. Trailing whitespace is trimmed so a redrawn prompt (trailing
+/// newline churn) doesn't look like new output.
+fn pane_fingerprint(tail: &str) -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    tail.trim_end().hash(&mut h);
+    format!("{:016x}", h.finish())
 }
 
 pub struct Herder {
@@ -114,6 +132,8 @@ impl Herder {
                 nudge_cooldown_ms: cfg.nudge_cooldown_s * 1000,
                 max_nudges_before_restart: cfg.max_nudges_before_restart,
                 restart_cooldown_ms: cfg.restart_cooldown_s * 1000,
+                loop_break_after: cfg.loop_break_after,
+                momentum_cooldown_ms: cfg.momentum_cooldown_s * 1000,
             },
             all_done_notified: false,
         }
@@ -207,6 +227,23 @@ impl Herder {
                     continue;
                 }
 
+                // Loop-breaker: a stuck pane, not a silent one — nudging
+                // it again just burns another cooldown.
+                if let (Some(pane), Some(host)) = (agent.pane_id.as_deref(), self.host.as_ref()) {
+                    if pane_alive {
+                        if let Some(action) = self.loop_break_check(
+                            store,
+                            &agent.id,
+                            pane,
+                            host.as_ref(),
+                            nudges_since_seen,
+                        ) {
+                            actions.push(action);
+                            continue;
+                        }
+                    }
+                }
+
                 // Nudge: DB message (they'll see it on next receive) + pane
                 // injection (wakes a CLI that stopped receiving entirely).
                 let nudge_text = format!(
@@ -272,6 +309,9 @@ impl Herder {
             }
         }
 
+        // 4. Momentum: prod whoever is the bottleneck when work exists but nobody's moving it.
+        actions.extend(self.momentum_pass(store).unwrap_or_default());
+
         actions
     }
 
@@ -282,6 +322,105 @@ impl Herder {
             .into_iter()
             .find(|a| crate::roles::canonical_role(&a.role) == role)
             .map(|a| a.id)
+    }
+
+    /// Compare a stalled pane's tail fingerprint against the one recorded
+    /// at its last nudge. Identical past `loop_break_after` nudges means the
+    /// pane is stuck, not silent — escalate to the orchestrator instead of
+    /// nudging forever. Returns the escalation action line, or records the
+    /// fresh fingerprint and returns `None` so the caller proceeds to nudge.
+    fn loop_break_check(
+        &self,
+        store: &Store,
+        agent_id: &str,
+        pane: &str,
+        host: &dyn PaneHost,
+        nudges_since_seen: i64,
+    ) -> Option<String> {
+        let tail = host.read_tail(pane, 12).unwrap_or_default();
+        let fp = pane_fingerprint(&tail);
+        let seen_before = store.last_event_detail("nudge_fp", agent_id).ok().flatten();
+        if seen_before.as_deref() == Some(fp.as_str())
+            && nudges_since_seen >= self.policy.loop_break_after
+        {
+            let notice = format!(
+                "{agent_id} is looping — same pane output across {nudges_since_seen} nudges. Requeue its work or wait for restart."
+            );
+            if let Some(orchestrator) = self.find_by_role(store, "orchestrator") {
+                let _ = store.send_message(
+                    SUPERVISOR_ID,
+                    &orchestrator,
+                    &notice,
+                    KIND_SYSTEM,
+                    None,
+                    None,
+                );
+            }
+            let _ = store.log_event("loop_break", Some(agent_id), None, Some(&fp));
+            return Some(format!(
+                "%DROVER-2-LOOP: {agent_id} output unchanged across nudges; escalated"
+            ));
+        }
+        let _ = store.log_event("nudge_fp", Some(agent_id), None, Some(&fp));
+        None
+    }
+
+    /// Prod the bottleneck when the herd has work but nobody's moving it:
+    /// the orchestrator when the queue is loaded and nothing is claimed, the
+    /// reviewer when reviews are the only work left. Cooldowns live in meta
+    /// (not memory) so dash + headless herd never double-nudge.
+    fn momentum_pass(&self, store: &Store) -> Result<Vec<String>> {
+        let mut actions = Vec::new();
+        let counts = store.task_counts()?;
+        let now = now_ms();
+        let cooldown_ms = self.policy.momentum_cooldown_ms;
+        let last = |key: &str| -> i64 {
+            store
+                .get_meta(key)
+                .ok()
+                .flatten()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0)
+        };
+        // Queue is loaded but nobody is claiming — prod the orchestrator.
+        if counts.queued > 0 && counts.claimed == 0 && now - last("momentum_orch_at") > cooldown_ms
+        {
+            if let Some(orch) = self.find_by_role(store, "orchestrator") {
+                let _ = store.send_message(
+                    SUPERVISOR_ID,
+                    &orch,
+                    "Queue has work but nothing is claimed. Assign or re-assign now — keep the herd saturated.",
+                    KIND_SYSTEM,
+                    None,
+                    None,
+                );
+                let _ = store.set_meta("momentum_orch_at", &now.to_string());
+                let _ = store.log_event("momentum", Some(&orch), None, Some("queued_unclaimed"));
+                actions
+                    .push("%DROVER-5-MOMENTUM: queue unclaimed — prodded the orchestrator".into());
+            }
+        }
+        // Only reviews left — prod the reviewer.
+        if counts.review > 0
+            && counts.claimed == 0
+            && counts.queued == 0
+            && now - last("momentum_rev_at") > cooldown_ms
+        {
+            if let Some(rev) = self.find_by_role(store, "reviewer") {
+                let _ = store.send_message(
+                    SUPERVISOR_ID,
+                    &rev,
+                    "Reviews are the only work left and they're the bottleneck — clear the review queue now.",
+                    KIND_SYSTEM,
+                    None,
+                    None,
+                );
+                let _ = store.set_meta("momentum_rev_at", &now.to_string());
+                let _ = store.log_event("momentum", Some(&rev), None, Some("review_bottleneck"));
+                actions.push("%DROVER-5-MOMENTUM: review bottleneck — prodded the reviewer".into());
+            }
+        }
+        Ok(actions)
     }
 
     /// Archive the dead registration and respawn the agent's pane; the fresh
@@ -780,5 +919,46 @@ pub fn herd_loop(workspace: &Path, interval_secs: u64) -> Result<()> {
             println!("{} {line}", crate::util::fmt_clock(now_ms()));
         }
         std::thread::sleep(std::time::Duration::from_secs(interval_secs));
+    }
+}
+
+#[cfg(test)]
+mod herder_tests {
+    use super::*;
+
+    fn tmp_store() -> crate::store::Store {
+        // uuid, not now_ms(): parallel tests landing in the same
+        // millisecond would collide on one db file (see store_p1_tests).
+        let dir = std::env::temp_dir().join(format!("drover-herd-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::store::Store::open(&dir.join("herd.db")).unwrap()
+    }
+
+    #[test]
+    fn fingerprint_is_stable_hash() {
+        assert_eq!(pane_fingerprint("abc\n"), pane_fingerprint("abc\n"));
+        assert_ne!(pane_fingerprint("abc"), pane_fingerprint("abd"));
+    }
+
+    #[test]
+    fn momentum_prods_orchestrator_when_idle_with_queue() {
+        let store = tmp_store();
+        store
+            .register_agent_unique("orchestrator", Some("orchestrator"), None, None)
+            .unwrap();
+        store
+            .register_agent_unique("worker-1", Some("worker"), None, None)
+            .unwrap();
+        store.set_goal("drover", "g").unwrap();
+        store
+            .create_task("orchestrator", "worker-1", "t", "b", 1)
+            .unwrap();
+        let herder = Herder::new(std::path::Path::new("/tmp"), None);
+        // cooldown meta is unset, so the check fires regardless of wall-clock cooldowns.
+        let actions = herder.momentum_pass(&store).unwrap();
+        assert!(
+            actions.iter().any(|a| a.contains("MOMENTUM")),
+            "{actions:?}"
+        );
     }
 }
