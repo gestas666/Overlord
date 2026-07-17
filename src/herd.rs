@@ -327,8 +327,11 @@ impl Herder {
     /// Compare a stalled pane's tail fingerprint against the one recorded
     /// at its last nudge. Identical past `loop_break_after` nudges means the
     /// pane is stuck, not silent — escalate to the orchestrator instead of
-    /// nudging forever. Returns the escalation action line, or records the
-    /// fresh fingerprint and returns `None` so the caller proceeds to nudge.
+    /// nudging forever. Escalation is throttled by fingerprint, not time: it
+    /// fires once per stuck fingerprint (recorded under the `loop_break`
+    /// event kind) and stays quiet on repeat ticks until the pane's output
+    /// actually changes. Returns the escalation/quiet action line, or records
+    /// the fresh fingerprint and returns `None` so the caller proceeds to nudge.
     fn loop_break_check(
         &self,
         store: &Store,
@@ -343,6 +346,19 @@ impl Herder {
         if seen_before.as_deref() == Some(fp.as_str())
             && nudges_since_seen >= self.policy.loop_break_after
         {
+            // Already escalated on this exact fingerprint — stay quiet (no
+            // repeat orchestrator ping, no repeat event) until the pane's
+            // output actually changes. Still skip the nudge below so a
+            // known-stuck pane isn't nudged either.
+            let already_escalated = store
+                .last_event_detail("loop_break", agent_id)
+                .ok()
+                .flatten();
+            if already_escalated.as_deref() == Some(fp.as_str()) {
+                return Some(format!(
+                    "%DROVER-2-LOOP: {agent_id} still looping (already escalated); waiting for output change"
+                ));
+            }
             let notice = format!(
                 "{agent_id} is looping — same pane output across {nudges_since_seen} nudges. Requeue its work or wait for restart."
             );
@@ -959,6 +975,95 @@ mod herder_tests {
         assert!(
             actions.iter().any(|a| a.contains("MOMENTUM")),
             "{actions:?}"
+        );
+    }
+
+    /// Minimal PaneHost stub for loop-breaker tests — only read_tail matters.
+    struct FixedTailHost {
+        tail: String,
+    }
+
+    impl PaneHost for FixedTailHost {
+        fn name(&self) -> &'static str {
+            "fixed-tail-test-host"
+        }
+        fn spawn_agent(&self, _spec: &crate::host::SpawnSpec) -> Result<String> {
+            unimplemented!("not exercised by loop-breaker tests")
+        }
+        fn inject(&self, _pane_id: &str, _text: &str) -> Result<()> {
+            Ok(())
+        }
+        fn is_alive(&self, _pane_id: &str) -> Result<bool> {
+            Ok(true)
+        }
+        fn close(&self, _pane_id: &str) -> Result<()> {
+            Ok(())
+        }
+        fn read_tail(&self, _pane_id: &str, _lines: u32) -> Result<String> {
+            Ok(self.tail.clone())
+        }
+        fn is_ready(&self, _pane_id: &str) -> Result<bool> {
+            Ok(true)
+        }
+        fn attach_hint(&self) -> String {
+            String::new()
+        }
+    }
+
+    #[test]
+    fn loop_break_escalates_once_per_fingerprint_then_stays_quiet() {
+        let store = tmp_store();
+        store
+            .register_agent_unique("orchestrator", Some("orchestrator"), None, None)
+            .unwrap();
+        store
+            .register_agent_unique("worker-1", Some("worker"), None, Some("pane-1"))
+            .unwrap();
+        let herder = Herder::new(std::path::Path::new("/tmp"), None);
+        let host = FixedTailHost {
+            tail: "stuck output\n".to_string(),
+        };
+        let fp = pane_fingerprint(&host.tail);
+        // Prime nudge_fp as if the previous nudge already saw this exact tail,
+        // so the very first check below lands straight in the stuck branch.
+        store
+            .log_event("nudge_fp", Some("worker-1"), None, Some(&fp))
+            .unwrap();
+
+        let nudges_since_seen = herder.policy.loop_break_after;
+        let first = herder.loop_break_check(&store, "worker-1", "pane-1", &host, nudges_since_seen);
+        assert!(
+            first.as_deref().is_some_and(|a| a.contains("escalated")),
+            "{first:?}"
+        );
+        let sent_after_first = store.all_messages(Some("orchestrator")).unwrap().len();
+        assert_eq!(sent_after_first, 1, "first stuck tick must escalate once");
+
+        // Same fingerprint, another tick: must stay quiet — no second
+        // orchestrator message, no second loop_break event — while still
+        // returning Some so the caller keeps skipping the nudge.
+        let second =
+            herder.loop_break_check(&store, "worker-1", "pane-1", &host, nudges_since_seen);
+        assert!(second.is_some(), "must still skip nudging: {second:?}");
+        let sent_after_second = store.all_messages(Some("orchestrator")).unwrap().len();
+        assert_eq!(
+            sent_after_second, 1,
+            "must not re-send the escalation while the pane is unchanged: {second:?}"
+        );
+
+        // Output changes — new fingerprint must be free to escalate again.
+        let host2 = FixedTailHost {
+            tail: "different output\n".to_string(),
+        };
+        // The stuck fingerprint is frozen (never re-logged as nudge_fp while
+        // stuck), so a changed tail no longer matches `seen_before` and the
+        // check falls through to "proceed to nudge" (None) rather than
+        // escalating immediately — nudging resumes until it loops again.
+        let third =
+            herder.loop_break_check(&store, "worker-1", "pane-1", &host2, nudges_since_seen);
+        assert!(
+            third.is_none(),
+            "changed output should resume nudging, not escalate: {third:?}"
         );
     }
 }
