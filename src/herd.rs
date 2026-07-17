@@ -187,8 +187,7 @@ impl Herder {
                     None,
                     None,
                 );
-                if let (Some(pane), Some(host)) = (agent.pane_id.as_deref(), self.host.as_ref())
-                {
+                if let (Some(pane), Some(host)) = (agent.pane_id.as_deref(), self.host.as_ref()) {
                     if pane_alive {
                         let _ = host.inject(pane, &nudge_text);
                     }
@@ -393,7 +392,10 @@ const META_DASH_PANE: &str = "dash_pane";
 pub fn up(workspace: &Path, opts: UpOptions) -> Result<()> {
     let t0 = Instant::now();
     let stage = |label: &str, start: Instant| {
-        println!("  \x1b[32m✓\x1b[0m {label} \x1b[2m({} ms)\x1b[0m", start.elapsed().as_millis());
+        println!(
+            "  \x1b[32m✓\x1b[0m {label} \x1b[2m({} ms)\x1b[0m",
+            start.elapsed().as_millis()
+        );
     };
 
     println!();
@@ -623,12 +625,21 @@ pub fn up(workspace: &Path, opts: UpOptions) -> Result<()> {
             roster.join(", ")
         );
         if store
-            .send_message(SUPERVISOR_ID, &orchestrator_id, &brief, KIND_SYSTEM, None, None)
+            .send_message(
+                SUPERVISOR_ID,
+                &orchestrator_id,
+                &brief,
+                KIND_SYSTEM,
+                None,
+                None,
+            )
             .is_ok()
         {
             stage("orchestrator briefed", s);
         } else {
-            println!("  \x1b[33m⚠\x1b[0m orchestrator never joined — brief it manually once it's up");
+            println!(
+                "  \x1b[33m⚠\x1b[0m orchestrator never joined — brief it manually once it's up"
+            );
         }
     }
 
@@ -656,8 +667,11 @@ pub fn herd_loop(workspace: &Path, interval_secs: u64) -> Result<()> {
     let host = observer_host(workspace);
     let mut herder = Herder::new(workspace, host);
     ensure_supervisor_registered(&store)?;
-    println!("drover herd: watching (stale after {}s, tick {}s) — Ctrl-C to stop",
-        herder.policy.stale_after_ms / 1000, interval_secs);
+    println!(
+        "drover herd: watching (stale after {}s, tick {}s) — Ctrl-C to stop",
+        herder.policy.stale_after_ms / 1000,
+        interval_secs
+    );
     loop {
         for line in herder.tick(&store) {
             println!("{} {line}", crate::util::fmt_clock(now_ms()));

@@ -114,10 +114,7 @@ enum Command {
     #[command(subcommand)]
     Goal(GoalCommand),
     /// Nudge an agent right now (message + pane injection)
-    Nudge {
-        agent: String,
-        message: Vec<String>,
-    },
+    Nudge { agent: String, message: Vec<String> },
     /// Stream the event log
     Tail {
         #[arg(long)]
@@ -380,7 +377,12 @@ fn main() -> Result<()> {
             from,
             to,
             since,
-        } => cmd_history(agent.as_deref(), from.as_deref(), to.as_deref(), since.as_deref()),
+        } => cmd_history(
+            agent.as_deref(),
+            from.as_deref(),
+            to.as_deref(),
+            since.as_deref(),
+        ),
         Command::Roles => {
             let workspace = drover::find_workspace()?;
             println!("Available roles:");
@@ -401,7 +403,11 @@ fn main() -> Result<()> {
             let workspace = drover::find_workspace()?;
             let team = drover::teams::load_team(&workspace, &name)?;
             println!("Team: {}", team.name);
-            println!("Runtime: {} {}", team.runtime.command, team.runtime.args.join(" "));
+            println!(
+                "Runtime: {} {}",
+                team.runtime.command,
+                team.runtime.args.join(" ")
+            );
             println!("Agents:");
             for agent in &team.agents {
                 println!("  {} (role: {})", agent.id, agent.role);
@@ -441,7 +447,11 @@ fn cmd_init(refresh_roles: bool) -> Result<()> {
     println!("Initialized drover workspace.");
     let updated = drover::setup::check_and_update_commands();
     for (name, path) in &updated {
-        println!("  slash command installed for {} → {}", name, path.display());
+        println!(
+            "  slash command installed for {} → {}",
+            name,
+            path.display()
+        );
     }
     Ok(())
 }
@@ -465,20 +475,26 @@ fn cmd_join(id: &str, role: Option<&str>, client: Option<&str>) -> Result<()> {
     }
 
     // The loadout may point at a different doctrine (role prompt).
-    let loadout = drover::loadout::load(&workspace, role).unwrap_or_else(|_| {
-        drover::loadout::Loadout::new(role)
-    });
+    let loadout = drover::loadout::load(&workspace, role)
+        .unwrap_or_else(|_| drover::loadout::Loadout::new(role));
     let doctrine = loadout.doctrine.as_deref().unwrap_or(role);
     match drover::roles::load_role(&workspace, doctrine) {
         Ok(prompt) => println!("\n=== Role Instructions ===\n{prompt}"),
         Err(_) => {
-            println!("\nNo predefined template for \"{doctrine}\". Interpret this role autonomously.");
+            println!(
+                "\nNo predefined template for \"{doctrine}\". Interpret this role autonomously."
+            );
             println!("Coordinate with: drover send / drover receive / drover task / drover agents");
             println!("Tip: create .drover/roles/{doctrine}.md to customize this role.");
         }
     }
     let persona = drover::personas::persona_name(&workspace, role);
-    println!("\n⚡ {} online — {} ({})", persona.to_uppercase(), actual_id, role);
+    println!(
+        "\n⚡ {} online — {} ({})",
+        persona.to_uppercase(),
+        actual_id,
+        role
+    );
     if let Some(brief) = loadout.briefing() {
         println!("\n{brief}");
     }
@@ -517,7 +533,10 @@ fn cmd_loadout(cmd: LoadoutCommand) -> Result<()> {
                 Some(r) => println!("  runtime:  {} {}", r.command, r.args.join(" ")),
                 None => println!("  runtime:  team default"),
             }
-            println!("  model:    {}", loadout.model.as_deref().unwrap_or("cli default"));
+            println!(
+                "  model:    {}",
+                loadout.model.as_deref().unwrap_or("cli default")
+            );
             println!(
                 "  doctrine: {}",
                 loadout.doctrine.as_deref().unwrap_or(&loadout.class)
@@ -690,7 +709,10 @@ fn cmd_agents(all: bool, json: bool) -> Result<()> {
             .as_deref()
             .map(|c| format!(" [{c}]"))
             .unwrap_or_default();
-        println!("  {} (role: {}) — {}{}", agent.id, agent.role, status, client);
+        println!(
+            "  {} (role: {}) — {}{}",
+            agent.id, agent.role, status, client
+        );
     }
     Ok(())
 }
@@ -712,7 +734,11 @@ fn cmd_send(
             bail!("task metadata is only supported on direct messages");
         }
         let recipients = store.broadcast_message(from, content)?;
-        println!("Broadcast to {} agents: {}", recipients.len(), recipients.join(", "));
+        println!(
+            "Broadcast to {} agents: {}",
+            recipients.len(),
+            recipients.join(", ")
+        );
     } else {
         store.send_message(from, to, content, "note", task_id, reply_to)?;
         println!("Sent to {to}.");
@@ -856,11 +882,20 @@ fn print_received(
                 let task_id = msg.task_id.as_deref().unwrap_or("unknown");
                 println!("[task {task_id}] from {}", msg.from_agent);
                 println!("  Title: {}", msg.content);
-                if let Some(task) = msg.task_id.as_deref().and_then(|t| store.get_task(t).ok().flatten()) {
+                if let Some(task) = msg
+                    .task_id
+                    .as_deref()
+                    .and_then(|t| store.get_task(t).ok().flatten())
+                {
                     if !task.body.is_empty() {
                         println!("  Body: {}", task.body);
                     }
-                    println!("  Status: {} | priority {} | attempt {}", task.status, task.priority, task.attempts + 1);
+                    println!(
+                        "  Status: {} | priority {} | attempt {}",
+                        task.status,
+                        task.priority,
+                        task.attempts + 1
+                    );
                     if let Some(note) = &task.review_note {
                         println!("  Reviewer said: {note}");
                     }
@@ -1001,7 +1036,11 @@ fn cmd_task(task: TaskCommand) -> Result<()> {
             println!("  status:    {}", task.status);
             println!("  priority:  {}", task.priority);
             println!("  attempts:  {}", task.attempts);
-            println!("  created_by: {} at {}", task.created_by, fmt_rfc3339(task.created_at));
+            println!(
+                "  created_by: {} at {}",
+                task.created_by,
+                fmt_rfc3339(task.created_at)
+            );
             println!(
                 "  assignee:  {}",
                 task.assigned_to.as_deref().unwrap_or("unassigned")
@@ -1073,7 +1112,11 @@ fn cmd_goal(goal: GoalCommand) -> Result<()> {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(now_ms());
             let counts = store.task_counts()?;
-            println!("🏁 GOAL COMPLETE in {} — {} tasks done", fmt_duration(now_ms() - started), counts.done);
+            println!(
+                "🏁 GOAL COMPLETE in {} — {} tasks done",
+                fmt_duration(now_ms() - started),
+                counts.done
+            );
             println!("   {summary}");
             Ok(())
         }
@@ -1173,8 +1216,15 @@ fn cmd_pending() -> Result<()> {
     println!("Pending messages:");
     for msg in &messages {
         let preview: String = msg.content.chars().take(60).collect();
-        let suffix = if msg.content.chars().count() > 60 { "…" } else { "" };
-        println!("  {} → {}: {}{}", msg.from_agent, msg.to_agent, preview, suffix);
+        let suffix = if msg.content.chars().count() > 60 {
+            "…"
+        } else {
+            ""
+        };
+        println!(
+            "  {} → {}: {}{}",
+            msg.from_agent, msg.to_agent, preview, suffix
+        );
     }
     Ok(())
 }
@@ -1234,7 +1284,9 @@ fn cmd_doctor() -> Result<()> {
     } else if drover::host::HerdrHost::binary_installed() {
         println!("OK: herdr installed; server down — `drover up` boots it automatically");
     } else if drover::host::TmuxHost::available() {
-        println!("WARN: herdr not installed (https://herdr.dev) — only `--host tmux` (legacy) will work");
+        println!(
+            "WARN: herdr not installed (https://herdr.dev) — only `--host tmux` (legacy) will work"
+        );
     } else {
         println!("WARN: no pane host — install herdr (https://herdr.dev) for `drover up`");
     }

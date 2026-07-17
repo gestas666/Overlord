@@ -114,7 +114,10 @@ impl Drop for ImmediateTx<'_> {
 pub fn validate_name(kind: &str, name: &str) -> Result<()> {
     let ok = !name.is_empty()
         && name.len() <= 64
-        && name.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
@@ -384,7 +387,10 @@ impl Store {
             Some("archived") => {
                 bail!("{id} is already archived. Re-join with `drover join {id}` to reactivate.")
             }
-            _ => bail!("{id} does not exist. Online agents: {}", self.agent_names()?.join(", ")),
+            _ => bail!(
+                "{id} does not exist. Online agents: {}",
+                self.agent_names()?.join(", ")
+            ),
         }
     }
 
@@ -416,7 +422,10 @@ impl Store {
             Some("archived") => {
                 bail!("{id} is archived. Re-join with `drover join {id}` to reactivate.")
             }
-            _ => bail!("{id} does not exist. Online agents: {}", self.agent_names()?.join(", ")),
+            _ => bail!(
+                "{id} does not exist. Online agents: {}",
+                self.agent_names()?.join(", ")
+            ),
         }
     }
 
@@ -539,7 +548,12 @@ impl Store {
         )?;
         let id = self.conn.last_insert_rowid();
         let preview: String = content.chars().take(120).collect();
-        self.log_event("send", Some(from), task_id, Some(&format!("→ {to}: {preview}")))?;
+        self.log_event(
+            "send",
+            Some(from),
+            task_id,
+            Some(&format!("→ {to}: {preview}")),
+        )?;
         Ok(id)
     }
 
@@ -797,10 +811,22 @@ impl Store {
         let updated = self.conn.execute(
             "UPDATE tasks SET status = ?1, lease_expires_at = ?2, updated_at = ?3
              WHERE id = ?4 AND status = ?5 AND assigned_to = ?6",
-            params![TASK_CLAIMED, now + TASK_LEASE_MS, now, task_id, TASK_QUEUED, agent_id],
+            params![
+                TASK_CLAIMED,
+                now + TASK_LEASE_MS,
+                now,
+                task_id,
+                TASK_QUEUED,
+                agent_id
+            ],
         )?;
         ensure_updated(updated, task_id)?;
-        self.log_event("task_claim", Some(agent_id), Some(task_id), Some(&task.title))?;
+        self.log_event(
+            "task_claim",
+            Some(agent_id),
+            Some(task_id),
+            Some(&task.title),
+        )?;
         Ok(())
     }
 
@@ -860,7 +886,10 @@ impl Store {
             params![TASK_DONE, note, now, task_id, TASK_REVIEW],
         )?;
         ensure_updated(updated, task_id)?;
-        let verdict = format!("PASSED {task_id}{}", note.map(|n| format!(": {n}")).unwrap_or_default());
+        let verdict = format!(
+            "PASSED {task_id}{}",
+            note.map(|n| format!(": {n}")).unwrap_or_default()
+        );
         let mut recipients: Vec<&str> = vec![task.created_by.as_str()];
         if let Some(worker) = task.assigned_to.as_deref() {
             if !recipients.contains(&worker) {
@@ -914,7 +943,9 @@ impl Store {
                 ],
             )?;
         }
-        if task.created_by != agent_id && task.created_by.as_str() != task.assigned_to.as_deref().unwrap_or("") {
+        if task.created_by != agent_id
+            && task.created_by.as_str() != task.assigned_to.as_deref().unwrap_or("")
+        {
             self.conn.execute(
                 "INSERT INTO messages (from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to)
                  VALUES (?1, ?2, ?3, ?4, NULL, 'note', ?5, NULL)",
@@ -956,7 +987,14 @@ impl Store {
             "UPDATE tasks SET assigned_to = ?1, status = ?2, lease_expires_at = NULL,
                     result_summary = NULL, updated_at = ?3
              WHERE id = ?4 AND status = ?5 AND updated_at = ?6",
-            params![assignee, TASK_QUEUED, now, task_id, task.status, task.updated_at],
+            params![
+                assignee,
+                TASK_QUEUED,
+                now,
+                task_id,
+                task.status,
+                task.updated_at
+            ],
         )?;
         ensure_updated(updated, task_id)?;
         if let (Some(to), true) = (assignee.as_deref(), new_assignee.is_some()) {
@@ -1007,7 +1045,9 @@ impl Store {
             .conn
             .prepare("SELECT status, COUNT(*) FROM tasks GROUP BY status")?;
         let rows = stmt
-            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?
             .collect::<Result<Vec<_>, _>>()?;
         let mut counts = TaskCounts::default();
         for (status, n) in rows {

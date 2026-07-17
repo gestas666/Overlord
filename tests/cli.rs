@@ -25,7 +25,9 @@ fn join(dir: &Path, id: &str, role: &str) {
 
 fn create_task(dir: &Path, from: &str, to: &str, title: &str) -> String {
     let output = drover(dir)
-        .args(["task", "create", from, to, "--title", title, "--body", "body"])
+        .args([
+            "task", "create", from, to, "--title", title, "--body", "body",
+        ])
         .output()
         .unwrap();
     assert!(output.status.success());
@@ -187,7 +189,14 @@ fn failed_review_requeues_with_attempt_bump() {
         .assert()
         .success();
     drover(tmp.path())
-        .args(["task", "fail", "inspector", &task_id, "--reason", "no tests"])
+        .args([
+            "task",
+            "fail",
+            "inspector",
+            &task_id,
+            "--reason",
+            "no tests",
+        ])
         .assert()
         .success();
 
@@ -281,7 +290,9 @@ fn leave_archives_and_rejoin_reclaims_id() {
         .args(["join", "worker-1"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("Joined as worker-1 (role: worker)"));
+        .stdout(predicate::str::contains(
+            "Joined as worker-1 (role: worker)",
+        ));
 }
 
 #[test]
@@ -305,7 +316,10 @@ fn done_tasks_cannot_be_requeued() {
     join(tmp.path(), "manager", "manager");
     join(tmp.path(), "worker-1", "worker");
     let task_id = create_task(tmp.path(), "manager", "worker-1", "feature");
-    drover(tmp.path()).args(["task", "claim", "worker-1", &task_id]).assert().success();
+    drover(tmp.path())
+        .args(["task", "claim", "worker-1", &task_id])
+        .assert()
+        .success();
     drover(tmp.path())
         .args(["task", "done", "worker-1", &task_id, "--summary", "ok"])
         .assert()
@@ -326,9 +340,18 @@ fn goal_reopen_clears_completion() {
     let tmp = tempfile::tempdir().unwrap();
     init_workspace(tmp.path());
     join(tmp.path(), "manager", "manager");
-    drover(tmp.path()).args(["goal", "set", "first"]).assert().success();
-    drover(tmp.path()).args(["goal", "done", "shipped"]).assert().success();
-    drover(tmp.path()).args(["goal", "set", "second"]).assert().success();
+    drover(tmp.path())
+        .args(["goal", "set", "first"])
+        .assert()
+        .success();
+    drover(tmp.path())
+        .args(["goal", "done", "shipped"])
+        .assert()
+        .success();
+    drover(tmp.path())
+        .args(["goal", "set", "second"])
+        .assert()
+        .success();
     // The new goal must NOT report complete (and never complete-in-1970).
     drover(tmp.path())
         .args(["goal"])
@@ -344,7 +367,10 @@ fn archived_agent_cannot_act() {
     init_workspace(tmp.path());
     join(tmp.path(), "manager", "manager");
     join(tmp.path(), "worker-1", "worker");
-    drover(tmp.path()).args(["leave", "worker-1"]).assert().success();
+    drover(tmp.path())
+        .args(["leave", "worker-1"])
+        .assert()
+        .success();
     drover(tmp.path())
         .args(["send", "worker-1", "manager", "hi"])
         .assert()
@@ -384,7 +410,10 @@ fn init_creates_config_and_loadouts() {
     init_workspace(tmp.path());
     assert!(tmp.path().join(".drover/drover.yml").exists());
     assert!(tmp.path().join(".drover/loadouts/worker.yml").exists());
-    assert!(tmp.path().join(".drover/loadouts/orchestrator.yml").exists());
+    assert!(tmp
+        .path()
+        .join(".drover/loadouts/orchestrator.yml")
+        .exists());
     drover(tmp.path())
         .arg("config")
         .assert()
@@ -445,7 +474,10 @@ fn join_normalizes_legacy_role_names() {
         .args(["join", "m1", "--role", "manager"])
         .assert()
         .success();
-    let out = drover(tmp.path()).args(["agents", "--json"]).output().unwrap();
+    let out = drover(tmp.path())
+        .args(["agents", "--json"])
+        .output()
+        .unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("\"role\":\"orchestrator\""), "got: {text}");
 }

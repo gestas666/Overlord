@@ -68,7 +68,10 @@ pub fn default_team(name: &str) -> Option<TeamConfig> {
         "duo" => Some(TeamConfig {
             name: "duo".to_string(),
             runtime: Runtime::default(),
-            agents: vec![agent("orchestrator", "orchestrator"), agent("worker-1", "worker")],
+            agents: vec![
+                agent("orchestrator", "orchestrator"),
+                agent("worker-1", "worker"),
+            ],
         }),
         "full" => Some(TeamConfig {
             name: "full".to_string(),

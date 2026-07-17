@@ -17,8 +17,9 @@ pub const BUILTIN_CLASSES: &[&str] = &["orchestrator", "worker", "coder", "revie
 pub const MODEL_PRESETS: &[&str] = &["opus", "sonnet", "haiku"];
 
 /// AI CLIs drover knows how to launch (same set `drover setup` targets).
-pub const KNOWN_RUNTIMES: &[&str] =
-    &["claude", "codex", "gemini", "opencode", "grok", "agy", "droid", "pi", "omp", "devin"];
+pub const KNOWN_RUNTIMES: &[&str] = &[
+    "claude", "codex", "gemini", "opencode", "grok", "agy", "droid", "pi", "omp", "devin",
+];
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Loadout {
@@ -158,7 +159,11 @@ pub struct CliCaps {
 /// droid's --help has zero mentions of "model" anywhere — it does NOT.
 pub fn cli_caps(command: &str) -> CliCaps {
     let base = command.rsplit('/').next().unwrap_or(command);
-    let caps = |family, model_flag, mcp| CliCaps { family, model_flag, mcp };
+    let caps = |family, model_flag, mcp| CliCaps {
+        family,
+        model_flag,
+        mcp,
+    };
     match base {
         "claude" => caps("claude", Some("--model"), true),
         "gemini" => caps("gemini", Some("-m"), false),
@@ -398,6 +403,10 @@ mod tests {
             args: vec![],
         };
         let (armed, _) = loadout.arm(&base, Path::new("/tmp/unused"));
-        assert!(armed.args.is_empty(), "must not guess flags: {:?}", armed.args);
+        assert!(
+            armed.args.is_empty(),
+            "must not guess flags: {:?}",
+            armed.args
+        );
     }
 }

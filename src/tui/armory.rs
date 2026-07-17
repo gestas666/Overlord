@@ -85,17 +85,16 @@ impl Armory {
     fn loadout(&mut self) -> &mut Loadout {
         let class = self.class();
         let workspace = self.workspace.clone();
-        self.edits
-            .entry(class.clone())
-            .or_insert_with(|| loadout::load(&workspace, &class).unwrap_or_else(|_| Loadout::new(&class)))
+        self.edits.entry(class.clone()).or_insert_with(|| {
+            loadout::load(&workspace, &class).unwrap_or_else(|_| Loadout::new(&class))
+        })
     }
 
     fn loadout_view(&self) -> Loadout {
         let class = self.class();
-        self.edits
-            .get(&class)
-            .cloned()
-            .unwrap_or_else(|| loadout::load(&self.workspace, &class).unwrap_or_else(|_| Loadout::new(&class)))
+        self.edits.get(&class).cloned().unwrap_or_else(|| {
+            loadout::load(&self.workspace, &class).unwrap_or_else(|_| Loadout::new(&class))
+        })
     }
 
     fn rows(loadout: &Loadout) -> Vec<Row> {
@@ -170,7 +169,10 @@ impl Armory {
     fn add_gear(&mut self) {
         let available = self.mcp_available.clone();
         let loadout = self.loadout();
-        let next = available.iter().find(|g| !loadout.gear.contains(g)).cloned();
+        let next = available
+            .iter()
+            .find(|g| !loadout.gear.contains(g))
+            .cloned();
         match next {
             Some(gear) => {
                 loadout.gear.push(gear.clone());
@@ -226,8 +228,8 @@ impl Armory {
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => return ArmoryAction::Close,
             KeyCode::Left | KeyCode::Char('h') | KeyCode::BackTab => {
-                self.class_idx = (self.class_idx + self.classes.len().max(1) - 1)
-                    % self.classes.len().max(1);
+                self.class_idx =
+                    (self.class_idx + self.classes.len().max(1) - 1) % self.classes.len().max(1);
                 self.row = 0;
             }
             KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => {
@@ -322,11 +324,9 @@ impl Armory {
     fn draw_classes(&self, f: &mut Frame, area: Rect, snapshot: &Snapshot) {
         let mut lines: Vec<Line> = vec![Line::from("")];
         for (i, class) in self.classes.iter().enumerate() {
-            let loadout = self
-                .edits
-                .get(class)
-                .cloned()
-                .unwrap_or_else(|| loadout::load(&self.workspace, class).unwrap_or_else(|_| Loadout::new(class)));
+            let loadout = self.edits.get(class).cloned().unwrap_or_else(|| {
+                loadout::load(&self.workspace, class).unwrap_or_else(|_| Loadout::new(class))
+            });
             let (missions, _, online) = self.class_stats(snapshot, class);
             let level = 1 + missions / 5;
             let color = theme::agent_color(class, class);
@@ -354,7 +354,10 @@ impl Armory {
             let bar: String = "▮".repeat(filled) + &"▯".repeat(5 - filled);
             lines.push(Line::from(vec![
                 Span::styled("     ", Style::default()),
-                Span::styled(bar, Style::default().fg(if selected { color } else { theme::FAINT })),
+                Span::styled(
+                    bar,
+                    Style::default().fg(if selected { color } else { theme::FAINT }),
+                ),
                 Span::styled(
                     format!(" {online} online"),
                     Style::default().fg(theme::FAINT),
@@ -410,7 +413,10 @@ impl Armory {
         lines.push(Line::from(vec![
             Span::styled("  MODEL     ", Style::default().fg(theme::DIM)),
             Span::styled(
-                loadout.model.clone().unwrap_or_else(|| "inherit".to_string()),
+                loadout
+                    .model
+                    .clone()
+                    .unwrap_or_else(|| "inherit".to_string()),
                 row_style(Row::Model).fg(theme::TEXT),
             ),
             Span::styled("  ⏎ cycle", Style::default().fg(theme::FAINT)),
@@ -441,7 +447,11 @@ impl Armory {
         }
         match &self.adding {
             Some(buffer) => {
-                let cursor = if (frame / 8).is_multiple_of(2) { "▌" } else { " " };
+                let cursor = if (frame / 8).is_multiple_of(2) {
+                    "▌"
+                } else {
+                    " "
+                };
                 lines.push(Line::from(vec![
                     Span::styled("   + ", Style::default().fg(theme::OK)),
                     Span::styled(buffer.clone(), Style::default().fg(theme::TEXT)),

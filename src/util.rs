@@ -76,8 +76,9 @@ pub fn parse_since_ms(value: &str) -> anyhow::Result<i64> {
         // Heuristic: values before year 2286 in seconds are < 1e10.
         return Ok(if n < 10_000_000_000 { n * 1000 } else { n });
     }
-    let dt = chrono::DateTime::parse_from_rfc3339(value)
-        .map_err(|_| anyhow::anyhow!("invalid --since value: {value} (want unix time or RFC3339)"))?;
+    let dt = chrono::DateTime::parse_from_rfc3339(value).map_err(|_| {
+        anyhow::anyhow!("invalid --since value: {value} (want unix time or RFC3339)")
+    })?;
     Ok(dt.timestamp_millis())
 }
 

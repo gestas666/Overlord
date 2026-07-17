@@ -27,13 +27,31 @@ pub fn defaults() -> BTreeMap<String, Persona> {
         voice: None,
     };
     BTreeMap::from([
-        ("orchestrator".into(), p("Overlord", Some("assets/personas/overlord-2.jpg"), None)),
-        ("reviewer".into(), p("Reviewer", Some("assets/personas/reviewer.png"), None)),
-        ("researcher".into(), p("Researcher", Some("assets/personas/researcher.png"), None)),
-        ("worker".into(), p("Worker", Some("assets/personas/worker.png"), None)),
-        ("coder".into(), p("Coder", Some("assets/personas/coder.png"), None)),
+        (
+            "orchestrator".into(),
+            p("Overlord", Some("assets/personas/overlord-2.jpg"), None),
+        ),
+        (
+            "reviewer".into(),
+            p("Reviewer", Some("assets/personas/reviewer.png"), None),
+        ),
+        (
+            "researcher".into(),
+            p("Researcher", Some("assets/personas/researcher.png"), None),
+        ),
+        (
+            "worker".into(),
+            p("Worker", Some("assets/personas/worker.png"), None),
+        ),
+        (
+            "coder".into(),
+            p("Coder", Some("assets/personas/coder.png"), None),
+        ),
         // Placeholder for a future security role — image staged, role NOT in BUILTIN_ROLES yet:
-        ("security".into(), p("Security", Some("assets/personas/security.png"), None)),
+        (
+            "security".into(),
+            p("Security", Some("assets/personas/security.png"), None),
+        ),
     ])
 }
 
