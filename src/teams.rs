@@ -79,22 +79,26 @@ pub fn load_team(workspace: &Path, name: &str) -> Result<TeamConfig> {
         .join(".drover")
         .join("teams")
         .join(format!("{name}.yaml"));
-    if custom_path.exists() {
+    let mut config = if custom_path.exists() {
         let content = std::fs::read_to_string(&custom_path)
             .with_context(|| format!("failed to read team: {}", custom_path.display()))?;
-        let mut config: TeamConfig = serde_yaml::from_str(&content)
-            .with_context(|| format!("failed to parse team: {}", custom_path.display()))?;
-        for a in &mut config.agents {
-            a.role = crate::roles::canonical_role(&a.role).to_string();
-        }
-        return Ok(config);
+        serde_yaml::from_str(&content)
+            .with_context(|| format!("failed to parse team: {}", custom_path.display()))?
+    } else {
+        default_team(name).with_context(|| {
+            format!(
+                "unknown team: {name}. Available: {}",
+                list_teams(workspace).join(", ")
+            )
+        })?
+    };
+    // `load_team`'s contract is "returns canonical roles" regardless of source —
+    // both the custom-YAML branch and the built-in default_team() fallback must
+    // be normalized so callers (e.g. herd.rs stage-6 brief) can match on canonical names.
+    for a in &mut config.agents {
+        a.role = crate::roles::canonical_role(&a.role).to_string();
     }
-    default_team(name).with_context(|| {
-        format!(
-            "unknown team: {name}. Available: {}",
-            list_teams(workspace).join(", ")
-        )
-    })
+    Ok(config)
 }
 
 pub fn list_teams(workspace: &Path) -> Vec<String> {
