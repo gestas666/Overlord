@@ -73,6 +73,40 @@ pub fn brief_orchestrator(store: &Store, workspace: &Path) -> Result<bool> {
     Ok(true)
 }
 
+/// Set the goal (in the given mode) and brief the orchestrator — shared by
+/// `drover plan`/`drover create` and the palette's `plan`/`create` arms,
+/// which differ only in mode. Returns whether the orchestrator was briefed.
+pub fn set_goal_and_brief(store: &Store, workspace: &Path, goal: &str, mode: &str) -> Result<bool> {
+    ensure_supervisor_registered(store)?;
+    store.set_goal(SUPERVISOR_ID, goal)?;
+    store.set_goal_mode(mode)?;
+    store.delete_meta("goal_done_at")?;
+    store.delete_meta("goal_summary")?;
+    brief_orchestrator(store, workspace)
+}
+
+/// Send a scoped directive straight to the online orchestrator — no goal
+/// change, no replanning, exactly the task(s) the directive names. Shared by
+/// `drover prompt` and the palette's `prompt` arm. Returns the orchestrator's
+/// agent id.
+pub fn send_prompt_directive(store: &Store, text: &str) -> Result<String> {
+    ensure_supervisor_registered(store)?;
+    let orch = store
+        .list_agents(false)?
+        .into_iter()
+        .find(|a| crate::roles::canonical_role(&a.role) == "orchestrator")
+        .map(|a| a.id);
+    let Some(orch) = orch else {
+        anyhow::bail!("no orchestrator online — start the herd with `drover up`, then re-run");
+    };
+    let directive = format!(
+        "DIRECTIVE (prompt mode): {text}\nCreate exactly the task(s) this needs, see them through review and integration, then stop there — no goal-scale replanning."
+    );
+    store.send_message(SUPERVISOR_ID, &orch, &directive, KIND_SYSTEM, None, None)?;
+    store.log_event("prompt", Some(&orch), None, Some(text))?;
+    Ok(orch)
+}
+
 #[derive(Debug, Clone)]
 pub struct Policy {
     /// No heartbeat for this long → agent counts as stale.
@@ -1065,5 +1099,20 @@ mod herder_tests {
             third.is_none(),
             "changed output should resume nudging, not escalate: {third:?}"
         );
+    }
+
+    #[test]
+    fn set_goal_and_brief_sets_goal_and_logs_goal_set_once() {
+        let store = tmp_store();
+        set_goal_and_brief(&store, std::path::Path::new("/tmp"), "ship it", "plan").unwrap();
+        assert_eq!(store.goal().unwrap(), Some("ship it".to_string()));
+        assert_eq!(store.goal_mode().unwrap(), "plan");
+        let goal_set_count = store
+            .recent_events(50)
+            .unwrap()
+            .iter()
+            .filter(|e| e.kind == "goal_set")
+            .count();
+        assert_eq!(goal_set_count, 1, "goal_set must be logged exactly once");
     }
 }

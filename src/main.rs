@@ -1165,13 +1165,7 @@ fn cmd_goal(goal: GoalCommand) -> Result<()> {
 fn cmd_goal_mode(goal: &str, mode: &str) -> Result<()> {
     let workspace = drover::find_workspace()?;
     let store = drover::open_store(&workspace)?;
-    drover::herd::ensure_supervisor_registered(&store)?;
-    store.set_goal(drover::herd::SUPERVISOR_ID, goal)?;
-    store.set_goal_mode(mode)?;
-    store.delete_meta("goal_done_at")?;
-    store.delete_meta("goal_summary")?;
-    store.log_event("goal_set", None, None, Some(&format!("mode={mode}")))?;
-    let briefed = drover::herd::brief_orchestrator(&store, &workspace)?;
+    let briefed = drover::herd::set_goal_and_brief(&store, &workspace, goal, mode)?;
     if briefed {
         println!("goal set (mode: {mode}) — orchestrator briefed");
     } else {
@@ -1185,27 +1179,7 @@ fn cmd_goal_mode(goal: &str, mode: &str) -> Result<()> {
 fn cmd_prompt(text: &str) -> Result<()> {
     let workspace = drover::find_workspace()?;
     let store = drover::open_store(&workspace)?;
-    drover::herd::ensure_supervisor_registered(&store)?;
-    let orch = store
-        .list_agents(false)?
-        .into_iter()
-        .find(|a| drover::roles::canonical_role(&a.role) == "orchestrator")
-        .map(|a| a.id);
-    let Some(orch) = orch else {
-        bail!("no orchestrator online — start the herd with `drover up`, then re-run");
-    };
-    let directive = format!(
-        "DIRECTIVE (prompt mode): {text}\nCreate exactly the task(s) this needs, see them through review and integration, then stop there — no goal-scale replanning."
-    );
-    store.send_message(
-        drover::herd::SUPERVISOR_ID,
-        &orch,
-        &directive,
-        drover::store::KIND_SYSTEM,
-        None,
-        None,
-    )?;
-    store.log_event("prompt", Some(&orch), None, Some(text))?;
+    let orch = drover::herd::send_prompt_directive(&store, text)?;
     println!("directive sent to {orch}");
     Ok(())
 }

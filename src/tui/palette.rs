@@ -724,12 +724,8 @@ impl Palette {
             }
             "plan" | "create" => {
                 let mode = cmd.path[0];
-                crate::herd::ensure_supervisor_registered(ctx.store)?;
-                ctx.store.set_goal(crate::herd::SUPERVISOR_ID, &args[0])?;
-                ctx.store.set_goal_mode(mode)?;
-                ctx.store.delete_meta("goal_done_at")?;
-                ctx.store.delete_meta("goal_summary")?;
-                let briefed = crate::herd::brief_orchestrator(ctx.store, ctx.workspace)?;
+                let briefed =
+                    crate::herd::set_goal_and_brief(ctx.store, ctx.workspace, &args[0], mode)?;
                 self.say(format!(
                     "  goal set (mode: {mode}){}",
                     if briefed {
@@ -740,32 +736,7 @@ impl Palette {
                 ));
             }
             "prompt" => {
-                crate::herd::ensure_supervisor_registered(ctx.store)?;
-                let orch = ctx
-                    .store
-                    .list_agents(false)?
-                    .into_iter()
-                    .find(|a| crate::roles::canonical_role(&a.role) == "orchestrator")
-                    .map(|a| a.id);
-                let Some(orch) = orch else {
-                    anyhow::bail!(
-                        "no orchestrator online — start the herd with `drover up`, then re-run"
-                    );
-                };
-                let directive = format!(
-                    "DIRECTIVE (prompt mode): {}\nCreate exactly the task(s) this needs, see them through review and integration, then stop there — no goal-scale replanning.",
-                    args[0]
-                );
-                ctx.store.send_message(
-                    crate::herd::SUPERVISOR_ID,
-                    &orch,
-                    &directive,
-                    crate::store::KIND_SYSTEM,
-                    None,
-                    None,
-                )?;
-                ctx.store
-                    .log_event("prompt", Some(&orch), None, Some(&args[0]))?;
+                let orch = crate::herd::send_prompt_directive(ctx.store, &args[0])?;
                 self.say(format!("  directive sent to {orch}"));
             }
             "digest" => {
