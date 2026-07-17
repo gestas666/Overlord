@@ -384,6 +384,34 @@ fn goal_reopen_clears_completion() {
 }
 
 #[test]
+fn plan_sets_goal_and_mode() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    drover(tmp.path())
+        .args(["plan", "ship the demo"])
+        .assert()
+        .success();
+    let out = drover(tmp.path()).args(["goal"]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("ship the demo"));
+    assert!(
+        text.contains("mode: plan"),
+        "goal should print its mode: {text}"
+    );
+}
+
+#[test]
+fn prompt_without_orchestrator_fails_helpfully() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    drover(tmp.path())
+        .args(["prompt", "fix the login flow"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no orchestrator online"));
+}
+
+#[test]
 fn archived_agent_cannot_act() {
     let tmp = tempfile::tempdir().unwrap();
     init_workspace(tmp.path());

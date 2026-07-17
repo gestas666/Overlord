@@ -37,6 +37,42 @@ pub fn ensure_supervisor_registered(store: &Store) -> Result<()> {
     Ok(())
 }
 
+/// Compose the mode-aware brief and send it to the orchestrator if one is
+/// online. Returns whether it was sent. Shared by `drover up` (stage 6) and
+/// the `plan`/`create` goal-mode verbs, so the brief text never drifts
+/// between the two call sites.
+pub fn brief_orchestrator(store: &Store, workspace: &Path) -> Result<bool> {
+    let Some(orch) = store
+        .list_agents(false)?
+        .into_iter()
+        .find(|a| crate::roles::canonical_role(&a.role) == "orchestrator")
+        .map(|a| a.id)
+    else {
+        return Ok(false);
+    };
+    let mode = store.goal_mode()?;
+    let goal_line = store
+        .goal()?
+        .map(|g| format!("GOAL ({mode} mode): {g}"))
+        .unwrap_or_else(|| {
+            "No goal set yet — ask the human, then `drover goal set \"...\"`.".to_string()
+        });
+    let roster: Vec<String> = store
+        .list_agents(false)?
+        .iter()
+        .filter(|a| a.id != SUPERVISOR_ID)
+        .map(|a| format!("{} ({})", a.id, a.role))
+        .collect();
+    let mode_brief = match mode.as_str() {
+        "plan" => "PLAN MODE: materialize the COMPLETE roadmap first — `drover task create` for every step with dependencies noted — BEFORE any dispatch. Then assign it all and drive to completion without stopping.",
+        _ => "Decompose the goal into small parallel tasks and assign them now. Keep every agent saturated.",
+    };
+    let brief = format!("{goal_line}\nTeam: {}. {mode_brief}", roster.join(", "));
+    store.send_message(SUPERVISOR_ID, &orch, &brief, KIND_SYSTEM, None, None)?;
+    let _ = workspace; // reserved for future per-workspace brief additions
+    Ok(true)
+}
+
 #[derive(Debug, Clone)]
 pub struct Policy {
     /// No heartbeat for this long → agent counts as stale.
@@ -481,6 +517,7 @@ pub fn up(workspace: &Path, opts: UpOptions) -> Result<()> {
     store.set_meta(META_TEAM, &serde_yaml::to_string(&team)?)?;
     if let Some(goal) = &opts.goal {
         store.set_goal(SUPERVISOR_ID, goal)?;
+        store.set_goal_mode("create")?;
         store.delete_meta("goal_done_at")?;
         store.delete_meta("goal_summary")?;
     }
@@ -700,45 +737,12 @@ pub fn up(workspace: &Path, opts: UpOptions) -> Result<()> {
     }
 
     // 6. Brief the orchestrator.
-    if team.agents.iter().any(|a| a.role == "orchestrator") {
+    {
         let s = Instant::now();
-        let orchestrator_id = team
-            .agents
-            .iter()
-            .find(|a| a.role == "orchestrator")
-            .map(|a| a.id.clone())
-            .unwrap_or_else(|| "orchestrator".to_string());
-        let goal_line = store
-            .goal()?
-            .map(|g| format!("GOAL: {g}"))
-            .unwrap_or_else(|| {
-                "No goal set yet — ask the human, then `drover goal set \"...\"`.".to_string()
-            });
-        let roster: Vec<String> = team
-            .agents
-            .iter()
-            .map(|a| format!("{} ({})", a.id, a.role))
-            .collect();
-        let brief = format!(
-            "{goal_line}\nTeam: {}. Decompose the goal into small parallel tasks and assign them now. Keep every worker saturated.",
-            roster.join(", ")
-        );
-        if store
-            .send_message(
-                SUPERVISOR_ID,
-                &orchestrator_id,
-                &brief,
-                KIND_SYSTEM,
-                None,
-                None,
-            )
-            .is_ok()
-        {
+        if brief_orchestrator(&store, workspace)? {
             stage("orchestrator briefed", s);
         } else {
-            println!(
-                "  \x1b[33m⚠\x1b[0m orchestrator never joined — brief it manually once it's up"
-            );
+            println!("  \x1b[33m⚠\x1b[0m orchestrator never joined — brief it manually");
         }
     }
 

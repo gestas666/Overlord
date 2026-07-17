@@ -137,6 +137,21 @@ const COMMANDS: &[Cmd] = &[
         help: "declare victory (with summary)",
     },
     Cmd {
+        path: &["plan"],
+        args: &[Arg::Text],
+        help: "goal — orchestrator roadmaps everything before dispatch",
+    },
+    Cmd {
+        path: &["create"],
+        args: &[Arg::Text],
+        help: "goal — orchestrator decomposes and dispatches as it goes",
+    },
+    Cmd {
+        path: &["prompt"],
+        args: &[Arg::Text],
+        help: "scoped directive straight to the orchestrator",
+    },
+    Cmd {
         path: &["armory"],
         args: &[Arg::OptClass],
         help: "open the class loadout armory",
@@ -702,6 +717,52 @@ impl Palette {
                     .log_event("goal_complete", None, None, Some(&args[0]))?;
                 self.say("  🏁 goal complete");
             }
+            "plan" | "create" => {
+                let mode = cmd.path[0];
+                crate::herd::ensure_supervisor_registered(ctx.store)?;
+                ctx.store.set_goal(crate::herd::SUPERVISOR_ID, &args[0])?;
+                ctx.store.set_goal_mode(mode)?;
+                ctx.store.delete_meta("goal_done_at")?;
+                ctx.store.delete_meta("goal_summary")?;
+                let briefed = crate::herd::brief_orchestrator(ctx.store, ctx.workspace)?;
+                self.say(format!(
+                    "  goal set (mode: {mode}){}",
+                    if briefed {
+                        " — orchestrator briefed"
+                    } else {
+                        " — no orchestrator online yet"
+                    }
+                ));
+            }
+            "prompt" => {
+                crate::herd::ensure_supervisor_registered(ctx.store)?;
+                let orch = ctx
+                    .store
+                    .list_agents(false)?
+                    .into_iter()
+                    .find(|a| crate::roles::canonical_role(&a.role) == "orchestrator")
+                    .map(|a| a.id);
+                let Some(orch) = orch else {
+                    anyhow::bail!(
+                        "no orchestrator online — start the herd with `drover up`, then re-run"
+                    );
+                };
+                let directive = format!(
+                    "DIRECTIVE (prompt mode): {}\nCreate exactly the task(s) this needs, see them through review and integration, then stop there — no goal-scale replanning.",
+                    args[0]
+                );
+                ctx.store.send_message(
+                    crate::herd::SUPERVISOR_ID,
+                    &orch,
+                    &directive,
+                    crate::store::KIND_SYSTEM,
+                    None,
+                    None,
+                )?;
+                ctx.store
+                    .log_event("prompt", Some(&orch), None, Some(&args[0]))?;
+                self.say(format!("  directive sent to {orch}"));
+            }
             "armory" => {
                 let class = if args[0].is_empty() {
                     None
@@ -801,6 +862,19 @@ mod tests {
         let (cmd, raw) = resolve(&["nudge", "worker-1"]).unwrap();
         let args = split_args(cmd, &raw);
         assert_eq!(args, vec!["worker-1", ""]);
+    }
+
+    #[test]
+    fn goal_mode_verbs_resolve_by_prefix() {
+        let (cmd, args) = resolve(&["pl", "ship", "the", "demo"]).unwrap();
+        assert_eq!(cmd.path, &["plan"]);
+        assert_eq!(args, vec!["ship", "the", "demo"]);
+
+        let (cmd, _) = resolve(&["cr", "ship", "it"]).unwrap();
+        assert_eq!(cmd.path, &["create"]);
+
+        let (cmd, _) = resolve(&["pr", "fix", "the", "login"]).unwrap();
+        assert_eq!(cmd.path, &["prompt"]);
     }
 
     #[test]

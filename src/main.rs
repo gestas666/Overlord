@@ -116,6 +116,12 @@ enum Command {
     /// Show or set the mission goal
     #[command(subcommand)]
     Goal(GoalCommand),
+    /// Set a goal the orchestrator must fully roadmap as tasks BEFORE dispatching (then runs to completion).
+    Plan { goal: Vec<String> },
+    /// Set a goal the orchestrator decomposes and dispatches as it goes.
+    Create { goal: Vec<String> },
+    /// Send a scoped directive to the orchestrator: exactly the tasks it needs, no goal-scale replanning.
+    Prompt { text: Vec<String> },
     /// Nudge an agent right now (message + pane injection)
     Nudge { agent: String, message: Vec<String> },
     /// Stream the event log
@@ -357,6 +363,9 @@ fn main() -> Result<()> {
         } => cmd_receive(&id, wait, timeout, json),
         Command::Task(task) => cmd_task(task),
         Command::Goal(goal) => cmd_goal(goal),
+        Command::Plan { goal } => cmd_goal_mode(&goal.join(" "), "plan"),
+        Command::Create { goal } => cmd_goal_mode(&goal.join(" "), "create"),
+        Command::Prompt { text } => cmd_prompt(&text.join(" ")),
         Command::Nudge { agent, message } => {
             let workspace = drover::find_workspace()?;
             let store = drover::open_store(&workspace)?;
@@ -1097,6 +1106,7 @@ fn cmd_goal(goal: GoalCommand) -> Result<()> {
             match store.goal()? {
                 Some(goal) => {
                     println!("GOAL: {goal}");
+                    println!("mode: {}", store.goal_mode()?);
                     if let Some(ts) = store.meta_timestamp("goal_done_at")? {
                         println!("STATUS: complete ({})", fmt_rfc3339(ts));
                         if let Some(summary) = store.get_meta("goal_summary")? {
@@ -1145,6 +1155,56 @@ fn cmd_goal(goal: GoalCommand) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// Set the goal (in the given mode) and brief the orchestrator — shared by
+/// `drover plan` and `drover create`, which differ only in mode.
+fn cmd_goal_mode(goal: &str, mode: &str) -> Result<()> {
+    let workspace = drover::find_workspace()?;
+    let store = drover::open_store(&workspace)?;
+    drover::herd::ensure_supervisor_registered(&store)?;
+    store.set_goal(drover::herd::SUPERVISOR_ID, goal)?;
+    store.set_goal_mode(mode)?;
+    store.delete_meta("goal_done_at")?;
+    store.delete_meta("goal_summary")?;
+    store.log_event("goal_set", None, None, Some(&format!("mode={mode}")))?;
+    let briefed = drover::herd::brief_orchestrator(&store, &workspace)?;
+    if briefed {
+        println!("goal set (mode: {mode}) — orchestrator briefed");
+    } else {
+        println!("goal set (mode: {mode}) — no orchestrator online yet; `drover up` will brief it");
+    }
+    Ok(())
+}
+
+/// Send a scoped directive straight to the online orchestrator — no goal
+/// change, no replanning, exactly the task(s) the directive names.
+fn cmd_prompt(text: &str) -> Result<()> {
+    let workspace = drover::find_workspace()?;
+    let store = drover::open_store(&workspace)?;
+    drover::herd::ensure_supervisor_registered(&store)?;
+    let orch = store
+        .list_agents(false)?
+        .into_iter()
+        .find(|a| drover::roles::canonical_role(&a.role) == "orchestrator")
+        .map(|a| a.id);
+    let Some(orch) = orch else {
+        bail!("no orchestrator online — start the herd with `drover up`, then re-run");
+    };
+    let directive = format!(
+        "DIRECTIVE (prompt mode): {text}\nCreate exactly the task(s) this needs, see them through review and integration, then stop there — no goal-scale replanning."
+    );
+    store.send_message(
+        drover::herd::SUPERVISOR_ID,
+        &orch,
+        &directive,
+        drover::store::KIND_SYSTEM,
+        None,
+        None,
+    )?;
+    store.log_event("prompt", Some(&orch), None, Some(text))?;
+    println!("directive sent to {orch}");
+    Ok(())
 }
 
 fn cmd_tail(follow: bool, limit: i64) -> Result<()> {
