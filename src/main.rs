@@ -294,6 +294,22 @@ enum GoalCommand {
 }
 
 fn main() -> Result<()> {
+    // Piping stdout into a tool that closes early (e.g. `drover goal | head`)
+    // trips SIGPIPE→EPIPE→println! panic ("Broken pipe"). That's normal Unix
+    // tool behavior, not a bug: swallow it and exit 0 instead of panicking.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let msg = info
+            .payload()
+            .downcast_ref::<String>()
+            .map(|s| s.as_str())
+            .or_else(|| info.payload().downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        if msg.contains("Broken pipe") || msg.contains("os error 32") {
+            std::process::exit(0);
+        }
+        default_hook(info);
+    }));
     // `drover goal` with no subcommand should show the goal; clap requires a
     // subcommand, so rewrite the bare form before parsing.
     let mut argv: Vec<String> = std::env::args().collect();

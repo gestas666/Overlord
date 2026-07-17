@@ -62,11 +62,22 @@ pub fn manifest_path(workspace: &Path) -> std::path::PathBuf {
 /// Workspace manifest merged over defaults (per-role replacement).
 pub fn load(workspace: &Path) -> BTreeMap<String, Persona> {
     let mut map = defaults();
-    if let Ok(text) = std::fs::read_to_string(manifest_path(workspace)) {
-        if let Ok(over) = serde_yaml::from_str::<BTreeMap<String, Persona>>(&text) {
-            for (role, persona) in over {
-                map.insert(canonical_role(&role).to_string(), persona);
+    let path = manifest_path(workspace);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => match serde_yaml::from_str::<BTreeMap<String, Persona>>(&text) {
+            Ok(over) => {
+                for (role, persona) in over {
+                    map.insert(canonical_role(&role).to_string(), persona);
+                }
             }
+            Err(e) => {
+                eprintln!("warning: failed to parse {}: {e}", path.display());
+            }
+        },
+        // A missing manifest is the normal case: stay silent and use defaults.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            eprintln!("warning: failed to read {}: {e}", path.display());
         }
     }
     map
@@ -106,6 +117,16 @@ mod tests {
             map["orchestrator"].image.as_deref(),
             Some("assets/personas/overlord-2.jpg")
         );
+    }
+
+    #[test]
+    fn malformed_manifest_falls_back_to_defaults() {
+        let tmp = std::env::temp_dir().join("drover-personas-malformed");
+        let _ = std::fs::create_dir_all(&tmp);
+        std::fs::create_dir_all(manifest_path(&tmp).parent().unwrap()).unwrap();
+        std::fs::write(manifest_path(&tmp), "{").unwrap();
+        let map = load(&tmp);
+        assert_eq!(map["orchestrator"].name, "Overlord");
     }
 
     #[test]

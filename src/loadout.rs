@@ -227,9 +227,12 @@ pub fn list_classes(workspace: &Path) -> Vec<String> {
             let path = entry.path();
             if path.extension().is_some_and(|e| e == "yml" || e == "yaml") {
                 if let Some(stem) = path.file_stem() {
-                    let name = stem.to_string_lossy().to_string();
-                    if validate_name("class", &name).is_ok() && !classes.contains(&name) {
-                        classes.push(name);
+                    let raw = stem.to_string_lossy().to_string();
+                    if validate_name("class", &raw).is_ok() {
+                        let name = crate::roles::canonical_role(&raw).to_string();
+                        if !classes.contains(&name) {
+                            classes.push(name);
+                        }
                     }
                 }
             }
@@ -380,6 +383,17 @@ mod tests {
     }
 
     #[test]
+    fn list_classes_canonicalizes_legacy_stems() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = loadouts_dir(tmp.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("inspector.yml"), "class: inspector\n").unwrap();
+        let classes = list_classes(tmp.path());
+        assert!(classes.contains(&"reviewer".to_string()));
+        assert!(!classes.contains(&"inspector".to_string()));
+    }
+
+    #[test]
     fn caps_cover_the_catalog() {
         assert_eq!(KNOWN_RUNTIMES.len(), 10);
         assert_eq!(cli_caps("claude").model_flag, Some("--model"));
@@ -392,6 +406,12 @@ mod tests {
         assert_eq!(cli_caps("droid").model_flag, None);
         assert_eq!(cli_caps("mystery-cli").family, "other");
         assert_eq!(cli_caps("mystery-cli").model_flag, None);
+        // Lock the remaining five KNOWN_RUNTIMES entries too (all use --model).
+        assert_eq!(cli_caps("opencode").model_flag, Some("--model"));
+        assert_eq!(cli_caps("grok").model_flag, Some("--model"));
+        assert_eq!(cli_caps("agy").model_flag, Some("--model"));
+        assert_eq!(cli_caps("pi").model_flag, Some("--model"));
+        assert_eq!(cli_caps("omp").model_flag, Some("--model"));
     }
 
     #[test]

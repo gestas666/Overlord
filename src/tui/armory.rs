@@ -303,7 +303,9 @@ impl Armory {
         let ids: Vec<&str> = snapshot
             .agents
             .iter()
-            .filter(|a| a.role == class)
+            .filter(|a| {
+                crate::roles::canonical_role(&a.role) == crate::roles::canonical_role(class)
+            })
             .map(|a| a.id.as_str())
             .collect();
         let missions: i64 = snapshot

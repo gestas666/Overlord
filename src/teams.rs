@@ -41,7 +41,7 @@ fn default_args() -> Vec<String> {
 pub struct TeamAgent {
     pub id: String,
     pub role: String,
-    /// Per-agent runtime override (e.g. run the inspector on a different CLI).
+    /// Per-agent runtime override (e.g. run the reviewer on a different CLI).
     #[serde(default)]
     pub runtime: Option<Runtime>,
 }
@@ -148,5 +148,18 @@ mod tests {
         assert_eq!(full.agents.len(), 5);
         assert!(full.agents.iter().any(|a| a.role == "researcher"));
         assert!(BUILTIN_TEAMS.contains(&"full"));
+    }
+
+    #[test]
+    fn full_matches_dev_plus_researcher() {
+        // Guard against dev/full silently drifting apart: full must be
+        // exactly dev's roster plus a trailing researcher.
+        let dev = default_team("dev").unwrap();
+        let dev_roles: Vec<&str> = dev.agents.iter().map(|a| a.role.as_str()).collect();
+        let full = default_team("full").unwrap();
+        let full_roles: Vec<&str> = full.agents.iter().map(|a| a.role.as_str()).collect();
+        let mut expected = dev_roles.clone();
+        expected.push("researcher");
+        assert_eq!(full_roles, expected);
     }
 }
