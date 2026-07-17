@@ -28,6 +28,8 @@ pub struct AgentRecord {
     pub archived_at: Option<i64>,
     pub client_type: Option<String>,
     pub pane_id: Option<String>,
+    pub branch: Option<String>,
+    pub worktree: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -130,6 +132,23 @@ pub fn validate_name(kind: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Additive column migration: adds `column` to `table` if not already present,
+/// so existing databases upgrade in place without a destructive rebuild.
+fn ensure_column(conn: &Connection, table: &str, column: &str, ddl: &str) -> Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let cols: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .filter_map(|r| r.ok())
+        .collect();
+    if !cols.iter().any(|c| c == column) {
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {ddl}"),
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)
@@ -195,6 +214,8 @@ impl Store {
              );
              CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);",
         )?;
+        ensure_column(&conn, "agents", "branch", "TEXT")?;
+        ensure_column(&conn, "agents", "worktree", "TEXT")?;
         Ok(Self { conn })
     }
 
@@ -251,6 +272,20 @@ impl Store {
 
     pub fn goal(&self) -> Result<Option<String>> {
         self.get_meta("goal")
+    }
+
+    pub fn set_goal_mode(&self, mode: &str) -> Result<()> {
+        anyhow::ensure!(
+            matches!(mode, "plan" | "create" | "prompt"),
+            "invalid mode: {mode}"
+        );
+        self.set_meta("goal_mode", mode)
+    }
+
+    pub fn goal_mode(&self) -> Result<String> {
+        Ok(self
+            .get_meta("goal_mode")?
+            .unwrap_or_else(|| "create".to_string()))
     }
 
     // --- events ---
@@ -441,10 +476,10 @@ impl Store {
 
     pub fn list_agents(&self, include_archived: bool) -> Result<Vec<AgentRecord>> {
         let sql = if include_archived {
-            "SELECT id, role, joined_at, last_seen, status, archived_at, client_type, pane_id
+            "SELECT id, role, joined_at, last_seen, status, archived_at, client_type, pane_id, branch, worktree
              FROM agents ORDER BY joined_at"
         } else {
-            "SELECT id, role, joined_at, last_seen, status, archived_at, client_type, pane_id
+            "SELECT id, role, joined_at, last_seen, status, archived_at, client_type, pane_id, branch, worktree
              FROM agents WHERE status = 'active' ORDER BY joined_at"
         };
         let mut stmt = self.conn.prepare(sql)?;
@@ -458,7 +493,7 @@ impl Store {
         let agent = self
             .conn
             .query_row(
-                "SELECT id, role, joined_at, last_seen, status, archived_at, client_type, pane_id
+                "SELECT id, role, joined_at, last_seen, status, archived_at, client_type, pane_id, branch, worktree
                  FROM agents WHERE id = ?1",
                 [id],
                 map_agent_row,
@@ -484,6 +519,15 @@ impl Store {
         Ok(())
     }
 
+    pub fn set_agent_workspace(&self, id: &str, branch: &str, worktree: &str) -> Result<()> {
+        let updated = self.conn.execute(
+            "UPDATE agents SET branch = ?2, worktree = ?3 WHERE id = ?1",
+            params![id, branch, worktree],
+        )?;
+        anyhow::ensure!(updated > 0, "no such agent: {id}");
+        Ok(())
+    }
+
     /// Nudge/restart history derived from the event log — shared state, so
     /// concurrent supervisors (dash + herd) respect each other's cooldowns.
     /// Returns (last_nudge_ms, nudges_since_last_seen, last_restart_ms).
@@ -506,7 +550,7 @@ impl Store {
     pub fn stale_agents(&self, stale_after_ms: i64) -> Result<Vec<AgentRecord>> {
         let cutoff = now_ms() - stale_after_ms;
         let mut stmt = self.conn.prepare(
-            "SELECT id, role, joined_at, last_seen, status, archived_at, client_type, pane_id
+            "SELECT id, role, joined_at, last_seen, status, archived_at, client_type, pane_id, branch, worktree
              FROM agents
              WHERE status = 'active' AND (last_seen IS NULL OR last_seen < ?1)
              ORDER BY last_seen",
@@ -1123,6 +1167,8 @@ fn map_agent_row(row: &rusqlite::Row) -> rusqlite::Result<AgentRecord> {
         archived_at: row.get(5)?,
         client_type: row.get(6)?,
         pane_id: row.get(7)?,
+        branch: row.get(8)?,
+        worktree: row.get(9)?,
     })
 }
 
@@ -1164,5 +1210,39 @@ fn ensure_updated(updated: usize, task_id: &str) -> Result<()> {
         Ok(())
     } else {
         bail!("stale task state for {task_id} — someone else changed it first; re-check with `drover task show {task_id}`")
+    }
+}
+
+#[cfg(test)]
+mod store_p1_tests {
+    use super::*;
+
+    fn open_tmp() -> Store {
+        // uuid, not now_ms(): cargo runs tests in parallel and two tests
+        // landing in the same millisecond would collide on one db file.
+        let dir = std::env::temp_dir().join(format!("drover-store-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Store::open(&dir.join("herd.db")).unwrap()
+    }
+
+    #[test]
+    fn agent_workspace_roundtrip() {
+        let s = open_tmp();
+        let (id, _, _) = s
+            .register_agent_unique("worker-1", Some("worker"), None, None)
+            .unwrap();
+        s.set_agent_workspace(&id, "drover/worker-1", "/tmp/wt/worker-1")
+            .unwrap();
+        let rec = s.get_agent(&id).unwrap().unwrap();
+        assert_eq!(rec.branch.as_deref(), Some("drover/worker-1"));
+        assert_eq!(rec.worktree.as_deref(), Some("/tmp/wt/worker-1"));
+    }
+
+    #[test]
+    fn goal_mode_defaults_to_create() {
+        let s = open_tmp();
+        assert_eq!(s.goal_mode().unwrap(), "create");
+        s.set_goal_mode("plan").unwrap();
+        assert_eq!(s.goal_mode().unwrap(), "plan");
     }
 }
