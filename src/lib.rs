@@ -11,6 +11,7 @@ pub mod session;
 pub mod setup;
 pub mod store;
 pub mod teams;
+#[cfg(feature = "tui")]
 pub mod tui;
 pub mod util;
 pub mod watch;
