@@ -11,13 +11,14 @@ use std::path::{Path, PathBuf};
 use crate::store::validate_name;
 use crate::teams::Runtime;
 
-pub const BUILTIN_CLASSES: &[&str] = &["manager", "worker", "inspector", "researcher"];
+pub const BUILTIN_CLASSES: &[&str] = &["orchestrator", "worker", "coder", "reviewer", "researcher"];
 
 /// Model presets the armory cycles through. `None` = inherit CLI default.
 pub const MODEL_PRESETS: &[&str] = &["opus", "sonnet", "haiku"];
 
 /// AI CLIs drover knows how to launch (same set `drover setup` targets).
-pub const KNOWN_RUNTIMES: &[&str] = &["claude", "gemini", "codex", "opencode"];
+pub const KNOWN_RUNTIMES: &[&str] =
+    &["claude", "codex", "gemini", "opencode", "grok", "agy", "droid", "pi", "omp", "devin"];
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Loadout {
@@ -72,18 +73,17 @@ impl Loadout {
     pub fn arm(&self, base: &Runtime, mcp_dir: &Path) -> (Runtime, Vec<String>) {
         let mut runtime = base.clone();
         let mut warnings = Vec::new();
-        let cli = cli_family(&runtime.command);
+        let caps = cli_caps(&runtime.command);
 
-        if let Some(model) = &self.model {
+        if let (Some(model), Some(flag)) = (&self.model, caps.model_flag) {
             if !runtime.args.iter().any(|a| a == "--model" || a == "-m") {
-                let flag = if cli == "gemini" { "-m" } else { "--model" };
                 runtime.args.push(flag.to_string());
                 runtime.args.push(model.clone());
             }
         }
 
         if !self.gear.is_empty() {
-            if cli == "claude" {
+            if caps.mcp {
                 match write_mcp_config(&self.class, &self.gear, mcp_dir) {
                     Ok(Some(path)) => {
                         runtime.args.push("--mcp-config".to_string());
@@ -99,7 +99,7 @@ impl Loadout {
             } else {
                 warnings.push(format!(
                     "{}: MCP gear is only auto-wired for the claude CLI (runtime is {})",
-                    self.class, runtime.command
+                    self.class, caps.family
                 ));
             }
         }
@@ -131,25 +131,46 @@ impl Loadout {
 
 pub fn default_emblem(class: &str) -> &'static str {
     match class {
-        "manager" => "♛",
+        "orchestrator" => "♛",
         "worker" => "⚔",
-        "inspector" => "◉",
+        "coder" => "λ",
+        "reviewer" => "◉",
         "researcher" => "✦",
         "drover" => "⚡",
         _ => "◆",
     }
 }
 
-fn cli_family(command: &str) -> &str {
+/// What drover knows about a CLI family. model_flag None = never inject
+/// (unknown flags break spawns); mcp = supports --mcp-config wiring.
+pub struct CliCaps {
+    pub family: &'static str,
+    pub model_flag: Option<&'static str>,
+    pub mcp: bool,
+}
+
+/// Verified 2026-07-17 against `<bin> --help 2>&1 | grep -iE "model"` for
+/// every runtime actually present on this machine's PATH — all ten of
+/// KNOWN_RUNTIMES were installed, so nothing below is an unverified guess.
+/// claude, gemini, codex, opencode, grok, agy, pi, and omp each document an
+/// explicit `--model`/`-m` flag. Two entries flip the plan's assumption:
+/// devin documents `--model <MODEL>` (env `DEVIN_MODEL`) — it DOES take one;
+/// droid's --help has zero mentions of "model" anywhere — it does NOT.
+pub fn cli_caps(command: &str) -> CliCaps {
     let base = command.rsplit('/').next().unwrap_or(command);
+    let caps = |family, model_flag, mcp| CliCaps { family, model_flag, mcp };
     match base {
-        "claude" | "gemini" | "codex" | "opencode" => match base {
-            "claude" => "claude",
-            "gemini" => "gemini",
-            "codex" => "codex",
-            _ => "opencode",
-        },
-        _ => "other",
+        "claude" => caps("claude", Some("--model"), true),
+        "gemini" => caps("gemini", Some("-m"), false),
+        "codex" => caps("codex", Some("-m"), false),
+        "opencode" => caps("opencode", Some("--model"), false),
+        "grok" => caps("grok", Some("--model"), false),
+        "agy" => caps("agy", Some("--model"), false),
+        "droid" => caps("droid", None, false),
+        "pi" => caps("pi", Some("--model"), false),
+        "omp" => caps("omp", Some("--model"), false),
+        "devin" => caps("devin", Some("--model"), false),
+        _ => caps("other", None, false),
     }
 }
 
@@ -343,5 +364,40 @@ mod tests {
     fn class_names_are_validated() {
         assert!(load(Path::new("/tmp"), "../../evil").is_err());
         assert!(load(Path::new("/tmp"), "worker").is_ok());
+    }
+
+    #[test]
+    fn classes_are_the_five_roles() {
+        assert_eq!(
+            BUILTIN_CLASSES,
+            &["orchestrator", "worker", "coder", "reviewer", "researcher"]
+        );
+    }
+
+    #[test]
+    fn caps_cover_the_catalog() {
+        assert_eq!(KNOWN_RUNTIMES.len(), 10);
+        assert_eq!(cli_caps("claude").model_flag, Some("--model"));
+        assert!(cli_caps("claude").mcp);
+        assert_eq!(cli_caps("gemini").model_flag, Some("-m"));
+        assert_eq!(cli_caps("/usr/local/bin/codex").model_flag, Some("-m"));
+        // Verified live against --help (see comment above cli_caps): devin
+        // DOES take --model, droid does NOT — the inverse of the plan's guess.
+        assert_eq!(cli_caps("devin").model_flag, Some("--model"));
+        assert_eq!(cli_caps("droid").model_flag, None);
+        assert_eq!(cli_caps("mystery-cli").family, "other");
+        assert_eq!(cli_caps("mystery-cli").model_flag, None);
+    }
+
+    #[test]
+    fn arm_skips_model_for_unknown_family() {
+        let mut loadout = Loadout::new("worker");
+        loadout.model = Some("sonnet".to_string());
+        let base = Runtime {
+            command: "mystery-cli".to_string(),
+            args: vec![],
+        };
+        let (armed, _) = loadout.arm(&base, Path::new("/tmp/unused"));
+        assert!(armed.args.is_empty(), "must not guess flags: {:?}", armed.args);
     }
 }

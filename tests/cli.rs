@@ -384,7 +384,7 @@ fn init_creates_config_and_loadouts() {
     init_workspace(tmp.path());
     assert!(tmp.path().join(".drover/drover.yml").exists());
     assert!(tmp.path().join(".drover/loadouts/worker.yml").exists());
-    assert!(tmp.path().join(".drover/loadouts/manager.yml").exists());
+    assert!(tmp.path().join(".drover/loadouts/orchestrator.yml").exists());
     drover(tmp.path())
         .arg("config")
         .assert()
