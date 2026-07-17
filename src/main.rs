@@ -1,0 +1,1364 @@
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand};
+use fs2::FileExt;
+use serde::Serialize;
+use std::io::Read;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use drover::store::{MessageRecord, Store, KIND_NUDGE, KIND_TASK_ASSIGNED};
+use drover::util::{fmt_ago, fmt_clock, fmt_duration, fmt_rfc3339, now_ms, parse_since_ms};
+use drover::watch;
+
+const DEFAULT_WAIT_TIMEOUT_SECS: u64 = 3_600;
+
+#[derive(Parser)]
+#[command(
+    name = "drover",
+    version,
+    about = "drover — herd a team of AI CLI agents at full gallop, through herdr",
+    after_help = "QUICK START\n  drover up --goal \"build the thing\"     spawn team + dashboard in herdr, brief the manager\n  drover dash                              mission-control dashboard (`:` palette, `a` armory)\n  drover loadout list                      per-class gear: runtime, model, perks, MCP\n\nAGENT LOOP (what each agent runs)\n  drover join <id> --role <role>           register + read role instructions + loadout\n  drover receive <id> --wait               block until work arrives (25ms wake)\n  drover task claim|done|pass|fail ...     tracked task lifecycle\n  drover send <you> <to> \"msg\"             direct message (@all broadcasts)"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Initialize a drover workspace in the current directory
+    Init {
+        /// Rewrite builtin role prompts (keeps custom ones)
+        #[arg(long)]
+        refresh_roles: bool,
+    },
+    /// Spawn the whole team + dashboard in one command (inside herdr)
+    Up {
+        /// Team template from .drover/teams/ (builtin: dev, duo; default from drover.yml)
+        #[arg(long)]
+        team: Option<String>,
+        /// The mission — briefed to the manager
+        #[arg(long, short)]
+        goal: Option<String>,
+        /// Override the number of workers
+        #[arg(long)]
+        workers: Option<usize>,
+        /// Pane host: herdr (default) or tmux (legacy escape hatch)
+        #[arg(long)]
+        host: Option<String>,
+        /// Close panes from a previous herd first
+        #[arg(long)]
+        fresh: bool,
+        /// Do not attach after launch (tmux host only)
+        #[arg(long)]
+        no_attach: bool,
+    },
+    /// Live mission-control dashboard (embeds the supervisor)
+    Dash {
+        /// Watch only — do not nudge/restart/requeue
+        #[arg(long)]
+        no_herd: bool,
+    },
+    /// Headless supervision loop (nudge/restart/requeue without a TUI)
+    Herd {
+        /// Seconds between supervision passes
+        #[arg(long, default_value_t = 5)]
+        interval: u64,
+    },
+    /// Join the herd as an agent
+    Join {
+        id: String,
+        #[arg(long)]
+        role: Option<String>,
+        #[arg(long)]
+        client: Option<String>,
+    },
+    /// Archive an agent (its unread work is preserved)
+    Leave { id: String },
+    /// List agents
+    Agents {
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Send a message: drover send <from> <to> <message...>
+    Send {
+        from: String,
+        to: String,
+        /// Message words (or use --file)
+        message: Vec<String>,
+        #[arg(long)]
+        task_id: Option<String>,
+        #[arg(long)]
+        reply_to: Option<i64>,
+        /// Read the message from a file, or - for stdin
+        #[arg(long)]
+        file: Option<String>,
+    },
+    /// Check the inbox (--wait blocks with ~12ms wake latency)
+    Receive {
+        id: String,
+        #[arg(long)]
+        wait: bool,
+        /// Seconds to wait before giving up (with --wait)
+        #[arg(long, default_value_t = DEFAULT_WAIT_TIMEOUT_SECS)]
+        timeout: u64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Task lifecycle: create → claim → done → pass|fail
+    #[command(subcommand)]
+    Task(TaskCommand),
+    /// Show or set the mission goal
+    #[command(subcommand)]
+    Goal(GoalCommand),
+    /// Nudge an agent right now (message + pane injection)
+    Nudge {
+        agent: String,
+        message: Vec<String>,
+    },
+    /// Stream the event log
+    Tail {
+        #[arg(long)]
+        follow: bool,
+        #[arg(long, default_value_t = 50)]
+        limit: i64,
+    },
+    /// Herd statistics: velocity, leaderboard, latency
+    Stats,
+    /// All unread messages across the herd
+    Pending,
+    /// Message history with filters
+    History {
+        agent: Option<String>,
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long)]
+        to: Option<String>,
+        /// RFC3339 or unix time
+        #[arg(long)]
+        since: Option<String>,
+    },
+    /// Per-class loadouts: runtime, model, doctrine, perks, MCP gear
+    #[command(subcommand)]
+    Loadout(LoadoutCommand),
+    /// Show the main config (.drover/drover.yml)
+    Config,
+    /// List available roles
+    Roles,
+    /// List available teams
+    Teams,
+    /// Show a team template
+    Team { name: String },
+    /// Diagnostics: templates, hosts, orphaned work
+    Doctor,
+    /// Install the /drover slash command for AI CLIs
+    Setup {
+        /// Platform name (claude|gemini|codex|opencode); omit to auto-detect
+        platform: Option<String>,
+        #[arg(long)]
+        list: bool,
+    },
+    /// Delete all herd state (DB + sessions)
+    Clean,
+    /// Remove installed slash commands
+    Cleanup,
+    /// Unknown subcommands join as that role: `drover cto` = join cto --role cto
+    #[command(external_subcommand)]
+    External(Vec<String>),
+}
+
+#[derive(Subcommand)]
+enum TaskCommand {
+    /// Create and assign a task
+    Create {
+        from: String,
+        to: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long, default_value = "")]
+        body: String,
+        /// 0=low 1=normal 2=high 3=critical
+        #[arg(long, default_value_t = 1)]
+        priority: i64,
+    },
+    /// Claim an assigned task (starts the lease)
+    Claim { agent: String, task_id: String },
+    /// Submit a claimed task for review
+    Done {
+        agent: String,
+        task_id: String,
+        #[arg(long)]
+        summary: String,
+    },
+    /// Approve a task in review
+    Pass {
+        agent: String,
+        task_id: String,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Reject a task in review (auto-requeues to the worker)
+    Fail {
+        agent: String,
+        task_id: String,
+        #[arg(long)]
+        reason: String,
+    },
+    /// Requeue a task, optionally to a different agent
+    Requeue {
+        task_id: String,
+        #[arg(long)]
+        to: Option<String>,
+    },
+    /// Cancel a task
+    Cancel { task_id: String },
+    /// List tasks
+    List {
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one task in full
+    Show { task_id: String },
+}
+
+#[derive(Subcommand)]
+enum LoadoutCommand {
+    /// List all classes with a one-line loadout summary
+    List,
+    /// Show one class loadout in full
+    Show { class: String },
+    /// Set loadout fields (only the flags you pass change)
+    Set {
+        class: String,
+        /// Model override passed to the CLI (opus, sonnet, haiku, …)
+        #[arg(long)]
+        model: Option<String>,
+        /// Runtime command (claude, gemini, codex, opencode, …)
+        #[arg(long)]
+        command: Option<String>,
+        /// Runtime args, space separated (quote the whole string)
+        #[arg(long)]
+        args: Option<String>,
+        /// One glyph shown next to the class
+        #[arg(long)]
+        emblem: Option<String>,
+        /// Role prompt to brief instead of the class's own
+        #[arg(long)]
+        doctrine: Option<String>,
+        /// Clear the model override
+        #[arg(long)]
+        clear_model: bool,
+        /// Clear the runtime override (fall back to the team runtime)
+        #[arg(long)]
+        clear_runtime: bool,
+    },
+    /// Add a perk: a standing directive delivered on join
+    PerkAdd { class: String, text: Vec<String> },
+    /// Remove a perk by its number (see `loadout show`)
+    PerkRm { class: String, index: usize },
+    /// Equip an MCP server from ~/.claude.json
+    GearAdd { class: String, name: String },
+    /// Unequip an MCP server
+    GearRm { class: String, name: String },
+    /// List MCP servers available to equip
+    Gear,
+}
+
+#[derive(Subcommand)]
+enum GoalCommand {
+    /// Set the mission goal
+    Set { text: Vec<String> },
+    /// Declare the goal complete (triggers the celebration)
+    Done { summary: Vec<String> },
+    /// Show the current goal
+    #[command(name = "show")]
+    Show,
+}
+
+fn main() -> Result<()> {
+    // `drover goal` with no subcommand should show the goal; clap requires a
+    // subcommand, so rewrite the bare form before parsing.
+    let mut argv: Vec<String> = std::env::args().collect();
+    if argv.len() == 2 && argv[1] == "goal" {
+        argv.push("show".into());
+    }
+    let cli = Cli::parse_from(argv);
+    match cli.command {
+        Command::Init { refresh_roles } => cmd_init(refresh_roles),
+        Command::Up {
+            team,
+            goal,
+            workers,
+            host,
+            fresh,
+            no_attach,
+        } => {
+            let workspace = std::env::current_dir()?;
+            drover::herd::up(
+                &workspace,
+                drover::herd::UpOptions {
+                    team,
+                    goal,
+                    workers,
+                    host,
+                    fresh,
+                    attach: !no_attach,
+                },
+            )
+        }
+        Command::Dash { no_herd } => {
+            let workspace = drover::find_workspace()?;
+            drover::tui::run(&workspace, !no_herd)
+        }
+        Command::Herd { interval } => {
+            let workspace = drover::find_workspace()?;
+            drover::herd::herd_loop(&workspace, interval)
+        }
+        Command::Join { id, role, client } => cmd_join(&id, role.as_deref(), client.as_deref()),
+        Command::Leave { id } => cmd_leave(&id),
+        Command::Agents { all, json } => cmd_agents(all, json),
+        Command::Send {
+            from,
+            to,
+            message,
+            task_id,
+            reply_to,
+            file,
+        } => {
+            let content = match file {
+                Some(path) => read_send_content(&path)?,
+                None => {
+                    let msg = message.join(" ");
+                    if msg.is_empty() {
+                        bail!("empty message. Usage: drover send <from> <to> <message...> or --file <path|->");
+                    }
+                    msg
+                }
+            };
+            cmd_send(&from, &to, &content, task_id.as_deref(), reply_to)
+        }
+        Command::Receive {
+            id,
+            wait,
+            timeout,
+            json,
+        } => cmd_receive(&id, wait, timeout, json),
+        Command::Task(task) => cmd_task(task),
+        Command::Goal(goal) => cmd_goal(goal),
+        Command::Nudge { agent, message } => {
+            let workspace = drover::find_workspace()?;
+            let store = drover::open_store(&workspace)?;
+            let host = drover::herd::observer_host(&workspace);
+            let msg = if message.is_empty() {
+                None
+            } else {
+                Some(message.join(" "))
+            };
+            drover::herd::nudge_now(&store, host.as_deref(), &agent, msg.as_deref())?;
+            println!("Nudged {agent}.");
+            Ok(())
+        }
+        Command::Tail { follow, limit } => cmd_tail(follow, limit),
+        Command::Loadout(loadout) => cmd_loadout(loadout),
+        Command::Config => {
+            let workspace = drover::find_workspace()?;
+            let config = drover::config::load(&workspace);
+            println!("# {}", drover::config::config_path(&workspace).display());
+            print!("{}", serde_yaml::to_string(&config)?);
+            Ok(())
+        }
+        Command::Stats => cmd_stats(),
+        Command::Pending => cmd_pending(),
+        Command::History {
+            agent,
+            from,
+            to,
+            since,
+        } => cmd_history(agent.as_deref(), from.as_deref(), to.as_deref(), since.as_deref()),
+        Command::Roles => {
+            let workspace = drover::find_workspace()?;
+            println!("Available roles:");
+            for role in drover::roles::list_roles(&workspace) {
+                println!("  {role}");
+            }
+            Ok(())
+        }
+        Command::Teams => {
+            let workspace = drover::find_workspace()?;
+            println!("Available teams:");
+            for team in drover::teams::list_teams(&workspace) {
+                println!("  {team}");
+            }
+            Ok(())
+        }
+        Command::Team { name } => {
+            let workspace = drover::find_workspace()?;
+            let team = drover::teams::load_team(&workspace, &name)?;
+            println!("Team: {}", team.name);
+            println!("Runtime: {} {}", team.runtime.command, team.runtime.args.join(" "));
+            println!("Agents:");
+            for agent in &team.agents {
+                println!("  {} (role: {})", agent.id, agent.role);
+            }
+            Ok(())
+        }
+        Command::Doctor => cmd_doctor(),
+        Command::Setup { platform, list } => cmd_setup(platform.as_deref(), list),
+        Command::Clean => cmd_clean(),
+        Command::Cleanup => {
+            let removed = drover::setup::cleanup_commands();
+            if removed.is_empty() {
+                println!("No slash command files found to remove.");
+            } else {
+                for (name, path) in &removed {
+                    println!("  Removed {} → {}", name, path.display());
+                }
+            }
+            Ok(())
+        }
+        Command::External(args) => {
+            // `drover cto` = join as role cto
+            let id = args.first().cloned().unwrap_or_default();
+            if id.is_empty() || id.starts_with('-') {
+                bail!("unknown command. Run `drover help`.");
+            }
+            cmd_join(&id, Some(&id), None)
+        }
+    }
+}
+
+// --- command impls ---
+
+fn cmd_init(refresh_roles: bool) -> Result<()> {
+    let workspace = std::env::current_dir()?;
+    drover::init::init_workspace(&workspace, refresh_roles)?;
+    println!("Initialized drover workspace.");
+    let updated = drover::setup::check_and_update_commands();
+    for (name, path) in &updated {
+        println!("  slash command installed for {} → {}", name, path.display());
+    }
+    Ok(())
+}
+
+fn cmd_join(id: &str, role: Option<&str>, client: Option<&str>) -> Result<()> {
+    let workspace = drover::find_workspace()?;
+    let store = drover::open_store(&workspace)?;
+    // No --role on a fresh id defaults to the id; on an archived id the
+    // stored role is preserved (so a plain re-join doesn't corrupt the role).
+    let (actual_id, role, token) = store.register_agent_unique(id, role, client, None)?;
+    let role = role.as_str();
+    drover::session::write_token(&drover::sessions_dir(&workspace), &actual_id, &token)?;
+    if actual_id != id {
+        println!("ID '{id}' was taken. Joined as {actual_id} (role: {role}).");
+    } else {
+        println!("Joined as {actual_id} (role: {role}).");
+    }
+    if let Ok(Some(goal)) = store.goal() {
+        println!("\nGOAL: {goal}");
+    }
+
+    // The loadout may point at a different doctrine (role prompt).
+    let loadout = drover::loadout::load(&workspace, role).unwrap_or_else(|_| {
+        drover::loadout::Loadout::new(role)
+    });
+    let doctrine = loadout.doctrine.as_deref().unwrap_or(role);
+    match drover::roles::load_role(&workspace, doctrine) {
+        Ok(prompt) => println!("\n=== Role Instructions ===\n{prompt}"),
+        Err(_) => {
+            println!("\nNo predefined template for \"{doctrine}\". Interpret this role autonomously.");
+            println!("Coordinate with: drover send / drover receive / drover task / drover agents");
+            println!("Tip: create .drover/roles/{doctrine}.md to customize this role.");
+        }
+    }
+    if let Some(brief) = loadout.briefing() {
+        println!("\n{brief}");
+    }
+    Ok(())
+}
+
+fn cmd_loadout(cmd: LoadoutCommand) -> Result<()> {
+    let workspace = drover::find_workspace()?;
+    match cmd {
+        LoadoutCommand::List => {
+            println!("CLASS LOADOUTS  (edit: drover loadout set …, or press `a` in drover dash)");
+            for class in drover::loadout::list_classes(&workspace) {
+                let loadout = drover::loadout::load(&workspace, &class)?;
+                let runtime = loadout
+                    .runtime
+                    .as_ref()
+                    .map(|r| r.command.clone())
+                    .unwrap_or_else(|| "team default".to_string());
+                let model = loadout.model.as_deref().unwrap_or("default");
+                println!(
+                    "  {} {:<12} runtime: {:<12} model: {:<10} perks: {}  gear: {}",
+                    loadout.emblem(),
+                    class,
+                    runtime,
+                    model,
+                    loadout.perks.len(),
+                    loadout.gear.len()
+                );
+            }
+            Ok(())
+        }
+        LoadoutCommand::Show { class } => {
+            let loadout = drover::loadout::load(&workspace, &class)?;
+            println!("{} {}", loadout.emblem(), loadout.class);
+            match &loadout.runtime {
+                Some(r) => println!("  runtime:  {} {}", r.command, r.args.join(" ")),
+                None => println!("  runtime:  team default"),
+            }
+            println!("  model:    {}", loadout.model.as_deref().unwrap_or("cli default"));
+            println!(
+                "  doctrine: {}",
+                loadout.doctrine.as_deref().unwrap_or(&loadout.class)
+            );
+            if loadout.perks.is_empty() {
+                println!("  perks:    none");
+            } else {
+                println!("  perks:");
+                for (i, perk) in loadout.perks.iter().enumerate() {
+                    println!("    {}. {perk}", i + 1);
+                }
+            }
+            if loadout.gear.is_empty() {
+                println!("  gear:     none");
+            } else {
+                println!("  gear:     {}", loadout.gear.join(", "));
+            }
+            Ok(())
+        }
+        LoadoutCommand::Set {
+            class,
+            model,
+            command,
+            args,
+            emblem,
+            doctrine,
+            clear_model,
+            clear_runtime,
+        } => {
+            let mut loadout = drover::loadout::load(&workspace, &class)?;
+            if clear_model {
+                loadout.model = None;
+            }
+            if clear_runtime {
+                loadout.runtime = None;
+            }
+            if let Some(model) = model {
+                loadout.model = Some(model);
+            }
+            if command.is_some() || args.is_some() {
+                let mut runtime = loadout.runtime.clone().unwrap_or_default();
+                if let Some(command) = command {
+                    runtime.command = command;
+                }
+                if let Some(args) = args {
+                    runtime.args = args.split_whitespace().map(str::to_string).collect();
+                }
+                loadout.runtime = Some(runtime);
+            }
+            if let Some(emblem) = emblem {
+                loadout.emblem = emblem;
+            }
+            if let Some(doctrine) = doctrine {
+                loadout.doctrine = Some(doctrine);
+            }
+            drover::loadout::save(&workspace, &loadout)?;
+            println!("Loadout saved for {class}. Applies on next spawn/respawn.");
+            Ok(())
+        }
+        LoadoutCommand::PerkAdd { class, text } => {
+            let text = text.join(" ");
+            if text.is_empty() {
+                bail!("Usage: drover loadout perk-add <class> <directive...>");
+            }
+            let mut loadout = drover::loadout::load(&workspace, &class)?;
+            loadout.perks.push(text);
+            drover::loadout::save(&workspace, &loadout)?;
+            println!("Perk equipped on {class} ({} total).", loadout.perks.len());
+            Ok(())
+        }
+        LoadoutCommand::PerkRm { class, index } => {
+            let mut loadout = drover::loadout::load(&workspace, &class)?;
+            if index == 0 || index > loadout.perks.len() {
+                bail!("no perk #{index} on {class} (run `drover loadout show {class}`)");
+            }
+            let removed = loadout.perks.remove(index - 1);
+            drover::loadout::save(&workspace, &loadout)?;
+            println!("Unequipped: {removed}");
+            Ok(())
+        }
+        LoadoutCommand::GearAdd { class, name } => {
+            let available = drover::loadout::available_mcp_servers();
+            if !available.contains(&name) {
+                bail!(
+                    "MCP server '{name}' is not defined in ~/.claude.json. Available: {}",
+                    if available.is_empty() {
+                        "none".to_string()
+                    } else {
+                        available.join(", ")
+                    }
+                );
+            }
+            let mut loadout = drover::loadout::load(&workspace, &class)?;
+            if !loadout.gear.contains(&name) {
+                loadout.gear.push(name.clone());
+            }
+            drover::loadout::save(&workspace, &loadout)?;
+            println!("Gear equipped on {class}: {name}");
+            Ok(())
+        }
+        LoadoutCommand::GearRm { class, name } => {
+            let mut loadout = drover::loadout::load(&workspace, &class)?;
+            let before = loadout.gear.len();
+            loadout.gear.retain(|g| g != &name);
+            if loadout.gear.len() == before {
+                bail!("{class} does not carry gear '{name}'");
+            }
+            drover::loadout::save(&workspace, &loadout)?;
+            println!("Gear unequipped from {class}: {name}");
+            Ok(())
+        }
+        LoadoutCommand::Gear => {
+            let available = drover::loadout::available_mcp_servers();
+            if available.is_empty() {
+                println!("No MCP servers found in ~/.claude.json.");
+            } else {
+                println!("MCP servers available to equip:");
+                for name in available {
+                    println!("  {name}");
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn cmd_leave(id: &str) -> Result<()> {
+    let workspace = drover::find_workspace()?;
+    let store = drover::open_store(&workspace)?;
+    store.unregister_agent(id)?;
+    drover::session::delete_token(&drover::sessions_dir(&workspace), id)?;
+    println!("{id} archived. Unread work was preserved.");
+    Ok(())
+}
+
+fn cmd_agents(all: bool, json: bool) -> Result<()> {
+    let workspace = drover::find_workspace()?;
+    let store = drover::open_store(&workspace)?;
+    let agents = store.list_agents(all)?;
+    if json {
+        for agent in &agents {
+            println!("{}", serde_json::to_string(agent)?);
+        }
+        return Ok(());
+    }
+    if agents.is_empty() {
+        println!("No agents online. Join with `drover join <id> --role <role>`.");
+        return Ok(());
+    }
+    let now = now_ms();
+    for agent in &agents {
+        let status = if agent.status == "archived" {
+            format!(
+                "archived{}",
+                agent
+                    .archived_at
+                    .map(|ts| format!(" {}", fmt_ago(ts, now)))
+                    .unwrap_or_default()
+            )
+        } else {
+            match agent.last_seen {
+                Some(ts) if now - ts < 60_000 => format!("● active ({} ago)", fmt_ago(ts, now)),
+                Some(ts) if now - ts < 600_000 => format!("◐ idle ({} ago)", fmt_ago(ts, now)),
+                Some(ts) => format!("○ stale ({} ago)", fmt_ago(ts, now)),
+                None => "unknown".to_string(),
+            }
+        };
+        let client = agent
+            .client_type
+            .as_deref()
+            .map(|c| format!(" [{c}]"))
+            .unwrap_or_default();
+        println!("  {} (role: {}) — {}{}", agent.id, agent.role, status, client);
+    }
+    Ok(())
+}
+
+fn cmd_send(
+    from: &str,
+    to: &str,
+    content: &str,
+    task_id: Option<&str>,
+    reply_to: Option<i64>,
+) -> Result<()> {
+    let workspace = drover::find_workspace()?;
+    let store = drover::open_store(&workspace)?;
+    store.require_active_agent(from)?;
+    check_session(&workspace, &store, from)?;
+    store.touch_agent(from)?;
+    if to == "@all" {
+        if task_id.is_some() || reply_to.is_some() {
+            bail!("task metadata is only supported on direct messages");
+        }
+        let recipients = store.broadcast_message(from, content)?;
+        println!("Broadcast to {} agents: {}", recipients.len(), recipients.join(", "));
+    } else {
+        store.send_message(from, to, content, "note", task_id, reply_to)?;
+        println!("Sent to {to}.");
+        if let Ok(Some(agent)) = store.get_agent(to) {
+            let now = now_ms();
+            if let Some(seen) = agent.last_seen {
+                if now - seen >= 600_000 {
+                    println!(
+                        "Warning: {to} is stale (last seen {} ago). The drover will nudge it.",
+                        fmt_ago(seen, now)
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct ReceiveEnvelope {
+    id: i64,
+    from: String,
+    to: String,
+    content: String,
+    created_at: i64,
+    kind: String,
+    task_id: Option<String>,
+    reply_to: Option<i64>,
+    task: Option<drover::store::TaskRecord>,
+}
+
+/// Deliver-then-consume: print first, mark read after. A broken output pipe
+/// re-delivers instead of silently swallowing a task assignment.
+fn deliver_messages(store: &Store, agent: &str, json: bool) -> Result<bool> {
+    let messages = store.peek_unread(agent)?;
+    if messages.is_empty() {
+        return Ok(false);
+    }
+    let ids: Vec<i64> = messages.iter().map(|m| m.id).collect();
+    print_received(store, messages, agent, json)?;
+    store.mark_read(&ids)?;
+    Ok(true)
+}
+
+fn cmd_receive(agent: &str, wait: bool, timeout_secs: u64, json: bool) -> Result<()> {
+    let workspace = drover::find_workspace()?;
+    let store = drover::open_store(&workspace)?;
+    drover::store::validate_name("agent id", agent)?;
+    store.require_active_agent(agent)?;
+    let session_token = store.get_session_token(agent)?;
+    check_session(&workspace, &store, agent)?;
+    store.touch_agent(agent)?;
+
+    if !wait {
+        let delivered = deliver_messages(&store, agent, json)?;
+        if !delivered && !json {
+            println!("No new messages. Run `drover receive {agent} --wait` to keep listening.");
+        }
+        return Ok(());
+    }
+
+    // One --wait consumer per agent, enforced with a file lock.
+    let lock_dir = drover::locks_dir(&workspace);
+    std::fs::create_dir_all(&lock_dir)?;
+    let lock_path = lock_dir.join(format!("{agent}.receive.lock"));
+    let lock_file = std::fs::File::create(&lock_path)
+        .with_context(|| format!("failed to create lock file: {}", lock_path.display()))?;
+    if lock_file.try_lock_exclusive().is_err() {
+        bail!(
+            "Another `drover receive --wait` is already running for '{agent}'. \
+             Use `drover receive {agent}` (without --wait) for one-shot polling."
+        );
+    }
+    let _lock_guard = lock_file;
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let mut last_heartbeat = Instant::now();
+    let mut last_session_check = Instant::now();
+
+    loop {
+        if store.has_unread_messages(agent)? && deliver_messages(&store, agent, json)? {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            if !json {
+                println!(
+                    "No new messages (timed out after {timeout_secs}s). Run `drover receive {agent} --wait` to continue listening."
+                );
+            }
+            return Ok(());
+        }
+        let sub_deadline = std::cmp::min(deadline, Instant::now() + Duration::from_secs(1));
+        watch::wait_for_change(&store, sub_deadline, || {
+            if last_session_check.elapsed() >= Duration::from_secs(1) {
+                check_session_token(&workspace, &store, agent, session_token.as_deref())?;
+                last_session_check = Instant::now();
+            }
+            if last_heartbeat.elapsed() >= watch::HEARTBEAT_INTERVAL {
+                store.touch_agent(agent)?;
+                last_heartbeat = Instant::now();
+            }
+            Ok(())
+        })?;
+    }
+}
+
+fn print_received(
+    store: &Store,
+    messages: Vec<MessageRecord>,
+    receiver: &str,
+    json: bool,
+) -> Result<()> {
+    if json {
+        for msg in messages {
+            let task = if msg.kind == KIND_TASK_ASSIGNED {
+                msg.task_id
+                    .as_deref()
+                    .and_then(|tid| store.get_task(tid).transpose())
+                    .transpose()?
+            } else {
+                None
+            };
+            let envelope = ReceiveEnvelope {
+                id: msg.id,
+                from: msg.from_agent,
+                to: msg.to_agent,
+                content: msg.content,
+                created_at: msg.created_at,
+                kind: msg.kind,
+                task_id: msg.task_id,
+                reply_to: msg.reply_to,
+                task,
+            };
+            println!("{}", serde_json::to_string(&envelope)?);
+        }
+        return Ok(());
+    }
+    for msg in &messages {
+        match msg.kind.as_str() {
+            k if k == KIND_TASK_ASSIGNED => {
+                let task_id = msg.task_id.as_deref().unwrap_or("unknown");
+                println!("[task {task_id}] from {}", msg.from_agent);
+                println!("  Title: {}", msg.content);
+                if let Some(task) = msg.task_id.as_deref().and_then(|t| store.get_task(t).ok().flatten()) {
+                    if !task.body.is_empty() {
+                        println!("  Body: {}", task.body);
+                    }
+                    println!("  Status: {} | priority {} | attempt {}", task.status, task.priority, task.attempts + 1);
+                    if let Some(note) = &task.review_note {
+                        println!("  Reviewer said: {note}");
+                    }
+                }
+                println!("  → Claim it: drover task claim {receiver} {task_id}");
+            }
+            k if k == KIND_NUDGE => {
+                println!("⚡ [nudge from {}] {}", msg.from_agent, msg.content);
+            }
+            _ => {
+                println!("[from {}] {}", msg.from_agent, msg.content);
+                println!(
+                    "  → Reply: drover send {receiver} {} \"<response>\"",
+                    msg.from_agent
+                );
+            }
+        }
+    }
+    if !messages.is_empty() {
+        println!("  → When done, run `drover receive {receiver} --wait` to keep listening.");
+    }
+    Ok(())
+}
+
+fn cmd_task(task: TaskCommand) -> Result<()> {
+    let workspace = drover::find_workspace()?;
+    let store = drover::open_store(&workspace)?;
+    match task {
+        TaskCommand::Create {
+            from,
+            to,
+            title,
+            body,
+            priority,
+        } => {
+            if !(0..=3).contains(&priority) {
+                bail!("priority must be 0-3");
+            }
+            check_session(&workspace, &store, &from)?;
+            store.touch_agent(&from)?;
+            let task_id = store.create_task(&from, &to, &title, &body, priority)?;
+            println!("Created task {task_id} for {to}: {title}");
+            Ok(())
+        }
+        TaskCommand::Claim { agent, task_id } => {
+            check_session(&workspace, &store, &agent)?;
+            store.touch_agent(&agent)?;
+            store.claim_task(&agent, &task_id)?;
+            println!("Claimed {task_id}. Lease: 15 minutes — finish or it requeues.");
+            Ok(())
+        }
+        TaskCommand::Done {
+            agent,
+            task_id,
+            summary,
+        } => {
+            check_session(&workspace, &store, &agent)?;
+            store.touch_agent(&agent)?;
+            store.finish_task(&agent, &task_id, &summary)?;
+            println!("Task {task_id} submitted for review.");
+            Ok(())
+        }
+        TaskCommand::Pass {
+            agent,
+            task_id,
+            note,
+        } => {
+            check_session(&workspace, &store, &agent)?;
+            store.touch_agent(&agent)?;
+            store.pass_task(&agent, &task_id, note.as_deref())?;
+            println!("✓ Task {task_id} passed review.");
+            Ok(())
+        }
+        TaskCommand::Fail {
+            agent,
+            task_id,
+            reason,
+        } => {
+            check_session(&workspace, &store, &agent)?;
+            store.touch_agent(&agent)?;
+            store.fail_task(&agent, &task_id, &reason)?;
+            println!("✗ Task {task_id} failed review — requeued to the worker with your reason.");
+            Ok(())
+        }
+        TaskCommand::Requeue { task_id, to } => {
+            store.requeue_task(&task_id, to.as_deref())?;
+            match to {
+                Some(agent) => println!("Requeued {task_id} to {agent}."),
+                None => println!("Requeued {task_id}."),
+            }
+            Ok(())
+        }
+        TaskCommand::Cancel { task_id } => {
+            store.cancel_task(&task_id)?;
+            println!("Cancelled {task_id}.");
+            Ok(())
+        }
+        TaskCommand::List {
+            agent,
+            status,
+            json,
+        } => {
+            let tasks = store.list_tasks(agent.as_deref(), status.as_deref())?;
+            if json {
+                for task in &tasks {
+                    println!("{}", serde_json::to_string(task)?);
+                }
+                return Ok(());
+            }
+            if tasks.is_empty() {
+                println!("No tasks found.");
+                return Ok(());
+            }
+            for task in &tasks {
+                let pri = match task.priority {
+                    3 => "‼ ",
+                    2 => "! ",
+                    _ => "",
+                };
+                println!(
+                    "[{}] {}{} — {} (assignee: {}, attempts: {})",
+                    task.id,
+                    pri,
+                    task.title,
+                    task.status,
+                    task.assigned_to.as_deref().unwrap_or("unassigned"),
+                    task.attempts
+                );
+            }
+            Ok(())
+        }
+        TaskCommand::Show { task_id } => {
+            let task = store
+                .get_task(&task_id)?
+                .with_context(|| format!("task {task_id} does not exist"))?;
+            println!("Task {}", task.id);
+            println!("  title:     {}", task.title);
+            println!("  status:    {}", task.status);
+            println!("  priority:  {}", task.priority);
+            println!("  attempts:  {}", task.attempts);
+            println!("  created_by: {} at {}", task.created_by, fmt_rfc3339(task.created_at));
+            println!(
+                "  assignee:  {}",
+                task.assigned_to.as_deref().unwrap_or("unassigned")
+            );
+            if !task.body.is_empty() {
+                println!("  body:");
+                for line in task.body.lines() {
+                    println!("    {line}");
+                }
+            }
+            if let Some(summary) = &task.result_summary {
+                println!("  result: {summary}");
+            }
+            if let Some(note) = &task.review_note {
+                println!("  review: {note}");
+            }
+            if let Some(done) = task.completed_at {
+                println!("  completed: {}", fmt_rfc3339(done));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn cmd_goal(goal: GoalCommand) -> Result<()> {
+    let workspace = drover::find_workspace()?;
+    let store = drover::open_store(&workspace)?;
+    match goal {
+        GoalCommand::Show => {
+            match store.goal()? {
+                Some(goal) => {
+                    println!("GOAL: {goal}");
+                    if let Some(ts) = store.meta_timestamp("goal_done_at")? {
+                        println!("STATUS: complete ({})", fmt_rfc3339(ts));
+                        if let Some(summary) = store.get_meta("goal_summary")? {
+                            println!("SUMMARY: {summary}");
+                        }
+                    }
+                }
+                None => println!("No goal set. Set one with `drover goal set \"...\"`."),
+            }
+            Ok(())
+        }
+        GoalCommand::Set { text } => {
+            let text = text.join(" ");
+            if text.is_empty() {
+                bail!("Usage: drover goal set <text...>");
+            }
+            store.set_goal("human", &text)?;
+            // A new goal reopens the mission.
+            store.delete_meta("goal_done_at")?;
+            store.delete_meta("goal_summary")?;
+            println!("Goal set.");
+            Ok(())
+        }
+        GoalCommand::Done { summary } => {
+            let summary = summary.join(" ");
+            if summary.is_empty() {
+                bail!("Usage: drover goal done <summary...>");
+            }
+            if store.goal()?.is_none() {
+                bail!("No goal set — nothing to complete.");
+            }
+            store.set_meta("goal_done_at", &now_ms().to_string())?;
+            store.set_meta("goal_summary", &summary)?;
+            store.log_event("goal_complete", None, None, Some(&summary))?;
+            let started: i64 = store
+                .get_meta("goal_set_at")?
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(now_ms());
+            let counts = store.task_counts()?;
+            println!("🏁 GOAL COMPLETE in {} — {} tasks done", fmt_duration(now_ms() - started), counts.done);
+            println!("   {summary}");
+            Ok(())
+        }
+    }
+}
+
+fn cmd_tail(follow: bool, limit: i64) -> Result<()> {
+    let workspace = drover::find_workspace()?;
+    let store = drover::open_store(&workspace)?;
+    let events = store.recent_events(limit)?;
+    let mut last_id = events.last().map(|e| e.id).unwrap_or(0);
+    for event in &events {
+        println!("{}", format_event(event));
+    }
+    if !follow {
+        return Ok(());
+    }
+    loop {
+        // Drain fully (bursts can exceed one page), then wait with a short
+        // sub-deadline: a commit landing between the drain and the next
+        // baseline capture is picked up by the 2s re-check instead of
+        // sitting invisible until the next unrelated write.
+        loop {
+            let batch = store.events_after(last_id, 500)?;
+            if batch.is_empty() {
+                break;
+            }
+            for event in batch {
+                println!("{}", format_event(&event));
+                last_id = event.id;
+            }
+        }
+        let sub_deadline = Instant::now() + Duration::from_secs(2);
+        watch::wait_for_change(&store, sub_deadline, || Ok(()))?;
+    }
+}
+
+fn format_event(event: &drover::store::EventRecord) -> String {
+    let who = event.agent.as_deref().unwrap_or("-");
+    let task = event
+        .task_id
+        .as_deref()
+        .map(|t| format!(" [{t}]"))
+        .unwrap_or_default();
+    let detail = event.detail.as_deref().unwrap_or("");
+    format!(
+        "{} {:<13} {:<10}{} {}",
+        fmt_clock(event.ts),
+        event.kind,
+        who,
+        task,
+        detail
+    )
+}
+
+fn cmd_stats() -> Result<()> {
+    let workspace = drover::find_workspace()?;
+    let store = drover::open_store(&workspace)?;
+    let counts = store.task_counts()?;
+    let agents = store.list_agents(false)?;
+    let leaderboard = store.completed_by_agent()?;
+    let latency = store.avg_delivery_ms()?;
+    let messages = store.all_messages(None)?;
+
+    println!("HERD STATS");
+    println!("  agents online:   {}", agents.len());
+    println!(
+        "  tasks:           {} total — {} queued, {} claimed, {} in review, {} done, {} cancelled",
+        counts.total, counts.queued, counts.claimed, counts.review, counts.done, counts.cancelled
+    );
+    println!("  messages:        {}", messages.len());
+    match latency {
+        Some(ms) if ms < 1000.0 => println!("  avg delivery:    {ms:.0} ms"),
+        Some(ms) => println!("  avg delivery:    {}", fmt_duration(ms as i64)),
+        None => println!("  avg delivery:    —"),
+    }
+    if let Some(goal) = store.goal()? {
+        println!("  goal:            {goal}");
+    }
+    if !leaderboard.is_empty() {
+        println!("  leaderboard:");
+        for (agent, done) in leaderboard {
+            println!("    {agent:<12} {done} done");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_pending() -> Result<()> {
+    let workspace = drover::find_workspace()?;
+    let store = drover::open_store(&workspace)?;
+    let messages = store.pending_messages()?;
+    if messages.is_empty() {
+        println!("No pending messages.");
+        return Ok(());
+    }
+    println!("Pending messages:");
+    for msg in &messages {
+        let preview: String = msg.content.chars().take(60).collect();
+        let suffix = if msg.content.chars().count() > 60 { "…" } else { "" };
+        println!("  {} → {}: {}{}", msg.from_agent, msg.to_agent, preview, suffix);
+    }
+    Ok(())
+}
+
+fn cmd_history(
+    agent: Option<&str>,
+    from: Option<&str>,
+    to: Option<&str>,
+    since: Option<&str>,
+) -> Result<()> {
+    let workspace = drover::find_workspace()?;
+    let store = drover::open_store(&workspace)?;
+    let since_ms = since.map(parse_since_ms).transpose()?;
+    let messages: Vec<_> = store
+        .all_messages(agent)?
+        .into_iter()
+        .filter(|m| from.map(|f| m.from_agent == f).unwrap_or(true))
+        .filter(|m| to.map(|t| m.to_agent == t).unwrap_or(true))
+        .filter(|m| since_ms.map(|s| m.created_at >= s).unwrap_or(true))
+        .collect();
+    if messages.is_empty() {
+        println!("No message history.");
+        return Ok(());
+    }
+    for msg in &messages {
+        let marker = if msg.read_at.is_none() { "* " } else { "  " };
+        let mut lines = msg.content.lines();
+        let first = lines.next().unwrap_or_default();
+        println!(
+            "{marker}[{}] {} → {}: {first}",
+            fmt_rfc3339(msg.created_at),
+            msg.from_agent,
+            msg.to_agent
+        );
+        for line in lines {
+            println!("  | {line}");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_doctor() -> Result<()> {
+    let workspace = drover::find_workspace()?;
+    let store = drover::open_store(&workspace)?;
+
+    let home = std::path::PathBuf::from(std::env::var("HOME").context("HOME not set")?);
+    let installed: Vec<&drover::setup::Platform> = drover::setup::PLATFORMS
+        .iter()
+        .filter(|p| drover::setup::is_installed(p.binary))
+        .collect();
+    for line in drover::setup::diagnose_templates_for_platforms(&installed, &home)? {
+        println!("{line}");
+    }
+
+    if drover::host::HerdrHost::available() {
+        println!("OK: herdr server is running (pane host)");
+    } else if drover::host::HerdrHost::binary_installed() {
+        println!("OK: herdr installed; server down — `drover up` boots it automatically");
+    } else if drover::host::TmuxHost::available() {
+        println!("WARN: herdr not installed (https://herdr.dev) — only `--host tmux` (legacy) will work");
+    } else {
+        println!("WARN: no pane host — install herdr (https://herdr.dev) for `drover up`");
+    }
+
+    let mut orphaned = false;
+    for agent in store.list_agents(true)? {
+        if agent.status != "archived" {
+            continue;
+        }
+        let tasks = store.list_tasks(Some(&agent.id), None)?;
+        let pending: Vec<_> = tasks
+            .iter()
+            .filter(|t| t.status == "queued" || t.status == "claimed" || t.status == "review")
+            .collect();
+        if !pending.is_empty() {
+            orphaned = true;
+            println!(
+                "WARN: archived agent {} still holds: {}",
+                agent.id,
+                pending
+                    .iter()
+                    .map(|t| t.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+    }
+    if !orphaned {
+        println!("OK: no orphaned tasks on archived agents");
+    }
+    Ok(())
+}
+
+fn cmd_setup(platform: Option<&str>, list: bool) -> Result<()> {
+    if list {
+        println!("Supported platforms:");
+        for p in drover::setup::PLATFORMS {
+            let status = if drover::setup::is_installed(p.binary) {
+                "installed"
+            } else {
+                "not found"
+            };
+            println!("  {} ({}: {})", p.name, p.binary, status);
+        }
+        return Ok(());
+    }
+    match platform {
+        Some(name) => {
+            let platform = drover::setup::PLATFORMS
+                .iter()
+                .find(|p| p.name == name)
+                .with_context(|| format!("unknown platform: {name}. Run `drover setup --list`"))?;
+            let path = drover::setup::install_for_platform(platform)?;
+            println!("Installed /drover for {} → {}", name, path.display());
+            Ok(())
+        }
+        None => {
+            println!("Detecting installed AI tools...");
+            let results = drover::setup::run_setup();
+            if results.is_empty() {
+                println!("No supported AI tools found in PATH (claude, gemini, codex, opencode).");
+                return Ok(());
+            }
+            for (name, path, result) in &results {
+                match result {
+                    Ok(()) => println!("  {} → {}", name, path.display()),
+                    Err(e) => println!("  {} — {}", name, e),
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn cmd_clean() -> Result<()> {
+    let workspace = drover::find_workspace()?;
+    let drover_dir = workspace.join(".drover");
+    for name in ["herd.db", "herd.db-wal", "herd.db-shm"] {
+        let path = drover_dir.join(name);
+        if path.exists() {
+            std::fs::remove_file(&path)?;
+        }
+    }
+    drover::session::delete_all(&drover::sessions_dir(&workspace))?;
+    println!("Cleaned herd state.");
+    Ok(())
+}
+
+// --- session helpers ---
+
+fn check_session(workspace: &Path, store: &Store, agent_id: &str) -> Result<()> {
+    let token = store.get_session_token(agent_id)?;
+    check_session_token(workspace, store, agent_id, token.as_deref())
+}
+
+fn check_session_token(
+    workspace: &Path,
+    store: &Store,
+    agent_id: &str,
+    expected_token: Option<&str>,
+) -> Result<()> {
+    store.require_active_agent(agent_id)?;
+    let current = store.get_session_token(agent_id)?;
+    if let Some(expected) = expected_token {
+        match current.as_deref() {
+            Some(current) if current == expected => {}
+            _ => bail!(
+                "Session replaced: another terminal joined as {agent_id}. \
+                 Re-join with a different ID (e.g. drover join {agent_id}-2 --role <your-role>)."
+            ),
+        }
+        drover::session::validate(&drover::sessions_dir(workspace), agent_id, expected)?;
+    }
+    Ok(())
+}
+
+fn read_send_content(path: &str) -> Result<String> {
+    let content = if path == "-" {
+        let mut content = String::new();
+        std::io::stdin().read_to_string(&mut content)?;
+        content
+    } else {
+        std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read message file: {path}"))?
+    };
+    if content.is_empty() {
+        bail!("message content is empty");
+    }
+    Ok(content)
+}

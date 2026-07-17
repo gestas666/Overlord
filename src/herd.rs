@@ -1,0 +1,667 @@
+//! The drover itself: spawns the team, watches heartbeats, nudges the
+//! stalled, restarts the dead, requeues expired leases, and celebrates the
+//! finish. Runs embedded in the dashboard or headless via `drover herd`.
+//!
+//! Supervision state (nudge counts, cooldowns, restarts) lives in the event
+//! log, not in memory — concurrent supervisors (a dashboard and a headless
+//! herd) respect each other's cooldowns instead of double-escalating.
+
+use anyhow::{Context, Result};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use crate::host::{choose_host, PaneHost, SpawnSpec};
+use crate::store::{Store, KIND_NUDGE, KIND_SYSTEM};
+use crate::teams::TeamConfig;
+use crate::util::{fmt_ago, now_ms};
+
+pub const SUPERVISOR_ID: &str = "drover";
+
+/// Meta key holding the effective team config (post --workers override) that
+/// `drover up` launched — respawns must use the runtime that actually ran.
+const META_TEAM: &str = "team_config";
+
+/// Register the supervisor identity exactly once — an already-active
+/// registration is reused instead of spawning noisy drover-2 suffixes.
+pub fn ensure_supervisor_registered(store: &Store) -> Result<()> {
+    if let Some(existing) = store.get_agent(SUPERVISOR_ID)? {
+        if existing.status == "active" {
+            store.touch_agent(SUPERVISOR_ID)?;
+            return Ok(());
+        }
+    }
+    let (id, _, _) = store.register_agent_unique(SUPERVISOR_ID, Some("drover"), None, None)?;
+    if id != SUPERVISOR_ID {
+        store.unregister_agent(&id)?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct Policy {
+    /// No heartbeat for this long → agent counts as stale.
+    pub stale_after_ms: i64,
+    /// Minimum gap between nudges to the same agent.
+    pub nudge_cooldown_ms: i64,
+    /// Stale + this many unanswered nudges + dead pane → respawn.
+    pub max_nudges_before_restart: i64,
+    /// Minimum gap between respawns of the same agent.
+    pub restart_cooldown_ms: i64,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            stale_after_ms: 120_000,
+            nudge_cooldown_ms: 90_000,
+            max_nudges_before_restart: 2,
+            restart_cooldown_ms: 300_000,
+        }
+    }
+}
+
+pub struct Herder {
+    pub workspace: PathBuf,
+    pub host: Option<Box<dyn PaneHost>>,
+    pub policy: Policy,
+    all_done_notified: bool,
+}
+
+impl Herder {
+    pub fn new(workspace: &Path, host: Option<Box<dyn PaneHost>>) -> Self {
+        let cfg = crate::config::load(workspace).policy;
+        Self {
+            workspace: workspace.to_path_buf(),
+            host,
+            policy: Policy {
+                stale_after_ms: cfg.stale_after_s * 1000,
+                nudge_cooldown_ms: cfg.nudge_cooldown_s * 1000,
+                max_nudges_before_restart: cfg.max_nudges_before_restart,
+                restart_cooldown_ms: cfg.restart_cooldown_s * 1000,
+            },
+            all_done_notified: false,
+        }
+    }
+
+    /// One supervision pass. Returns human-readable action lines (syslog-ish)
+    /// for the dashboard ticker / herd log.
+    pub fn tick(&mut self, store: &Store) -> Vec<String> {
+        let mut actions = Vec::new();
+        let _ = store.touch_agent(SUPERVISOR_ID);
+
+        // 1. Expired leases → requeue and tell the manager (by role, not name).
+        if let Ok(expired) = store.expired_leases() {
+            for task in expired {
+                let owner = task.assigned_to.clone().unwrap_or_default();
+                if store.requeue_task(&task.id, None).is_ok() {
+                    let _ = store.log_event("lease_expired", Some(&owner), Some(&task.id), None);
+                    let notice = format!(
+                        "Task {} ({}) sat claimed past its lease on {owner}. It is requeued — reassign if {owner} is gone.",
+                        task.id, task.title
+                    );
+                    if let Some(manager) = self.find_by_role(store, "manager") {
+                        let _ = store.send_message(
+                            SUPERVISOR_ID,
+                            &manager,
+                            &notice,
+                            KIND_SYSTEM,
+                            Some(&task.id),
+                            None,
+                        );
+                    } else {
+                        actions.push(format!(
+                            "%DROVER-4-LEASE: no manager online to notify about {}",
+                            task.id
+                        ));
+                    }
+                    actions.push(format!(
+                        "%DROVER-4-LEASE: task {} lease expired on {owner}; requeued",
+                        task.id
+                    ));
+                }
+            }
+        }
+
+        // 2. Stale agents → nudge, escalate to restart.
+        if let Ok(stale) = store.stale_agents(self.policy.stale_after_ms) {
+            for agent in stale {
+                if agent.id == SUPERVISOR_ID {
+                    continue;
+                }
+                let now = now_ms();
+                let Ok((last_nudge, nudges_since_seen, last_restart)) =
+                    store.nudge_state(&agent.id)
+                else {
+                    continue;
+                };
+                if now - last_nudge.unwrap_or(0) < self.policy.nudge_cooldown_ms {
+                    continue;
+                }
+
+                // pane_id unknown means "can't tell", never "dead" — a live
+                // agent that joined late must not be respawned over.
+                let pane_known = agent.pane_id.is_some();
+                let pane_alive = agent
+                    .pane_id
+                    .as_deref()
+                    .and_then(|p| self.host.as_ref().map(|h| h.is_alive(p).unwrap_or(false)))
+                    .unwrap_or(false);
+
+                if nudges_since_seen >= self.policy.max_nudges_before_restart
+                    && pane_known
+                    && !pane_alive
+                    && now - last_restart.unwrap_or(0) >= self.policy.restart_cooldown_ms
+                {
+                    match self.respawn(store, &agent.id, &agent.role) {
+                        Ok(true) => {
+                            actions.push(format!(
+                                "%DROVER-3-RESTART: {} was dead ({} silent); respawned its pane",
+                                agent.id,
+                                fmt_ago(agent.last_seen.unwrap_or(agent.joined_at), now)
+                            ));
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            actions.push(format!(
+                                "%DROVER-3-RESTART: failed to respawn {}: {e}",
+                                agent.id
+                            ));
+                        }
+                    }
+                    continue;
+                }
+
+                // Nudge: DB message (they'll see it on next receive) + pane
+                // injection (wakes a CLI that stopped receiving entirely).
+                let nudge_text = format!(
+                    "You have been silent for {}. Run `drover receive {}` now, act on anything pending, then return to `drover receive {} --wait`.",
+                    fmt_ago(agent.last_seen.unwrap_or(agent.joined_at), now),
+                    agent.id,
+                    agent.id
+                );
+                let _ = store.send_message(
+                    SUPERVISOR_ID,
+                    &agent.id,
+                    &nudge_text,
+                    KIND_NUDGE,
+                    None,
+                    None,
+                );
+                if let (Some(pane), Some(host)) = (agent.pane_id.as_deref(), self.host.as_ref())
+                {
+                    if pane_alive {
+                        let _ = host.inject(pane, &nudge_text);
+                    }
+                }
+                let _ = store.log_event("nudge", Some(&agent.id), None, None);
+                actions.push(format!(
+                    "%DROVER-5-NUDGE: nudged {} (silent {}, nudge #{})",
+                    agent.id,
+                    fmt_ago(agent.last_seen.unwrap_or(agent.joined_at), now),
+                    nudges_since_seen + 1
+                ));
+            }
+        }
+
+        // 3. All tasks settled → remind the manager to close the goal out.
+        if !self.all_done_notified {
+            if let (Ok(counts), Ok(goal), Ok(done_at)) = (
+                store.task_counts(),
+                store.goal(),
+                store.meta_timestamp("goal_done_at"),
+            ) {
+                if goal.is_some()
+                    && done_at.is_none()
+                    && counts.total > 0
+                    && counts.queued == 0
+                    && counts.claimed == 0
+                    && counts.review == 0
+                {
+                    if let Some(manager) = self.find_by_role(store, "manager") {
+                        let _ = store.send_message(
+                            SUPERVISOR_ID,
+                            &manager,
+                            "Every task is settled. If the goal is met, run `drover goal done \"<summary>\"` — otherwise assign what's missing.",
+                            KIND_SYSTEM,
+                            None,
+                            None,
+                        );
+                    }
+                    let _ = store.log_event("herd_settled", None, None, None);
+                    actions.push(
+                        "%DROVER-5-SETTLED: all tasks settled; asked manager to close out the goal"
+                            .to_string(),
+                    );
+                    self.all_done_notified = true;
+                }
+            }
+        }
+
+        actions
+    }
+
+    fn find_by_role(&self, store: &Store, role: &str) -> Option<String> {
+        store
+            .list_agents(false)
+            .ok()?
+            .into_iter()
+            .find(|a| a.role == role)
+            .map(|a| a.id)
+    }
+
+    /// Archive the dead registration and respawn the agent's pane; the fresh
+    /// CLI re-joins via the slash command and reclaims the same ID. Verified:
+    /// we poll for the rejoin and re-inject once, and if it still fails the
+    /// registration is reactivated so the agent stays on the herder's radar.
+    fn respawn(&self, store: &Store, agent_id: &str, role: &str) -> Result<bool> {
+        let Some(host) = self.host.as_ref() else {
+            return Ok(false);
+        };
+        let team = effective_team(store, &self.workspace);
+        let loadout = crate::loadout::load(&self.workspace, role)
+            .unwrap_or_else(|_| crate::loadout::Loadout::new(role));
+        let base = team
+            .agents
+            .iter()
+            .find(|a| a.id == agent_id)
+            .and_then(|a| a.runtime.clone())
+            .or_else(|| loadout.runtime.clone())
+            .unwrap_or(team.runtime.clone());
+        let (runtime, warnings) = loadout.arm(&base, &crate::loadout::mcp_dir(&self.workspace));
+        for warning in warnings {
+            let _ = store.log_event("loadout_warn", Some(agent_id), None, Some(&warning));
+        }
+
+        let _ = store.unregister_agent(agent_id);
+        let spec = SpawnSpec {
+            agent_id: agent_id.to_string(),
+            cwd: self.workspace.clone(),
+            command: runtime.command,
+            args: runtime.args,
+        };
+        let pane = host.spawn_agent(&spec)?;
+        store.set_agent_pane(agent_id, &pane)?;
+        let _ = store.log_event("restart", Some(agent_id), None, Some(&pane));
+
+        wait_ready(host.as_ref(), &pane, 60_000);
+        host.inject(&pane, &format!("/drover {role} {agent_id}"))?;
+
+        // Verify the rejoin actually landed; a slow CLI gets one more try.
+        let deadline = Instant::now() + std::time::Duration::from_secs(90);
+        let mut reinjected = false;
+        let started = Instant::now();
+        while Instant::now() < deadline {
+            if let Ok(Some(rec)) = store.get_agent(agent_id) {
+                if rec.status == "active" {
+                    store.set_agent_pane(agent_id, &pane)?;
+                    return Ok(true);
+                }
+            }
+            if !reinjected && started.elapsed().as_secs() > 30 {
+                let _ = host.inject(&pane, &format!("/drover {role} {agent_id}"));
+                reinjected = true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        // Join never landed. Reactivate the row (same id, same role) so the
+        // agent remains visible and eligible for the next escalation cycle.
+        let _ = store.register_agent_unique(agent_id, Some(role), None, Some(&pane));
+        let _ = store.log_event(
+            "restart_join_pending",
+            Some(agent_id),
+            None,
+            Some("respawned pane did not rejoin within 90s"),
+        );
+        Ok(true)
+    }
+}
+
+/// The host handle observers (dash, headless herd, manual nudge) use: the
+/// configured host, never booting a down herdr server — supervision degrades
+/// to DB-only nudges until the server is back.
+pub fn observer_host(workspace: &Path) -> Option<Box<dyn PaneHost>> {
+    let config = crate::config::load(workspace);
+    let session = crate::session_name(workspace);
+    choose_host(Some(&config.host), &session, false).ok()
+}
+
+/// Nudge an agent right now: inbox message + pane injection when possible.
+pub fn nudge_now(
+    store: &Store,
+    host: Option<&dyn PaneHost>,
+    agent_id: &str,
+    message: Option<&str>,
+) -> Result<()> {
+    let agent = store
+        .get_agent(agent_id)?
+        .with_context(|| format!("no such agent: {agent_id}"))?;
+    let text = message.map(str::to_string).unwrap_or_else(|| {
+        format!(
+            "Manual nudge from the human. Run `drover receive {agent_id}` now and act on anything pending."
+        )
+    });
+    store.send_message(SUPERVISOR_ID, agent_id, &text, KIND_NUDGE, None, None)?;
+    if let (Some(pane), Some(host)) = (agent.pane_id.as_deref(), host) {
+        if host.is_alive(pane).unwrap_or(false) {
+            let _ = host.inject(pane, &text);
+        }
+    }
+    store.log_event("nudge", Some(agent_id), None, Some("manual"))?;
+    Ok(())
+}
+
+/// The roster `drover up` actually launched (with --workers applied), falling
+/// back to the dev team for pre-up workspaces.
+fn effective_team(store: &Store, workspace: &Path) -> TeamConfig {
+    if let Ok(Some(yaml)) = store.get_meta(META_TEAM) {
+        if let Ok(team) = serde_yaml::from_str::<TeamConfig>(&yaml) {
+            return team;
+        }
+    }
+    crate::teams::load_team(workspace, "dev")
+        .unwrap_or_else(|_| crate::teams::default_team("dev").expect("builtin team"))
+}
+
+fn wait_ready(host: &dyn PaneHost, pane: &str, timeout_ms: u64) {
+    let deadline = Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    while Instant::now() < deadline {
+        if host.is_ready(pane).unwrap_or(false) {
+            // A ready foreground program still needs a beat to draw its UI.
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(400));
+    }
+}
+
+// --- drover up: the one-command launch ---
+
+pub struct UpOptions {
+    /// None = the team from .drover/drover.yml (default "dev").
+    pub team: Option<String>,
+    pub goal: Option<String>,
+    pub workers: Option<usize>,
+    /// None = the host from .drover/drover.yml (default "herdr").
+    pub host: Option<String>,
+    pub fresh: bool,
+    pub attach: bool,
+}
+
+/// Meta key remembering the dashboard's pane, so --fresh can clear it.
+const META_DASH_PANE: &str = "dash_pane";
+
+pub fn up(workspace: &Path, opts: UpOptions) -> Result<()> {
+    let t0 = Instant::now();
+    let stage = |label: &str, start: Instant| {
+        println!("  \x1b[32m✓\x1b[0m {label} \x1b[2m({} ms)\x1b[0m", start.elapsed().as_millis());
+    };
+
+    println!();
+    println!("\x1b[1m  ⚡ drover up\x1b[0m — assembling the herd");
+    println!();
+
+    // 1. Workspace + slash commands
+    let s = Instant::now();
+    crate::init::init_workspace(workspace, false)?;
+    let installed = crate::setup::check_and_update_commands();
+    if !installed.is_empty() {
+        for (name, _) in &installed {
+            println!("    · slash command refreshed for {name}");
+        }
+    }
+    stage("workspace ready", s);
+
+    // 2. Team + store
+    let s = Instant::now();
+    let config = crate::config::load(workspace);
+    let team_name = opts.team.clone().unwrap_or_else(|| config.team.clone());
+    let mut team = crate::teams::load_team(workspace, &team_name)?;
+    if let Some(n) = opts.workers {
+        let mut agents: Vec<_> = team
+            .agents
+            .iter()
+            .filter(|a| a.role != "worker")
+            .cloned()
+            .collect();
+        for i in 1..=n {
+            agents.push(crate::teams::TeamAgent {
+                id: format!("worker-{i}"),
+                role: "worker".to_string(),
+                runtime: None,
+            });
+        }
+        team.agents = agents;
+    }
+    let store = crate::open_store(workspace)?;
+    ensure_supervisor_registered(&store)?;
+    // Persist the roster that ACTUALLY launched — respawns read this.
+    store.set_meta(META_TEAM, &serde_yaml::to_string(&team)?)?;
+    if let Some(goal) = &opts.goal {
+        store.set_goal(SUPERVISOR_ID, goal)?;
+        store.delete_meta("goal_done_at")?;
+        store.delete_meta("goal_summary")?;
+    }
+    let _ = store.log_event("up", None, None, Some(&team.name));
+    stage(
+        &format!("team '{}' loaded — {} agents", team.name, team.agents.len()),
+        s,
+    );
+
+    // 3. Pane host — herdr by default (booting its server if needed).
+    let s = Instant::now();
+    let session = crate::session_name(workspace);
+    let host_pref = opts.host.clone().unwrap_or_else(|| config.host.clone());
+    if opts.fresh {
+        let tmux = crate::host::TmuxHost::new(&session);
+        if host_pref == "tmux" && tmux.session_exists() {
+            tmux.kill_session()?;
+        }
+    }
+    let host = choose_host(Some(&host_pref), &session, true)?;
+    if host.name() == "tmux" {
+        let tmux = crate::host::TmuxHost::new(&session);
+        if tmux.session_exists() {
+            anyhow::bail!(
+                "tmux session '{session}' already exists. Attach with `tmux attach -t {session}`, or relaunch with `drover up --fresh`."
+            );
+        }
+    } else {
+        // herdr: with --fresh, close every pane from the previous herd
+        // (registered agents + dashboard); without it, refuse to double-spawn
+        // over a herd that is still alive.
+        if opts.fresh {
+            for agent in store.list_agents(true)? {
+                if let Some(pane) = agent.pane_id.as_deref() {
+                    if host.is_alive(pane).unwrap_or(false) {
+                        let _ = host.close(pane);
+                    }
+                }
+            }
+            if let Ok(Some(pane)) = store.get_meta(META_DASH_PANE) {
+                if host.is_alive(&pane).unwrap_or(false) {
+                    let _ = host.close(&pane);
+                }
+                let _ = store.delete_meta(META_DASH_PANE);
+            }
+        } else {
+            for agent in &team.agents {
+                if let Ok(Some(existing)) = store.get_agent(&agent.id) {
+                    let alive = existing.status == "active"
+                        && existing
+                            .pane_id
+                            .as_deref()
+                            .map(|p| host.is_alive(p).unwrap_or(false))
+                            .unwrap_or(false);
+                    if alive {
+                        anyhow::bail!(
+                            "{} is already running in herdr. Attach with `herdr`, or relaunch with `drover up --fresh`.",
+                            agent.id
+                        );
+                    }
+                }
+            }
+        }
+    }
+    stage(&format!("pane host: {}", host.name()), s);
+
+    // 4. Dashboard pane first, so the human sees the herd wake up.
+    let drover_bin = std::env::current_exe()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "drover".to_string());
+    {
+        let s = Instant::now();
+        let dash_alive = store
+            .get_meta(META_DASH_PANE)?
+            .map(|p| host.is_alive(&p).unwrap_or(false))
+            .unwrap_or(false);
+        if dash_alive {
+            stage("dashboard already live", s);
+        } else {
+            let spec = SpawnSpec {
+                agent_id: "dash".to_string(),
+                cwd: workspace.to_path_buf(),
+                command: drover_bin.clone(),
+                args: vec!["dash".to_string()],
+            };
+            let pane = host.spawn_agent(&spec)?;
+            store.set_meta(META_DASH_PANE, &pane)?;
+            stage("dashboard pane live", s);
+        }
+    }
+
+    // 5. Spawn agents (armed with their class loadout), inject joins, wait.
+    let mcp_dir = crate::loadout::mcp_dir(workspace);
+    for agent in &team.agents {
+        let s = Instant::now();
+        // Clear any leftover active registration so the ID is reclaimable.
+        if let Ok(Some(existing)) = store.get_agent(&agent.id) {
+            if existing.status == "active" {
+                let _ = store.unregister_agent(&agent.id);
+            }
+        }
+        let loadout = crate::loadout::load(workspace, &agent.role)
+            .unwrap_or_else(|_| crate::loadout::Loadout::new(&agent.role));
+        let base = agent
+            .runtime
+            .clone()
+            .or_else(|| loadout.runtime.clone())
+            .unwrap_or_else(|| team.runtime.clone());
+        let (runtime, warnings) = loadout.arm(&base, &mcp_dir);
+        for warning in &warnings {
+            println!("  \x1b[33m⚠\x1b[0m {warning}");
+        }
+        let spec = SpawnSpec {
+            agent_id: agent.id.clone(),
+            cwd: workspace.to_path_buf(),
+            command: runtime.command,
+            args: runtime.args,
+        };
+        let pane = host
+            .spawn_agent(&spec)
+            .with_context(|| format!("failed to spawn pane for {}", agent.id))?;
+        wait_ready(host.as_ref(), &pane, 90_000);
+        host.inject(&pane, &format!("/drover {} {}", agent.role, agent.id))?;
+
+        // Wait for the agent to register itself; re-inject once if slow.
+        let mut joined = false;
+        let mut reinjected = false;
+        let join_deadline = Instant::now() + std::time::Duration::from_secs(120);
+        while Instant::now() < join_deadline {
+            if let Ok(Some(rec)) = store.get_agent(&agent.id) {
+                if rec.status == "active" {
+                    joined = true;
+                    break;
+                }
+            }
+            if !reinjected && s.elapsed().as_secs() > 45 {
+                let _ = host.inject(&pane, &format!("/drover {} {}", agent.role, agent.id));
+                reinjected = true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        if joined {
+            store.set_agent_pane(&agent.id, &pane)?;
+            stage(&format!("{} joined (role: {})", agent.id, agent.role), s);
+        } else {
+            // Late joiners keep working; remember the pane so the herder can
+            // still see it (a late `drover join` reactivation keeps pane_id).
+            let _ = store.log_event(
+                "join_pending",
+                Some(&agent.id),
+                None,
+                Some(&format!("pane {pane} spawned; join not yet observed")),
+            );
+            println!(
+                "  \x1b[33m⚠\x1b[0m {} spawned but has not joined yet — check its pane",
+                agent.id
+            );
+        }
+    }
+
+    // 6. Brief the manager.
+    if team.agents.iter().any(|a| a.role == "manager") {
+        let s = Instant::now();
+        let manager_id = team
+            .agents
+            .iter()
+            .find(|a| a.role == "manager")
+            .map(|a| a.id.clone())
+            .unwrap_or_else(|| "manager".to_string());
+        let goal_line = store
+            .goal()?
+            .map(|g| format!("GOAL: {g}"))
+            .unwrap_or_else(|| {
+                "No goal set yet — ask the human, then `drover goal set \"...\"`.".to_string()
+            });
+        let roster: Vec<String> = team
+            .agents
+            .iter()
+            .map(|a| format!("{} ({})", a.id, a.role))
+            .collect();
+        let brief = format!(
+            "{goal_line}\nTeam: {}. Decompose the goal into small parallel tasks and assign them now. Keep every worker saturated.",
+            roster.join(", ")
+        );
+        if store
+            .send_message(SUPERVISOR_ID, &manager_id, &brief, KIND_SYSTEM, None, None)
+            .is_ok()
+        {
+            stage("manager briefed", s);
+        } else {
+            println!("  \x1b[33m⚠\x1b[0m manager never joined — brief it manually once it's up");
+        }
+    }
+
+    println!();
+    println!(
+        "\x1b[1m  🐑 herd is live\x1b[0m — {} agents in {:.1}s",
+        team.agents.len(),
+        t0.elapsed().as_secs_f64()
+    );
+    println!("     watch:  drover dash");
+    println!("     attach: {}", host.attach_hint());
+    println!();
+
+    if opts.attach && host.name() == "tmux" {
+        let tmux = crate::host::TmuxHost::new(&session);
+        tmux.attach()?;
+    }
+    Ok(())
+}
+
+/// Headless supervision loop (`drover herd`). The dashboard embeds the same
+/// Herder; run this when you want supervision without a TUI attached.
+pub fn herd_loop(workspace: &Path, interval_secs: u64) -> Result<()> {
+    let store = crate::open_store(workspace)?;
+    let host = observer_host(workspace);
+    let mut herder = Herder::new(workspace, host);
+    ensure_supervisor_registered(&store)?;
+    println!("drover herd: watching (stale after {}s, tick {}s) — Ctrl-C to stop",
+        herder.policy.stale_after_ms / 1000, interval_secs);
+    loop {
+        for line in herder.tick(&store) {
+            println!("{} {line}", crate::util::fmt_clock(now_ms()));
+        }
+        std::thread::sleep(std::time::Duration::from_secs(interval_secs));
+    }
+}

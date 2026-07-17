@@ -1,0 +1,58 @@
+pub mod config;
+pub mod herd;
+pub mod host;
+pub mod init;
+pub mod loadout;
+pub mod roles;
+pub mod session;
+pub mod setup;
+pub mod store;
+pub mod teams;
+pub mod tui;
+pub mod util;
+pub mod watch;
+
+use anyhow::{bail, Result};
+use std::path::{Path, PathBuf};
+
+/// Walk up from cwd looking for a .drover workspace.
+pub fn find_workspace() -> Result<PathBuf> {
+    let mut dir = std::env::current_dir()?;
+    loop {
+        if dir.join(".drover").exists() {
+            return Ok(dir);
+        }
+        if !dir.pop() {
+            bail!("Not a drover workspace. Run `drover init` first.");
+        }
+    }
+}
+
+pub fn db_path(workspace: &Path) -> PathBuf {
+    workspace.join(".drover").join("herd.db")
+}
+
+pub fn open_store(workspace: &Path) -> Result<store::Store> {
+    store::Store::open(&db_path(workspace))
+}
+
+pub fn sessions_dir(workspace: &Path) -> PathBuf {
+    workspace.join(".drover").join("sessions")
+}
+
+pub fn locks_dir(workspace: &Path) -> PathBuf {
+    workspace.join(".drover").join("locks")
+}
+
+/// tmux session name for this workspace's herd.
+pub fn session_name(workspace: &Path) -> String {
+    let raw = workspace
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "herd".to_string());
+    let safe: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    format!("drover-{safe}")
+}

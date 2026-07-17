@@ -1,0 +1,115 @@
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+/// A team file is both the roster and the launch config for `drover up`.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct TeamConfig {
+    pub name: String,
+    #[serde(default)]
+    pub runtime: Runtime,
+    pub agents: Vec<TeamAgent>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct Runtime {
+    /// Command used to launch each agent's AI CLI.
+    #[serde(default = "default_command")]
+    pub command: String,
+    #[serde(default = "default_args")]
+    pub args: Vec<String>,
+}
+
+impl Default for Runtime {
+    fn default() -> Self {
+        Self {
+            command: default_command(),
+            args: default_args(),
+        }
+    }
+}
+
+fn default_command() -> String {
+    "claude".to_string()
+}
+
+fn default_args() -> Vec<String> {
+    vec!["--dangerously-skip-permissions".to_string()]
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct TeamAgent {
+    pub id: String,
+    pub role: String,
+    /// Per-agent runtime override (e.g. run the inspector on a different CLI).
+    #[serde(default)]
+    pub runtime: Option<Runtime>,
+}
+
+pub const BUILTIN_TEAMS: &[&str] = &["dev", "duo"];
+
+pub fn default_team(name: &str) -> Option<TeamConfig> {
+    let agent = |id: &str, role: &str| TeamAgent {
+        id: id.to_string(),
+        role: role.to_string(),
+        runtime: None,
+    };
+    match name {
+        "dev" => Some(TeamConfig {
+            name: "dev".to_string(),
+            runtime: Runtime::default(),
+            agents: vec![
+                agent("manager", "manager"),
+                agent("worker-1", "worker"),
+                agent("worker-2", "worker"),
+                agent("inspector", "inspector"),
+            ],
+        }),
+        "duo" => Some(TeamConfig {
+            name: "duo".to_string(),
+            runtime: Runtime::default(),
+            agents: vec![agent("manager", "manager"), agent("worker-1", "worker")],
+        }),
+        _ => None,
+    }
+}
+
+pub fn load_team(workspace: &Path, name: &str) -> Result<TeamConfig> {
+    let custom_path = workspace
+        .join(".drover")
+        .join("teams")
+        .join(format!("{name}.yaml"));
+    if custom_path.exists() {
+        let content = std::fs::read_to_string(&custom_path)
+            .with_context(|| format!("failed to read team: {}", custom_path.display()))?;
+        let config: TeamConfig = serde_yaml::from_str(&content)
+            .with_context(|| format!("failed to parse team: {}", custom_path.display()))?;
+        return Ok(config);
+    }
+    default_team(name).with_context(|| {
+        format!(
+            "unknown team: {name}. Available: {}",
+            list_teams(workspace).join(", ")
+        )
+    })
+}
+
+pub fn list_teams(workspace: &Path) -> Vec<String> {
+    let mut teams: Vec<String> = BUILTIN_TEAMS.iter().map(|s| s.to_string()).collect();
+    let custom_dir = workspace.join(".drover").join("teams");
+    if let Ok(entries) = std::fs::read_dir(&custom_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "yaml" || e == "yml") {
+                if let Some(name) = path.file_stem() {
+                    let name = name.to_string_lossy().to_string();
+                    if !teams.contains(&name) {
+                        teams.push(name);
+                    }
+                }
+            }
+        }
+    }
+    teams.sort();
+    teams
+}
