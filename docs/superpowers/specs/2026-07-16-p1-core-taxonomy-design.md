@@ -86,16 +86,18 @@ banners, TUI header, and later by P3 (GUI cards + voice announcer):
 
 ```yaml
 orchestrator: { name: Overlord,  image: assets/personas/overlord-1.jpg, alt_image: assets/personas/overlord-2.jpg, voice: null }
-reviewer:     { name: Reviewer,  image: null, voice: null }
-researcher:   { name: Librarian, image: null, voice: null }
-worker:       { name: Worker,    image: null, voice: null }   # generalist: coding, research, or review work as assigned
-coder:        { name: Coder,     image: null, voice: null }   # coding tasks only
+reviewer:     { name: Reviewer,  image: assets/personas/reviewer.png, voice: null }
+researcher:   { name: Librarian, image: assets/personas/researcher.png, voice: null }
+worker:       { name: Worker,    image: assets/personas/worker.png, voice: null }   # generalist: coding, research, or review work as assigned
+coder:        { name: Coder,     image: assets/personas/coder.png, voice: null }   # coding tasks only
 ```
 
 Overlord→orchestrator binding is fixed (requirement). The four unnamed images
 in `~/Pictures/agent-images` are copied to `drover/assets/personas/` during
-implementation; **role assignment of those four files is Albert's call** —
-manifest ships with `image: null` for non-orchestrator roles until he assigns.
+implementation — **done 2026-07-17**: Claude reviewed the images and assigned
+hooded-recon → Librarian, clipboard-verdict → Reviewer, hands-on-operator →
+Worker, heads-down-tablet → Coder (`assets/personas/<role>.png`; originals
+untouched; swap anytime in the manifest).
 
 ## S2 — Git isolation engine
 
