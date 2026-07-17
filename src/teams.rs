@@ -46,7 +46,7 @@ pub struct TeamAgent {
     pub runtime: Option<Runtime>,
 }
 
-pub const BUILTIN_TEAMS: &[&str] = &["dev", "duo"];
+pub const BUILTIN_TEAMS: &[&str] = &["dev", "duo", "full"];
 
 pub fn default_team(name: &str) -> Option<TeamConfig> {
     let agent = |id: &str, role: &str| TeamAgent {
@@ -59,16 +59,27 @@ pub fn default_team(name: &str) -> Option<TeamConfig> {
             name: "dev".to_string(),
             runtime: Runtime::default(),
             agents: vec![
-                agent("manager", "manager"),
+                agent("orchestrator", "orchestrator"),
                 agent("worker-1", "worker"),
                 agent("worker-2", "worker"),
-                agent("inspector", "inspector"),
+                agent("reviewer", "reviewer"),
             ],
         }),
         "duo" => Some(TeamConfig {
             name: "duo".to_string(),
             runtime: Runtime::default(),
-            agents: vec![agent("manager", "manager"), agent("worker-1", "worker")],
+            agents: vec![agent("orchestrator", "orchestrator"), agent("worker-1", "worker")],
+        }),
+        "full" => Some(TeamConfig {
+            name: "full".to_string(),
+            runtime: Runtime::default(),
+            agents: vec![
+                agent("orchestrator", "orchestrator"),
+                agent("worker-1", "worker"),
+                agent("worker-2", "worker"),
+                agent("reviewer", "reviewer"),
+                agent("researcher", "researcher"),
+            ],
         }),
         _ => None,
     }
@@ -119,4 +130,20 @@ pub fn list_teams(workspace: &Path) -> Vec<String> {
     }
     teams.sort();
     teams
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_teams_use_new_roles() {
+        let dev = default_team("dev").unwrap();
+        let roles: Vec<&str> = dev.agents.iter().map(|a| a.role.as_str()).collect();
+        assert_eq!(roles, vec!["orchestrator", "worker", "worker", "reviewer"]);
+        let full = default_team("full").unwrap();
+        assert_eq!(full.agents.len(), 5);
+        assert!(full.agents.iter().any(|a| a.role == "researcher"));
+        assert!(BUILTIN_TEAMS.contains(&"full"));
+    }
 }
