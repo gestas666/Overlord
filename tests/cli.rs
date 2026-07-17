@@ -42,7 +42,7 @@ fn create_task(dir: &Path, from: &str, to: &str, title: &str) -> String {
 fn init_creates_workspace_layout() {
     let tmp = tempfile::tempdir().unwrap();
     init_workspace(tmp.path());
-    assert!(tmp.path().join(".drover/roles/manager.md").exists());
+    assert!(tmp.path().join(".drover/roles/orchestrator.md").exists());
     assert!(tmp.path().join(".drover/teams/dev.yaml").exists());
     assert!(tmp.path().join(".gitignore").exists());
     let gitignore = std::fs::read_to_string(tmp.path().join(".gitignore")).unwrap();
