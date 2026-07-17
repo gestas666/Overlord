@@ -29,7 +29,7 @@ pub const DONE: Color = OK;
 
 /// Stable role/agent color: fixed for the named roles, hashed shade for the rest.
 pub fn agent_color(id: &str, role: &str) -> Color {
-    match role {
+    match crate::roles::canonical_role(role) {
         "orchestrator" => ORCHESTRATOR,
         "reviewer" => REVIEWER,
         "drover" => DROVER,
