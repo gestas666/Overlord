@@ -271,10 +271,42 @@ impl Herder {
             let _ = store.log_event("loadout_warn", Some(agent_id), None, Some(&warning));
         }
 
+        // Same isolation rule as `up()`: writing roles get a worktree; a
+        // deleted-but-still-branched worktree is transparently recreated by
+        // `provision` (the herder re-provision requirement).
+        let config_git = crate::config::load(&self.workspace).git;
+        let isolate =
+            config_git.isolation != "off" && crate::gitspace::is_git_repo(&self.workspace);
+        let worktree = if isolate && crate::gitspace::writing_role(role) {
+            match crate::gitspace::provision(&self.workspace, agent_id) {
+                Ok(dir) => {
+                    let _ = store.log_event(
+                        "workspace_provisioned",
+                        Some(agent_id),
+                        None,
+                        Some(&crate::gitspace::branch_name(agent_id)),
+                    );
+                    Some(dir)
+                }
+                Err(e) => {
+                    let _ = store.log_event(
+                        "workspace_provision_failed",
+                        Some(agent_id),
+                        None,
+                        Some(&e.to_string()),
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let cwd = worktree.clone().unwrap_or_else(|| self.workspace.clone());
+
         let _ = store.unregister_agent(agent_id);
         let spec = SpawnSpec {
             agent_id: agent_id.to_string(),
-            cwd: self.workspace.clone(),
+            cwd,
             command: runtime.command,
             args: runtime.args,
         };
@@ -293,6 +325,13 @@ impl Herder {
             if let Ok(Some(rec)) = store.get_agent(agent_id) {
                 if rec.status == "active" {
                     store.set_agent_pane(agent_id, &pane)?;
+                    if let Some(wt_path) = &worktree {
+                        let _ = store.set_agent_workspace(
+                            agent_id,
+                            &crate::gitspace::branch_name(agent_id),
+                            &wt_path.to_string_lossy(),
+                        );
+                    }
                     return Ok(true);
                 }
             }
@@ -384,6 +423,8 @@ pub struct UpOptions {
     pub host: Option<String>,
     pub fresh: bool,
     pub attach: bool,
+    /// Skip git worktree isolation for writing agents (spawn in the shared tree).
+    pub no_isolation: bool,
 }
 
 /// Meta key remembering the dashboard's pane, so --fresh can clear it.
@@ -533,6 +574,9 @@ pub fn up(workspace: &Path, opts: UpOptions) -> Result<()> {
 
     // 5. Spawn agents (armed with their class loadout), inject joins, wait.
     let mcp_dir = crate::loadout::mcp_dir(workspace);
+    let is_repo = crate::gitspace::is_git_repo(workspace);
+    let isolate = !opts.no_isolation && config.git.isolation != "off" && is_repo;
+    let mut isolation_off_logged = false;
     for agent in &team.agents {
         let s = Instant::now();
         // Clear any leftover active registration so the ID is reclaimable.
@@ -552,9 +596,47 @@ pub fn up(workspace: &Path, opts: UpOptions) -> Result<()> {
         for warning in &warnings {
             println!("  \x1b[33m⚠\x1b[0m {warning}");
         }
+        // Writing roles (worker/coder) get their own worktree so no two
+        // agents ever mutate the same tree — the orchestrator alone
+        // integrates (doctrine, not this code). Isolation off (config/flag)
+        // or a provisioning failure falls back to the shared workspace with
+        // a briefed warning.
+        let mut worktree: Option<PathBuf> = None;
+        let mut shared_tree_warning = false;
+        let cwd = if isolate && crate::gitspace::writing_role(&agent.role) {
+            match crate::gitspace::provision(workspace, &agent.id) {
+                Ok(dir) => {
+                    let _ = store.log_event(
+                        "workspace_provisioned",
+                        Some(&agent.id),
+                        None,
+                        Some(&crate::gitspace::branch_name(&agent.id)),
+                    );
+                    worktree = Some(dir.clone());
+                    dir
+                }
+                Err(e) => {
+                    println!(
+                        "  \x1b[33m⚠\x1b[0m {}: worktree provisioning failed ({e}); spawning in shared tree",
+                        agent.id
+                    );
+                    shared_tree_warning = true;
+                    workspace.to_path_buf()
+                }
+            }
+        } else {
+            if !isolate && is_repo && crate::gitspace::writing_role(&agent.role) {
+                shared_tree_warning = true;
+            }
+            workspace.to_path_buf()
+        };
+        if shared_tree_warning && !isolation_off_logged {
+            let _ = store.log_event("isolation_off", None, None, None);
+            isolation_off_logged = true;
+        }
         let spec = SpawnSpec {
             agent_id: agent.id.clone(),
-            cwd: workspace.to_path_buf(),
+            cwd,
             command: runtime.command,
             args: runtime.args,
         };
@@ -583,6 +665,23 @@ pub fn up(workspace: &Path, opts: UpOptions) -> Result<()> {
         }
         if joined {
             store.set_agent_pane(&agent.id, &pane)?;
+            if let Some(wt_path) = &worktree {
+                let _ = store.set_agent_workspace(
+                    &agent.id,
+                    &crate::gitspace::branch_name(&agent.id),
+                    &wt_path.to_string_lossy(),
+                );
+            }
+            if shared_tree_warning {
+                let _ = store.send_message(
+                    SUPERVISOR_ID,
+                    &agent.id,
+                    "WARNING: shared working tree — coordinate file ownership through the orchestrator; do not touch files outside your assigned task.",
+                    KIND_SYSTEM,
+                    None,
+                    None,
+                );
+            }
             stage(&format!("{} joined (role: {})", agent.id, agent.role), s);
         } else {
             // Late joiners keep working; remember the pane so the herder can

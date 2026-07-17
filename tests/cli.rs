@@ -15,6 +15,28 @@ fn init_workspace(dir: &Path) {
     drover(dir).arg("init").assert().success();
 }
 
+/// A workspace that is both a drover workspace AND a git repo — isolation
+/// (`gitspace::provision`) requires a real `.git`, so plain `tempdir()` +
+/// `init_workspace()` (used by every other test) is not enough here.
+fn temp_git_workspace() -> tempfile::TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    for args in [
+        vec!["init", "-b", "main"],
+        vec!["config", "user.email", "t@t"],
+        vec!["config", "user.name", "t"],
+        vec!["commit", "--allow-empty", "-m", "root"],
+    ] {
+        assert!(std::process::Command::new("git")
+            .current_dir(tmp.path())
+            .args(&args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    init_workspace(tmp.path());
+    tmp
+}
+
 fn join(dir: &Path, id: &str, role: &str) {
     drover(dir)
         .args(["join", id, "--role", role])
@@ -480,4 +502,29 @@ fn join_normalizes_legacy_role_names() {
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("\"role\":\"orchestrator\""), "got: {text}");
+}
+
+#[test]
+fn clean_prunes_worktrees_and_reports() {
+    let ws = temp_git_workspace();
+    // Provision directly through the library path `up()` uses for writing agents.
+    let dir = drover::gitspace::provision(ws.path(), "worker-1").unwrap();
+    assert!(dir.exists());
+    drover(ws.path())
+        .args(["clean", "--force"])
+        .assert()
+        .success();
+    assert!(!dir.exists(), "worktree must be pruned by clean");
+}
+
+#[test]
+fn doctor_prints_runtime_capability_table() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    drover(tmp.path())
+        .arg("doctor")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("RUNTIME CAPABILITIES"))
+        .stdout(predicate::str::contains("claude"));
 }

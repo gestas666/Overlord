@@ -52,6 +52,9 @@ enum Command {
         /// Do not attach after launch (tmux host only)
         #[arg(long)]
         no_attach: bool,
+        /// Skip git worktree isolation for writing agents (spawn in the shared tree)
+        #[arg(long)]
+        no_isolation: bool,
     },
     /// Live mission-control dashboard (embeds the supervisor)
     Dash {
@@ -158,7 +161,11 @@ enum Command {
         list: bool,
     },
     /// Delete all herd state (DB + sessions)
-    Clean,
+    Clean {
+        /// Also delete unmerged drover/* branches (kept by default)
+        #[arg(long)]
+        force: bool,
+    },
     /// Remove installed slash commands
     Cleanup,
     /// Unknown subcommands join as that role: `drover cto` = join cto --role cto
@@ -295,6 +302,7 @@ fn main() -> Result<()> {
             host,
             fresh,
             no_attach,
+            no_isolation,
         } => {
             let workspace = std::env::current_dir()?;
             drover::herd::up(
@@ -306,6 +314,7 @@ fn main() -> Result<()> {
                     host,
                     fresh,
                     attach: !no_attach,
+                    no_isolation,
                 },
             )
         }
@@ -416,7 +425,7 @@ fn main() -> Result<()> {
         }
         Command::Doctor => cmd_doctor(),
         Command::Setup { platform, list } => cmd_setup(platform.as_deref(), list),
-        Command::Clean => cmd_clean(),
+        Command::Clean { force } => cmd_clean(force),
         Command::Cleanup => {
             let removed = drover::setup::cleanup_commands();
             if removed.is_empty() {
@@ -967,6 +976,14 @@ fn cmd_task(task: TaskCommand) -> Result<()> {
             store.touch_agent(&agent)?;
             store.pass_task(&agent, &task_id, note.as_deref())?;
             println!("✓ Task {task_id} passed review.");
+            let cfg = drover::config::load(&workspace);
+            if cfg.git.prune_on_pass {
+                if let Ok(Some(task)) = store.get_task(&task_id) {
+                    if let Some(agent) = task.assigned_to.as_deref() {
+                        let _ = drover::gitspace::prune_agent(&workspace, agent);
+                    }
+                }
+            }
             Ok(())
         }
         TaskCommand::Fail {
@@ -1279,6 +1296,18 @@ fn cmd_doctor() -> Result<()> {
         println!("{line}");
     }
 
+    println!("RUNTIME CAPABILITIES");
+    for bin in drover::loadout::KNOWN_RUNTIMES {
+        let caps = drover::loadout::cli_caps(bin);
+        println!(
+            "  {:<10} installed: {:<5} model_flag: {:<8} mcp: {}",
+            bin,
+            drover::setup::is_installed(bin),
+            caps.model_flag.unwrap_or("-"),
+            caps.mcp
+        );
+    }
+
     if drover::host::HerdrHost::available() {
         println!("OK: herdr server is running (pane host)");
     } else if drover::host::HerdrHost::binary_installed() {
@@ -1361,7 +1390,7 @@ fn cmd_setup(platform: Option<&str>, list: bool) -> Result<()> {
     }
 }
 
-fn cmd_clean() -> Result<()> {
+fn cmd_clean(force: bool) -> Result<()> {
     let workspace = drover::find_workspace()?;
     let drover_dir = workspace.join(".drover");
     for name in ["herd.db", "herd.db-wal", "herd.db-shm"] {
@@ -1371,6 +1400,9 @@ fn cmd_clean() -> Result<()> {
         }
     }
     drover::session::delete_all(&drover::sessions_dir(&workspace))?;
+    for line in drover::gitspace::prune(&workspace, force)? {
+        println!("  {line}");
+    }
     println!("Cleaned herd state.");
     Ok(())
 }
