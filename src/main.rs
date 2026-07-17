@@ -133,6 +133,8 @@ enum Command {
     },
     /// Herd statistics: velocity, leaderboard, latency
     Stats,
+    /// One-screen mission brief: goal, task counts, agents, open tasks
+    Digest,
     /// All unread messages across the herd
     Pending,
     /// Message history with filters
@@ -389,6 +391,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Stats => cmd_stats(),
+        Command::Digest => cmd_digest(),
         Command::Pending => cmd_pending(),
         Command::History {
             agent,
@@ -1254,6 +1257,13 @@ fn format_event(event: &drover::store::EventRecord) -> String {
         task,
         detail
     )
+}
+
+fn cmd_digest() -> Result<()> {
+    let workspace = drover::find_workspace()?;
+    let store = drover::open_store(&workspace)?;
+    println!("{}", drover::digest::render(&store)?);
+    Ok(())
 }
 
 fn cmd_stats() -> Result<()> {

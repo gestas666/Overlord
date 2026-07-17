@@ -152,6 +152,11 @@ const COMMANDS: &[Cmd] = &[
         help: "scoped directive straight to the orchestrator",
     },
     Cmd {
+        path: &["digest"],
+        args: &[],
+        help: "one-screen mission brief",
+    },
+    Cmd {
         path: &["armory"],
         args: &[Arg::OptClass],
         help: "open the class loadout armory",
@@ -762,6 +767,11 @@ impl Palette {
                 ctx.store
                     .log_event("prompt", Some(&orch), None, Some(&args[0]))?;
                 self.say(format!("  directive sent to {orch}"));
+            }
+            "digest" => {
+                for line in crate::digest::render(ctx.store)?.lines() {
+                    self.say(format!("  {line}"));
+                }
             }
             "armory" => {
                 let class = if args[0].is_empty() {
