@@ -980,7 +980,14 @@ fn cmd_task(task: TaskCommand) -> Result<()> {
             if cfg.git.prune_on_pass {
                 if let Ok(Some(task)) = store.get_task(&task_id) {
                     if let Some(agent) = task.assigned_to.as_deref() {
-                        let _ = drover::gitspace::prune_agent(&workspace, agent);
+                        match drover::gitspace::prune_agent(&workspace, agent) {
+                            Ok(lines) => {
+                                for line in lines {
+                                    println!("  {line}");
+                                }
+                            }
+                            Err(e) => eprintln!("warning: prune_agent failed: {e}"),
+                        }
                     }
                 }
             }
