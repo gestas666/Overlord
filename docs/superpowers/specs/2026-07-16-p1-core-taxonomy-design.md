@@ -85,17 +85,18 @@ for custom teams and ad-hoc joins (`drover join c1 --role coder`). Loadout
 banners, TUI header, and later by P3 (GUI cards + voice announcer):
 
 ```yaml
-orchestrator: { name: Overlord,  image: assets/personas/overlord-1.jpg, alt_image: assets/personas/overlord-2.jpg, voice: null }
+orchestrator: { name: Overlord,  image: assets/personas/overlord-2.jpg, voice: null }
 reviewer:     { name: Reviewer,  image: assets/personas/reviewer.png, voice: null }
-researcher:   { name: Librarian, image: assets/personas/researcher.png, voice: null }
+researcher:   { name: Researcher, image: assets/personas/researcher.png, voice: null }
 worker:       { name: Worker,    image: assets/personas/worker.png, voice: null }   # generalist: coding, research, or review work as assigned
 coder:        { name: Coder,     image: assets/personas/coder.png, voice: null }   # coding tasks only
+security:     { name: Security,  image: assets/personas/security.png, voice: null }   # placeholder — future role, image staged, not in BUILTIN_ROLES yet
 ```
 
 Overlord→orchestrator binding is fixed (requirement). The four unnamed images
 in `~/Pictures/agent-images` are copied to `drover/assets/personas/` during
 implementation — **done 2026-07-17**: Claude reviewed the images and assigned
-hooded-recon → Librarian, clipboard-verdict → Reviewer, hands-on-operator →
+hooded-recon → Researcher, clipboard-verdict → Reviewer, hands-on-operator →
 Worker, heads-down-tablet → Coder (`assets/personas/<role>.png`; originals
 untouched; swap anytime in the manifest).
 

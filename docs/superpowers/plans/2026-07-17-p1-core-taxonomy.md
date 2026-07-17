@@ -285,7 +285,7 @@ bottleneck — be fast AND thorough.
 `src/roles/researcher.md`:
 
 ```markdown
-You are the **researcher** (persona: Librarian) — evidence in, decisions out.
+You are the **researcher** — evidence in, decisions out.
 You gather facts, read code and docs, and report. You NEVER write or modify
 project code.
 
@@ -479,7 +479,7 @@ In `arm()`: replace `let cli = cli_family(&runtime.command);` with `let caps = c
 **Files:**
 - Create: `src/personas.rs`
 - Modify: `src/lib.rs` (add `pub mod personas;`), `src/init.rs` (seed `.drover/personas.yml`), `src/main.rs::cmd_join` (banner line), `src/tui/data.rs` (persona name in agent rows — display only)
-- Already in repo: `assets/personas/{overlord-1.jpg,overlord-2.jpg,reviewer.png,researcher.png,worker.png,coder.png}`
+- Already in repo: `assets/personas/{overlord-2.jpg,reviewer.png,researcher.png,worker.png,coder.png,security.png}` (security.png is a staged placeholder for a future role)
 - Test: inline in `src/personas.rs`
 
 **Interfaces:**
@@ -497,11 +497,11 @@ mod tests {
     fn defaults_bind_overlord_to_orchestrator() {
         let map = defaults();
         assert_eq!(map["orchestrator"].name, "Overlord");
-        assert_eq!(map["researcher"].name, "Librarian");
+        assert_eq!(map["researcher"].name, "Researcher");
         assert_eq!(map["coder"].name, "Coder");
         assert_eq!(
             map["orchestrator"].image.as_deref(),
-            Some("assets/personas/overlord-1.jpg")
+            Some("assets/personas/overlord-2.jpg")
         );
     }
 
@@ -548,11 +548,13 @@ pub fn defaults() -> BTreeMap<String, Persona> {
         voice: None,
     };
     BTreeMap::from([
-        ("orchestrator".into(), p("Overlord", Some("assets/personas/overlord-1.jpg"), Some("assets/personas/overlord-2.jpg"))),
+        ("orchestrator".into(), p("Overlord", Some("assets/personas/overlord-2.jpg"), None)),
         ("reviewer".into(), p("Reviewer", Some("assets/personas/reviewer.png"), None)),
-        ("researcher".into(), p("Librarian", Some("assets/personas/researcher.png"), None)),
+        ("researcher".into(), p("Researcher", Some("assets/personas/researcher.png"), None)),
         ("worker".into(), p("Worker", Some("assets/personas/worker.png"), None)),
         ("coder".into(), p("Coder", Some("assets/personas/coder.png"), None)),
+        // Placeholder for a future security role — image staged, role NOT in BUILTIN_ROLES yet:
+        ("security".into(), p("Security", Some("assets/personas/security.png"), None)),
     ])
 }
 
@@ -588,7 +590,7 @@ pub fn persona_name(workspace: &Path, role: &str) -> String {
 
 - [ ] **Step 4: Wire it** — `src/lib.rs`: add `pub mod personas;` next to the other mods. `src/init.rs::init_workspace`: after role seeding, write the manifest if missing: `let p = workspace.join(".drover/personas.yml"); if !p.exists() { std::fs::write(&p, serde_yaml::to_string(&crate::personas::defaults())?)?; }`. `src/main.rs::cmd_join` success path: after printing role instructions header, print `println!("⚡ {} online — {} ({})", persona.to_uppercase(), id, role);` using `drover::personas::persona_name(&workspace, &role)`. `src/tui/data.rs`: where agent rows render role labels, append persona name lookup (display-only; follow the file's existing label formatting).
 - [ ] **Step 5: Run** — `cargo test` → PASS.
-- [ ] **Step 6: Commit** — `git commit -am "feat(personas): manifest with Overlord/Reviewer/Librarian/Worker/Coder identities"`
+- [ ] **Step 6: Commit** — `git commit -am "feat(personas): manifest with Overlord/Reviewer/Researcher/Worker/Coder identities (+ security placeholder)"`
 
 ---
 
@@ -1558,7 +1560,7 @@ echo "SIM PASS: isolation + integration verified"
 
 ## 0.2.0 — 2026-07-17
 - Role taxonomy: orchestrator / worker / coder / reviewer / researcher (manager & inspector stay as aliases)
-- Personas: Overlord, Reviewer, Librarian, Worker, Coder (.drover/personas.yml + assets/personas/)
+- Personas: Overlord, Reviewer, Researcher, Worker, Coder + staged security placeholder (.drover/personas.yml + assets/personas/)
 - Git isolation: worktree + branch per writing agent; orchestrator is sole integrator; clean --force prunes
 - Goal modes: drover plan / create / prompt
 - Runtime catalog: 10 CLIs with per-family capability table (doctor shows it)
