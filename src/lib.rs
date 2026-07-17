@@ -1,4 +1,5 @@
 pub mod config;
+pub mod gitspace;
 pub mod herd;
 pub mod host;
 pub mod init;
