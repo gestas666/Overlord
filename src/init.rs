@@ -31,6 +31,15 @@ pub fn init_workspace(workspace: &Path, refresh_roles: bool) -> Result<()> {
         }
     }
 
+    // Personas manifest: display identities per role; non-destructive.
+    let personas_path = drover_dir.join("personas.yml");
+    if !personas_path.exists() {
+        let content = serde_yaml::to_string(&crate::personas::defaults())
+            .context("failed to serialize personas manifest")?;
+        std::fs::write(&personas_path, content)
+            .with_context(|| format!("failed to write {}", personas_path.display()))?;
+    }
+
     for team_name in teams::BUILTIN_TEAMS {
         let path = teams_dir.join(format!("{team_name}.yaml"));
         if !path.exists() {

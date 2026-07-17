@@ -477,6 +477,8 @@ fn cmd_join(id: &str, role: Option<&str>, client: Option<&str>) -> Result<()> {
             println!("Tip: create .drover/roles/{doctrine}.md to customize this role.");
         }
     }
+    let persona = drover::personas::persona_name(&workspace, role);
+    println!("\n⚡ {} online — {} ({})", persona.to_uppercase(), actual_id, role);
     if let Some(brief) = loadout.briefing() {
         println!("\n{brief}");
     }

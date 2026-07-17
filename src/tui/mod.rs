@@ -111,7 +111,7 @@ fn event_loop(
     workspace: &Path,
 ) -> Result<()> {
     let mut app = App {
-        snapshot: Snapshot::load(store)?,
+        snapshot: Snapshot::load(store, workspace)?,
         selected: 0,
         herd_enabled: herd.is_some(),
         herd_paused: false,
@@ -132,7 +132,7 @@ fn event_loop(
         let version_now = store.data_version()?;
         if version_now != data_version || last_refresh.elapsed() > Duration::from_secs(1) {
             data_version = version_now;
-            app.snapshot = Snapshot::load(store)?;
+            app.snapshot = Snapshot::load(store, workspace)?;
             last_refresh = Instant::now();
             if app.selected >= app.snapshot.agents.len() {
                 app.selected = app.snapshot.agents.len().saturating_sub(1);
@@ -544,7 +544,7 @@ fn draw_roster(f: &mut Frame, area: Rect, app: &App) {
                 Style::default().fg(color).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                format!("  {}", agent.role),
+                format!("  {} · {}", snap.persona_of(&agent.role), agent.role),
                 Style::default().fg(theme::DIM),
             ),
         ]);

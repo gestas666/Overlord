@@ -3,6 +3,7 @@ pub mod herd;
 pub mod host;
 pub mod init;
 pub mod loadout;
+pub mod personas;
 pub mod roles;
 pub mod session;
 pub mod setup;
