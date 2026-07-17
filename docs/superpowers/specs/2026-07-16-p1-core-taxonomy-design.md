@@ -48,12 +48,14 @@ Each sub-project gets its own spec → plan → implementation cycle.
 
 ## S1 — Role taxonomy, doctrines & personas
 
-**Builtins:** `orchestrator`, `worker`, `reviewer`, `researcher`
+**Builtins:** `orchestrator`, `worker`, `coder`, `reviewer`, `researcher`
 (`roles.rs::BUILTIN_ROLES`; prompts embedded from `src/roles/*.md`).
 `manager` and `inspector` remain as silent join-aliases (normalized at
 `drover join`, team load, and loadout resolution; one deprecation note in
 output). Inspector becomes *reviewer* because it is the code-review role
 (pass/fail verdicts) — condition in the requirements satisfied.
+`worker` is the generalist — it can take coding, research, or review work as
+assigned; `coder` takes coding tasks only.
 
 **Doctrines** (rewritten role prompts):
 
@@ -66,12 +68,17 @@ output). Inspector becomes *reviewer* because it is the code-review role
   verdicts via `drover task pass|fail` with reasons; read-only by doctrine.
 - `researcher.md` (new) — evidence gathering, docs/API reconnaissance; never
   writes code; delivers findings as task summaries and messages.
-- `worker.md` — lives on its own branch/worktree (S2); commits early and
-  often; `task done` ⇒ clean committed branch + summary.
+- `worker.md` — the generalist: takes whatever task type it's assigned
+  (coding, research, review support); lives on its own branch/worktree (S2);
+  commits early and often; `task done` ⇒ clean committed branch + summary.
+- `coder.md` (new) — coding tasks only; same worktree/branch discipline as
+  worker; bounces non-code tasks back to the orchestrator.
 
 **Teams** (`teams.rs::default_team`): `dev` = orchestrator, worker-1, worker-2,
 reviewer; `duo` = orchestrator, worker; **new `full`** = dev + researcher.
-Loadout `BUILTIN_CLASSES` mirrors the four roles; armory emblems updated.
+Default rosters stay worker-based (generalists); `coder` is roster-available
+for custom teams and ad-hoc joins (`drover join c1 --role coder`). Loadout
+`BUILTIN_CLASSES` mirrors the five roles; armory emblems updated.
 
 **Personas** — new manifest `.drover/personas.yml` (created by
 `init_workspace`, workspace-overridable), consumed by pane titles, join
@@ -79,9 +86,10 @@ banners, TUI header, and later by P3 (GUI cards + voice announcer):
 
 ```yaml
 orchestrator: { name: Overlord,  image: assets/personas/overlord-1.jpg, alt_image: assets/personas/overlord-2.jpg, voice: null }
-reviewer:     { name: Warden,    image: null, voice: null }   # placeholder name, Albert may rename
-researcher:   { name: Scout,     image: null, voice: null }   # placeholder name
-worker:       { name: Wrangler,  image: null, voice: null }   # placeholder name
+reviewer:     { name: Reviewer,  image: null, voice: null }
+researcher:   { name: Librarian, image: null, voice: null }
+worker:       { name: Worker,    image: null, voice: null }   # generalist: coding, research, or review work as assigned
+coder:        { name: Coder,     image: null, voice: null }   # coding tasks only
 ```
 
 Overlord→orchestrator binding is fixed (requirement). The four unnamed images
@@ -92,7 +100,7 @@ manifest ships with `image: null` for non-orchestrator roles until he assigns.
 ## S2 — Git isolation engine
 
 **Invariant:** when the workspace is a git repo, every *writing* agent
-(worker class) gets its own worktree + branch at spawn/respawn:
+(worker and coder classes) gets its own worktree + branch at spawn/respawn:
 
 ```
 git worktree add .drover/worktrees/<agent-id> -b drover/<agent-id>
@@ -101,7 +109,7 @@ git worktree add .drover/worktrees/<agent-id> -b drover/<agent-id>
 - `herd.rs::up()` and `Herder::respawn()` provision worktrees; the pane spawns
   with `SpawnSpec.cwd` = the worktree. Orchestrator + reviewer + researcher
   panes stay in the root tree (no worktree; read-only or integrator).
-- Reviewer reads worker branches directly (worktrees share the object store).
+- Reviewer reads worker/coder branches directly (worktrees share the object store).
 - **Integration:** on `task pass`, orchestrator integrates per
   `drover.yml [git] integration: rebase | merge` (default `rebase`: rebase
   worker branch onto main, fast-forward merge). On `fail`, rework continues on
