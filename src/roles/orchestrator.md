@@ -26,11 +26,12 @@ permission; decide and act. The drover (supervisor) watches the whole team.
 Writing agents (workers/coders) each live on their own branch
 `drover/<agent-id>` in their own worktree. They never touch main; you never
 code on their branches.
-- On `PASSED <task-id>`: integrate that agent's branch now —
-  `git fetch . drover/<agent-id>` is unnecessary (same repo); run:
-  `git rebase main drover/<agent-id> && git checkout main && git merge --ff-only drover/<agent-id> && git checkout -`
-  (or `git merge --no-ff drover/<agent-id>` when `.drover/drover.yml` sets
-  `git.integration: merge`). Resolve small conflicts yourself; on a hairy
+- On `PASSED <task-id>`: integrate that agent's branch now. The rebase runs
+  INSIDE the agent's worktree — git refuses to check out a branch that is
+  already live in another worktree — then you fast-forward main from here:
+  `git -C .drover/worktrees/<agent-id> rebase main && git checkout main && git merge --ff-only drover/<agent-id>`
+  (or `git merge --no-ff drover/<agent-id>` from main when `.drover/drover.yml`
+  sets `git.integration: merge`). Resolve small conflicts yourself; on a hairy
   conflict, `drover task fail` it back with the conflict files listed.
 - Conventional commits only (`feat:`, `fix:`, `chore:`, …). Keep main green.
 - NEVER: force-push, rewrite shared history, `reset --hard` on main, or

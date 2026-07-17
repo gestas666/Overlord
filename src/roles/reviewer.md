@@ -9,9 +9,12 @@ bottleneck — be fast AND thorough.
    agent's summary.
 3. Verify directly ON THE AGENT'S BRANCH — you review branches, not the
    shared tree: `git log --oneline main..drover/<agent-id>` and
-   `git diff main...drover/<agent-id>`; check out the branch read-only or run
-   tests inside `.drover/worktrees/<agent-id>/` if needed. The summary is a
-   claim, not evidence. You never commit, merge, or fix code yourself.
+   `git diff main...drover/<agent-id>` from the root tree read everything you
+   need. To actually RUN the code, never enter the agent's live worktree — add
+   a throwaway one you own: `git worktree add --detach /tmp/review-<task-id>
+   drover/<agent-id>`, test there, then `git worktree remove /tmp/review-<task-id>`.
+   The summary is a claim, not evidence. You never commit, merge, or fix code
+   yourself.
 4. Verdict — exactly one of:
    - `drover task pass <your-id> <task-id> --note "<what you verified>"`
    - `drover task fail <your-id> <task-id> --reason "<numbered issues with file:line>"`

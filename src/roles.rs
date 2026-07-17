@@ -91,9 +91,25 @@ mod tests {
     }
 
     #[test]
+    fn alias_resolves_to_canonical_workspace_override() {
+        // The ONE observable effect of canonicalizing inside load_role: a
+        // legacy alias must resolve to the CANONICAL override file. Removing
+        // `let role = canonical_role(role);` makes this fail — load_role would
+        // look for manager.md, miss, and fall back to the builtin prompt.
+        let tmp = tempfile::tempdir().unwrap();
+        let roles = tmp.path().join(".drover/roles");
+        std::fs::create_dir_all(&roles).unwrap();
+        std::fs::write(roles.join("orchestrator.md"), "CUSTOM").unwrap();
+        assert_eq!(load_role(tmp.path(), "manager").unwrap(), "CUSTOM");
+    }
+
+    #[test]
     fn every_builtin_has_a_prompt() {
         for role in BUILTIN_ROLES {
-            assert!(default_role_prompt(role).is_some(), "missing prompt for {role}");
+            assert!(
+                default_role_prompt(role).is_some(),
+                "missing prompt for {role}"
+            );
         }
     }
 }
