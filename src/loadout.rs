@@ -169,6 +169,7 @@ fn loadout_path(workspace: &Path, class: &str) -> Result<PathBuf> {
 /// Load a class loadout; a missing file is a bare default (class name +
 /// emblem, everything inherited).
 pub fn load(workspace: &Path, class: &str) -> Result<Loadout> {
+    let class = crate::roles::canonical_role(class);
     let path = loadout_path(workspace, class)?;
     if !path.exists() {
         return Ok(Loadout::new(class));

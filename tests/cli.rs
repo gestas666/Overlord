@@ -436,3 +436,16 @@ fn loadout_rejects_traversal_class_names() {
             .failure();
     }
 }
+
+#[test]
+fn join_normalizes_legacy_role_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    drover(tmp.path())
+        .args(["join", "m1", "--role", "manager"])
+        .assert()
+        .success();
+    let out = drover(tmp.path()).args(["agents", "--json"]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("\"role\":\"orchestrator\""), "got: {text}");
+}

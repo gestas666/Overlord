@@ -451,6 +451,7 @@ fn cmd_join(id: &str, role: Option<&str>, client: Option<&str>) -> Result<()> {
     let store = drover::open_store(&workspace)?;
     // No --role on a fresh id defaults to the id; on an archived id the
     // stored role is preserved (so a plain re-join doesn't corrupt the role).
+    let role = role.map(drover::roles::canonical_role);
     let (actual_id, role, token) = store.register_agent_unique(id, role, client, None)?;
     let role = role.as_str();
     drover::session::write_token(&drover::sessions_dir(&workspace), &actual_id, &token)?;

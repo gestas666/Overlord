@@ -82,8 +82,11 @@ pub fn load_team(workspace: &Path, name: &str) -> Result<TeamConfig> {
     if custom_path.exists() {
         let content = std::fs::read_to_string(&custom_path)
             .with_context(|| format!("failed to read team: {}", custom_path.display()))?;
-        let config: TeamConfig = serde_yaml::from_str(&content)
+        let mut config: TeamConfig = serde_yaml::from_str(&content)
             .with_context(|| format!("failed to parse team: {}", custom_path.display()))?;
+        for a in &mut config.agents {
+            a.role = crate::roles::canonical_role(&a.role).to_string();
+        }
         return Ok(config);
     }
     default_team(name).with_context(|| {

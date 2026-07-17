@@ -80,7 +80,7 @@ Command reference:
 - `drover send <you> <to> "<msg>"` — message an agent (@all broadcasts)
 - `drover task claim <you> <task-id>` — claim an assigned task
 - `drover task done <you> <task-id> --summary "<what+how verified>"` — submit for review
-- `drover task pass|fail <you> <task-id> ...` — inspector verdicts
+- `drover task pass|fail <you> <task-id> ...` — reviewer verdicts
 - `drover task list` / `drover task show <id>` — task state
 - `drover agents` / `drover goal` / `drover pending` / `drover history`
 "#;

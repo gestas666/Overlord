@@ -89,7 +89,7 @@ impl Herder {
         let mut actions = Vec::new();
         let _ = store.touch_agent(SUPERVISOR_ID);
 
-        // 1. Expired leases → requeue and tell the manager (by role, not name).
+        // 1. Expired leases → requeue and tell the orchestrator (by role, not name).
         if let Ok(expired) = store.expired_leases() {
             for task in expired {
                 let owner = task.assigned_to.clone().unwrap_or_default();
@@ -99,10 +99,10 @@ impl Herder {
                         "Task {} ({}) sat claimed past its lease on {owner}. It is requeued — reassign if {owner} is gone.",
                         task.id, task.title
                     );
-                    if let Some(manager) = self.find_by_role(store, "manager") {
+                    if let Some(orchestrator) = self.find_by_role(store, "orchestrator") {
                         let _ = store.send_message(
                             SUPERVISOR_ID,
-                            &manager,
+                            &orchestrator,
                             &notice,
                             KIND_SYSTEM,
                             Some(&task.id),
@@ -110,7 +110,7 @@ impl Herder {
                         );
                     } else {
                         actions.push(format!(
-                            "%DROVER-4-LEASE: no manager online to notify about {}",
+                            "%DROVER-4-LEASE: no orchestrator online to notify about {}",
                             task.id
                         ));
                     }
@@ -203,7 +203,7 @@ impl Herder {
             }
         }
 
-        // 3. All tasks settled → remind the manager to close the goal out.
+        // 3. All tasks settled → remind the orchestrator to close the goal out.
         if !self.all_done_notified {
             if let (Ok(counts), Ok(goal), Ok(done_at)) = (
                 store.task_counts(),
@@ -217,10 +217,10 @@ impl Herder {
                     && counts.claimed == 0
                     && counts.review == 0
                 {
-                    if let Some(manager) = self.find_by_role(store, "manager") {
+                    if let Some(orchestrator) = self.find_by_role(store, "orchestrator") {
                         let _ = store.send_message(
                             SUPERVISOR_ID,
-                            &manager,
+                            &orchestrator,
                             "Every task is settled. If the goal is met, run `drover goal done \"<summary>\"` — otherwise assign what's missing.",
                             KIND_SYSTEM,
                             None,
@@ -229,7 +229,7 @@ impl Herder {
                     }
                     let _ = store.log_event("herd_settled", None, None, None);
                     actions.push(
-                        "%DROVER-5-SETTLED: all tasks settled; asked manager to close out the goal"
+                        "%DROVER-5-SETTLED: all tasks settled; asked orchestrator to close out the goal"
                             .to_string(),
                     );
                     self.all_done_notified = true;
@@ -245,7 +245,7 @@ impl Herder {
             .list_agents(false)
             .ok()?
             .into_iter()
-            .find(|a| a.role == role)
+            .find(|a| crate::roles::canonical_role(&a.role) == role)
             .map(|a| a.id)
     }
 
@@ -598,15 +598,15 @@ pub fn up(workspace: &Path, opts: UpOptions) -> Result<()> {
         }
     }
 
-    // 6. Brief the manager.
-    if team.agents.iter().any(|a| a.role == "manager") {
+    // 6. Brief the orchestrator.
+    if team.agents.iter().any(|a| a.role == "orchestrator") {
         let s = Instant::now();
-        let manager_id = team
+        let orchestrator_id = team
             .agents
             .iter()
-            .find(|a| a.role == "manager")
+            .find(|a| a.role == "orchestrator")
             .map(|a| a.id.clone())
-            .unwrap_or_else(|| "manager".to_string());
+            .unwrap_or_else(|| "orchestrator".to_string());
         let goal_line = store
             .goal()?
             .map(|g| format!("GOAL: {g}"))
@@ -623,12 +623,12 @@ pub fn up(workspace: &Path, opts: UpOptions) -> Result<()> {
             roster.join(", ")
         );
         if store
-            .send_message(SUPERVISOR_ID, &manager_id, &brief, KIND_SYSTEM, None, None)
+            .send_message(SUPERVISOR_ID, &orchestrator_id, &brief, KIND_SYSTEM, None, None)
             .is_ok()
         {
-            stage("manager briefed", s);
+            stage("orchestrator briefed", s);
         } else {
-            println!("  \x1b[33m⚠\x1b[0m manager never joined — brief it manually once it's up");
+            println!("  \x1b[33m⚠\x1b[0m orchestrator never joined — brief it manually once it's up");
         }
     }
 
