@@ -1309,14 +1309,28 @@ fn cmd_stats(remote: bool, since: Option<String>) -> Result<()> {
     Ok(())
 }
 
+/// Look-back window in milliseconds for `stats --remote`. Defaults to 1h and
+/// is clamped to [0, 365d] so the later microsecond conversion cannot overflow.
+/// Unknown units or unparseable/non-positive values fall back to the 1h default.
 #[cfg(feature = "telemetry")]
 fn parse_since(s: Option<String>) -> i64 {
-    // Returns look-back in milliseconds; defaults to 1h.
-    let raw = s.unwrap_or_else(|| "1h".into());
-    let (num, unit) = raw.split_at(raw.trim_end_matches(|c: char| c.is_alphabetic()).len());
-    let n: i64 = num.parse().unwrap_or(1);
-    let mult = match unit { "s" => 1_000, "m" => 60_000, "h" => 3_600_000, "d" => 86_400_000, _ => 3_600_000 };
-    n * mult
+    const HOUR_MS: i64 = 3_600_000;
+    const MAX_MS: i64 = 365 * 86_400_000; // one year
+    let Some(raw) = s else { return HOUR_MS };
+    let digits_end = raw.trim_end_matches(|c: char| c.is_alphabetic()).len();
+    let (num, unit) = raw.split_at(digits_end);
+    let n: i64 = match num.parse() {
+        Ok(n) if n > 0 => n,
+        _ => return HOUR_MS,
+    };
+    let mult = match unit {
+        "s" => 1_000,
+        "m" => 60_000,
+        "h" => HOUR_MS,
+        "d" => 86_400_000,
+        _ => return HOUR_MS, // unknown unit → 1h default, never a silent mis-scale
+    };
+    n.saturating_mul(mult).clamp(0, MAX_MS)
 }
 
 #[cfg(feature = "telemetry")]
@@ -1329,14 +1343,15 @@ fn cmd_stats_remote(since: Option<String>) -> Result<()> {
     }
     let client = drover::telemetry::client::OtlpClient::from_config(&cfg.telemetry);
     let now_ms = drover::util::now_ms();
-    let end_us = now_ms * 1_000;
-    let start_us = (now_ms - parse_since(since)) * 1_000;
+    let lookback = parse_since(since);
+    let end_us = now_ms.saturating_mul(1_000);
+    let start_us = (now_ms - lookback).saturating_mul(1_000);
     let sql = format!(
         "SELECT drover_kind AS kind, COUNT(*) AS n FROM \"{}\" GROUP BY drover_kind ORDER BY n DESC",
         cfg.telemetry.stream);
     match client.search(&sql, start_us, end_us) {
         Ok(v) => {
-            println!("REMOTE STATS (OpenObserve, since {}):", since_label());
+            println!("REMOTE STATS (OpenObserve, since {}):", since_label(lookback));
             if let Some(hits) = v["hits"].as_array() {
                 for h in hits {
                     println!("  {:<16} {}", h["kind"].as_str().unwrap_or("?"), h["n"]);
@@ -1351,8 +1366,11 @@ fn cmd_stats_remote(since: Option<String>) -> Result<()> {
     }
 }
 
+/// Human label for the resolved look-back window (echoes what was actually used).
 #[cfg(feature = "telemetry")]
-fn since_label() -> &'static str { "window" }
+fn since_label(ms: i64) -> String {
+    fmt_duration(ms)
+}
 
 #[cfg(feature = "telemetry")]
 fn cmd_export(_flush: bool) -> Result<()> {
