@@ -3,6 +3,10 @@ use crate::config::{telemetry_auth_from_env, TelemetryConfig};
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 
+/// Overall per-request timeout for OTLP POST/search calls, so an unresponsive
+/// sink can never stall the supervisor tick that drives log/metric export.
+const HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub struct OtlpClient {
     endpoint: String,
     org: String,
@@ -30,6 +34,7 @@ impl OtlpClient {
     /// caller decides), Err only on transport failure.
     fn post(&self, url: &str, payload: &Value) -> Result<u16> {
         let mut req = ureq::post(url)
+            .timeout(HTTP_TIMEOUT)
             .set("Content-Type", "application/json")
             .set("stream-name", &self.stream);
         if let Some(h) = self.auth_header() {
@@ -57,7 +62,9 @@ impl OtlpClient {
         let url = format!("{}/api/{}/_search", self.endpoint, self.org);
         let body = json!({ "query": {
             "sql": sql, "start_time": start_us, "end_time": end_us, "from": 0, "size": 100 } });
-        let mut req = ureq::post(&url).set("Content-Type", "application/json");
+        let mut req = ureq::post(&url)
+            .timeout(HTTP_TIMEOUT)
+            .set("Content-Type", "application/json");
         if let Some(h) = self.auth_header() {
             req = req.set("Authorization", &h);
         }
