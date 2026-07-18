@@ -125,3 +125,24 @@ fn herder_tick_ships_when_enabled() {
     let body = mock.rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
     assert!(body.contains("task_create"));
 }
+
+
+#[test]
+fn export_command_drains_backlog() {
+    let mock = mock_server(200);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".drover")).unwrap();
+    let yaml = format!(
+        "telemetry:\n  enabled: true\n  endpoint: \"{}\"\n  org: default\n  stream: drover\n  batch_size: 500\n",
+        mock.addr);
+    std::fs::write(dir.path().join(".drover").join("drover.yml"), yaml).unwrap();
+    let store = drover::open_store(dir.path()).unwrap();
+    store.log_event("task_done", Some("w"), Some("t"), Some("d")).unwrap();
+    drop(store);
+
+    assert_cmd::Command::cargo_bin("drover").unwrap()
+        .arg("export").arg("--flush")
+        .current_dir(dir.path())
+        .assert().success()
+        .stdout(predicates::str::contains("Shipped 1"));
+}

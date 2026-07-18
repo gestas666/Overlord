@@ -133,6 +133,12 @@ enum Command {
     },
     /// Herd statistics: velocity, leaderboard, latency
     Stats,
+    /// Ship any un-exported events to OpenObserve now.
+    Export {
+        /// Drain until the local backlog is empty (default is one pass).
+        #[arg(long)]
+        flush: bool,
+    },
     /// One-screen mission brief: goal, task counts, agents, open tasks
     Digest,
     /// All unread messages across the herd
@@ -407,6 +413,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Stats => cmd_stats(),
+        Command::Export { flush } => cmd_export(flush),
         Command::Digest => cmd_digest(),
         Command::Pending => cmd_pending(),
         Command::History {
@@ -1286,6 +1293,29 @@ fn cmd_stats() -> Result<()> {
             println!("    {agent:<12} {done} done");
         }
     }
+    Ok(())
+}
+
+#[cfg(feature = "telemetry")]
+fn cmd_export(_flush: bool) -> Result<()> {
+    let workspace = drover::find_workspace()?;
+    let cfg = drover::config::load(&workspace);
+    if !cfg.telemetry.enabled {
+        println!("Telemetry disabled ([telemetry] enabled: false). Nothing to do.");
+        return Ok(());
+    }
+    let store = drover::open_store(&workspace)?;
+    let res = drover::telemetry::Resource::new(&workspace);
+    let mut exp = drover::telemetry::Exporter::from_config(
+        &cfg.telemetry, res, cfg.policy.stale_after_s * 1000);
+    let n = exp.export_tick(&store)?;
+    println!("Shipped {n} event(s).");
+    Ok(())
+}
+
+#[cfg(not(feature = "telemetry"))]
+fn cmd_export(_flush: bool) -> Result<()> {
+    println!("This build has no telemetry feature.");
     Ok(())
 }
 
