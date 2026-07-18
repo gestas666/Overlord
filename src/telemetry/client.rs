@@ -75,9 +75,18 @@ impl OtlpClient {
         Ok(serde_json::from_str(&text)?)
     }
 
-    /// Cheap reachability probe for `drover doctor`.
+    /// Cheap reachability probe for `drover doctor`. A server that answers
+    /// with ANY HTTP status (even non-2xx) counts as reachable; only a
+    /// transport failure (connection refused, DNS, timeout) is unreachable.
     pub fn reachable(&self) -> bool {
-        ureq::get(&self.endpoint).timeout(std::time::Duration::from_millis(800)).call().is_ok()
+        match ureq::get(&self.endpoint)
+            .timeout(std::time::Duration::from_millis(800))
+            .call()
+        {
+            Ok(_) => true,
+            Err(ureq::Error::Status(_, _)) => true,
+            Err(_) => false,
+        }
     }
 }
 
