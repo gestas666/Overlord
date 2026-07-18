@@ -21,6 +21,9 @@ pub struct MainConfig {
     /// Git worktree isolation for writing agents.
     #[serde(default)]
     pub git: GitConfig,
+    /// OpenTelemetry export to OpenObserve. Disabled by default.
+    #[serde(default)]
+    pub telemetry: TelemetryConfig,
 }
 
 impl Default for MainConfig {
@@ -30,6 +33,7 @@ impl Default for MainConfig {
             team: "dev".to_string(),
             policy: PolicyConfig::default(),
             git: GitConfig::default(),
+            telemetry: TelemetryConfig::default(),
         }
     }
 }
@@ -85,6 +89,45 @@ impl Default for GitConfig {
     }
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default)]
+pub struct TelemetryConfig {
+    /// Master switch. When false, drover emits nothing (v0.2.0 behavior).
+    pub enabled: bool,
+    /// OpenObserve base URL; the exporter appends `/api/{org}/v1/{logs,metrics}`.
+    pub endpoint: String,
+    /// OpenObserve organization.
+    pub org: String,
+    /// Target stream name (also the SQL table in `_search`).
+    pub stream: String,
+    /// Max event rows per OTLP POST.
+    pub batch_size: i64,
+}
+
+impl Default for TelemetryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            endpoint: "http://localhost:5080".into(),
+            org: "default".into(),
+            stream: "drover".into(),
+            batch_size: 500,
+        }
+    }
+}
+
+/// Basic-auth credentials for OpenObserve, read ONLY from the environment.
+/// Never stored in `drover.yml`. Prefers DROVER_* then ZO_ROOT_USER_*.
+pub fn telemetry_auth_from_env() -> Option<(String, String)> {
+    let user = std::env::var("DROVER_OTLP_USER")
+        .or_else(|_| std::env::var("ZO_ROOT_USER_EMAIL"))
+        .ok()?;
+    let pass = std::env::var("DROVER_OTLP_PASSWORD")
+        .or_else(|_| std::env::var("ZO_ROOT_USER_PASSWORD"))
+        .ok()?;
+    Some((user, pass))
+}
+
 pub fn config_path(workspace: &Path) -> PathBuf {
     workspace.join(".drover").join(CONFIG_FILE)
 }
@@ -125,4 +168,32 @@ fn header_comment() -> String {
 # `git.integration` (rebase|merge) picks how a finished branch folds back into main.
 "
     .to_string()
+}
+
+#[cfg(test)]
+mod telemetry_config_tests {
+    use super::*;
+
+    #[test]
+    fn telemetry_defaults_disabled_and_localhost() {
+        let c = TelemetryConfig::default();
+        assert!(!c.enabled);
+        assert_eq!(c.endpoint, "http://localhost:5080");
+        assert_eq!(c.org, "default");
+        assert_eq!(c.stream, "drover");
+        assert_eq!(c.batch_size, 500);
+    }
+
+    #[test]
+    fn missing_telemetry_block_yields_defaults() {
+        let c: MainConfig = serde_yaml::from_str("host: herdr\nteam: dev\n").unwrap();
+        assert!(!c.telemetry.enabled);
+    }
+
+    #[test]
+    fn serialized_config_has_no_auth_keys() {
+        let yaml = serde_yaml::to_string(&MainConfig::default()).unwrap();
+        assert!(!yaml.contains("user"), "auth must never serialize into config");
+        assert!(!yaml.contains("password"));
+    }
 }
