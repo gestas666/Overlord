@@ -337,6 +337,58 @@ fn write_mcp_config(class: &str, gear: &[String], mcp_dir: &Path) -> Result<Opti
     Ok(Some(path))
 }
 
+/// A parsed subagent definition: `name` (frontmatter `name` or file stem),
+/// the raw frontmatter mapping (description, tools, model, …), and the body
+/// (the Markdown system prompt).
+#[derive(Debug, Clone)]
+pub struct SubagentDef {
+    pub name: String,
+    pub frontmatter: serde_yaml::Mapping,
+    pub body: String,
+}
+
+/// Parse a `.claude/agents/*.md` file: optional `---`-delimited YAML
+/// frontmatter followed by a Markdown body. `stem` is the fallback name when
+/// frontmatter has no `name`.
+pub fn parse_subagent_md(stem: &str, content: &str) -> SubagentDef {
+    let (frontmatter, body) = split_frontmatter(content);
+    let name = frontmatter
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| stem.to_string());
+    SubagentDef { name, frontmatter, body }
+}
+
+fn split_frontmatter(content: &str) -> (serde_yaml::Mapping, String) {
+    let trimmed = content.strip_prefix('\u{feff}').unwrap_or(content);
+    if let Some(rest) = trimmed.strip_prefix("---\n") {
+        if let Some(end) = rest.find("\n---") {
+            let yaml = &rest[..end];
+            let body = rest[end + 4..].trim_start_matches('\n').to_string();
+            if let Ok(serde_yaml::Value::Mapping(map)) = serde_yaml::from_str(yaml) {
+                return (map, body);
+            }
+        }
+    }
+    (serde_yaml::Mapping::new(), content.trim().to_string())
+}
+
+/// Subagents drover ships, embedded at compile time so they resolve in any
+/// install (no runtime asset path). These are the role-respecting defaults.
+pub fn bundled_subagents() -> Vec<(&'static str, &'static str)> {
+    vec![
+        (
+            "code-architect",
+            include_str!("../assets/subagents/code-architect.md"),
+        ),
+        (
+            "web-researcher",
+            include_str!("../assets/subagents/web-researcher.md"),
+        ),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -477,5 +529,38 @@ mod tests {
         let b = l.briefing().unwrap();
         assert!(b.contains("Subagents"));
         assert!(b.contains("code-architect"));
+    }
+
+    #[test]
+    fn parse_md_splits_frontmatter_and_body() {
+        let md = "---\nname: x\ndescription: does x\ntools: Read, Grep\nmodel: opus\n---\nYou are X.\nDo the thing.\n";
+        let def = parse_subagent_md("fallback", md);
+        assert_eq!(def.name, "x");
+        assert_eq!(def.body.trim(), "You are X.\nDo the thing.");
+        assert_eq!(
+            def.frontmatter.get("description").and_then(|v| v.as_str()),
+            Some("does x")
+        );
+    }
+
+    #[test]
+    fn parse_md_without_frontmatter_uses_stem_and_whole_body() {
+        let def = parse_subagent_md("planner", "just a prompt, no frontmatter");
+        assert_eq!(def.name, "planner");
+        assert_eq!(def.body.trim(), "just a prompt, no frontmatter");
+        assert!(def.frontmatter.is_empty());
+    }
+
+    #[test]
+    fn bundled_set_ships_the_defaults_and_parses() {
+        let bundled = bundled_subagents();
+        let names: Vec<&str> = bundled.iter().map(|(n, _)| *n).collect();
+        assert!(names.contains(&"code-architect"));
+        assert!(names.contains(&"web-researcher"));
+        for (name, md) in bundled {
+            let def = parse_subagent_md(name, md);
+            assert_eq!(def.name, name, "frontmatter name must match file stem");
+            assert!(!def.body.trim().is_empty());
+        }
     }
 }
