@@ -71,15 +71,16 @@ impl Loadout {
         }
     }
 
-    /// Decorate a base runtime with this loadout's model and MCP gear flags.
-    /// The base is chosen by the caller (team-agent override → loadout
-    /// runtime → team runtime). `mcp_dir` is where a generated MCP config may
-    /// be written (only when gear is equipped and the CLI supports it); pass
-    /// the workspace `.drover/mcp` dir.
-    pub fn arm(&self, base: &Runtime, mcp_dir: &Path) -> (Runtime, Vec<String>) {
+    /// Decorate a base runtime with this loadout's model, MCP gear, and
+    /// subagent flags. The base is chosen by the caller (team-agent
+    /// override → loadout runtime → team runtime). `workspace` is the
+    /// project root; the MCP config dir and subagent search dirs are both
+    /// derived from it.
+    pub fn arm(&self, base: &Runtime, workspace: &Path) -> (Runtime, Vec<String>) {
         let mut runtime = base.clone();
         let mut warnings = Vec::new();
         let caps = cli_caps(&runtime.command);
+        let mcp_dir = mcp_dir(workspace);
 
         if let (Some(model), Some(flag)) = (&self.model, caps.model_flag) {
             if !runtime.args.iter().any(|a| a == "--model" || a == "-m") {
@@ -90,7 +91,7 @@ impl Loadout {
 
         if !self.gear.is_empty() {
             if caps.mcp {
-                match write_mcp_config(&self.class, &self.gear, mcp_dir) {
+                match write_mcp_config(&self.class, &self.gear, &mcp_dir) {
                     Ok(Some(path)) => {
                         runtime.args.push("--mcp-config".to_string());
                         runtime.args.push(path.to_string_lossy().into_owned());
@@ -105,6 +106,30 @@ impl Loadout {
             } else {
                 warnings.push(format!(
                     "{}: MCP gear is only auto-wired for the claude CLI (runtime is {})",
+                    self.class, caps.family
+                ));
+            }
+        }
+
+        if !self.subagents.is_empty() {
+            if caps.subagents {
+                let mut defs = Vec::new();
+                for name in &self.subagents {
+                    match resolve_subagent(workspace, name) {
+                        Some(def) => defs.push(def),
+                        None => warnings.push(format!(
+                            "{}: subagent '{name}' not found in .claude/agents or the bundled set — skipped",
+                            self.class
+                        )),
+                    }
+                }
+                if !defs.is_empty() {
+                    runtime.args.push("--agents".to_string());
+                    runtime.args.push(agents_json(&defs).to_string());
+                }
+            } else {
+                warnings.push(format!(
+                    "{}: subagents are only wired for the claude CLI (runtime is {})",
                     self.class, caps.family
                 ));
             }
@@ -170,6 +195,7 @@ pub struct CliCaps {
     pub family: &'static str,
     pub model_flag: Option<&'static str>,
     pub mcp: bool,
+    pub subagents: bool,
 }
 
 /// Verified 2026-07-17 against `<bin> --help 2>&1 | grep -iE "model"` for
@@ -181,23 +207,24 @@ pub struct CliCaps {
 /// droid's --help has zero mentions of "model" anywhere — it does NOT.
 pub fn cli_caps(command: &str) -> CliCaps {
     let base = command.rsplit('/').next().unwrap_or(command);
-    let caps = |family, model_flag, mcp| CliCaps {
+    let caps = |family, model_flag, mcp, subagents| CliCaps {
         family,
         model_flag,
         mcp,
+        subagents,
     };
     match base {
-        "claude" => caps("claude", Some("--model"), true),
-        "gemini" => caps("gemini", Some("-m"), false),
-        "codex" => caps("codex", Some("-m"), false),
-        "opencode" => caps("opencode", Some("--model"), false),
-        "grok" => caps("grok", Some("--model"), false),
-        "agy" => caps("agy", Some("--model"), false),
-        "droid" => caps("droid", None, false),
-        "pi" => caps("pi", Some("--model"), false),
-        "omp" => caps("omp", Some("--model"), false),
-        "devin" => caps("devin", Some("--model"), false),
-        _ => caps("other", None, false),
+        "claude" => caps("claude", Some("--model"), true, true),
+        "gemini" => caps("gemini", Some("-m"), false, false),
+        "codex" => caps("codex", Some("-m"), false, false),
+        "opencode" => caps("opencode", Some("--model"), false, false),
+        "grok" => caps("grok", Some("--model"), false, false),
+        "agy" => caps("agy", Some("--model"), false, false),
+        "droid" => caps("droid", None, false, false),
+        "pi" => caps("pi", Some("--model"), false, false),
+        "omp" => caps("omp", Some("--model"), false, false),
+        "devin" => caps("devin", Some("--model"), false, false),
+        _ => caps("other", None, false, false),
     }
 }
 
@@ -766,5 +793,49 @@ mod tests {
         assert_eq!(v["b"]["tools"], serde_json::json!(["WebFetch", "Read"]));
         // `name` is the KEY, not duplicated inside the value
         assert!(v["a"].get("name").is_none());
+    }
+
+    #[test]
+    fn caps_subagents_only_for_claude() {
+        assert!(cli_caps("claude").subagents);
+        for other in ["gemini", "codex", "opencode", "grok", "agy", "droid", "pi", "omp", "devin", "mystery"] {
+            assert!(!cli_caps(other).subagents, "{other} must not claim subagents");
+        }
+    }
+
+    #[test]
+    fn arm_injects_agents_for_claude() {
+        let mut l = Loadout::new("worker");
+        l.subagents = vec!["code-architect".to_string(), "web-researcher".to_string()];
+        let base = Runtime { command: "claude".to_string(), args: vec![] };
+        let (armed, warnings) = l.arm(&base, Path::new("/tmp/no-such-ws"));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let i = armed.args.iter().position(|a| a == "--agents").expect("--agents present");
+        let json: serde_json::Value = serde_json::from_str(&armed.args[i + 1]).unwrap();
+        assert!(json.get("code-architect").is_some());
+        assert!(json.get("web-researcher").is_some());
+    }
+
+    #[test]
+    fn arm_skips_agents_for_non_claude_with_warning() {
+        let mut l = Loadout::new("worker");
+        l.subagents = vec!["code-architect".to_string()];
+        let base = Runtime { command: "gemini".to_string(), args: vec![] };
+        let (armed, warnings) = l.arm(&base, Path::new("/tmp/no-such-ws"));
+        assert!(!armed.args.iter().any(|a| a == "--agents"));
+        assert!(warnings.iter().any(|w| w.contains("subagents")));
+    }
+
+    #[test]
+    fn arm_drops_unknown_subagent_with_warning() {
+        let mut l = Loadout::new("worker");
+        l.subagents = vec!["code-architect".to_string(), "ghost".to_string()];
+        let base = Runtime { command: "claude".to_string(), args: vec![] };
+        let (armed, warnings) = l.arm(&base, Path::new("/tmp/no-such-ws"));
+        let i = armed.args.iter().position(|a| a == "--agents").unwrap();
+        let json: serde_json::Value = serde_json::from_str(&armed.args[i + 1]).unwrap();
+        assert!(json.get("code-architect").is_some());
+        assert!(json.get("ghost").is_none());
+        assert!(warnings.iter().any(|w| w.contains("ghost")));
     }
 }

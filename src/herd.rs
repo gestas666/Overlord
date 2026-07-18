@@ -516,7 +516,7 @@ impl Herder {
             .and_then(|a| a.runtime.clone())
             .or_else(|| loadout.runtime.clone())
             .unwrap_or(team.runtime.clone());
-        let (runtime, warnings) = loadout.arm(&base, &crate::loadout::mcp_dir(&self.workspace));
+        let (runtime, warnings) = loadout.arm(&base, &self.workspace);
         for warning in warnings {
             let _ = store.log_event("loadout_warn", Some(agent_id), None, Some(&warning));
         }
@@ -824,7 +824,6 @@ pub fn up(workspace: &Path, opts: UpOptions) -> Result<()> {
     }
 
     // 5. Spawn agents (armed with their class loadout), inject joins, wait.
-    let mcp_dir = crate::loadout::mcp_dir(workspace);
     let is_repo = crate::gitspace::is_git_repo(workspace);
     let isolate = !opts.no_isolation && config.git.isolation != "off" && is_repo;
     let mut isolation_off_logged = false;
@@ -843,7 +842,7 @@ pub fn up(workspace: &Path, opts: UpOptions) -> Result<()> {
             .clone()
             .or_else(|| loadout.runtime.clone())
             .unwrap_or_else(|| team.runtime.clone());
-        let (runtime, warnings) = loadout.arm(&base, &mcp_dir);
+        let (runtime, warnings) = loadout.arm(&base, workspace);
         for warning in &warnings {
             println!("  \x1b[33m⚠\x1b[0m {warning}");
         }
