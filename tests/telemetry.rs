@@ -103,3 +103,25 @@ fn failed_post_leaves_checkpoint_for_retry() {
     // Checkpoint untouched: the event is still pending (OBS-N03).
     assert_eq!(store.get_meta("telemetry.last_shipped_id").unwrap(), None);
 }
+
+
+#[test]
+fn herder_tick_ships_when_enabled() {
+    let mock = mock_server(200);
+    let dir = tempfile::tempdir().unwrap();
+    // Write an enabled telemetry config pointing at the mock.
+    std::fs::create_dir_all(dir.path().join(".drover")).unwrap();
+    let yaml = format!(
+        "host: herdr\nteam: dev\ntelemetry:\n  enabled: true\n  endpoint: \"{}\"\n  org: default\n  stream: drover\n  batch_size: 500\n",
+        mock.addr);
+    std::fs::write(dir.path().join(".drover").join("drover.yml"), yaml).unwrap();
+
+    let store = drover::open_store(dir.path()).unwrap();
+    store.log_event("task_create", Some("w"), Some("t"), Some("x")).unwrap();
+
+    let mut herder = drover::herd::Herder::new(dir.path(), None);
+    let _ = herder.tick(&store);
+
+    let body = mock.rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    assert!(body.contains("task_create"));
+}

@@ -153,11 +153,24 @@ pub struct Herder {
     pub host: Option<Box<dyn PaneHost>>,
     pub policy: Policy,
     all_done_notified: bool,
+    #[cfg(feature = "telemetry")]
+    exporter: Option<crate::telemetry::Exporter>,
 }
 
 impl Herder {
     pub fn new(workspace: &Path, host: Option<Box<dyn PaneHost>>) -> Self {
         let cfg = crate::config::load(workspace).policy;
+        #[cfg(feature = "telemetry")]
+        let exporter = {
+            let full = crate::config::load(workspace);
+            if full.telemetry.enabled {
+                let res = crate::telemetry::Resource::new(workspace);
+                Some(crate::telemetry::Exporter::from_config(
+                    &full.telemetry, res, cfg.stale_after_s * 1000))
+            } else {
+                None
+            }
+        };
         Self {
             workspace: workspace.to_path_buf(),
             host,
@@ -170,6 +183,8 @@ impl Herder {
                 momentum_cooldown_ms: cfg.momentum_cooldown_s * 1000,
             },
             all_done_notified: false,
+            #[cfg(feature = "telemetry")]
+            exporter,
         }
     }
 
@@ -345,6 +360,13 @@ impl Herder {
 
         // 4. Momentum: prod whoever is the bottleneck when work exists but nobody's moving it.
         actions.extend(self.momentum_pass(store).unwrap_or_default());
+
+        #[cfg(feature = "telemetry")]
+        if let Some(exp) = self.exporter.as_mut() {
+            if let Err(e) = exp.export_tick(store) {
+                actions.push(format!("%DROVER-6-OTLP: export deferred ({e})"));
+            }
+        }
 
         actions
     }
