@@ -410,6 +410,73 @@ pub fn bundled_subagents() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
+/// Directories to scan for `.claude/agents/*.md`, highest precedence first:
+/// project workspace, then the user's home library.
+fn subagent_dirs(workspace: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![workspace.join(".claude").join("agents")];
+    if let Some(home) = std::env::var_os("HOME") {
+        dirs.push(PathBuf::from(home).join(".claude").join("agents"));
+    }
+    dirs
+}
+
+fn read_agent_stems(dir: &Path) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "md") {
+                if let Some(stem) = path.file_stem().map(|s| s.to_string_lossy().into_owned()) {
+                    if let Ok(content) = std::fs::read_to_string(&path) {
+                        out.push((stem, content));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// All subagent names selectable for a loadout: project `.claude/agents/`,
+/// then user `~/.claude/agents/`, then drover-bundled — deduped (highest
+/// precedence kept) and sorted for display.
+pub fn available_subagents(workspace: &Path) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut push = |name: String| {
+        if seen.insert(name.clone()) {
+            names.push(name);
+        }
+    };
+    for dir in subagent_dirs(workspace) {
+        for (stem, content) in read_agent_stems(&dir) {
+            push(parse_subagent_md(&stem, &content).name);
+        }
+    }
+    for (name, _) in bundled_subagents() {
+        push(name.to_string());
+    }
+    names.sort();
+    names
+}
+
+/// Resolve a subagent name to its definition from the highest-precedence
+/// source that defines it (project > user > bundled). None if undefined.
+pub fn resolve_subagent(workspace: &Path, name: &str) -> Option<SubagentDef> {
+    for dir in subagent_dirs(workspace) {
+        for (stem, content) in read_agent_stems(&dir) {
+            let def = parse_subagent_md(&stem, &content);
+            if def.name == name {
+                return Some(def);
+            }
+        }
+    }
+    bundled_subagents()
+        .into_iter()
+        .find(|(n, _)| *n == name)
+        .map(|(n, md)| parse_subagent_md(n, md))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -614,5 +681,43 @@ mod tests {
             assert_eq!(def.name, name, "frontmatter name must match file stem");
             assert!(!def.body.trim().is_empty());
         }
+    }
+
+    #[test]
+    fn available_merges_project_and_bundled_deduped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join(".claude").join("agents");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("my-helper.md"), "---\nname: my-helper\ndescription: mine\n---\nhi").unwrap();
+        // A project file overriding a bundled name.
+        std::fs::write(proj.join("code-architect.md"), "---\nname: code-architect\ndescription: MINE\n---\nlocal").unwrap();
+
+        let names = available_subagents(tmp.path());
+        assert!(names.contains(&"my-helper".to_string()));
+        assert!(names.contains(&"code-architect".to_string()));
+        assert!(names.contains(&"web-researcher".to_string())); // bundled still present
+        // deduped: code-architect appears once
+        assert_eq!(names.iter().filter(|n| *n == "code-architect").count(), 1);
+        // sorted
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(names, sorted);
+    }
+
+    #[test]
+    fn resolve_prefers_project_over_bundled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join(".claude").join("agents");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("code-architect.md"), "---\nname: code-architect\ndescription: MINE\n---\nlocal body").unwrap();
+
+        let def = resolve_subagent(tmp.path(), "code-architect").unwrap();
+        assert_eq!(def.body.trim(), "local body");
+        assert_eq!(def.frontmatter.get("description").and_then(|v| v.as_str()), Some("MINE"));
+
+        // A name that exists only in the bundled set resolves to the bundled def.
+        assert!(resolve_subagent(tmp.path(), "web-researcher").is_some());
+        // An unknown name resolves to None.
+        assert!(resolve_subagent(tmp.path(), "nope").is_none());
     }
 }
