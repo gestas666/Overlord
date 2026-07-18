@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.4.0] — 2026-07-18
 - Loadouts: per-class `subagents:` list — Claude Code subagents wired into the
   `claude` spawn via `--agents`
 - Merged subagent library: project (`.claude/agents/`), user, and bundled
