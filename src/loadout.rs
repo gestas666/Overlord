@@ -361,9 +361,13 @@ pub fn parse_subagent_md(stem: &str, content: &str) -> SubagentDef {
 }
 
 fn split_frontmatter(content: &str) -> (serde_yaml::Mapping, String) {
-    let trimmed = content.strip_prefix('\u{feff}').unwrap_or(content);
-    if let Some(rest) = trimmed.strip_prefix("---\n") {
-        if let Some(end) = rest.find("\n---") {
+    // Strip a leading BOM, then normalize CRLF -> LF into an owned string so
+    // the fence logic below only ever has to handle LF input, and the
+    // no-frontmatter fallback never leaks a BOM into the body.
+    let no_bom = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let normalized = no_bom.replace("\r\n", "\n");
+    if let Some(rest) = normalized.strip_prefix("---\n") {
+        if let Some(end) = find_closing_fence(rest) {
             let yaml = &rest[..end];
             let body = rest[end + 4..].trim_start_matches('\n').to_string();
             if let Ok(serde_yaml::Value::Mapping(map)) = serde_yaml::from_str(yaml) {
@@ -371,7 +375,24 @@ fn split_frontmatter(content: &str) -> (serde_yaml::Mapping, String) {
             }
         }
     }
-    (serde_yaml::Mapping::new(), content.trim().to_string())
+    (serde_yaml::Mapping::new(), normalized.trim().to_string())
+}
+
+/// Find the byte offset of a line-anchored `\n---` closing fence in `rest`.
+/// The `---` must be immediately followed by a newline or end-of-input, so
+/// a glued line like `\n---description` is rejected rather than treated as
+/// a terminator.
+fn find_closing_fence(rest: &str) -> Option<usize> {
+    let mut search_from = 0;
+    while let Some(rel) = rest[search_from..].find("\n---") {
+        let idx = search_from + rel;
+        let after = idx + 4;
+        if after == rest.len() || rest[after..].starts_with('\n') {
+            return Some(idx);
+        }
+        search_from = idx + 1;
+    }
+    None
 }
 
 /// Subagents drover ships, embedded at compile time so they resolve in any
@@ -549,6 +570,37 @@ mod tests {
         assert_eq!(def.name, "planner");
         assert_eq!(def.body.trim(), "just a prompt, no frontmatter");
         assert!(def.frontmatter.is_empty());
+    }
+
+    #[test]
+    fn parse_md_handles_crlf_frontmatter() {
+        let md = "---\r\nname: x\r\n---\r\nBody\r\n";
+        let def = parse_subagent_md("fallback", md);
+        assert_eq!(
+            def.frontmatter.get("name").and_then(|v| v.as_str()),
+            Some("x")
+        );
+        assert_eq!(def.body.trim(), "Body");
+        assert!(!def.body.contains('\r'));
+    }
+
+    #[test]
+    fn parse_md_strips_bom_with_no_frontmatter() {
+        let def = parse_subagent_md("planner", "\u{feff}just a prompt, no frontmatter");
+        assert!(!def.body.starts_with('\u{feff}'));
+        assert_eq!(def.body, "just a prompt, no frontmatter");
+    }
+
+    #[test]
+    fn parse_md_rejects_glued_terminator() {
+        // "---description" has no newline after the fence, so it is not a
+        // valid closing terminator; the whole input falls back to the
+        // no-frontmatter body (empty frontmatter, name from stem).
+        let md = "---\nname: x\n---description\nBody\n";
+        let def = parse_subagent_md("fallback", md);
+        assert!(def.frontmatter.is_empty());
+        assert_eq!(def.name, "fallback");
+        assert_eq!(def.body, md.trim());
     }
 
     #[test]
