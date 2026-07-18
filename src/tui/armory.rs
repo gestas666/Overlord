@@ -36,6 +36,8 @@ enum Row {
     AddPerk,
     Gear(usize),
     AddGear,
+    Subagent(usize),
+    AddSubagent,
 }
 
 pub struct Armory {
@@ -51,6 +53,7 @@ pub struct Armory {
     flash: Option<(Instant, String)>,
     runtimes: Vec<String>,
     mcp_available: Vec<String>,
+    subagents_available: Vec<String>,
     roles: Vec<String>,
 }
 
@@ -71,6 +74,7 @@ impl Armory {
             flash: None,
             runtimes: loadout::installed_runtimes(),
             mcp_available: loadout::available_mcp_servers(),
+            subagents_available: loadout::available_subagents(workspace),
             roles: crate::roles::list_roles(workspace),
         }
     }
@@ -107,6 +111,10 @@ impl Armory {
             rows.push(Row::Gear(i));
         }
         rows.push(Row::AddGear);
+        for i in 0..loadout.subagents.len() {
+            rows.push(Row::Subagent(i));
+        }
+        rows.push(Row::AddSubagent);
         rows
     }
 
@@ -184,6 +192,29 @@ impl Armory {
                     self.flash("no MCP servers found in ~/.claude.json");
                 } else {
                     self.flash("all available gear already equipped");
+                }
+            }
+        }
+    }
+
+    fn add_subagent(&mut self) {
+        let available = self.subagents_available.clone();
+        let loadout = self.loadout();
+        let next = available
+            .iter()
+            .find(|s| !loadout.subagents.contains(s))
+            .cloned();
+        match next {
+            Some(sub) => {
+                loadout.subagents.push(sub.clone());
+                self.mark_dirty();
+                self.flash(format!("equipped {sub}"));
+            }
+            None => {
+                if available.is_empty() {
+                    self.flash("no subagents found (.claude/agents + bundled)");
+                } else {
+                    self.flash("all available subagents already equipped");
                 }
             }
         }
@@ -276,6 +307,21 @@ impl Armory {
                     }
                 }
                 Row::AddGear => self.add_gear(),
+                Row::Subagent(i) => {
+                    let removed = {
+                        let loadout = self.loadout();
+                        if i < loadout.subagents.len() {
+                            Some(loadout.subagents.remove(i))
+                        } else {
+                            None
+                        }
+                    };
+                    if removed.is_some() {
+                        self.mark_dirty();
+                        self.row = self.row.saturating_sub(1);
+                    }
+                }
+                Row::AddSubagent => self.add_subagent(),
             },
             KeyCode::Char('s') => self.save(),
             _ => {}
@@ -491,6 +537,28 @@ impl Armory {
             row_style(Row::AddGear).fg(theme::DIM),
         )));
 
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "  SUBAGENTS — specialists wired in at spawn (claude)",
+            Style::default().fg(theme::DIM),
+        )));
+        for (i, sub) in loadout.subagents.iter().enumerate() {
+            lines.push(Line::from(vec![
+                Span::styled("   ✦ ", Style::default().fg(theme::ACCENT)),
+                Span::styled(sub.clone(), row_style(Row::Subagent(i)).fg(theme::TEXT)),
+                Span::styled("  ⏎ unequip", Style::default().fg(theme::FAINT)),
+            ]));
+        }
+        let subs_unequipped = self
+            .subagents_available
+            .iter()
+            .filter(|s| !loadout.subagents.contains(s))
+            .count();
+        lines.push(Line::from(Span::styled(
+            format!("   + equip subagent ({subs_unequipped} available)"),
+            row_style(Row::AddSubagent).fg(theme::DIM),
+        )));
+
         // Stats footer.
         lines.push(Line::from(""));
         let total = missions + retries;
@@ -533,5 +601,29 @@ fn default_args_for(command: &str) -> Vec<String> {
         "gemini" => vec!["--yolo".to_string()],
         "codex" => vec!["--full-auto".to_string()],
         _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_include_subagent_and_add_rows() {
+        let mut l = Loadout::new("worker");
+        l.subagents = vec!["code-architect".to_string()];
+        let rows = Armory::rows(&l);
+        assert!(rows.iter().any(|r| matches!(r, Row::Subagent(0))));
+        assert!(rows.iter().any(|r| matches!(r, Row::AddSubagent)));
+    }
+
+    #[test]
+    fn add_subagent_equips_next_available() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut a = Armory::open(tmp.path(), Some("worker"));
+        a.subagents_available = vec!["code-architect".to_string(), "web-researcher".to_string()];
+        a.loadout().subagents.clear();
+        a.add_subagent();
+        assert_eq!(a.loadout().subagents, vec!["code-architect".to_string()]);
     }
 }
