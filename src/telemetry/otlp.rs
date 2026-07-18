@@ -54,6 +54,56 @@ pub fn logs_payload(res: &Resource, mission: Option<&str>, events: &[EventRecord
     })
 }
 
+/// Point-in-time gauges, sourced from existing `store` functions (see mod::gather).
+#[derive(Debug, Clone)]
+pub struct MetricsSnapshot {
+    pub tasks_queued: i64,
+    pub tasks_claimed: i64,
+    pub tasks_review: i64,
+    pub tasks_done: i64,
+    pub tasks_cancelled: i64,
+    pub tasks_total: i64,
+    pub throughput_1m: i64,
+    pub delivery_avg_ms: Option<f64>,
+    pub agents_total: i64,
+    pub agents_stale: i64,
+}
+
+fn gauge_int(name: &str, value: i64, now_ns: String) -> Value {
+    json!({ "name": name, "gauge": { "dataPoints": [
+        { "asInt": value.to_string(), "timeUnixNano": now_ns }] } })
+}
+
+fn gauge_double(name: &str, value: f64, now_ns: String) -> Value {
+    json!({ "name": name, "gauge": { "dataPoints": [
+        { "asDouble": value, "timeUnixNano": now_ns }] } })
+}
+
+/// A full OTLP/HTTP metrics request body.
+pub fn metrics_payload(res: &Resource, mission: Option<&str>, m: &MetricsSnapshot, now_ms: i64) -> Value {
+    let ns = (now_ms * 1_000_000).to_string();
+    let mut metrics = vec![
+        gauge_int("drover.tasks.queued", m.tasks_queued, ns.clone()),
+        gauge_int("drover.tasks.claimed", m.tasks_claimed, ns.clone()),
+        gauge_int("drover.tasks.review", m.tasks_review, ns.clone()),
+        gauge_int("drover.tasks.done", m.tasks_done, ns.clone()),
+        gauge_int("drover.tasks.cancelled", m.tasks_cancelled, ns.clone()),
+        gauge_int("drover.tasks.total", m.tasks_total, ns.clone()),
+        gauge_int("drover.throughput", m.throughput_1m, ns.clone()),
+        gauge_int("drover.agents.total", m.agents_total, ns.clone()),
+        gauge_int("drover.agents.stale", m.agents_stale, ns.clone()),
+    ];
+    if let Some(v) = m.delivery_avg_ms {
+        metrics.push(gauge_double("drover.delivery.avg_ms", v, ns.clone()));
+    }
+    json!({
+        "resourceMetrics": [{
+            "resource": { "attributes": res.attributes(mission) },
+            "scopeMetrics": [{ "scope": { "name": "drover" }, "metrics": metrics }],
+        }],
+    })
+}
+
 
 #[cfg(test)]
 mod log_tests {
@@ -124,5 +174,43 @@ mod log_tests {
         assert!(!a2.iter().any(|x| x["key"] == "drover.agent"));
         assert!(!a2.iter().any(|x| x["key"] == "drover.task_id"));
         assert_eq!(r["body"]["stringValue"], "");
+    }
+}
+
+
+#[cfg(test)]
+mod metric_tests {
+    use super::*;
+
+    fn snap() -> MetricsSnapshot {
+        MetricsSnapshot { tasks_queued: 2, tasks_claimed: 1, tasks_review: 0,
+            tasks_done: 5, tasks_cancelled: 0, tasks_total: 8, throughput_1m: 12,
+            delivery_avg_ms: Some(340.0), agents_total: 4, agents_stale: 1 }
+    }
+
+    #[test]
+    fn metrics_payload_has_named_gauges() {
+        let res = Resource::new(std::path::Path::new("/tmp/ws"));
+        let p = metrics_payload(&res, None, &snap(), 1_700_000_000_000);
+        let metrics = p["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]
+            .as_array().unwrap();
+        let names: Vec<&str> = metrics.iter().map(|m| m["name"].as_str().unwrap()).collect();
+        assert!(names.contains(&"drover.tasks.done"));
+        assert!(names.contains(&"drover.throughput"));
+        assert!(names.contains(&"drover.delivery.avg_ms"));
+        assert!(names.contains(&"drover.agents.stale"));
+        let done = metrics.iter().find(|m| m["name"] == "drover.tasks.done").unwrap();
+        assert_eq!(done["gauge"]["dataPoints"][0]["asInt"], "5");
+    }
+
+    #[test]
+    fn missing_latency_is_omitted() {
+        let res = Resource::new(std::path::Path::new("/tmp/ws"));
+        let mut s = snap();
+        s.delivery_avg_ms = None;
+        let p = metrics_payload(&res, None, &s, 1);
+        let names: Vec<String> = p["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]
+            .as_array().unwrap().iter().map(|m| m["name"].as_str().unwrap().to_string()).collect();
+        assert!(!names.contains(&"drover.delivery.avg_ms".to_string()));
     }
 }
