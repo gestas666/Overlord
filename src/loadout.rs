@@ -384,7 +384,11 @@ pub fn parse_subagent_md(stem: &str, content: &str) -> SubagentDef {
         .and_then(|v| v.as_str())
         .map(str::to_string)
         .unwrap_or_else(|| stem.to_string());
-    SubagentDef { name, frontmatter, body }
+    SubagentDef {
+        name,
+        frontmatter,
+        body,
+    }
 }
 
 fn split_frontmatter(content: &str) -> (serde_yaml::Mapping, String) {
@@ -651,7 +655,10 @@ mod tests {
 
     #[test]
     fn defaults_are_role_respecting() {
-        assert_eq!(Loadout::new("orchestrator").subagents, vec!["code-architect"]);
+        assert_eq!(
+            Loadout::new("orchestrator").subagents,
+            vec!["code-architect"]
+        );
         assert_eq!(Loadout::new("researcher").subagents, vec!["web-researcher"]);
         assert!(Loadout::new("worker").subagents.is_empty());
         assert!(Loadout::new("coder").subagents.is_empty());
@@ -745,15 +752,23 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let proj = tmp.path().join(".claude").join("agents");
         std::fs::create_dir_all(&proj).unwrap();
-        std::fs::write(proj.join("my-helper.md"), "---\nname: my-helper\ndescription: mine\n---\nhi").unwrap();
+        std::fs::write(
+            proj.join("my-helper.md"),
+            "---\nname: my-helper\ndescription: mine\n---\nhi",
+        )
+        .unwrap();
         // A project file overriding a bundled name.
-        std::fs::write(proj.join("code-architect.md"), "---\nname: code-architect\ndescription: MINE\n---\nlocal").unwrap();
+        std::fs::write(
+            proj.join("code-architect.md"),
+            "---\nname: code-architect\ndescription: MINE\n---\nlocal",
+        )
+        .unwrap();
 
         let names = available_subagents(tmp.path());
         assert!(names.contains(&"my-helper".to_string()));
         assert!(names.contains(&"code-architect".to_string()));
         assert!(names.contains(&"web-researcher".to_string())); // bundled still present
-        // deduped: code-architect appears once
+                                                                // deduped: code-architect appears once
         assert_eq!(names.iter().filter(|n| *n == "code-architect").count(), 1);
         // sorted
         let mut sorted = names.clone();
@@ -766,11 +781,18 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let proj = tmp.path().join(".claude").join("agents");
         std::fs::create_dir_all(&proj).unwrap();
-        std::fs::write(proj.join("code-architect.md"), "---\nname: code-architect\ndescription: MINE\n---\nlocal body").unwrap();
+        std::fs::write(
+            proj.join("code-architect.md"),
+            "---\nname: code-architect\ndescription: MINE\n---\nlocal body",
+        )
+        .unwrap();
 
         let def = resolve_subagent(tmp.path(), "code-architect").unwrap();
         assert_eq!(def.body.trim(), "local body");
-        assert_eq!(def.frontmatter.get("description").and_then(|v| v.as_str()), Some("MINE"));
+        assert_eq!(
+            def.frontmatter.get("description").and_then(|v| v.as_str()),
+            Some("MINE")
+        );
 
         // A name that exists only in the bundled set resolves to the bundled def.
         assert!(resolve_subagent(tmp.path(), "web-researcher").is_some());
@@ -780,8 +802,14 @@ mod tests {
 
     #[test]
     fn agents_json_shape_and_tools_normalization() {
-        let a = parse_subagent_md("a", "---\nname: a\ndescription: da\ntools: Read, Grep, Glob\nmodel: opus\n---\nbody-a");
-        let b = parse_subagent_md("b", "---\nname: b\ndescription: db\ntools:\n  - WebFetch\n  - Read\n---\nbody-b");
+        let a = parse_subagent_md(
+            "a",
+            "---\nname: a\ndescription: da\ntools: Read, Grep, Glob\nmodel: opus\n---\nbody-a",
+        );
+        let b = parse_subagent_md(
+            "b",
+            "---\nname: b\ndescription: db\ntools:\n  - WebFetch\n  - Read\n---\nbody-b",
+        );
         let v = agents_json(&[a, b]);
         // top-level object keyed by name
         assert_eq!(v["a"]["prompt"], "body-a");
@@ -798,8 +826,13 @@ mod tests {
     #[test]
     fn caps_subagents_only_for_claude() {
         assert!(cli_caps("claude").subagents);
-        for other in ["gemini", "codex", "opencode", "grok", "agy", "droid", "pi", "omp", "devin", "mystery"] {
-            assert!(!cli_caps(other).subagents, "{other} must not claim subagents");
+        for other in [
+            "gemini", "codex", "opencode", "grok", "agy", "droid", "pi", "omp", "devin", "mystery",
+        ] {
+            assert!(
+                !cli_caps(other).subagents,
+                "{other} must not claim subagents"
+            );
         }
     }
 
@@ -807,10 +840,17 @@ mod tests {
     fn arm_injects_agents_for_claude() {
         let mut l = Loadout::new("worker");
         l.subagents = vec!["code-architect".to_string(), "web-researcher".to_string()];
-        let base = Runtime { command: "claude".to_string(), args: vec![] };
+        let base = Runtime {
+            command: "claude".to_string(),
+            args: vec![],
+        };
         let (armed, warnings) = l.arm(&base, Path::new("/tmp/no-such-ws"));
         assert!(warnings.is_empty(), "{warnings:?}");
-        let i = armed.args.iter().position(|a| a == "--agents").expect("--agents present");
+        let i = armed
+            .args
+            .iter()
+            .position(|a| a == "--agents")
+            .expect("--agents present");
         let json: serde_json::Value = serde_json::from_str(&armed.args[i + 1]).unwrap();
         assert!(json.get("code-architect").is_some());
         assert!(json.get("web-researcher").is_some());
@@ -820,7 +860,10 @@ mod tests {
     fn arm_skips_agents_for_non_claude_with_warning() {
         let mut l = Loadout::new("worker");
         l.subagents = vec!["code-architect".to_string()];
-        let base = Runtime { command: "gemini".to_string(), args: vec![] };
+        let base = Runtime {
+            command: "gemini".to_string(),
+            args: vec![],
+        };
         let (armed, warnings) = l.arm(&base, Path::new("/tmp/no-such-ws"));
         assert!(!armed.args.iter().any(|a| a == "--agents"));
         assert!(warnings.iter().any(|w| w.contains("subagents")));
@@ -830,7 +873,10 @@ mod tests {
     fn arm_drops_unknown_subagent_with_warning() {
         let mut l = Loadout::new("worker");
         l.subagents = vec!["code-architect".to_string(), "ghost".to_string()];
-        let base = Runtime { command: "claude".to_string(), args: vec![] };
+        let base = Runtime {
+            command: "claude".to_string(),
+            args: vec![],
+        };
         let (armed, warnings) = l.arm(&base, Path::new("/tmp/no-such-ws"));
         let i = armed.args.iter().position(|a| a == "--agents").unwrap();
         let json: serde_json::Value = serde_json::from_str(&armed.args[i + 1]).unwrap();

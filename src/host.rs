@@ -485,7 +485,8 @@ mod transport_tests {
 
     #[test]
     fn agents_json_arg_survives_shell_command() {
-        let json = r#"{"code-architect":{"prompt":"You are X. Don't stop.","tools":["Read","Grep"]}}"#;
+        let json =
+            r#"{"code-architect":{"prompt":"You are X. Don't stop.","tools":["Read","Grep"]}}"#;
         let spec = SpawnSpec {
             agent_id: "worker-1".to_string(),
             cwd: std::path::PathBuf::from("/tmp"),
@@ -497,6 +498,8 @@ mod transport_tests {
         // embedded single quote is escaped as '\'' — so a shell re-parse would
         // reproduce the exact bytes.
         assert!(cmd.contains("--agents "));
-        assert!(cmd.contains(r#"'{"code-architect":{"prompt":"You are X. Don'\''t stop.","tools":["Read","Grep"]}}'"#));
+        assert!(cmd.contains(
+            r#"'{"code-architect":{"prompt":"You are X. Don'\''t stop.","tools":["Read","Grep"]}}'"#
+        ));
     }
 }
