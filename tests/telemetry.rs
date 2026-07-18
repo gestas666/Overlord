@@ -175,3 +175,24 @@ fn stats_remote_renders_search_result() {
         .assert().success()
         .stdout(predicates::str::contains("task_done"));
 }
+
+
+#[test]
+fn clean_flushes_before_delete() {
+    let mock = mock_server(200);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".drover")).unwrap();
+    let yaml = format!("telemetry:\n  enabled: true\n  endpoint: \"{}\"\n  org: default\n  stream: drover\n  batch_size: 500\n", mock.addr);
+    std::fs::write(dir.path().join(".drover").join("drover.yml"), yaml).unwrap();
+    let store = drover::open_store(dir.path()).unwrap();
+    store.log_event("task_done", Some("w"), Some("t"), Some("d")).unwrap();
+    drop(store);
+
+    assert_cmd::Command::cargo_bin("drover").unwrap()
+        .arg("clean").arg("--force")
+        .current_dir(dir.path())
+        .assert().success();
+    // The event was flushed before the db was removed.
+    let body = mock.rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    assert!(body.contains("task_done"));
+}

@@ -1519,6 +1519,20 @@ fn cmd_doctor() -> Result<()> {
     if !orphaned {
         println!("OK: no orphaned tasks on archived agents");
     }
+    #[cfg(feature = "telemetry")]
+    {
+        let cfg = drover::config::load(&workspace);
+        println!("\nTELEMETRY");
+        println!("  enabled:   {}", cfg.telemetry.enabled);
+        if cfg.telemetry.enabled {
+            let client = drover::telemetry::client::OtlpClient::from_config(&cfg.telemetry);
+            println!("  endpoint:  {} ({})", cfg.telemetry.endpoint,
+                if client.reachable() { "reachable" } else { "UNREACHABLE" });
+            println!("  auth:      {}",
+                if drover::config::telemetry_auth_from_env().is_some() { "env creds present" }
+                else { "MISSING (set DROVER_OTLP_USER/PASSWORD)" });
+        }
+    }
     Ok(())
 }
 
@@ -1565,6 +1579,22 @@ fn cmd_setup(platform: Option<&str>, list: bool) -> Result<()> {
 
 fn cmd_clean(force: bool) -> Result<()> {
     let workspace = drover::find_workspace()?;
+    #[cfg(feature = "telemetry")]
+    {
+        let cfg = drover::config::load(&workspace);
+        if cfg.telemetry.enabled {
+            if let Ok(store) = drover::open_store(&workspace) {
+                let res = drover::telemetry::Resource::new(&workspace);
+                let mut exp = drover::telemetry::Exporter::from_config(
+                    &cfg.telemetry, res, cfg.policy.stale_after_s * 1000);
+                match exp.export_tick(&store) {
+                    Ok(n) if n > 0 => println!("Flushed {n} pending event(s) before clean."),
+                    Ok(_) => {}
+                    Err(e) => eprintln!("warning: could not flush telemetry ({e}); cleaning anyway."),
+                }
+            }
+        }
+    }
     let drover_dir = workspace.join(".drover");
     for name in ["herd.db", "herd.db-wal", "herd.db-shm"] {
         let path = drover_dir.join(name);
