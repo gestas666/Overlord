@@ -293,6 +293,12 @@ enum LoadoutCommand {
     GearRm { class: String, name: String },
     /// List MCP servers available to equip
     Gear,
+    /// Equip a Claude Code subagent (from .claude/agents or the bundled set)
+    SubagentAdd { class: String, name: String },
+    /// Unequip a subagent
+    SubagentRm { class: String, name: String },
+    /// List subagents available to equip
+    Subagents,
 }
 
 #[derive(Subcommand)]
@@ -566,13 +572,14 @@ fn cmd_loadout(cmd: LoadoutCommand) -> Result<()> {
                     .unwrap_or_else(|| "team default".to_string());
                 let model = loadout.model.as_deref().unwrap_or("default");
                 println!(
-                    "  {} {:<12} runtime: {:<12} model: {:<10} perks: {}  gear: {}",
+                    "  {} {:<12} runtime: {:<12} model: {:<10} perks: {}  gear: {}  subs: {}",
                     loadout.emblem(),
                     class,
                     runtime,
                     model,
                     loadout.perks.len(),
-                    loadout.gear.len()
+                    loadout.gear.len(),
+                    loadout.subagents.len()
                 );
             }
             Ok(())
@@ -604,6 +611,11 @@ fn cmd_loadout(cmd: LoadoutCommand) -> Result<()> {
                 println!("  gear:     none");
             } else {
                 println!("  gear:     {}", loadout.gear.join(", "));
+            }
+            if loadout.subagents.is_empty() {
+                println!("  subagents: none");
+            } else {
+                println!("  subagents: {}", loadout.subagents.join(", "));
             }
             Ok(())
         }
@@ -705,6 +717,45 @@ fn cmd_loadout(cmd: LoadoutCommand) -> Result<()> {
                 println!("No MCP servers found in ~/.claude.json.");
             } else {
                 println!("MCP servers available to equip:");
+                for name in available {
+                    println!("  {name}");
+                }
+            }
+            Ok(())
+        }
+        LoadoutCommand::SubagentAdd { class, name } => {
+            let available = drover::loadout::available_subagents(&workspace);
+            if !available.contains(&name) {
+                eprintln!(
+                    "warning: '{name}' is not in .claude/agents or the bundled set (available: {}). Equipping anyway.",
+                    if available.is_empty() { "none".to_string() } else { available.join(", ") }
+                );
+            }
+            let mut loadout = drover::loadout::load(&workspace, &class)?;
+            if !loadout.subagents.contains(&name) {
+                loadout.subagents.push(name.clone());
+            }
+            drover::loadout::save(&workspace, &loadout)?;
+            println!("Subagent equipped on {class}: {name}");
+            Ok(())
+        }
+        LoadoutCommand::SubagentRm { class, name } => {
+            let mut loadout = drover::loadout::load(&workspace, &class)?;
+            let before = loadout.subagents.len();
+            loadout.subagents.retain(|s| s != &name);
+            if loadout.subagents.len() == before {
+                bail!("{class} does not carry subagent '{name}'");
+            }
+            drover::loadout::save(&workspace, &loadout)?;
+            println!("Subagent unequipped from {class}: {name}");
+            Ok(())
+        }
+        LoadoutCommand::Subagents => {
+            let available = drover::loadout::available_subagents(&workspace);
+            if available.is_empty() {
+                println!("No subagents found (checked .claude/agents and the bundled set).");
+            } else {
+                println!("Subagents available to equip:");
                 for name in available {
                     println!("  {name}");
                 }

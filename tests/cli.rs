@@ -556,3 +556,35 @@ fn doctor_prints_runtime_capability_table() {
         .stdout(predicate::str::contains("RUNTIME CAPABILITIES"))
         .stdout(predicate::str::contains("claude"));
 }
+
+#[test]
+fn loadout_subagent_add_rm_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".drover")).unwrap();
+
+    // add a bundled subagent to coder
+    assert_cmd::Command::cargo_bin("drover").unwrap()
+        .args(["loadout", "subagent-add", "coder", "code-architect"])
+        .current_dir(dir.path())
+        .assert().success();
+
+    // show reflects it
+    assert_cmd::Command::cargo_bin("drover").unwrap()
+        .args(["loadout", "show", "coder"])
+        .current_dir(dir.path())
+        .assert().success()
+        .stdout(predicates::str::contains("code-architect"));
+
+    // remove it
+    assert_cmd::Command::cargo_bin("drover").unwrap()
+        .args(["loadout", "subagent-rm", "coder", "code-architect"])
+        .current_dir(dir.path())
+        .assert().success();
+
+    // available lists the bundled names
+    assert_cmd::Command::cargo_bin("drover").unwrap()
+        .args(["loadout", "subagents"])
+        .current_dir(dir.path())
+        .assert().success()
+        .stdout(predicates::str::contains("web-researcher"));
+}
