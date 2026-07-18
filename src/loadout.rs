@@ -43,6 +43,10 @@ pub struct Loadout {
     /// MCP server names (from ~/.claude.json) wired in at spawn.
     #[serde(default)]
     pub gear: Vec<String>,
+    /// Claude Code subagent names (from the merged library) wired in at spawn
+    /// via `claude --agents`. Empty = none.
+    #[serde(default)]
+    pub subagents: Vec<String>,
 }
 
 impl Loadout {
@@ -55,6 +59,7 @@ impl Loadout {
             doctrine: None,
             perks: Vec::new(),
             gear: Vec::new(),
+            subagents: default_subagents(class),
         }
     }
 
@@ -110,7 +115,7 @@ impl Loadout {
     /// The briefing block appended to role instructions on join. Empty
     /// loadouts brief nothing.
     pub fn briefing(&self) -> Option<String> {
-        if self.perks.is_empty() && self.gear.is_empty() {
+        if self.perks.is_empty() && self.gear.is_empty() && self.subagents.is_empty() {
             return None;
         }
         let mut out = String::from("=== Loadout ===\n");
@@ -126,6 +131,12 @@ impl Loadout {
                 self.gear.join(", ")
             ));
         }
+        if !self.subagents.is_empty() {
+            out.push_str(&format!(
+                "Subagents — specialists you can dispatch for sub-tasks: {}\n",
+                self.subagents.join(", ")
+            ));
+        }
         Some(out.trim_end().to_string())
     }
 }
@@ -139,6 +150,17 @@ pub fn default_emblem(class: &str) -> &'static str {
         "researcher" => "✦",
         "drover" => "⚡",
         _ => "◆",
+    }
+}
+
+/// Role-respecting default subagents for a class. Worker/coder/reviewer stay
+/// empty on purpose — their job IS the herd role, so defaulting them to a
+/// code-reviewer/test-runner would duplicate the dedicated reviewer agent.
+pub fn default_subagents(class: &str) -> Vec<String> {
+    match class {
+        "orchestrator" => vec!["code-architect".to_string()],
+        "researcher" => vec!["web-researcher".to_string()],
+        _ => Vec::new(),
     }
 }
 
@@ -428,5 +450,32 @@ mod tests {
             "must not guess flags: {:?}",
             armed.args
         );
+    }
+
+    #[test]
+    fn defaults_are_role_respecting() {
+        assert_eq!(Loadout::new("orchestrator").subagents, vec!["code-architect"]);
+        assert_eq!(Loadout::new("researcher").subagents, vec!["web-researcher"]);
+        assert!(Loadout::new("worker").subagents.is_empty());
+        assert!(Loadout::new("coder").subagents.is_empty());
+        assert!(Loadout::new("reviewer").subagents.is_empty());
+        assert!(Loadout::new("custom").subagents.is_empty());
+    }
+
+    #[test]
+    fn missing_subagents_key_loads_empty() {
+        let y = "class: worker\n";
+        let l: Loadout = serde_yaml::from_str(y).unwrap();
+        assert!(l.subagents.is_empty());
+    }
+
+    #[test]
+    fn briefing_lists_subagents() {
+        let mut l = Loadout::new("worker");
+        assert!(l.briefing().is_none());
+        l.subagents.push("code-architect".to_string());
+        let b = l.briefing().unwrap();
+        assert!(b.contains("Subagents"));
+        assert!(b.contains("code-architect"));
     }
 }
