@@ -478,3 +478,25 @@ pub fn choose_host(prefer: Option<&str>, session: &str, boot: bool) -> Result<Bo
         Some(other) => bail!("unknown host: {other} (want herdr, or tmux as legacy fallback)"),
     }
 }
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+
+    #[test]
+    fn agents_json_arg_survives_shell_command() {
+        let json = r#"{"code-architect":{"prompt":"You are X. Don't stop.","tools":["Read","Grep"]}}"#;
+        let spec = SpawnSpec {
+            agent_id: "worker-1".to_string(),
+            cwd: std::path::PathBuf::from("/tmp"),
+            command: "claude".to_string(),
+            args: vec!["--agents".to_string(), json.to_string()],
+        };
+        let cmd = spec.shell_command();
+        // The JSON is single-quoted as one shell token (POSIX quoting), and an
+        // embedded single quote is escaped as '\'' — so a shell re-parse would
+        // reproduce the exact bytes.
+        assert!(cmd.contains("--agents "));
+        assert!(cmd.contains(r#"'{"code-architect":{"prompt":"You are X. Don'\''t stop.","tools":["Read","Grep"]}}'"#));
+    }
+}
