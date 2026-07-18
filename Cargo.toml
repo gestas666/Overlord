@@ -1,6 +1,6 @@
 [package]
 name = "drover"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 description = "drover — high-speed multi-agent orchestrator: herd a team of AI CLI agents through herdr or tmux over a SQLite bus, with a live mission-control dashboard"
@@ -22,11 +22,13 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
 uuid = { version = "1", features = ["v4"] }
+ureq = { version = "2", optional = true, default-features = false }
 
 [features]
-default = ["cli", "tui"]
+default = ["cli", "tui", "telemetry"]
 cli = ["dep:clap", "dep:fs2"]
 tui = ["dep:ratatui"]
+telemetry = ["dep:ureq"]
 
 [dev-dependencies]
 assert_cmd = "2"

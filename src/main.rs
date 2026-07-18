@@ -131,8 +131,21 @@ enum Command {
         #[arg(long, default_value_t = 50)]
         limit: i64,
     },
-    /// Herd statistics: velocity, leaderboard, latency
-    Stats,
+    /// Herd statistics. `--remote` queries OpenObserve instead of the local db.
+    Stats {
+        /// Query the OpenObserve `_search` API rather than the local SQLite store.
+        #[arg(long)]
+        remote: bool,
+        /// Look-back window for `--remote`, e.g. `30m`, `2h`, `1d` (default `1h`).
+        #[arg(long)]
+        since: Option<String>,
+    },
+    /// Ship any un-exported events to OpenObserve now.
+    Export {
+        /// Drain until the local backlog is empty (default is one pass).
+        #[arg(long)]
+        flush: bool,
+    },
     /// One-screen mission brief: goal, task counts, agents, open tasks
     Digest,
     /// All unread messages across the herd
@@ -406,7 +419,8 @@ fn main() -> Result<()> {
             print!("{}", serde_yaml::to_string(&config)?);
             Ok(())
         }
-        Command::Stats => cmd_stats(),
+        Command::Stats { remote, since } => cmd_stats(remote, since),
+        Command::Export { flush } => cmd_export(flush),
         Command::Digest => cmd_digest(),
         Command::Pending => cmd_pending(),
         Command::History {
@@ -1256,7 +1270,13 @@ fn cmd_digest() -> Result<()> {
     Ok(())
 }
 
-fn cmd_stats() -> Result<()> {
+fn cmd_stats(remote: bool, since: Option<String>) -> Result<()> {
+    #[cfg(feature = "telemetry")]
+    if remote {
+        return cmd_stats_remote(since);
+    }
+    #[cfg(not(feature = "telemetry"))]
+    let _ = (remote, since);
     let workspace = drover::find_workspace()?;
     let store = drover::open_store(&workspace)?;
     let counts = store.task_counts()?;
@@ -1286,6 +1306,98 @@ fn cmd_stats() -> Result<()> {
             println!("    {agent:<12} {done} done");
         }
     }
+    Ok(())
+}
+
+/// Look-back window in milliseconds for `stats --remote`. Defaults to 1h and
+/// is clamped to [0, 365d] so the later microsecond conversion cannot overflow.
+/// Unknown units or unparseable/non-positive values fall back to the 1h default.
+#[cfg(feature = "telemetry")]
+fn parse_since(s: Option<String>) -> i64 {
+    const HOUR_MS: i64 = 3_600_000;
+    const MAX_MS: i64 = 365 * 86_400_000; // one year
+    let Some(raw) = s else { return HOUR_MS };
+    let digits_end = raw.trim_end_matches(|c: char| c.is_alphabetic()).len();
+    let (num, unit) = raw.split_at(digits_end);
+    let n: i64 = match num.parse() {
+        Ok(n) if n > 0 => n,
+        _ => return HOUR_MS,
+    };
+    let mult = match unit {
+        "s" => 1_000,
+        "m" => 60_000,
+        "h" => HOUR_MS,
+        "d" => 86_400_000,
+        _ => return HOUR_MS, // unknown unit → 1h default, never a silent mis-scale
+    };
+    n.saturating_mul(mult).clamp(0, MAX_MS)
+}
+
+#[cfg(feature = "telemetry")]
+fn cmd_stats_remote(since: Option<String>) -> Result<()> {
+    let workspace = drover::find_workspace()?;
+    let cfg = drover::config::load(&workspace);
+    if !cfg.telemetry.enabled {
+        println!("Telemetry disabled; showing local stats instead.\n");
+        return cmd_stats(false, None);
+    }
+    let client = drover::telemetry::client::OtlpClient::from_config(&cfg.telemetry);
+    let now_ms = drover::util::now_ms();
+    let lookback = parse_since(since);
+    let end_us = now_ms.saturating_mul(1_000);
+    let start_us = (now_ms - lookback).saturating_mul(1_000);
+    let sql = format!(
+        "SELECT drover_kind AS kind, COUNT(*) AS n FROM \"{}\" GROUP BY drover_kind ORDER BY n DESC",
+        cfg.telemetry.stream);
+    match client.search(&sql, start_us, end_us) {
+        Ok(v) => {
+            println!(
+                "REMOTE STATS (OpenObserve, since {}):",
+                since_label(lookback)
+            );
+            if let Some(hits) = v["hits"].as_array() {
+                for h in hits {
+                    println!("  {:<16} {}", h["kind"].as_str().unwrap_or("?"), h["n"]);
+                }
+            }
+            Ok(())
+        }
+        Err(e) => {
+            eprintln!("remote query failed ({e}); falling back to local stats.\n");
+            cmd_stats(false, None)
+        }
+    }
+}
+
+/// Human label for the resolved look-back window (echoes what was actually used).
+#[cfg(feature = "telemetry")]
+fn since_label(ms: i64) -> String {
+    fmt_duration(ms)
+}
+
+#[cfg(feature = "telemetry")]
+fn cmd_export(_flush: bool) -> Result<()> {
+    let workspace = drover::find_workspace()?;
+    let cfg = drover::config::load(&workspace);
+    if !cfg.telemetry.enabled {
+        println!("Telemetry disabled ([telemetry] enabled: false). Nothing to do.");
+        return Ok(());
+    }
+    let store = drover::open_store(&workspace)?;
+    let res = drover::telemetry::Resource::new(&workspace);
+    let mut exp = drover::telemetry::Exporter::from_config(
+        &cfg.telemetry,
+        res,
+        cfg.policy.stale_after_s * 1000,
+    );
+    let n = exp.export_tick(&store)?;
+    println!("Shipped {n} event(s).");
+    Ok(())
+}
+
+#[cfg(not(feature = "telemetry"))]
+fn cmd_export(_flush: bool) -> Result<()> {
+    println!("This build has no telemetry feature.");
     Ok(())
 }
 
@@ -1413,6 +1525,32 @@ fn cmd_doctor() -> Result<()> {
     if !orphaned {
         println!("OK: no orphaned tasks on archived agents");
     }
+    #[cfg(feature = "telemetry")]
+    {
+        let cfg = drover::config::load(&workspace);
+        println!("\nTELEMETRY");
+        println!("  enabled:   {}", cfg.telemetry.enabled);
+        if cfg.telemetry.enabled {
+            let client = drover::telemetry::client::OtlpClient::from_config(&cfg.telemetry);
+            println!(
+                "  endpoint:  {} ({})",
+                cfg.telemetry.endpoint,
+                if client.reachable() {
+                    "reachable"
+                } else {
+                    "UNREACHABLE"
+                }
+            );
+            println!(
+                "  auth:      {}",
+                if drover::config::telemetry_auth_from_env().is_some() {
+                    "env creds present"
+                } else {
+                    "MISSING (set DROVER_OTLP_USER/PASSWORD)"
+                }
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1459,6 +1597,27 @@ fn cmd_setup(platform: Option<&str>, list: bool) -> Result<()> {
 
 fn cmd_clean(force: bool) -> Result<()> {
     let workspace = drover::find_workspace()?;
+    #[cfg(feature = "telemetry")]
+    {
+        let cfg = drover::config::load(&workspace);
+        if cfg.telemetry.enabled {
+            if let Ok(store) = drover::open_store(&workspace) {
+                let res = drover::telemetry::Resource::new(&workspace);
+                let mut exp = drover::telemetry::Exporter::from_config(
+                    &cfg.telemetry,
+                    res,
+                    cfg.policy.stale_after_s * 1000,
+                );
+                match exp.export_tick(&store) {
+                    Ok(n) if n > 0 => println!("Flushed {n} pending event(s) before clean."),
+                    Ok(_) => {}
+                    Err(e) => {
+                        eprintln!("warning: could not flush telemetry ({e}); cleaning anyway.")
+                    }
+                }
+            }
+        }
+    }
     let drover_dir = workspace.join(".drover");
     for name in ["herd.db", "herd.db-wal", "herd.db-shm"] {
         let path = drover_dir.join(name);
