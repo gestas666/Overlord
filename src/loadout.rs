@@ -43,6 +43,10 @@ pub struct Loadout {
     /// MCP server names (from ~/.claude.json) wired in at spawn.
     #[serde(default)]
     pub gear: Vec<String>,
+    /// Claude Code subagent names (from the merged library) wired in at spawn
+    /// via `claude --agents`. Empty = none.
+    #[serde(default)]
+    pub subagents: Vec<String>,
 }
 
 impl Loadout {
@@ -55,6 +59,7 @@ impl Loadout {
             doctrine: None,
             perks: Vec::new(),
             gear: Vec::new(),
+            subagents: default_subagents(class),
         }
     }
 
@@ -66,15 +71,16 @@ impl Loadout {
         }
     }
 
-    /// Decorate a base runtime with this loadout's model and MCP gear flags.
-    /// The base is chosen by the caller (team-agent override → loadout
-    /// runtime → team runtime). `mcp_dir` is where a generated MCP config may
-    /// be written (only when gear is equipped and the CLI supports it); pass
-    /// the workspace `.drover/mcp` dir.
-    pub fn arm(&self, base: &Runtime, mcp_dir: &Path) -> (Runtime, Vec<String>) {
+    /// Decorate a base runtime with this loadout's model, MCP gear, and
+    /// subagent flags. The base is chosen by the caller (team-agent
+    /// override → loadout runtime → team runtime). `workspace` is the
+    /// project root; the MCP config dir and subagent search dirs are both
+    /// derived from it.
+    pub fn arm(&self, base: &Runtime, workspace: &Path) -> (Runtime, Vec<String>) {
         let mut runtime = base.clone();
         let mut warnings = Vec::new();
         let caps = cli_caps(&runtime.command);
+        let mcp_dir = mcp_dir(workspace);
 
         if let (Some(model), Some(flag)) = (&self.model, caps.model_flag) {
             if !runtime.args.iter().any(|a| a == "--model" || a == "-m") {
@@ -85,7 +91,7 @@ impl Loadout {
 
         if !self.gear.is_empty() {
             if caps.mcp {
-                match write_mcp_config(&self.class, &self.gear, mcp_dir) {
+                match write_mcp_config(&self.class, &self.gear, &mcp_dir) {
                     Ok(Some(path)) => {
                         runtime.args.push("--mcp-config".to_string());
                         runtime.args.push(path.to_string_lossy().into_owned());
@@ -104,13 +110,37 @@ impl Loadout {
                 ));
             }
         }
+
+        if !self.subagents.is_empty() {
+            if caps.subagents {
+                let mut defs = Vec::new();
+                for name in &self.subagents {
+                    match resolve_subagent(workspace, name) {
+                        Some(def) => defs.push(def),
+                        None => warnings.push(format!(
+                            "{}: subagent '{name}' not found in .claude/agents or the bundled set — skipped",
+                            self.class
+                        )),
+                    }
+                }
+                if !defs.is_empty() {
+                    runtime.args.push("--agents".to_string());
+                    runtime.args.push(agents_json(&defs).to_string());
+                }
+            } else {
+                warnings.push(format!(
+                    "{}: subagents are only wired for the claude CLI (runtime is {})",
+                    self.class, caps.family
+                ));
+            }
+        }
         (runtime, warnings)
     }
 
     /// The briefing block appended to role instructions on join. Empty
     /// loadouts brief nothing.
     pub fn briefing(&self) -> Option<String> {
-        if self.perks.is_empty() && self.gear.is_empty() {
+        if self.perks.is_empty() && self.gear.is_empty() && self.subagents.is_empty() {
             return None;
         }
         let mut out = String::from("=== Loadout ===\n");
@@ -124,6 +154,12 @@ impl Loadout {
             out.push_str(&format!(
                 "Gear — MCP servers wired into your CLI: {}\n",
                 self.gear.join(", ")
+            ));
+        }
+        if !self.subagents.is_empty() {
+            out.push_str(&format!(
+                "Subagents — specialists you can dispatch for sub-tasks: {}\n",
+                self.subagents.join(", ")
             ));
         }
         Some(out.trim_end().to_string())
@@ -142,12 +178,24 @@ pub fn default_emblem(class: &str) -> &'static str {
     }
 }
 
+/// Role-respecting default subagents for a class. Worker/coder/reviewer stay
+/// empty on purpose — their job IS the herd role, so defaulting them to a
+/// code-reviewer/test-runner would duplicate the dedicated reviewer agent.
+pub fn default_subagents(class: &str) -> Vec<String> {
+    match class {
+        "orchestrator" => vec!["code-architect".to_string()],
+        "researcher" => vec!["web-researcher".to_string()],
+        _ => Vec::new(),
+    }
+}
+
 /// What drover knows about a CLI family. model_flag None = never inject
 /// (unknown flags break spawns); mcp = supports --mcp-config wiring.
 pub struct CliCaps {
     pub family: &'static str,
     pub model_flag: Option<&'static str>,
     pub mcp: bool,
+    pub subagents: bool,
 }
 
 /// Verified 2026-07-17 against `<bin> --help 2>&1 | grep -iE "model"` for
@@ -159,23 +207,24 @@ pub struct CliCaps {
 /// droid's --help has zero mentions of "model" anywhere — it does NOT.
 pub fn cli_caps(command: &str) -> CliCaps {
     let base = command.rsplit('/').next().unwrap_or(command);
-    let caps = |family, model_flag, mcp| CliCaps {
+    let caps = |family, model_flag, mcp, subagents| CliCaps {
         family,
         model_flag,
         mcp,
+        subagents,
     };
     match base {
-        "claude" => caps("claude", Some("--model"), true),
-        "gemini" => caps("gemini", Some("-m"), false),
-        "codex" => caps("codex", Some("-m"), false),
-        "opencode" => caps("opencode", Some("--model"), false),
-        "grok" => caps("grok", Some("--model"), false),
-        "agy" => caps("agy", Some("--model"), false),
-        "droid" => caps("droid", None, false),
-        "pi" => caps("pi", Some("--model"), false),
-        "omp" => caps("omp", Some("--model"), false),
-        "devin" => caps("devin", Some("--model"), false),
-        _ => caps("other", None, false),
+        "claude" => caps("claude", Some("--model"), true, true),
+        "gemini" => caps("gemini", Some("-m"), false, false),
+        "codex" => caps("codex", Some("-m"), false, false),
+        "opencode" => caps("opencode", Some("--model"), false, false),
+        "grok" => caps("grok", Some("--model"), false, false),
+        "agy" => caps("agy", Some("--model"), false, false),
+        "droid" => caps("droid", None, false, false),
+        "pi" => caps("pi", Some("--model"), false, false),
+        "omp" => caps("omp", Some("--model"), false, false),
+        "devin" => caps("devin", Some("--model"), false, false),
+        _ => caps("other", None, false, false),
     }
 }
 
@@ -315,6 +364,180 @@ fn write_mcp_config(class: &str, gear: &[String], mcp_dir: &Path) -> Result<Opti
     Ok(Some(path))
 }
 
+/// A parsed subagent definition: `name` (frontmatter `name` or file stem),
+/// the raw frontmatter mapping (description, tools, model, …), and the body
+/// (the Markdown system prompt).
+#[derive(Debug, Clone)]
+pub struct SubagentDef {
+    pub name: String,
+    pub frontmatter: serde_yaml::Mapping,
+    pub body: String,
+}
+
+/// Parse a `.claude/agents/*.md` file: optional `---`-delimited YAML
+/// frontmatter followed by a Markdown body. `stem` is the fallback name when
+/// frontmatter has no `name`.
+pub fn parse_subagent_md(stem: &str, content: &str) -> SubagentDef {
+    let (frontmatter, body) = split_frontmatter(content);
+    let name = frontmatter
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| stem.to_string());
+    SubagentDef {
+        name,
+        frontmatter,
+        body,
+    }
+}
+
+fn split_frontmatter(content: &str) -> (serde_yaml::Mapping, String) {
+    // Strip a leading BOM, then normalize CRLF -> LF into an owned string so
+    // the fence logic below only ever has to handle LF input, and the
+    // no-frontmatter fallback never leaks a BOM into the body.
+    let no_bom = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let normalized = no_bom.replace("\r\n", "\n");
+    if let Some(rest) = normalized.strip_prefix("---\n") {
+        if let Some(end) = find_closing_fence(rest) {
+            let yaml = &rest[..end];
+            let body = rest[end + 4..].trim_start_matches('\n').to_string();
+            if let Ok(serde_yaml::Value::Mapping(map)) = serde_yaml::from_str(yaml) {
+                return (map, body);
+            }
+        }
+    }
+    (serde_yaml::Mapping::new(), normalized.trim().to_string())
+}
+
+/// Find the byte offset of a line-anchored `\n---` closing fence in `rest`.
+/// The `---` must be immediately followed by a newline or end-of-input, so
+/// a glued line like `\n---description` is rejected rather than treated as
+/// a terminator.
+fn find_closing_fence(rest: &str) -> Option<usize> {
+    let mut search_from = 0;
+    while let Some(rel) = rest[search_from..].find("\n---") {
+        let idx = search_from + rel;
+        let after = idx + 4;
+        if after == rest.len() || rest[after..].starts_with('\n') {
+            return Some(idx);
+        }
+        search_from = idx + 1;
+    }
+    None
+}
+
+/// Subagents drover ships, embedded at compile time so they resolve in any
+/// install (no runtime asset path). These are the role-respecting defaults.
+pub fn bundled_subagents() -> Vec<(&'static str, &'static str)> {
+    vec![
+        (
+            "code-architect",
+            include_str!("../assets/subagents/code-architect.md"),
+        ),
+        (
+            "web-researcher",
+            include_str!("../assets/subagents/web-researcher.md"),
+        ),
+    ]
+}
+
+/// Directories to scan for `.claude/agents/*.md`, highest precedence first:
+/// project workspace, then the user's home library.
+fn subagent_dirs(workspace: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![workspace.join(".claude").join("agents")];
+    if let Some(home) = std::env::var_os("HOME") {
+        dirs.push(PathBuf::from(home).join(".claude").join("agents"));
+    }
+    dirs
+}
+
+fn read_agent_stems(dir: &Path) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "md") {
+                if let Some(stem) = path.file_stem().map(|s| s.to_string_lossy().into_owned()) {
+                    if let Ok(content) = std::fs::read_to_string(&path) {
+                        out.push((stem, content));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// All subagent names selectable for a loadout: project `.claude/agents/`,
+/// then user `~/.claude/agents/`, then drover-bundled — deduped (highest
+/// precedence kept) and sorted for display.
+pub fn available_subagents(workspace: &Path) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut push = |name: String| {
+        if seen.insert(name.clone()) {
+            names.push(name);
+        }
+    };
+    for dir in subagent_dirs(workspace) {
+        for (stem, content) in read_agent_stems(&dir) {
+            push(parse_subagent_md(&stem, &content).name);
+        }
+    }
+    for (name, _) in bundled_subagents() {
+        push(name.to_string());
+    }
+    names.sort();
+    names
+}
+
+/// Resolve a subagent name to its definition from the highest-precedence
+/// source that defines it (project > user > bundled). None if undefined.
+pub fn resolve_subagent(workspace: &Path, name: &str) -> Option<SubagentDef> {
+    for dir in subagent_dirs(workspace) {
+        for (stem, content) in read_agent_stems(&dir) {
+            let def = parse_subagent_md(&stem, &content);
+            if def.name == name {
+                return Some(def);
+            }
+        }
+    }
+    bundled_subagents()
+        .into_iter()
+        .find(|(n, _)| *n == name)
+        .map(|(n, md)| parse_subagent_md(n, md))
+}
+
+/// Build the JSON object for `claude --agents`: one entry per subagent, keyed
+/// by name, carrying `prompt` (the body) plus every frontmatter field except
+/// `name`, with `tools` normalized to an array.
+pub fn agents_json(defs: &[SubagentDef]) -> serde_json::Value {
+    let mut root = serde_json::Map::new();
+    for def in defs {
+        // Frontmatter (serde_yaml) -> JSON object.
+        let mut entry = serde_json::to_value(&def.frontmatter)
+            .ok()
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        entry.remove("name");
+        // Normalize `tools`: a comma-separated string becomes an array.
+        if let Some(serde_json::Value::String(s)) = entry.get("tools").cloned() {
+            let arr: Vec<serde_json::Value> = s
+                .split(',')
+                .map(|t| serde_json::Value::String(t.trim().to_string()))
+                .filter(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+                .collect();
+            entry.insert("tools".to_string(), serde_json::Value::Array(arr));
+        }
+        entry.insert(
+            "prompt".to_string(),
+            serde_json::Value::String(def.body.clone()),
+        );
+        root.insert(def.name.clone(), serde_json::Value::Object(entry));
+    }
+    serde_json::Value::Object(root)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -428,5 +651,237 @@ mod tests {
             "must not guess flags: {:?}",
             armed.args
         );
+    }
+
+    #[test]
+    fn defaults_are_role_respecting() {
+        assert_eq!(
+            Loadout::new("orchestrator").subagents,
+            vec!["code-architect"]
+        );
+        assert_eq!(Loadout::new("researcher").subagents, vec!["web-researcher"]);
+        assert!(Loadout::new("worker").subagents.is_empty());
+        assert!(Loadout::new("coder").subagents.is_empty());
+        assert!(Loadout::new("reviewer").subagents.is_empty());
+        assert!(Loadout::new("custom").subagents.is_empty());
+    }
+
+    #[test]
+    fn missing_subagents_key_loads_empty() {
+        let y = "class: worker\n";
+        let l: Loadout = serde_yaml::from_str(y).unwrap();
+        assert!(l.subagents.is_empty());
+    }
+
+    #[test]
+    fn briefing_lists_subagents() {
+        let mut l = Loadout::new("worker");
+        assert!(l.briefing().is_none());
+        l.subagents.push("code-architect".to_string());
+        let b = l.briefing().unwrap();
+        assert!(b.contains("Subagents"));
+        assert!(b.contains("code-architect"));
+    }
+
+    #[test]
+    fn parse_md_splits_frontmatter_and_body() {
+        let md = "---\nname: x\ndescription: does x\ntools: Read, Grep\nmodel: opus\n---\nYou are X.\nDo the thing.\n";
+        let def = parse_subagent_md("fallback", md);
+        assert_eq!(def.name, "x");
+        assert_eq!(def.body.trim(), "You are X.\nDo the thing.");
+        assert_eq!(
+            def.frontmatter.get("description").and_then(|v| v.as_str()),
+            Some("does x")
+        );
+    }
+
+    #[test]
+    fn parse_md_without_frontmatter_uses_stem_and_whole_body() {
+        let def = parse_subagent_md("planner", "just a prompt, no frontmatter");
+        assert_eq!(def.name, "planner");
+        assert_eq!(def.body.trim(), "just a prompt, no frontmatter");
+        assert!(def.frontmatter.is_empty());
+    }
+
+    #[test]
+    fn parse_md_handles_crlf_frontmatter() {
+        let md = "---\r\nname: x\r\n---\r\nBody\r\n";
+        let def = parse_subagent_md("fallback", md);
+        assert_eq!(
+            def.frontmatter.get("name").and_then(|v| v.as_str()),
+            Some("x")
+        );
+        assert_eq!(def.body.trim(), "Body");
+        assert!(!def.body.contains('\r'));
+    }
+
+    #[test]
+    fn parse_md_strips_bom_with_no_frontmatter() {
+        let def = parse_subagent_md("planner", "\u{feff}just a prompt, no frontmatter");
+        assert!(!def.body.starts_with('\u{feff}'));
+        assert_eq!(def.body, "just a prompt, no frontmatter");
+    }
+
+    #[test]
+    fn parse_md_rejects_glued_terminator() {
+        // "---description" has no newline after the fence, so it is not a
+        // valid closing terminator; the whole input falls back to the
+        // no-frontmatter body (empty frontmatter, name from stem).
+        let md = "---\nname: x\n---description\nBody\n";
+        let def = parse_subagent_md("fallback", md);
+        assert!(def.frontmatter.is_empty());
+        assert_eq!(def.name, "fallback");
+        assert_eq!(def.body, md.trim());
+    }
+
+    #[test]
+    fn bundled_set_ships_the_defaults_and_parses() {
+        let bundled = bundled_subagents();
+        let names: Vec<&str> = bundled.iter().map(|(n, _)| *n).collect();
+        assert!(names.contains(&"code-architect"));
+        assert!(names.contains(&"web-researcher"));
+        for (name, md) in bundled {
+            let def = parse_subagent_md(name, md);
+            assert_eq!(def.name, name, "frontmatter name must match file stem");
+            assert!(!def.body.trim().is_empty());
+        }
+    }
+
+    #[test]
+    fn available_merges_project_and_bundled_deduped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join(".claude").join("agents");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(
+            proj.join("my-helper.md"),
+            "---\nname: my-helper\ndescription: mine\n---\nhi",
+        )
+        .unwrap();
+        // A project file overriding a bundled name.
+        std::fs::write(
+            proj.join("code-architect.md"),
+            "---\nname: code-architect\ndescription: MINE\n---\nlocal",
+        )
+        .unwrap();
+
+        let names = available_subagents(tmp.path());
+        assert!(names.contains(&"my-helper".to_string()));
+        assert!(names.contains(&"code-architect".to_string()));
+        assert!(names.contains(&"web-researcher".to_string())); // bundled still present
+                                                                // deduped: code-architect appears once
+        assert_eq!(names.iter().filter(|n| *n == "code-architect").count(), 1);
+        // sorted
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(names, sorted);
+    }
+
+    #[test]
+    fn resolve_prefers_project_over_bundled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join(".claude").join("agents");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(
+            proj.join("code-architect.md"),
+            "---\nname: code-architect\ndescription: MINE\n---\nlocal body",
+        )
+        .unwrap();
+
+        let def = resolve_subagent(tmp.path(), "code-architect").unwrap();
+        assert_eq!(def.body.trim(), "local body");
+        assert_eq!(
+            def.frontmatter.get("description").and_then(|v| v.as_str()),
+            Some("MINE")
+        );
+
+        // A name that exists only in the bundled set resolves to the bundled def.
+        assert!(resolve_subagent(tmp.path(), "web-researcher").is_some());
+        // An unknown name resolves to None.
+        assert!(resolve_subagent(tmp.path(), "nope").is_none());
+    }
+
+    #[test]
+    fn agents_json_shape_and_tools_normalization() {
+        let a = parse_subagent_md(
+            "a",
+            "---\nname: a\ndescription: da\ntools: Read, Grep, Glob\nmodel: opus\n---\nbody-a",
+        );
+        let b = parse_subagent_md(
+            "b",
+            "---\nname: b\ndescription: db\ntools:\n  - WebFetch\n  - Read\n---\nbody-b",
+        );
+        let v = agents_json(&[a, b]);
+        // top-level object keyed by name
+        assert_eq!(v["a"]["prompt"], "body-a");
+        assert_eq!(v["a"]["description"], "da");
+        assert_eq!(v["a"]["model"], "opus");
+        // comma-string tools -> array
+        assert_eq!(v["a"]["tools"], serde_json::json!(["Read", "Grep", "Glob"]));
+        // list tools -> array (unchanged)
+        assert_eq!(v["b"]["tools"], serde_json::json!(["WebFetch", "Read"]));
+        // `name` is the KEY, not duplicated inside the value
+        assert!(v["a"].get("name").is_none());
+    }
+
+    #[test]
+    fn caps_subagents_only_for_claude() {
+        assert!(cli_caps("claude").subagents);
+        for other in [
+            "gemini", "codex", "opencode", "grok", "agy", "droid", "pi", "omp", "devin", "mystery",
+        ] {
+            assert!(
+                !cli_caps(other).subagents,
+                "{other} must not claim subagents"
+            );
+        }
+    }
+
+    #[test]
+    fn arm_injects_agents_for_claude() {
+        let mut l = Loadout::new("worker");
+        l.subagents = vec!["code-architect".to_string(), "web-researcher".to_string()];
+        let base = Runtime {
+            command: "claude".to_string(),
+            args: vec![],
+        };
+        let (armed, warnings) = l.arm(&base, Path::new("/tmp/no-such-ws"));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let i = armed
+            .args
+            .iter()
+            .position(|a| a == "--agents")
+            .expect("--agents present");
+        let json: serde_json::Value = serde_json::from_str(&armed.args[i + 1]).unwrap();
+        assert!(json.get("code-architect").is_some());
+        assert!(json.get("web-researcher").is_some());
+    }
+
+    #[test]
+    fn arm_skips_agents_for_non_claude_with_warning() {
+        let mut l = Loadout::new("worker");
+        l.subagents = vec!["code-architect".to_string()];
+        let base = Runtime {
+            command: "gemini".to_string(),
+            args: vec![],
+        };
+        let (armed, warnings) = l.arm(&base, Path::new("/tmp/no-such-ws"));
+        assert!(!armed.args.iter().any(|a| a == "--agents"));
+        assert!(warnings.iter().any(|w| w.contains("subagents")));
+    }
+
+    #[test]
+    fn arm_drops_unknown_subagent_with_warning() {
+        let mut l = Loadout::new("worker");
+        l.subagents = vec!["code-architect".to_string(), "ghost".to_string()];
+        let base = Runtime {
+            command: "claude".to_string(),
+            args: vec![],
+        };
+        let (armed, warnings) = l.arm(&base, Path::new("/tmp/no-such-ws"));
+        let i = armed.args.iter().position(|a| a == "--agents").unwrap();
+        let json: serde_json::Value = serde_json::from_str(&armed.args[i + 1]).unwrap();
+        assert!(json.get("code-architect").is_some());
+        assert!(json.get("ghost").is_none());
+        assert!(warnings.iter().any(|w| w.contains("ghost")));
     }
 }

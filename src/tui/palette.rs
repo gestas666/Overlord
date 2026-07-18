@@ -636,12 +636,13 @@ impl Palette {
                 for class in crate::loadout::list_classes(ctx.workspace) {
                     let loadout = crate::loadout::load(ctx.workspace, &class)?;
                     self.say(format!(
-                        "  {} {:<12} model {:<9} perks {}  gear {}",
+                        "  {} {:<12} model {:<9} perks {}  gear {}  subs {}",
                         loadout.emblem(),
                         class,
                         loadout.model.as_deref().unwrap_or("default"),
                         loadout.perks.len(),
-                        loadout.gear.len()
+                        loadout.gear.len(),
+                        loadout.subagents.len()
                     ));
                 }
             }
