@@ -99,4 +99,30 @@ mod log_tests {
         let ra = rl["resource"]["attributes"].as_array().unwrap();
         assert!(ra.iter().any(|a| a["key"] == "drover.mission"));
     }
+
+    #[test]
+    fn optional_attrs_included_when_present_and_omitted_when_absent() {
+        // Present: agent + task_id appear as attributes.
+        let present = log_record(&ev("task_done"));
+        let a = present["attributes"].as_array().unwrap();
+        assert!(a.iter().any(|x| x["key"] == "drover.agent"
+            && x["value"]["stringValue"] == "worker-1"));
+        assert!(a.iter().any(|x| x["key"] == "drover.task_id"
+            && x["value"]["stringValue"] == "t-9"));
+
+        // Absent: agent/task_id omitted, body is an empty string (not null).
+        let bare = EventRecord {
+            id: 1,
+            ts: 1_700_000_000_000,
+            kind: "nudge".into(),
+            agent: None,
+            task_id: None,
+            detail: None,
+        };
+        let r = log_record(&bare);
+        let a2 = r["attributes"].as_array().unwrap();
+        assert!(!a2.iter().any(|x| x["key"] == "drover.agent"));
+        assert!(!a2.iter().any(|x| x["key"] == "drover.task_id"));
+        assert_eq!(r["body"]["stringValue"], "");
+    }
 }
