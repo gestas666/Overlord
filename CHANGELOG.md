@@ -1,5 +1,19 @@
 # Changelog
 
+## [Unreleased]
+- Loadouts: per-class `subagents:` list — Claude Code subagents wired into the
+  `claude` spawn via `--agents`
+- Merged subagent library: project (`.claude/agents/`), user, and bundled
+  defaults, resolved with project > user > bundled precedence
+- Delivery is session-only — `--agents` is passed inline at spawn, nothing is
+  ever written into a worktree
+- CLI: `drover loadout subagent-add|subagent-rm|subagents`; dash armory (`a`)
+  gained a SUBAGENTS row and a subs count in the class palette
+- Role-respecting defaults: `orchestrator` → `code-architect`, `researcher` →
+  `web-researcher`; `worker`/`coder`/`reviewer` start empty
+- Claude-only: other runtimes skip `--agents` with a warning instead of
+  failing the spawn
+
 ## [0.3.0] — 2026-07-18
 - Observability: OTLP logs+metrics export by tailing the `events` table from the
   supervisor tick (off by default; `telemetry.enabled: false` unless configured)

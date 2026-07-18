@@ -108,10 +108,15 @@ action-RPG character screen for your agents:
   ("Ship with tests, always")
 - **GEAR** — MCP servers from your `~/.claude.json`, wired into the CLI at
   spawn via a generated `--mcp-config`
+- **SUBAGENTS** — Claude Code subagents from `.claude/agents/` plus a bundled
+  set, wired into the `claude` spawn via `--agents` (session-only — nothing is
+  written to the worktree); claude-only, other runtimes skip with a warning.
+  Orchestrator and researcher ship sensible defaults (`code-architect`,
+  `web-researcher`); other classes start empty.
 
 Classes level up as they complete missions; pass rate is tracked per class.
 `s` saves to `.drover/loadouts/<class>.yml` — the next spawn or respawn arms
-with it. Same controls from the CLI: `drover loadout list|show|set|perk-add|gear-add`.
+with it. Same controls from the CLI: `drover loadout list|show|set|perk-add|gear-add|subagent-add|subagent-rm|subagents`.
 
 ## Goal modes
 
@@ -199,7 +204,7 @@ drover send orchestrator @all "rebase on main"
 - **Main config** — `.drover/drover.yml`: default host, default team, and the
   herder's supervision policy (stale threshold, nudge cooldown, restart rules).
 - **Loadouts** — `.drover/loadouts/<class>.yml`: per-class runtime, model,
-  doctrine, perks, MCP gear. Edit in the armory (`a`), via
+  doctrine, perks, MCP gear, and subagents. Edit in the armory (`a`), via
   `drover loadout …`, or by hand.
 - **Roles** — five builtins: `orchestrator`, `worker`, `coder`, `reviewer`, `researcher`
   (legacy `manager` / `inspector` still work everywhere as aliases for
