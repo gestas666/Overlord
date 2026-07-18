@@ -1351,7 +1351,10 @@ fn cmd_stats_remote(since: Option<String>) -> Result<()> {
         cfg.telemetry.stream);
     match client.search(&sql, start_us, end_us) {
         Ok(v) => {
-            println!("REMOTE STATS (OpenObserve, since {}):", since_label(lookback));
+            println!(
+                "REMOTE STATS (OpenObserve, since {}):",
+                since_label(lookback)
+            );
             if let Some(hits) = v["hits"].as_array() {
                 for h in hits {
                     println!("  {:<16} {}", h["kind"].as_str().unwrap_or("?"), h["n"]);
@@ -1383,7 +1386,10 @@ fn cmd_export(_flush: bool) -> Result<()> {
     let store = drover::open_store(&workspace)?;
     let res = drover::telemetry::Resource::new(&workspace);
     let mut exp = drover::telemetry::Exporter::from_config(
-        &cfg.telemetry, res, cfg.policy.stale_after_s * 1000);
+        &cfg.telemetry,
+        res,
+        cfg.policy.stale_after_s * 1000,
+    );
     let n = exp.export_tick(&store)?;
     println!("Shipped {n} event(s).");
     Ok(())
@@ -1526,11 +1532,23 @@ fn cmd_doctor() -> Result<()> {
         println!("  enabled:   {}", cfg.telemetry.enabled);
         if cfg.telemetry.enabled {
             let client = drover::telemetry::client::OtlpClient::from_config(&cfg.telemetry);
-            println!("  endpoint:  {} ({})", cfg.telemetry.endpoint,
-                if client.reachable() { "reachable" } else { "UNREACHABLE" });
-            println!("  auth:      {}",
-                if drover::config::telemetry_auth_from_env().is_some() { "env creds present" }
-                else { "MISSING (set DROVER_OTLP_USER/PASSWORD)" });
+            println!(
+                "  endpoint:  {} ({})",
+                cfg.telemetry.endpoint,
+                if client.reachable() {
+                    "reachable"
+                } else {
+                    "UNREACHABLE"
+                }
+            );
+            println!(
+                "  auth:      {}",
+                if drover::config::telemetry_auth_from_env().is_some() {
+                    "env creds present"
+                } else {
+                    "MISSING (set DROVER_OTLP_USER/PASSWORD)"
+                }
+            );
         }
     }
     Ok(())
@@ -1586,11 +1604,16 @@ fn cmd_clean(force: bool) -> Result<()> {
             if let Ok(store) = drover::open_store(&workspace) {
                 let res = drover::telemetry::Resource::new(&workspace);
                 let mut exp = drover::telemetry::Exporter::from_config(
-                    &cfg.telemetry, res, cfg.policy.stale_after_s * 1000);
+                    &cfg.telemetry,
+                    res,
+                    cfg.policy.stale_after_s * 1000,
+                );
                 match exp.export_tick(&store) {
                     Ok(n) if n > 0 => println!("Flushed {n} pending event(s) before clean."),
                     Ok(_) => {}
-                    Err(e) => eprintln!("warning: could not flush telemetry ({e}); cleaning anyway."),
+                    Err(e) => {
+                        eprintln!("warning: could not flush telemetry ({e}); cleaning anyway.")
+                    }
                 }
             }
         }

@@ -166,7 +166,10 @@ impl Herder {
             if full.telemetry.enabled {
                 let res = crate::telemetry::Resource::new(workspace);
                 Some(crate::telemetry::Exporter::from_config(
-                    &full.telemetry, res, cfg.stale_after_s * 1000))
+                    &full.telemetry,
+                    res,
+                    cfg.stale_after_s * 1000,
+                ))
             } else {
                 None
             }

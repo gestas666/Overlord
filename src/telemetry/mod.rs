@@ -1,8 +1,8 @@
 //! drover → OpenTelemetry export. All network/serialization lives here so the
 //! engine stays sync and dependency-light. Feature-gated behind `telemetry`.
 
-pub mod otlp;
 pub mod client;
+pub mod otlp;
 
 use std::path::Path;
 
@@ -34,19 +34,6 @@ impl Resource {
             attrs.push(otlp::kv("drover.mission", m));
         }
         attrs
-    }
-}
-
-#[cfg(test)]
-mod resource_tests {
-    use super::*;
-
-    #[test]
-    fn resource_has_service_and_optional_mission() {
-        let r = Resource::new(Path::new("/tmp/ws"));
-        assert_eq!(r.service_name, "drover");
-        assert_eq!(r.attributes(None).len(), 3);
-        assert_eq!(r.attributes(Some("ship p2")).len(), 4);
     }
 }
 
@@ -128,4 +115,17 @@ pub fn gather(store: &Store, stale_after_ms: i64) -> Result<MetricsSnapshot> {
         agents_total: store.list_agents(false)?.len() as i64,
         agents_stale: store.stale_agents(stale_after_ms)?.len() as i64,
     })
+}
+
+#[cfg(test)]
+mod resource_tests {
+    use super::*;
+
+    #[test]
+    fn resource_has_service_and_optional_mission() {
+        let r = Resource::new(Path::new("/tmp/ws"));
+        assert_eq!(r.service_name, "drover");
+        assert_eq!(r.attributes(None).len(), 3);
+        assert_eq!(r.attributes(Some("ship p2")).len(), 4);
+    }
 }

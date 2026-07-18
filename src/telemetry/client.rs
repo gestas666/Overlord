@@ -3,17 +3,6 @@ use crate::config::{telemetry_auth_from_env, TelemetryConfig};
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 
-#[cfg(test)]
-mod base64_tests {
-    use super::base64;
-    #[test]
-    fn encodes_basic_credentials() {
-        assert_eq!(base64(b"user:pass"), "dXNlcjpwYXNz");
-        assert_eq!(base64(b"a"), "YQ==");
-        assert_eq!(base64(b"ab"), "YWI=");
-    }
-}
-
 pub struct OtlpClient {
     endpoint: String,
     org: String,
@@ -32,7 +21,9 @@ impl OtlpClient {
     }
 
     fn auth_header(&self) -> Option<String> {
-        self.auth.as_ref().map(|(u, p)| format!("Basic {}", base64(format!("{u}:{p}").as_bytes())))
+        self.auth
+            .as_ref()
+            .map(|(u, p)| format!("Basic {}", base64(format!("{u}:{p}").as_bytes())))
     }
 
     /// POST a JSON body; returns the HTTP status (Ok even for non-2xx so the
@@ -70,8 +61,10 @@ impl OtlpClient {
         if let Some(h) = self.auth_header() {
             req = req.set("Authorization", &h);
         }
-        let resp = req.send_string(&body.to_string()).map_err(|e| anyhow!("search failed: {e}"))?;
-        let text = resp.into_string()?;                 // into_string is core (no ureq json feature)
+        let resp = req
+            .send_string(&body.to_string())
+            .map_err(|e| anyhow!("search failed: {e}"))?;
+        let text = resp.into_string()?; // into_string is core (no ureq json feature)
         Ok(serde_json::from_str(&text)?)
     }
 
@@ -101,8 +94,27 @@ fn base64(input: &[u8]) -> String {
         let n = (b0 << 16) | (b1 << 8) | b2;
         out.push(T[((n >> 18) & 63) as usize] as char);
         out.push(T[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 { T[((n >> 6) & 63) as usize] as char } else { '=' });
-        out.push(if chunk.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 1 {
+            T[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            T[(n & 63) as usize] as char
+        } else {
+            '='
+        });
     }
     out
+}
+
+#[cfg(test)]
+mod base64_tests {
+    use super::base64;
+    #[test]
+    fn encodes_basic_credentials() {
+        assert_eq!(base64(b"user:pass"), "dXNlcjpwYXNz");
+        assert_eq!(base64(b"a"), "YQ==");
+        assert_eq!(base64(b"ab"), "YWI=");
+    }
 }

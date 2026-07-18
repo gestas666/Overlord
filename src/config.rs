@@ -193,7 +193,10 @@ mod telemetry_config_tests {
     #[test]
     fn serialized_config_has_no_auth_keys() {
         let yaml = serde_yaml::to_string(&MainConfig::default()).unwrap();
-        assert!(!yaml.contains("user"), "auth must never serialize into config");
+        assert!(
+            !yaml.contains("user"),
+            "auth must never serialize into config"
+        );
         assert!(!yaml.contains("password"));
     }
 }

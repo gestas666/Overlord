@@ -270,6 +270,22 @@ Design notes:
 - **Millisecond read receipts.** `messages.read_at - created_at` = real delivery
   latency, shown in the header.
 
+## Observability (P2)
+
+drover can export its event log to an OTLP-compatible backend (OpenObserve) for
+alerts and dashboards — off by default. Full docs: **[docs/observability/README.md](docs/observability/README.md)**.
+
+- `drover stats --remote` — query the configured OpenObserve stream for aggregate
+  stats (`--since`), instead of the local SQLite events table.
+- `drover export [--flush]` — drain the local events backlog to the OTLP endpoint
+  on demand (also runs automatically each herder tick, and before `drover clean`).
+- `drover doctor` — prints a telemetry line: enabled/disabled, endpoint
+  reachability, and whether env credentials are present.
+- `telemetry:` block in `.drover/drover.yml` — `enabled` (default `false`),
+  `endpoint`, `org`, `stream`, `batch_size`. Auth is env-only
+  (`DROVER_OTLP_USER`/`DROVER_OTLP_PASSWORD`, or `ZO_ROOT_USER_*`), never stored
+  in the config file.
+
 ## Credits
 
 - [mco-org/squad](https://github.com/mco-org/squad) (MIT) — the coordination model

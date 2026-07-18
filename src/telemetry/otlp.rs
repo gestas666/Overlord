@@ -80,7 +80,12 @@ fn gauge_double(name: &str, value: f64, now_ns: String) -> Value {
 }
 
 /// A full OTLP/HTTP metrics request body.
-pub fn metrics_payload(res: &Resource, mission: Option<&str>, m: &MetricsSnapshot, now_ms: i64) -> Value {
+pub fn metrics_payload(
+    res: &Resource,
+    mission: Option<&str>,
+    m: &MetricsSnapshot,
+    now_ms: i64,
+) -> Value {
     let ns = (now_ms * 1_000_000).to_string();
     let mut metrics = vec![
         gauge_int("drover.tasks.queued", m.tasks_queued, ns.clone()),
@@ -104,7 +109,6 @@ pub fn metrics_payload(res: &Resource, mission: Option<&str>, m: &MetricsSnapsho
     })
 }
 
-
 #[cfg(test)]
 mod log_tests {
     use super::*;
@@ -112,9 +116,14 @@ mod log_tests {
     use crate::telemetry::Resource;
 
     fn ev(kind: &str) -> EventRecord {
-        EventRecord { id: 7, ts: 1_700_000_000_000, kind: kind.into(),
-            agent: Some("worker-1".into()), task_id: Some("t-9".into()),
-            detail: Some("did a thing".into()) }
+        EventRecord {
+            id: 7,
+            ts: 1_700_000_000_000,
+            kind: kind.into(),
+            agent: Some("worker-1".into()),
+            task_id: Some("t-9".into()),
+            detail: Some("did a thing".into()),
+        }
     }
 
     #[test]
@@ -134,10 +143,12 @@ mod log_tests {
         assert_eq!(r["severityText"], "INFO");
         assert_eq!(r["body"]["stringValue"], "did a thing");
         let attrs = r["attributes"].as_array().unwrap();
-        assert!(attrs.iter().any(|a| a["key"] == "drover.kind"
-            && a["value"]["stringValue"] == "task_done"));
-        assert!(attrs.iter().any(|a| a["key"] == "drover.event_id"
-            && a["value"]["stringValue"] == "7"));
+        assert!(attrs
+            .iter()
+            .any(|a| a["key"] == "drover.kind" && a["value"]["stringValue"] == "task_done"));
+        assert!(attrs
+            .iter()
+            .any(|a| a["key"] == "drover.event_id" && a["value"]["stringValue"] == "7"));
     }
 
     #[test]
@@ -145,7 +156,10 @@ mod log_tests {
         let res = Resource::new(std::path::Path::new("/tmp/ws"));
         let p = logs_payload(&res, Some("goal"), &[ev("task_done"), ev("task_fail")]);
         let rl = &p["resourceLogs"][0];
-        assert_eq!(rl["scopeLogs"][0]["logRecords"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            rl["scopeLogs"][0]["logRecords"].as_array().unwrap().len(),
+            2
+        );
         let ra = rl["resource"]["attributes"].as_array().unwrap();
         assert!(ra.iter().any(|a| a["key"] == "drover.mission"));
     }
@@ -155,10 +169,12 @@ mod log_tests {
         // Present: agent + task_id appear as attributes.
         let present = log_record(&ev("task_done"));
         let a = present["attributes"].as_array().unwrap();
-        assert!(a.iter().any(|x| x["key"] == "drover.agent"
-            && x["value"]["stringValue"] == "worker-1"));
-        assert!(a.iter().any(|x| x["key"] == "drover.task_id"
-            && x["value"]["stringValue"] == "t-9"));
+        assert!(a
+            .iter()
+            .any(|x| x["key"] == "drover.agent" && x["value"]["stringValue"] == "worker-1"));
+        assert!(a
+            .iter()
+            .any(|x| x["key"] == "drover.task_id" && x["value"]["stringValue"] == "t-9"));
 
         // Absent: agent/task_id omitted, body is an empty string (not null).
         let bare = EventRecord {
@@ -177,15 +193,23 @@ mod log_tests {
     }
 }
 
-
 #[cfg(test)]
 mod metric_tests {
     use super::*;
 
     fn snap() -> MetricsSnapshot {
-        MetricsSnapshot { tasks_queued: 2, tasks_claimed: 1, tasks_review: 0,
-            tasks_done: 5, tasks_cancelled: 0, tasks_total: 8, throughput_1m: 12,
-            delivery_avg_ms: Some(340.0), agents_total: 4, agents_stale: 1 }
+        MetricsSnapshot {
+            tasks_queued: 2,
+            tasks_claimed: 1,
+            tasks_review: 0,
+            tasks_done: 5,
+            tasks_cancelled: 0,
+            tasks_total: 8,
+            throughput_1m: 12,
+            delivery_avg_ms: Some(340.0),
+            agents_total: 4,
+            agents_stale: 1,
+        }
     }
 
     #[test]
@@ -193,13 +217,20 @@ mod metric_tests {
         let res = Resource::new(std::path::Path::new("/tmp/ws"));
         let p = metrics_payload(&res, None, &snap(), 1_700_000_000_000);
         let metrics = p["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]
-            .as_array().unwrap();
-        let names: Vec<&str> = metrics.iter().map(|m| m["name"].as_str().unwrap()).collect();
+            .as_array()
+            .unwrap();
+        let names: Vec<&str> = metrics
+            .iter()
+            .map(|m| m["name"].as_str().unwrap())
+            .collect();
         assert!(names.contains(&"drover.tasks.done"));
         assert!(names.contains(&"drover.throughput"));
         assert!(names.contains(&"drover.delivery.avg_ms"));
         assert!(names.contains(&"drover.agents.stale"));
-        let done = metrics.iter().find(|m| m["name"] == "drover.tasks.done").unwrap();
+        let done = metrics
+            .iter()
+            .find(|m| m["name"] == "drover.tasks.done")
+            .unwrap();
         assert_eq!(done["gauge"]["dataPoints"][0]["asInt"], "5");
     }
 
@@ -210,7 +241,11 @@ mod metric_tests {
         s.delivery_avg_ms = None;
         let p = metrics_payload(&res, None, &s, 1);
         let names: Vec<String> = p["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]
-            .as_array().unwrap().iter().map(|m| m["name"].as_str().unwrap().to_string()).collect();
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["name"].as_str().unwrap().to_string())
+            .collect();
         assert!(!names.contains(&"drover.delivery.avg_ms".to_string()));
     }
 }
