@@ -18,24 +18,20 @@ fn mock_server(status: u16) -> Mock {
     thread::spawn(move || {
         for stream in listener.incoming() {
             let mut s = stream.unwrap();
-            // A single fixed-size read() is not guaranteed to capture the
-            // full request: the client may write headers and body in
-            // separate TCP segments, and under load the second segment can
-            // arrive after this read() already returned. Accumulate bytes
-            // until we've seen the header terminator AND `Content-Length`
-            // bytes of body, so the body is never truncated.
+            // Accumulate RAW bytes until the full request (headers + Content-Length
+            // body) has arrived. All header/body-length arithmetic happens on the
+            // raw byte buffer — decoding a PARTIAL buffer with
+            // String::from_utf8_lossy (as this used to) can insert a 3-byte
+            // U+FFFD replacement character when a multi-byte UTF-8 char is split
+            // across a TCP read boundary, inflating the apparent length and
+            // letting the loop return a truncated body silently. Only decode to
+            // String once the complete body bytes have arrived.
             let mut acc: Vec<u8> = Vec::new();
             let mut chunk = [0u8; 8192];
             let body = loop {
-                let n = s.read(&mut chunk).unwrap_or(0);
-                if n == 0 {
-                    break String::new();
-                }
-                acc.extend_from_slice(&chunk[..n]);
-                let text = String::from_utf8_lossy(&acc);
-                if let Some(idx) = text.find("\r\n\r\n") {
-                    let headers = &text[..idx];
-                    let body_so_far = &text[idx + 4..];
+                if let Some(hdr_end) = acc.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let body_start = hdr_end + 4;
+                    let headers = String::from_utf8_lossy(&acc[..hdr_end]);
                     let content_length = headers
                         .lines()
                         .find_map(|l| {
@@ -46,9 +42,16 @@ fn mock_server(status: u16) -> Mock {
                                 .flatten()
                         })
                         .unwrap_or(0);
-                    if body_so_far.len() >= content_length {
-                        break body_so_far[..content_length].to_string();
+                    if acc.len() >= body_start + content_length {
+                        // Full body present — decode ONLY the complete body bytes.
+                        break String::from_utf8_lossy(&acc[body_start..body_start + content_length])
+                            .into_owned();
                     }
+                }
+                match s.read(&mut chunk) {
+                    Ok(0) => break String::from_utf8_lossy(&acc).into_owned(), // peer closed
+                    Ok(n) => acc.extend_from_slice(&chunk[..n]),
+                    Err(_) => break String::from_utf8_lossy(&acc).into_owned(),
                 }
             };
             let _ = tx.send(body);
