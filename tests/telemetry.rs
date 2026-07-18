@@ -156,8 +156,30 @@ fn stats_remote_renders_search_result() {
     thread::spawn(move || {
         for stream in listener.incoming() {
             let mut s = stream.unwrap();
-            let mut buf = [0u8; 8192];
-            let _ = s.read(&mut buf);
+            // Drain the FULL request (headers + Content-Length body) before
+            // responding, so the client's write always completes and ureq
+            // reliably reads our canned response (no early-close race).
+            let mut acc: Vec<u8> = Vec::new();
+            let mut chunk = [0u8; 8192];
+            loop {
+                if let Some(hdr_end) = acc.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&acc[..hdr_end]);
+                    let content_length = headers
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
+                        .and_then(|l| l.split(':').nth(1))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if acc.len() >= hdr_end + 4 + content_length {
+                        break;
+                    }
+                }
+                match s.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => acc.extend_from_slice(&chunk[..n]),
+                    Err(_) => break,
+                }
+            }
             let json = r#"{"hits":[{"kind":"task_done","n":5}],"total":1}"#;
             let resp = format!("HTTP/1.1 200 X\r\nContent-Length: {}\r\n\r\n{}", json.len(), json);
             let _ = s.write_all(resp.as_bytes());
