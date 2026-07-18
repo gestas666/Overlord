@@ -477,6 +477,36 @@ pub fn resolve_subagent(workspace: &Path, name: &str) -> Option<SubagentDef> {
         .map(|(n, md)| parse_subagent_md(n, md))
 }
 
+/// Build the JSON object for `claude --agents`: one entry per subagent, keyed
+/// by name, carrying `prompt` (the body) plus every frontmatter field except
+/// `name`, with `tools` normalized to an array.
+pub fn agents_json(defs: &[SubagentDef]) -> serde_json::Value {
+    let mut root = serde_json::Map::new();
+    for def in defs {
+        // Frontmatter (serde_yaml) -> JSON object.
+        let mut entry = serde_json::to_value(&def.frontmatter)
+            .ok()
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        entry.remove("name");
+        // Normalize `tools`: a comma-separated string becomes an array.
+        if let Some(serde_json::Value::String(s)) = entry.get("tools").cloned() {
+            let arr: Vec<serde_json::Value> = s
+                .split(',')
+                .map(|t| serde_json::Value::String(t.trim().to_string()))
+                .filter(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+                .collect();
+            entry.insert("tools".to_string(), serde_json::Value::Array(arr));
+        }
+        entry.insert(
+            "prompt".to_string(),
+            serde_json::Value::String(def.body.clone()),
+        );
+        root.insert(def.name.clone(), serde_json::Value::Object(entry));
+    }
+    serde_json::Value::Object(root)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -719,5 +749,22 @@ mod tests {
         assert!(resolve_subagent(tmp.path(), "web-researcher").is_some());
         // An unknown name resolves to None.
         assert!(resolve_subagent(tmp.path(), "nope").is_none());
+    }
+
+    #[test]
+    fn agents_json_shape_and_tools_normalization() {
+        let a = parse_subagent_md("a", "---\nname: a\ndescription: da\ntools: Read, Grep, Glob\nmodel: opus\n---\nbody-a");
+        let b = parse_subagent_md("b", "---\nname: b\ndescription: db\ntools:\n  - WebFetch\n  - Read\n---\nbody-b");
+        let v = agents_json(&[a, b]);
+        // top-level object keyed by name
+        assert_eq!(v["a"]["prompt"], "body-a");
+        assert_eq!(v["a"]["description"], "da");
+        assert_eq!(v["a"]["model"], "opus");
+        // comma-string tools -> array
+        assert_eq!(v["a"]["tools"], serde_json::json!(["Read", "Grep", "Glob"]));
+        // list tools -> array (unchanged)
+        assert_eq!(v["b"]["tools"], serde_json::json!(["WebFetch", "Read"]));
+        // `name` is the KEY, not duplicated inside the value
+        assert!(v["a"].get("name").is_none());
     }
 }
