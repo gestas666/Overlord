@@ -1,0 +1,8 @@
+{
+  "name": "drover-no-throughput",
+  "stream_type": "metrics",
+  "stream_name": "drover",
+  "query_condition": { "sql": "SELECT max(\"drover_throughput\") AS v FROM \"drover\"" },
+  "trigger_condition": { "column": "v", "operator": "<=", "value": 0, "period": 10, "frequency": 5 },
+  "description": "No herd throughput for 10 minutes — the herd may be stalled."
+}

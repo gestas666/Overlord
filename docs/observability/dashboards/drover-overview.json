@@ -1,0 +1,10 @@
+{
+  "title": "drover — Herd Overview",
+  "description": "Throughput, task outcomes, and agent health for the drover herd.",
+  "panels": [
+    { "title": "Throughput (events/min)", "type": "line", "query": "SELECT histogram(_timestamp) AS t, max(\"drover_throughput\") AS v FROM \"drover\" GROUP BY t ORDER BY t" },
+    { "title": "Tasks done vs failed", "type": "line", "query": "SELECT histogram(_timestamp) AS t, max(\"drover_tasks_done\") AS done, max(\"drover_tasks_cancelled\") AS cancelled FROM \"drover\" GROUP BY t ORDER BY t" },
+    { "title": "Avg delivery latency (ms)", "type": "line", "query": "SELECT histogram(_timestamp) AS t, avg(\"drover_delivery_avg_ms\") AS v FROM \"drover\" GROUP BY t ORDER BY t" },
+    { "title": "Stale agents", "type": "line", "query": "SELECT histogram(_timestamp) AS t, max(\"drover_agents_stale\") AS v FROM \"drover\" GROUP BY t ORDER BY t" }
+  ]
+}

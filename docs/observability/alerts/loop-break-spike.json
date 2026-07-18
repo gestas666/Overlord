@@ -1,0 +1,8 @@
+{
+  "name": "drover-loop-break-spike",
+  "stream_type": "logs",
+  "stream_name": "drover",
+  "query_condition": { "sql": "SELECT count(*) AS v FROM \"drover\" WHERE \"drover_kind\" = 'loop_break'" },
+  "trigger_condition": { "column": "v", "operator": ">=", "value": 3, "period": 15, "frequency": 5 },
+  "description": "3+ loop_break escalations in 15 minutes — agents are looping."
+}

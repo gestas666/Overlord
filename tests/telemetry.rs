@@ -196,3 +196,18 @@ fn clean_flushes_before_delete() {
     let body = mock.rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
     assert!(body.contains("task_done"));
 }
+
+
+#[test]
+fn shipped_observability_json_is_valid() {
+    for path in [
+        "docs/observability/alerts/no-throughput.json",
+        "docs/observability/alerts/loop-break-spike.json",
+        "docs/observability/alerts/task-fail-spike.json",
+        "docs/observability/dashboards/drover-overview.json",
+    ] {
+        let raw = std::fs::read_to_string(path).unwrap_or_else(|_| panic!("missing {path}"));
+        let _: serde_json::Value = serde_json::from_str(&raw)
+            .unwrap_or_else(|e| panic!("{path} is not valid JSON: {e}"));
+    }
+}
