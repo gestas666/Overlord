@@ -146,3 +146,32 @@ fn export_command_drains_backlog() {
         .assert().success()
         .stdout(predicates::str::contains("Shipped 1"));
 }
+
+
+#[test]
+fn stats_remote_renders_search_result() {
+    // Mock that replies with a fixed OpenObserve _search JSON.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = format!("http://{}", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut s = stream.unwrap();
+            let mut buf = [0u8; 8192];
+            let _ = s.read(&mut buf);
+            let json = r#"{"hits":[{"kind":"task_done","n":5}],"total":1}"#;
+            let resp = format!("HTTP/1.1 200 X\r\nContent-Length: {}\r\n\r\n{}", json.len(), json);
+            let _ = s.write_all(resp.as_bytes());
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".drover")).unwrap();
+    let yaml = format!("telemetry:\n  enabled: true\n  endpoint: \"{}\"\n  org: default\n  stream: drover\n  batch_size: 500\n", addr);
+    std::fs::write(dir.path().join(".drover").join("drover.yml"), yaml).unwrap();
+    drover::open_store(dir.path()).unwrap();
+
+    assert_cmd::Command::cargo_bin("drover").unwrap()
+        .arg("stats").arg("--remote").arg("--since").arg("1h")
+        .current_dir(dir.path())
+        .assert().success()
+        .stdout(predicates::str::contains("task_done"));
+}
