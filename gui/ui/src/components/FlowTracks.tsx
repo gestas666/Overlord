@@ -82,21 +82,31 @@ export default function FlowTracks() {
     const item = st.feed[st.feed.length - 1];
     if (!item || !item.agent) return;
     const es = st.arena?.graph.edges ?? [];
-    // Prefer the outgoing edge (from===actor) so a send lights the recipient;
-    // else the incoming edge (to===actor). The flashed target is the edge's `to`.
+    // Prefer the outgoing edge (from===actor) so a send rides toward the
+    // recipient; else the incoming edge (to===actor). The flashed card is chosen
+    // by kind below (recipient for comms, actor otherwise).
     const edge = es.find((e) => e.from === item.agent) ?? es.find((e) => e.to === item.agent);
     if (!edge) return;
     // Event kind → burst color (mockup mapping): green done, red fail, else the
-    // source-colored edge.
+    // source-colored edge. Assign edges carry no color (`""`), so fall back to the
+    // actor's real DTO color for a visible, honestly-colored burst.
     const color =
-      item.kind === "task_done" ? "#4ade80" : item.kind === "task_fail" ? "#f87171" : edge.color;
+      item.kind === "task_done"
+        ? "#4ade80"
+        : item.kind === "task_fail"
+          ? "#f87171"
+          : edge.color || st.arena?.roster.find((a) => a.id === item.agent)?.color || edge.color;
     const svg = document.querySelector<SVGSVGElement>(".hudview .stage svg.tracks");
     const path = svg?.querySelector<SVGPathElement>(
       `path[data-from="${edge.from}"][data-to="${edge.to}"]`,
     );
     // Motion suppressed under reduced-motion: no burst particle rides the track.
     if (!reduced && svg && path && path.id) spawnBurst(svg, path.id, color);
-    setFlash({ id: edge.to, color });
+    // Attribution (spec HUD-F06 "by agent + kind"): comms (`send`) flash the
+    // RECIPIENT (edge.to); every other actor-centric kind flashes the ACTOR who
+    // drove the event — not the message recipient.
+    const flashId = item.kind === "send" ? edge.to : item.agent;
+    setFlash({ id: flashId, color });
     const t = setTimeout(() => setFlash(null), 900);
     return () => clearTimeout(t);
   }, [lastId, setFlash, reduced]);

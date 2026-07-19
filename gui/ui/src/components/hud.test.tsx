@@ -47,6 +47,44 @@ test("HUD renders squad bands with one card per roster agent", () => {
   expect(down.className).toMatch(/\bdown\b/);
 });
 
+test("a custom-role agent (novel class, group RECON) still renders on stage (HUD-F02)", async () => {
+  render(<App />);
+  fireEvent.keyDown(window, { key: "3" });
+  // Grouping is DTO-driven (`c.group`), not hardcoded class→band literals: a
+  // custom `drover <role>` agent buckets to RECON with a novel class and MUST
+  // still reach the stage (no silent data loss). Inject via applySnapshot only —
+  // the golden fixture stays untouched.
+  const cur = useGui.getState().arena as Arena;
+  const recon = cur.roster.find((c) => c.group === "RECON")!;
+  useGui.getState().applySnapshot({
+    ...cur,
+    roster: [...cur.roster, { ...recon, id: "cto-1", class: "cto", name: "Chief" }],
+  });
+  expect(await screen.findByTestId("agent-card-cto-1")).toBeInTheDocument();
+});
+
+test("herd pulse renders the honest derived fixture stats", () => {
+  render(<App />);
+  fireEvent.keyDown(window, { key: "3" });
+  // Assert the real derived numbers, not just the static header: tasks-complete
+  // (done/total), agents-live (roster non-DOWN / total) and avg-delivery.
+  const pv = (label: string) =>
+    screen.getByText(label).parentElement!.querySelector(".pv")!.textContent;
+  expect(pv("Tasks complete")).toBe("6/17");
+  expect(pv("Agents live")).toBe("6/7");
+  expect(pv("Avg delivery")).toBe("84ms");
+});
+
+test("card face pins DTO-derived tier + persona name (HUD-F03)", () => {
+  render(<App />);
+  fireEvent.keyDown(window, { key: "3" });
+  // Group/tier/task render via CSS `::before content:attr(data-*)` (invisible to
+  // jsdom), so assert the data-attribute + real-text name directly on the card.
+  const card = screen.getByTestId("agent-card-orchestrator");
+  expect(card.querySelector(".tier")!.getAttribute("data-tier")).toBe("APEX");
+  expect(card.querySelector(".nm")!.textContent).toBe("Overlord");
+});
+
 test("a new event flashes the matching target card", async () => {
   render(<App />);
   fireEvent.keyDown(window, { key: "3" });

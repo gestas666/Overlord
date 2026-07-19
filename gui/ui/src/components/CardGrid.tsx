@@ -1,6 +1,8 @@
 // The HUD main stage: portrait persona cards grouped into COMMAND/OPERATIVES/
-// RECON squad bands (spec P3b Task 6). Bands are derived from each card's
-// `class`; empty bands are skipped. Selection persists via the store + IPC.
+// RECON squad bands (spec P3b Task 6). Bands are derived from each card's DTO
+// `group` field (HUD-F02) — matching FlowTracks' `BAND_INDEX[c.group]` source, so
+// custom-role agents (group RECON, novel class) still render; empty bands are
+// skipped. Selection persists via the store + IPC.
 
 import { useContext } from "react";
 import { useGui } from "../store";
@@ -8,11 +10,7 @@ import AgentGridCard from "./AgentGridCard";
 import { setSelectedHero } from "../api";
 import { HudSelCtx } from "../views/Hud";
 
-const BANDS: [string, string[]][] = [
-  ["COMMAND", ["orchestrator"]],
-  ["OPERATIVES", ["worker", "coder"]],
-  ["RECON", ["reviewer", "researcher", "security"]],
-];
+const BANDS = ["COMMAND", "OPERATIVES", "RECON"] as const;
 
 export default function CardGrid() {
   const roster = useGui((s) => s.arena?.roster ?? []);
@@ -38,8 +36,8 @@ export default function CardGrid() {
   }
   return (
     <div className={`stage${mode === "agent" ? " hassel" : ""}`}>
-      {BANDS.map(([squad, classes]) => {
-        const cards = roster.filter((c) => classes.includes(c.class));
+      {BANDS.map((squad) => {
+        const cards = roster.filter((c) => c.group === squad);
         if (cards.length === 0) return null;
         return (
           <div className="band" key={squad}>

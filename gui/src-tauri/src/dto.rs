@@ -308,7 +308,11 @@ pub fn alerts_of(snap: &Snapshot) -> Vec<AlertDto> {
                     agent: to.clone(),
                     kind: "lease".into(),
                     head: "Lease expiring".into(),
-                    body: format!("{to} · {} · {}m left", t.id, (left / 60_000).max(0) + 1),
+                    body: format!(
+                        "{to} · {} · {}m left",
+                        t.id,
+                        ((left + 59_999) / 60_000).max(1)
+                    ),
                 });
             }
         }
