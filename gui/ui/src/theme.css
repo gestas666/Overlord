@@ -659,7 +659,8 @@ img{display:block;max-width:100%}
 .hudview .card .nm{font-family:var(--disp-cond);font-weight:800;letter-spacing:.04em;
   text-transform:uppercase;font-size:16px;line-height:1}
 .hudview .card .sub{font-size:9px;letter-spacing:.1em;text-transform:uppercase;
-  color:var(--dim);display:flex;gap:6px;align-items:center}
+  color:var(--dim);display:flex;gap:6px;align-items:center;
+  padding:0;border-bottom:none;background:none}
 .hudview .card .sub::before{content:attr(data-group)}
 .hudview .card .sub .tier{color:#05070d;background:var(--nc);padding:1px 5px;
   border-radius:4px;font-weight:800}
