@@ -8,6 +8,7 @@ import { createContext, useState } from "react";
 import { useGui } from "../store";
 import CardGrid from "../components/CardGrid";
 import FlowTracks from "../components/FlowTracks";
+import HudPanel from "../components/HudPanel";
 
 /** A short-lived target-card flash: the agent id to light up plus the burst
  *  color (green=task_done, red=task_fail, else source edge color). HUD-local
@@ -26,6 +27,11 @@ export const FlashCtx = createContext<{
 export default function Hud() {
   const arena = useGui((s) => s.arena);
   const [flash, setFlash] = useState<Flash | null>(null);
+  // Overview-vs-inspector is a HUD-local mode (default "overview"), NOT the
+  // coerced `selected` (the store re-anchors it to roster[0], so it is never
+  // null — see p3b reconciliations Finding 2). HudPanel flips it to "agent" on
+  // select; the mockup's `.panel[data-mode]` grammar renders from it.
+  const [mode, setMode] = useState<"overview" | "agent">("overview");
   if (!arena) return null;
   return (
     <FlashCtx.Provider value={{ flash, setFlash }}>
@@ -34,6 +40,7 @@ export default function Hud() {
             UNDER the persona bands (`.tracks` z-index below `.band`). */}
         <CardGrid />
         <FlowTracks />
+        <HudPanel mode={mode} setMode={setMode} />
       </div>
     </FlashCtx.Provider>
   );

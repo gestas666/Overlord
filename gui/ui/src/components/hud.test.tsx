@@ -41,3 +41,13 @@ test("a new event flashes the matching target card", async () => {
   const target = await screen.findByTestId("agent-card-reviewer-1");
   expect(target.className).toMatch(/\bhit\b/);
 });
+
+test("overview shows alerts, pulse and chronicle; alert click selects agent", () => {
+  render(<App />);
+  fireEvent.keyDown(window, { key: "3" });
+  expect(screen.getByText(/SYSTEM ALERTS/i)).toBeInTheDocument();
+  expect(screen.getByText(/HERD PULSE/i)).toBeInTheDocument();
+  // clicking the DOWN alert selects researcher-1
+  fireEvent.click(screen.getByText(/researcher-1 DOWN/i));
+  expect(useGui.getState().selected).toBe("researcher-1");
+});
