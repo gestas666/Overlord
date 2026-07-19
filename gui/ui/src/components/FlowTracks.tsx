@@ -14,6 +14,7 @@ import { useContext, useEffect, useRef } from "react";
 import { useGui } from "../store";
 import { FlashCtx, HudSelCtx } from "../views/Hud";
 import { routePath, type Route } from "../lib/tracks";
+import { useReducedMotion } from "../lib/motion";
 
 const SVGNS = "http://www.w3.org/2000/svg";
 /** Squad band order (COMMAND=0, OPERATIVES=1, RECON=2) drives route selection. */
@@ -60,6 +61,9 @@ export default function FlowTracks() {
   const roster = useGui((s) => s.arena?.roster ?? []);
   const { setFlash } = useContext(FlashCtx);
   const { mode, selected } = useContext(HudSelCtx);
+  // Reduced-motion (spec HUD-N06/GUI-F07): tracks still DRAW; only the moving
+  // particles (ambient loop + live bursts) are suppressed when the OS asks.
+  const reduced = useReducedMotion();
   // The last feed item's id: a new value means a live event just arrived.
   const lastId = useGui((s) => s.feed[s.feed.length - 1]?.id);
   const primed = useRef(false);
@@ -90,11 +94,12 @@ export default function FlowTracks() {
     const path = svg?.querySelector<SVGPathElement>(
       `path[data-from="${edge.from}"][data-to="${edge.to}"]`,
     );
-    if (svg && path && path.id) spawnBurst(svg, path.id, color);
+    // Motion suppressed under reduced-motion: no burst particle rides the track.
+    if (!reduced && svg && path && path.id) spawnBurst(svg, path.id, color);
     setFlash({ id: edge.to, color });
     const t = setTimeout(() => setFlash(null), 900);
     return () => clearTimeout(t);
-  }, [lastId, setFlash]);
+  }, [lastId, setFlash, reduced]);
 
   useEffect(() => {
     const found = document.querySelector<HTMLElement>(".hudview .stage");
@@ -107,6 +112,7 @@ export default function FlowTracks() {
 
     const svg = document.createElementNS(SVGNS, "svg");
     svg.setAttribute("class", "tracks");
+    svg.setAttribute("id", "tracks");
     svg.setAttribute("preserveAspectRatio", "none");
     svg.setAttribute("aria-hidden", "true");
     const defs = document.createElementNS(SVGNS, "defs");
@@ -170,7 +176,8 @@ export default function FlowTracks() {
         p.dataset.kind = e.kind;
         svg.appendChild(p);
         // Ambient particles ride message edges only (assign stays dashed/quiet).
-        if (e.kind === "msg") spawnAmbient(e.color, i);
+        // Suppressed under reduced-motion — the track path still draws.
+        if (e.kind === "msg" && !reduced) spawnAmbient(e.color, i);
       });
     }
 
@@ -183,7 +190,7 @@ export default function FlowTracks() {
       : null;
     ro?.observe(stage);
     return () => { ro?.disconnect(); clearTimeout(rz); svg.remove(); };
-  }, [edges, roster]);
+  }, [edges, roster, reduced]);
 
   // Selection emphasis (mockup's `applyHighlight`/`clearSel`): when a hero is
   // inspected (mode==="agent"), raise incident edges and mute the rest; overview

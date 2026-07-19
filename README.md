@@ -303,6 +303,16 @@ cinematic, **read-only** spectator view over `.drover/herd.db` — two screens:
 - **ARMORY** — a full character sheet for the selected agent: level plate + XP,
   equipped build, doctrine ultimate, passive runes, MCP gear, summons, combat
   stats, and the engine roster (re-arm is ghosted — the GUI never writes).
+- **HUD** (P3b — the live flow-graph, key `3`) — a fixed squad-card grid
+  (COMMAND / OPERATIVES / RECON) with an SVG track/particle overlay: one routed
+  path per real message/assignment edge, ambient dots on message tracks, and a
+  one-shot burst on each live event that flashes the target card. A side panel
+  toggles between an overview (SYSTEM ALERTS danger-first, HERD PULSE, CHRONICLE)
+  and a per-agent inspector (current task, loadout, comms); click a card or alert
+  to inspect, `Esc` to return. `prefers-reduced-motion` freezes all particles
+  (the tracks still draw), and an empty workspace shows an honest empty state.
+  The visual source of truth is the approved mockup `gui/design/hud-flow.html`;
+  every value on screen is DTO-derived (no fabricated topology).
 
 **Honest gamification.** Every number is derived lib-side from the real herd:
 level/XP from missions completed (a quadratic curve), model → rarity tier

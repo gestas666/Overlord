@@ -27,6 +27,15 @@ export default function CardGrid() {
     setSelectedHero(id);
     setMode("agent");
   };
+  // No agents in this workspace → a single honest empty-state node instead of
+  // an empty stage (spec HUD-N07). Bands/tracks render nothing to route.
+  if (roster.length === 0) {
+    return (
+      <div className={`stage${mode === "agent" ? " hassel" : ""}`}>
+        <div data-testid="hud-empty" className="hud-empty">No agents in this workspace</div>
+      </div>
+    );
+  }
   return (
     <div className={`stage${mode === "agent" ? " hassel" : ""}`}>
       {BANDS.map(([squad, classes]) => {

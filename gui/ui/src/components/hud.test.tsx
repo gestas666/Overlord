@@ -3,7 +3,22 @@ import App from "../App";
 import { useGui } from "../store";
 import arena from "../fixtures/arena.json";
 import type { Arena } from "../types";
-import { beforeEach, expect, test } from "vitest";
+import { beforeEach, expect, test, vi } from "vitest";
+
+// Components stay mock-free — only App/api touch Tauri. Rendering the real <App/>
+// here (integration) otherwise fires `initListeners`/`personaImage` at a backend
+// that jsdom has no `__TAURI_INTERNALS__` for, leaking unhandled rejections that
+// fail the vitest run (not the assertions). Stub the whole api surface — the same
+// pattern App.test.tsx / arena.test.tsx use. The store is seeded directly below,
+// so no api call is exercised by these tests.
+vi.mock("../api", () => ({
+  initListeners: vi.fn(async () => () => {}),
+  listRecents: vi.fn(async () => ({ recents: [], last_valid: null })),
+  openWorkspace: vi.fn(async () => {}),
+  pickFolder: vi.fn(async () => null),
+  personaImage: vi.fn(async () => null),
+  setSelectedHero: vi.fn(),
+}));
 
 beforeEach(() => {
   useGui.getState().reset();
@@ -63,4 +78,16 @@ test("selecting a card shows the inspector; esc returns to overview", () => {
   // esc → overview
   fireEvent.keyDown(window, { key: "Escape" });
   expect(useGui.getState().selected == null || screen.queryByText(/CURRENT TASK/i) === null).toBe(true);
+});
+
+test("reduced motion emits no ambient animateMotion; 0 agents shows empty state", async () => {
+  window.matchMedia = ((q: string) => ({ matches: /reduce/.test(q), media: q, addEventListener() {}, removeEventListener() {} })) as unknown as typeof window.matchMedia;
+  render(<App />);
+  fireEvent.keyDown(window, { key: "3" });
+  expect(document.querySelectorAll("#tracks animateMotion").length).toBe(0);
+  // empty herd
+  useGui.getState().applySnapshot({ ...(useGui.getState().arena as Arena), roster: [], graph: { edges: [] } });
+  // Concurrent React (RTL 16) flushes an out-of-act store update on the next
+  // microtask, so await the re-render — same pattern as the flash test above.
+  expect(await screen.findByTestId("hud-empty")).toBeInTheDocument();
 });
