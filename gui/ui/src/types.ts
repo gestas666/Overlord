@@ -14,6 +14,30 @@ export interface TaskCounts {
   cancelled: number;
 }
 
+/** Mirrors `EdgeDto`. */
+export interface Edge {
+  from: string;
+  to: string;
+  kind: "msg" | "assign";
+  count: number;
+  last_kind: string;
+  color: string;
+}
+/** Mirrors `GraphDto`. */
+export interface Graph { edges: Edge[]; }
+/** Mirrors `AlertDto`. */
+export interface Alert {
+  severity: "danger" | "warn";
+  agent: string;
+  kind: string;
+  head: string;
+  body: string;
+}
+/** Mirrors `AgentTaskDto`. */
+export interface AgentTask { id: string; title: string; status: string; lease_pct: number | null; }
+/** Mirrors `CommDto`. */
+export interface Comm { dir: "out" | "in"; peer: string; text: string; ago: string; }
+
 /** Mirrors `AgentCardDto`. */
 export interface AgentCard {
   id: string;
@@ -34,6 +58,8 @@ export interface AgentCard {
   velocity_per_day: number;
   contribution_pct: number;
   tenure_ms: number;
+  task: AgentTask | null;
+  comms: Comm[];
 }
 
 /** Mirrors `FeedItemDto`. */
@@ -114,6 +140,8 @@ export interface Arena {
   engines: EngineRoster;
   roster_max_level: number;
   roster_max_missions: number;
+  graph: Graph;
+  alerts: Alert[];
 }
 
 /** The `open_workspace` command's `InitialPayload` (gui/src-tauri/src/main.rs). */

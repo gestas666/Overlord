@@ -64,6 +64,70 @@ pub struct AgentCardDto {
     pub velocity_per_day: f64,
     pub contribution_pct: i64,
     pub tenure_ms: i64,
+    pub task: Option<AgentTaskDto>,
+    pub comms: Vec<CommDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentTaskDto {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+    pub lease_pct: Option<f64>, // 0.0..1.0 remaining, if leased
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CommDto {
+    pub dir: String, // "out" | "in"
+    pub peer: String,
+    pub text: String,
+    pub ago: String,
+}
+
+const TASK_LEASE_MS: i64 = 15 * 60_000; // mirror the supervisor lease window
+
+fn agent_task(snap: &Snapshot, id: &str) -> Option<AgentTaskDto> {
+    // the most-recently-updated non-terminal task assigned to this agent
+    snap.tasks
+        .iter()
+        .filter(|t| {
+            t.assigned_to.as_deref() == Some(id)
+                && matches!(t.status.as_str(), "claimed" | "review")
+        })
+        .max_by_key(|t| t.updated_at)
+        .map(|t| AgentTaskDto {
+            id: t.id.clone(),
+            title: t.title.clone(),
+            status: t.status.clone(),
+            lease_pct: t
+                .lease_expires_at
+                .map(|exp| (((exp - snap.now) as f64) / (TASK_LEASE_MS as f64)).clamp(0.0, 1.0)),
+        })
+}
+
+fn agent_comms(snap: &Snapshot, id: &str) -> Vec<CommDto> {
+    let mut v: Vec<CommDto> = snap
+        .messages
+        .iter()
+        .filter(|m| m.from_agent == id || m.to_agent == id)
+        .map(|m| {
+            let out = m.from_agent == id;
+            CommDto {
+                dir: if out { "out" } else { "in" }.into(),
+                peer: if out {
+                    m.to_agent.clone()
+                } else {
+                    m.from_agent.clone()
+                },
+                text: m.content.clone(),
+                ago: fmt_ago(m.created_at, snap.now),
+            }
+        })
+        .collect();
+    // most-recent first, capped
+    v.reverse();
+    v.truncate(4);
+    v
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -108,6 +172,194 @@ pub struct ObjectiveDto {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct EdgeDto {
+    pub from: String,
+    pub to: String,
+    pub kind: String, // "msg" | "assign"
+    pub count: i64,
+    pub last_kind: String,
+    pub color: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GraphDto {
+    pub edges: Vec<EdgeDto>,
+}
+
+/// Honest edges: message edges aggregate `messages` by (from,to); assignment
+/// edges are the distinct (created_by, assigned_to) of assigned tasks. No
+/// self-edges, no null endpoints, no fabricated topology (spec HUD-F04/D11).
+pub fn graph_of(snap: &Snapshot) -> GraphDto {
+    use std::collections::BTreeMap;
+    // message edges, aggregated + ordered by (from,to)
+    let mut agg: BTreeMap<(String, String), (i64, String)> = BTreeMap::new();
+    for m in &snap.messages {
+        if m.from_agent == m.to_agent {
+            continue;
+        }
+        let e = agg
+            .entry((m.from_agent.clone(), m.to_agent.clone()))
+            .or_insert((0, String::new()));
+        e.0 += 1;
+        e.1 = m.kind.clone(); // messages arrive in id order → last wins
+    }
+    let mut edges: Vec<EdgeDto> = agg
+        .into_iter()
+        .map(|((from, to), (count, last_kind))| {
+            let role = snap
+                .agents
+                .iter()
+                .find(|a| a.id == from)
+                .map(|a| a.role.as_str())
+                .unwrap_or("worker");
+            let color = snapshot::agent_hex(&from, role).to_string();
+            EdgeDto {
+                from,
+                to,
+                kind: "msg".into(),
+                count,
+                last_kind,
+                color,
+            }
+        })
+        .collect();
+    // task-assignment edges: distinct (created_by, assigned_to)
+    let mut seen: std::collections::BTreeSet<(String, String)> = Default::default();
+    for t in &snap.tasks {
+        if let Some(to) = &t.assigned_to {
+            if &t.created_by == to {
+                continue;
+            }
+            if seen.insert((t.created_by.clone(), to.clone())) {
+                edges.push(EdgeDto {
+                    from: t.created_by.clone(),
+                    to: to.clone(),
+                    kind: "assign".into(),
+                    count: 0,
+                    last_kind: String::new(),
+                    color: String::new(),
+                });
+            }
+        }
+    }
+    GraphDto { edges }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AlertDto {
+    pub severity: String, // "danger" | "warn"
+    pub agent: String,
+    pub kind: String, // "down" | "bottleneck" | "lease" | "loop" | "idle"
+    pub head: String,
+    pub body: String,
+}
+
+const LEASE_WARN_MS: i64 = 3 * 60_000; // surface a lease within 3 min of expiry
+const REVIEW_BOTTLENECK: usize = 2; // >=2 review-lane tasks on one reviewer
+
+/// Health alerts derived from real state, ordered danger-first (spec HUD-F08).
+pub fn alerts_of(snap: &Snapshot) -> Vec<AlertDto> {
+    let now = snap.now;
+    let mut out: Vec<AlertDto> = Vec::new();
+
+    // DOWN agents (danger)
+    for a in &snap.agents {
+        if snapshot::presence(a.last_seen, a.joined_at, now) == "dead" {
+            let ago = fmt_ago(a.last_seen.unwrap_or(a.joined_at), now);
+            out.push(AlertDto {
+                severity: "danger".into(),
+                agent: a.id.clone(),
+                kind: "down".into(),
+                head: format!("{} DOWN", a.id),
+                body: format!("Last seen {ago} · relaunch to resume"),
+            });
+        }
+    }
+    // review bottleneck (warn): >=2 review-lane tasks on one assignee
+    {
+        use std::collections::BTreeMap;
+        let mut by: BTreeMap<&str, usize> = BTreeMap::new();
+        for t in &snap.tasks {
+            if t.status == "review" {
+                if let Some(to) = &t.assigned_to {
+                    *by.entry(to.as_str()).or_insert(0) += 1;
+                }
+            }
+        }
+        for (agent, n) in by {
+            if n >= REVIEW_BOTTLENECK {
+                out.push(AlertDto {
+                    severity: "warn".into(),
+                    agent: agent.into(),
+                    kind: "bottleneck".into(),
+                    head: "Review bottleneck".into(),
+                    body: format!("{agent} · {n} tasks converging"),
+                });
+            }
+        }
+    }
+    // lease expiring (warn)
+    for t in &snap.tasks {
+        if let (Some(exp), Some(to)) = (t.lease_expires_at, &t.assigned_to) {
+            let left = exp - now;
+            if left > 0 && left <= LEASE_WARN_MS {
+                out.push(AlertDto {
+                    severity: "warn".into(),
+                    agent: to.clone(),
+                    kind: "lease".into(),
+                    head: "Lease expiring".into(),
+                    body: format!(
+                        "{to} · {} · {}m left",
+                        t.id,
+                        ((left + 59_999) / 60_000).max(1)
+                    ),
+                });
+            }
+        }
+    }
+    // loop guard (warn): an agent with a loop_break event
+    {
+        use std::collections::BTreeSet;
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        for e in &snap.events {
+            if e.kind == "loop_break" {
+                if let Some(a) = &e.agent {
+                    if seen.insert(a.as_str()) {
+                        out.push(AlertDto {
+                            severity: "warn".into(),
+                            agent: a.clone(),
+                            kind: "loop".into(),
+                            head: "Loop guard tripped".into(),
+                            body: format!("{a} · repeat detected, nudged"),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    // idle/nudged (warn): a stale agent that was recently nudged
+    for a in &snap.agents {
+        let stale = snapshot::presence(a.last_seen, a.joined_at, now) == "stale";
+        let nudged = snap
+            .events
+            .iter()
+            .any(|e| e.kind == "nudge" && e.agent.as_deref() == Some(a.id.as_str()));
+        if stale && nudged {
+            let ago = fmt_ago(a.last_seen.unwrap_or(a.joined_at), now);
+            out.push(AlertDto {
+                severity: "warn".into(),
+                agent: a.id.clone(),
+                kind: "idle".into(),
+                head: "Agent idle".into(),
+                body: format!("{} · {ago} silent · nudged", a.id),
+            });
+        }
+    }
+    out.sort_by_key(|x| if x.severity == "danger" { 0 } else { 1 });
+    out
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct EngineRosterDto {
     pub known: Vec<String>,
     pub installed: Vec<String>,
@@ -126,6 +378,8 @@ pub struct ArenaDto {
     pub engines: EngineRosterDto,
     pub roster_max_level: i64,
     pub roster_max_missions: i64,
+    pub graph: GraphDto,
+    pub alerts: Vec<AlertDto>,
 }
 
 pub fn feed_item(ev: &EventRecord) -> FeedItemDto {
@@ -202,6 +456,8 @@ pub fn build_arena_dto(snap: &Snapshot, workspace: &Path) -> ArenaDto {
                 velocity_per_day: missions as f64 / tenure_days,
                 contribution_pct: (100 * missions / total_missions),
                 tenure_ms,
+                task: agent_task(snap, &a.id),
+                comms: agent_comms(snap, &a.id),
             }
         })
         .collect();
@@ -243,6 +499,8 @@ pub fn build_arena_dto(snap: &Snapshot, workspace: &Path) -> ArenaDto {
     let last_event_ts = snap.events.last().map(|e| e.ts);
     let roster_max_level = roster.iter().map(|a| a.level).max().unwrap_or(1).max(1);
     let roster_max_missions = roster.iter().map(|a| a.missions).max().unwrap_or(1).max(1);
+    let graph = graph_of(snap);
+    let alerts = alerts_of(snap);
 
     ArenaDto {
         workspace: workspace.display().to_string(),
@@ -277,6 +535,8 @@ pub fn build_arena_dto(snap: &Snapshot, workspace: &Path) -> ArenaDto {
         },
         roster_max_level,
         roster_max_missions,
+        graph,
+        alerts,
     }
 }
 
@@ -285,6 +545,7 @@ mod tests {
     use super::*;
     use drover::personas;
     use drover::snapshot::Snapshot;
+    use drover::store::MessageRecord;
     use drover::store::{AgentRecord, EventRecord, TaskCounts, TaskRecord};
     use std::collections::HashMap;
 
@@ -476,6 +737,13 @@ mod tests {
                     280_000,
                 ),
                 task(
+                    "t-r00003",
+                    "Integrating reviewer-1's verdict",
+                    "review",
+                    "orchestrator",
+                    120_000,
+                ),
+                task(
                     "t-d00001",
                     "scaffold the crate",
                     "done",
@@ -521,20 +789,55 @@ mod tests {
                 ),
             ],
             counts: TaskCounts {
-                total: 16,
+                total: 17,
                 queued: 3,
                 claimed: 3,
-                review: 2,
+                review: 3,
                 done: 6,
                 cancelled: 2,
             },
             throughput,
-            messages: Vec::new(),
+            messages: vec![
+                MessageRecord {
+                    id: 1,
+                    from_agent: "worker-1".into(),
+                    to_agent: "reviewer-1".into(),
+                    content: "please review".into(),
+                    created_at: now - 40_000,
+                    read_at: None,
+                    kind: "send".into(),
+                    task_id: Some("t-c00001".into()),
+                    reply_to: None,
+                },
+                MessageRecord {
+                    id: 2,
+                    from_agent: "worker-1".into(),
+                    to_agent: "reviewer-1".into(),
+                    content: "bump".into(),
+                    created_at: now - 20_000,
+                    read_at: None,
+                    kind: "send".into(),
+                    task_id: None,
+                    reply_to: Some(1),
+                },
+                MessageRecord {
+                    id: 3,
+                    from_agent: "reviewer-1".into(),
+                    to_agent: "orchestrator".into(),
+                    content: "verdict READY".into(),
+                    created_at: now - 8_000,
+                    read_at: None,
+                    kind: "send".into(),
+                    task_id: None,
+                    reply_to: None,
+                },
+            ],
             events: vec![
                 event(101, "task_claim", Some("worker-1"), 30_000),
                 event(102, "task_fail", Some("coder-1"), 20_000),
                 event(103, "loop_break", Some("worker-1"), 10_000),
                 event(104, "task_done", Some("coder-1"), 5_000),
+                event(105, "nudge", Some("worker-2"), 3_000),
             ],
             done_by_agent: HashMap::from([
                 ("orchestrator".to_string(), 6_i64),
@@ -548,6 +851,82 @@ mod tests {
             avg_delivery_ms: Some(84.0),
             personas: personas::defaults(),
         }
+    }
+
+    #[test]
+    fn graph_edges_derive_from_messages_and_tasks() {
+        let ws = seed_workspace();
+        let dto = build_arena_dto(&fixture_snapshot(), ws.path());
+        let edges = &dto.graph.edges;
+        // task-assignment: orchestrator created every task; assigned_to becomes a distinct assign edge
+        let assign: Vec<_> = edges.iter().filter(|e| e.kind == "assign").collect();
+        assert!(assign
+            .iter()
+            .any(|e| e.from == "orchestrator" && e.to == "worker-1"));
+        // no self-edges, no null assignees
+        assert!(edges.iter().all(|e| e.from != e.to));
+        // message edges carry a real count + source color (agent_hex of `from`)
+        // fixture_snapshot() seeds two worker-1 -> reviewer-1 messages (added below)
+        let msg = edges
+            .iter()
+            .find(|e| e.kind == "msg" && e.from == "worker-1" && e.to == "reviewer-1")
+            .expect("missing worker-1 -> reviewer-1 message edge");
+        assert_eq!(msg.count, 2);
+        assert_eq!(msg.last_kind, "send");
+        assert_eq!(msg.color, drover::snapshot::agent_hex("worker-1", "worker"));
+    }
+
+    #[test]
+    fn alerts_derive_danger_first_from_state() {
+        let ws = seed_workspace();
+        let dto = build_arena_dto(&fixture_snapshot(), ws.path());
+        let a = &dto.alerts;
+        assert!(!a.is_empty());
+        // danger (a DOWN agent) sorts before any warn
+        assert_eq!(a[0].severity, "danger");
+        assert_eq!(a[0].agent, "researcher-1"); // presence == dead in the fixture
+        assert!(a
+            .iter()
+            .all(|x| x.severity == "danger" || x.severity == "warn"));
+        // a review bottleneck warn exists (reviewer-1 holds 2 review-lane tasks)
+        assert!(a
+            .iter()
+            .any(|x| x.kind == "bottleneck" && x.agent == "reviewer-1"));
+        // a loop-guard warn exists (fixture logs loop_break for worker-1)
+        assert!(a.iter().any(|x| x.kind == "loop" && x.agent == "worker-1"));
+    }
+
+    #[test]
+    fn card_task_and_comms_enrich_from_snapshot() {
+        let ws = seed_workspace();
+        let dto = build_arena_dto(&fixture_snapshot(), ws.path());
+        let by: std::collections::HashMap<_, _> =
+            dto.roster.iter().map(|c| (c.id.as_str(), c)).collect();
+        // worker-1 has an active claimed task (from fixture t-c00001)
+        let t = by["worker-1"]
+            .task
+            .as_ref()
+            .expect("worker-1 has an active task");
+        assert_eq!(t.id, "t-c00001");
+        assert_eq!(t.status, "claimed");
+        // worker-1 sent 2 messages to reviewer-1 → outbound comms present, honest peer
+        let out = by["worker-1"]
+            .comms
+            .iter()
+            .find(|c| c.dir == "out")
+            .expect("outbound comm");
+        assert_eq!(out.peer, "reviewer-1");
+        // an idle agent has no active task
+        assert!(
+            by["worker-2"].task.is_none()
+                || by["worker-2"].task.as_ref().unwrap().status != "claimed"
+        );
+        // orchestrator integrates reviewer-1's verdict (Finding 1 fixture task, honest review-lane)
+        assert_eq!(
+            by["orchestrator"].task.as_ref().unwrap().title,
+            "Integrating reviewer-1's verdict"
+        );
+        assert_eq!(by["orchestrator"].task.as_ref().unwrap().status, "review");
     }
 
     #[test]
@@ -599,7 +978,7 @@ mod tests {
         let ws = seed_workspace();
         let dto = build_arena_dto(&fixture_snapshot(), ws.path());
         assert_eq!(dto.objective.done, 6);
-        assert_eq!(dto.objective.total, 16);
+        assert_eq!(dto.objective.total, 17);
         assert_eq!(dto.objective.tempo.len(), 60);
         assert_eq!(dto.objective.tempo_peak, 11);
         let lanes: HashMap<_, _> = dto.board.iter().map(|l| (l.key.as_str(), l)).collect();

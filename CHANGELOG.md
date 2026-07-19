@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.6.0] — 2026-07-19 — P3b GUI HUD (live flow-graph)
+
+- drover-gui: new **HUD** view (key `3`) — a live flow-graph over the same read-only
+  `snapshot` push. A fixed squad-card grid (COMMAND / OPERATIVES / RECON) paints one
+  persona card per agent with full-res persona art, tier/level/XP, DOWN desaturation and
+  alert badges — all values DTO-derived (spec HUD-D11, nothing hand-authored).
+- **Flow tracks**: an SVG overlay draws one routed path per real `arena.graph.edge`
+  (message tracks colored by source, assignment tracks faint dashed); ambient particles
+  ride message edges and each live feed event fires a one-shot burst that flashes the
+  target card. Topology and colors are derived from `Snapshot`, never fabricated.
+- **HUD panel**: overview (SYSTEM ALERTS danger-first, HERD PULSE, CHRONICLE) vs. an
+  agent inspector (current task, loadout, comms) selected by clicking a card or alert;
+  `Esc` returns to overview.
+- **Reduced motion** (HUD-N06): `prefers-reduced-motion: reduce` suppresses all ambient
+  and burst particle motion — tracks still draw — and the 0-agent workspace shows an
+  honest empty state.
+- Backend: enlarged `ArenaDto` (graph edges + alerts + per-card task/comms) rides the
+  existing `snapshot` channel — no new IPC channel, no second watcher, DB still read-only.
+
 ## [0.5.0] — 2026-07-18 — P3a GUI ARENA
 
 - drover-gui (Tauri v2): read-only cinematic ARENA + ARMORY over `.drover/herd.db` —

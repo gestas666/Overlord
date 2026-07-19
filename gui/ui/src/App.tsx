@@ -21,6 +21,7 @@ import ObjectiveHeader from "./components/ObjectiveHeader";
 import RosterRail from "./components/RosterRail";
 import Arena from "./views/Arena";
 import Armory from "./views/Armory";
+import Hud from "./views/Hud";
 
 /** True when a keystroke should be left to the focused element, not hijacked. */
 function isTypingTarget(t: EventTarget | null): boolean {
@@ -72,6 +73,9 @@ export default function App() {
           break;
         case "2":
           st.setView("armory");
+          break;
+        case "3":
+          st.setView("hud");
           break;
         case "Enter": {
           // Let native activation win on buttons/tabs/links (the tab guard).
@@ -126,12 +130,23 @@ export default function App() {
   return (
     <>
       <AmbientField />
-      <div className="app">
+      {/* The HUD is a full-page command console (spec P3b-D1): it owns the whole
+          canvas, so the arena chrome (objective sub-bar + roster rail) is hidden
+          and the grid collapses those tracks — matching gui/design/hud-flow.html
+          (header + stage + panel only). The right-rail HerdPulse carries the
+          tempo the objective bar would show. */}
+      <div className={view === "hud" ? "app hud-full" : "app"}>
         <TopNav />
-        <ObjectiveHeader />
+        {view !== "hud" && <ObjectiveHeader />}
         <div className="body">
-          <RosterRail />
+          {view !== "hud" && <RosterRail />}
           <div className="main">
+            {/* Only the active view's body is mounted — inactive tabpanels stay
+                empty (spec P3b Task 10). Beyond avoiding three views' effects
+                (FlowTracks measuring, persona fetches) running at once, this keeps
+                each view's text out of the others' queries: the selected hero's
+                loadout tier (e.g. APEX) is rendered by the arena/armory builds AND
+                the HUD inspector, so co-mounting would duplicate it. */}
             <section
               className={view === "arena" ? "view on" : "view"}
               id="arena"
@@ -139,7 +154,7 @@ export default function App() {
               aria-labelledby="tab-arena"
               hidden={view !== "arena"}
             >
-              <Arena />
+              {view === "arena" ? <Arena /> : null}
             </section>
             <section
               className={view === "armory" ? "view on" : "view"}
@@ -148,7 +163,16 @@ export default function App() {
               aria-labelledby="tab-armory"
               hidden={view !== "armory"}
             >
-              <Armory />
+              {view === "armory" ? <Armory /> : null}
+            </section>
+            <section
+              className={view === "hud" ? "view on" : "view"}
+              id="hud"
+              role="tabpanel"
+              aria-labelledby="tab-hud"
+              hidden={view !== "hud"}
+            >
+              {view === "hud" ? <Hud /> : null}
             </section>
           </div>
         </div>
@@ -160,7 +184,7 @@ export default function App() {
             <span className="kbd">⏎</span> Open armory
           </span>
           <span className="hint">
-            <span className="kbd">1</span>/<span className="kbd">2</span> Arena · Armory
+            <span className="kbd">1</span>/<span className="kbd">2</span>/<span className="kbd">3</span> Arena · Armory · HUD
           </span>
           <span className="spacer" />
           <span className="integ">

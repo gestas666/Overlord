@@ -84,6 +84,10 @@ img{display:block;max-width:100%}
 .app{position:relative;z-index:2;display:grid;height:100%;
   grid-template-rows:58px 44px 1fr 30px;
   grid-template-areas:"head" "sub" "body" "foot"}
+/* HUD is full-page (spec P3b-D1): collapse the objective sub-bar row and the
+   roster-rail column so the stage + panel own the whole canvas. */
+.app.hud-full{grid-template-rows:58px 0 1fr 30px}
+.app.hud-full .body{grid-template-columns:1fr}
 
 /* ---- HEADER (objective header) ------------------------------------ */
 .head{grid-area:head;display:flex;align-items:center;gap:22px;padding:0 22px;
@@ -611,3 +615,182 @@ img{display:block;max-width:100%}
   padding:4px 9px;border:1px solid rgba(248,113,113,.5);background:rgba(248,113,113,.09)}
 .stale .dot{width:7px;height:7px;border-radius:50%;background:var(--danger);
   box-shadow:0 0 8px var(--danger)}
+
+/* ---- HUD squad-band card grid (P3b Task 6) ------------------------ *
+ * Ported verbatim from gui/design/hud-flow.html, namespaced under
+ * `.hudview` so it never collides with the TopNav header's `.hud` cells.
+ * Every rendered value is DTO-derived (data honesty, spec D11).        */
+.hudview{position:relative;flex:1;min-height:0;display:grid;
+  grid-template-columns:1fr 372px}
+.hudview .stage{position:relative;min-width:0;display:flex;flex-direction:column;
+  justify-content:center;padding:16px 34px 14px;gap:42px;overflow:hidden}
+/* Runtime-measured SVG flow-track overlay (Task 7). Sits UNDER the persona
+   bands (z-index 1 vs the band's 2). Track/particle CSS stays under `.hudview`
+   per reconciliation FINDING 3; reduced-motion gating lands in Task 11. */
+.hudview .tracks{position:absolute;inset:0;width:100%;height:100%;z-index:1;
+  pointer-events:none;overflow:visible}
+.hudview .band{display:flex;align-items:stretch;justify-content:center;gap:76px;
+  flex:0 0 auto;position:relative;z-index:2}
+.hudview .bandtag{position:absolute;left:0;top:50%;transform:translateY(-50%);
+  writing-mode:vertical-rl;rotate:180deg;font-family:var(--disp-cond);font-weight:700;
+  letter-spacing:.3em;text-transform:uppercase;font-size:10px;color:var(--ghost)}
+.hudview .card{position:relative;flex:1 1 0;max-width:206px;min-width:0;height:184px;
+  border-radius:14px;overflow:hidden;cursor:pointer;background:var(--panel-solid);
+  box-shadow:inset 0 0 0 1px var(--line2),0 8px 24px rgba(0,0,0,.45);
+  transition:transform .18s var(--ease),box-shadow .18s var(--ease),opacity .2s var(--ease)}
+.hudview .card.cmd{max-width:250px;height:196px}
+.hudview .card .art{position:absolute;inset:0;background-size:cover;background-position:50% 18%}
+.hudview .card .scrim{position:absolute;inset:0;background:
+  linear-gradient(180deg,rgba(5,7,13,0) 30%,rgba(5,7,13,.72) 66%,rgba(5,7,13,.96) 100%)}
+.hudview .card .rim{position:absolute;inset:0;border-radius:14px;
+  box-shadow:inset 0 0 0 1.5px color-mix(in srgb,var(--nc) 60%,transparent),
+  inset 0 -60px 60px -30px color-mix(in srgb,var(--nc) 40%,transparent);pointer-events:none}
+.hudview .card .top{position:absolute;top:9px;left:9px;right:9px;display:flex;
+  align-items:flex-start;justify-content:space-between}
+.hudview .card .emblem{width:24px;height:24px;border-radius:7px;display:grid;
+  place-items:center;font-size:13px;color:#05070d;font-weight:800;background:var(--nc);
+  box-shadow:0 0 10px color-mix(in srgb,var(--nc) 65%,transparent)}
+.hudview .card .statepill{display:inline-flex;align-items:center;gap:5px;font-size:9px;
+  font-weight:700;letter-spacing:.08em;text-transform:uppercase;padding:3px 7px;
+  border-radius:20px;background:rgba(5,7,13,.6)}
+.hudview .card .statepill .sd{width:6px;height:6px;border-radius:50%;
+  background:currentColor;box-shadow:0 0 6px currentColor}
+.hudview .sp-dep{color:var(--ok)}
+.hudview .sp-hold{color:var(--warn)}
+.hudview .sp-down{color:var(--ghost)}
+.hudview .card .abadge{position:absolute;top:8px;left:50%;transform:translateX(-50%);
+  display:none;align-items:center;gap:5px;font-family:var(--mono);font-size:9px;
+  font-weight:800;letter-spacing:.06em;text-transform:uppercase;color:#05070d;
+  background:var(--warn);padding:3px 8px;border-radius:11px;box-shadow:0 0 12px var(--warn);z-index:3}
+.hudview .card.flagged .abadge{display:flex}
+.hudview .card .body{position:absolute;left:0;right:0;bottom:0;padding:11px 12px 12px;
+  display:flex;flex-direction:column;gap:5px}
+.hudview .card .nm{font-family:var(--disp-cond);font-weight:800;letter-spacing:.04em;
+  text-transform:uppercase;font-size:16px;line-height:1}
+.hudview .card .sub{font-size:9px;letter-spacing:.1em;text-transform:uppercase;
+  color:var(--dim);display:flex;gap:6px;align-items:center;
+  padding:0;border-bottom:none;background:none}
+.hudview .card .sub::before{content:attr(data-group)}
+.hudview .card .sub .tier{color:#05070d;background:var(--nc);padding:1px 5px;
+  border-radius:4px;font-weight:800;box-shadow:none}
+/* Tier label as pseudo-content (see AgentGridCard): keeps the badge visible +
+   DTO-derived without emitting a duplicate/colliding APEX/ELITE/SCOUT text node. */
+.hudview .card .sub .tier::before{content:attr(data-tier)}
+.hudview .card .task{font-size:11px;color:var(--ink2);white-space:nowrap;overflow:hidden;
+  text-overflow:ellipsis;display:flex;align-items:center;gap:6px}
+.hudview .card .task .tg{color:var(--nc)}
+.hudview .card .task .tt::before{content:attr(data-task)}
+.hudview .card .task.idle{color:var(--dim)}
+.hudview .card .xp{height:3px;border-radius:2px;background:rgba(148,163,184,.22);
+  overflow:hidden;margin-top:1px}
+.hudview .card .xp i{display:block;height:100%;background:var(--nc);box-shadow:0 0 6px var(--nc)}
+.hudview .card .lvtag{position:absolute;bottom:11px;right:12px;font-family:var(--mono);
+  font-size:10px;font-weight:700;color:var(--nc)}
+.hudview .card.down .art{filter:grayscale(1) brightness(.4)}
+.hudview .card.down .nm{color:var(--dim)}
+.hudview .card:hover{transform:translateY(-3px)}
+.hudview .card.sel{transform:translateY(-3px);
+  box-shadow:inset 0 0 0 2px var(--nc),0 0 26px -4px var(--nc),0 8px 24px rgba(0,0,0,.5)}
+.hudview .stage.hassel .card:not(.sel):not(.adj){opacity:.4}
+.hudview .card .flash{position:absolute;inset:0;border-radius:14px;pointer-events:none;
+  opacity:0;box-shadow:inset 0 0 0 2px var(--fc),0 0 26px -2px var(--fc)}
+.hudview .card.hit .flash{animation:hit .9s var(--ease)}
+@keyframes hit{0%{opacity:0}20%{opacity:1}100%{opacity:0}}
+
+/* ---- HUD right rail — overview (alerts + pulse + chronicle) (P3b Task 9) --- *
+ * Ported verbatim from gui/design/hud-flow.html's `.panel`/`.psec`/`.alerts`/
+ * `.arow`/`.pulse`/`.pcell`, namespaced under `.hudview` per reconciliation
+ * FINDING 3. Overview/inspector split gates on the panel's `data-mode`
+ * (FINDING 2), never the coerced `selected`. Every value is DTO-derived.    */
+.hudview .panel{border-left:1px solid var(--line);min-height:0;position:relative;z-index:6;
+  background:linear-gradient(180deg,rgba(8,12,20,.55),rgba(8,12,20,.25));
+  display:flex;flex-direction:column;overflow:hidden}
+.hudview .panel .overview{display:flex;flex-direction:column;min-height:0}
+.hudview .psec{border-bottom:1px solid var(--line)}
+.hudview .psec h4{font-size:10px;letter-spacing:.22em;text-transform:uppercase;color:var(--dim);
+  padding:12px 16px 8px;font-weight:700;display:flex;align-items:center;gap:8px}
+.hudview .psec h4 .r{margin-left:auto;font-family:var(--mono);font-size:10px;color:var(--ghost);
+  letter-spacing:.04em}
+.hudview .alerts{display:flex;flex-direction:column;padding-bottom:8px}
+.hudview .arow{display:grid;grid-template-columns:14px 1fr;gap:10px;padding:7px 16px;
+  align-items:start;cursor:pointer}
+.hudview .arow:hover{background:rgba(148,163,184,.05)}
+.hudview .arow .sv{width:8px;height:8px;border-radius:50%;margin-top:5px}
+.hudview .arow.warn .sv{background:var(--warn);box-shadow:0 0 8px var(--warn)}
+.hudview .arow.danger .sv{background:var(--danger);box-shadow:0 0 8px var(--danger)}
+.hudview .arow .at{display:flex;flex-direction:column;gap:2px}
+.hudview .arow .at b{font-family:var(--disp-cond);font-weight:700;letter-spacing:.04em;
+  text-transform:uppercase;font-size:12px;color:var(--ink)}
+.hudview .arow.danger .at b{color:var(--danger)}
+.hudview .arow.warn .at b{color:var(--warn)}
+.hudview .arow .aa{font-size:11px;color:var(--faint)}
+.hudview .pulse{display:grid;grid-template-columns:1fr 1fr;gap:1px;background:var(--line)}
+.hudview .pcell{background:var(--bg1);padding:11px 16px;display:flex;flex-direction:column;gap:3px}
+.hudview .pcell .pl{font-size:9px;letter-spacing:.14em;text-transform:uppercase;color:var(--ghost)}
+.hudview .pcell .pv{font-family:var(--mono);font-size:19px;font-weight:600;color:var(--ink);
+  font-variant-numeric:tabular-nums}
+.hudview .pcell .pv small{font-size:11px;color:var(--dim);font-weight:400}
+.hudview .psec.feed{flex:1;overflow:hidden;display:flex;flex-direction:column}
+
+/* ── HUD agent inspector (P3b Task 10) ────────────────────────────────────────
+ * Ported verbatim from gui/design/hud-flow.html's `.insp`/`.ihead`/`.irow`/
+ * `.taskline`/`.chips`/`.chip`/`.tierbadge`/`.comm`/`.statgrid`/`.mini`,
+ * namespaced under `.hudview` (Finding 3). HudPanel renders EITHER overview or
+ * `.insp`, so `.insp` shows unconditionally (no data-mode display toggle needed).
+ */
+.hudview .insp{display:flex;flex-direction:column;min-height:0;overflow-y:auto}
+.hudview .ihead{display:flex;gap:13px;padding:16px;align-items:center;
+  border-bottom:1px solid var(--line);position:relative}
+.hudview .ihead .iav{width:60px;height:60px;border-radius:12px;object-fit:cover;object-position:50% 20%;
+  box-shadow:inset 0 0 0 2px var(--nc),0 0 14px color-mix(in srgb,var(--nc) 55%,transparent);flex:none;
+  background:rgba(148,163,184,.1)}
+.hudview .ihead .who{display:flex;flex-direction:column;gap:5px;min-width:0}
+.hudview .ihead .who .n{font-family:var(--disp-cond);font-weight:800;letter-spacing:.05em;
+  text-transform:uppercase;font-size:19px;line-height:1}
+.hudview .ihead .who .cls{font-size:11px;color:var(--dim);letter-spacing:.06em;text-transform:uppercase;
+  display:flex;align-items:center;gap:7px}
+.hudview .ihead .who .cls .em{color:var(--nc);font-weight:800}
+.hudview .statepill2{display:inline-flex;align-items:center;gap:6px;font-size:10px;font-weight:700;
+  letter-spacing:.1em;text-transform:uppercase;padding:3px 9px;border-radius:20px;width:fit-content}
+.hudview .statepill2 .sd{width:7px;height:7px;border-radius:50%;background:currentColor;
+  box-shadow:0 0 7px currentColor}
+.hudview .iclose{position:absolute;top:12px;right:12px;font-family:var(--mono);font-size:11px;color:var(--dim);
+  cursor:pointer;padding:4px 9px;border-radius:6px;box-shadow:inset 0 0 0 1px var(--line2)}
+.hudview .iclose:hover{color:var(--ink)}
+.hudview .irow{padding:11px 16px;border-bottom:1px solid var(--line);display:flex;flex-direction:column;gap:7px}
+.hudview .irow .k{font-size:9px;letter-spacing:.2em;text-transform:uppercase;color:var(--ghost)}
+.hudview .taskline{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+.hudview .taskline .tt{font-size:13px;color:var(--ink);font-weight:600}
+.hudview .taskline .tid{font-family:var(--mono);font-size:10px;color:var(--dim)}
+.hudview .stpill{font-size:9px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;
+  padding:2px 7px;border-radius:5px;color:#05070d}
+.hudview .lease{height:4px;border-radius:2px;background:rgba(148,163,184,.18);overflow:hidden;margin-top:3px}
+.hudview .lease i{display:block;height:100%;border-radius:2px}
+.hudview .leaselbl{font-family:var(--mono);font-size:10px;color:var(--dim)}
+.hudview .chips{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.hudview .chip{font-size:11px;font-weight:600;padding:4px 9px;border-radius:6px;
+  box-shadow:inset 0 0 0 1px var(--line);color:var(--ink2);display:flex;align-items:center;gap:6px}
+.hudview .chip .di{font-size:10px;color:var(--nc)}
+.hudview .chip.gear{box-shadow:inset 0 0 0 1px rgba(96,165,250,.3);color:#bcd7ff}
+.hudview .chip.summon{box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--nc) 40%,transparent)}
+.hudview .insp .tierbadge{font-family:var(--disp-cond);font-weight:800;letter-spacing:.08em;font-size:13px;
+  padding:3px 10px;border-radius:6px;color:#05070d;border:none}
+.hudview .insp .tier-APEX{background:var(--apex)}
+.hudview .insp .tier-ELITE{background:var(--elite)}
+.hudview .insp .tier-SCOUT{background:var(--scout)}
+.hudview .doctrine{font-size:11px;color:var(--faint);font-style:italic;line-height:1.45}
+.hudview .comm{display:flex;gap:8px;align-items:baseline;font-size:11px}
+.hudview .comm .ar{font-family:var(--mono);font-weight:700}
+.hudview .comm.out .ar{color:var(--cyan)}
+.hudview .comm.in .ar{color:var(--magenta)}
+.hudview .comm .cx{color:var(--ink2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hudview .statgrid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
+.hudview .stat .sl{font-size:9px;letter-spacing:.1em;text-transform:uppercase;color:var(--ghost);display:block}
+.hudview .stat .sv{font-family:var(--mono);font-size:14px;font-weight:600;color:var(--ink)}
+.hudview .stat .sv b{color:var(--nc)}
+.hudview .mini .m{display:grid;grid-template-columns:44px 1fr;gap:8px;padding:5px 0;align-items:baseline;
+  border-top:1px solid rgba(148,163,184,.07)}
+.hudview .mini .m:first-child{border-top:none}
+.hudview .mini .mt{font-family:var(--mono);font-size:10px;color:var(--ghost)}
+.hudview .mini .mv{font-size:11px;color:var(--faint)}
+.hudview .mini .mv .vb{font-family:var(--disp-cond);font-weight:700;letter-spacing:.06em;text-transform:uppercase;font-size:12px}
