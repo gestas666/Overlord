@@ -4,6 +4,7 @@
 
 mod dto;
 mod personas;
+mod watcher;
 
 fn main() {
     tauri::Builder::default()
