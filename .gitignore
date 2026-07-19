@@ -1,2 +1,6 @@
 target/
 .drover/
+gui/src-tauri/target/
+gui/src-tauri/gen/
+gui/ui/node_modules/
+gui/ui/dist/
