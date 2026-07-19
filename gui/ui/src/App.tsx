@@ -20,6 +20,7 @@ import TopNav from "./components/TopNav";
 import ObjectiveHeader from "./components/ObjectiveHeader";
 import RosterRail from "./components/RosterRail";
 import Arena from "./views/Arena";
+import Armory from "./views/Armory";
 
 /** True when a keystroke should be left to the focused element, not hijacked. */
 function isTypingTarget(t: EventTarget | null): boolean {
@@ -146,7 +147,9 @@ export default function App() {
               role="tabpanel"
               aria-labelledby="tab-armory"
               hidden={view !== "armory"}
-            />
+            >
+              <Armory />
+            </section>
           </div>
         </div>
         <footer className="foot">
