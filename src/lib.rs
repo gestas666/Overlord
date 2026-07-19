@@ -9,6 +9,7 @@ pub mod personas;
 pub mod roles;
 pub mod session;
 pub mod setup;
+pub mod snapshot;
 pub mod store;
 pub mod teams;
 #[cfg(feature = "telemetry")]

@@ -49,6 +49,49 @@ pub struct Loadout {
     pub subagents: Vec<String>,
 }
 
+/// Pure-data projection of a class loadout for the GUI (spec GUI-F04). Reads
+/// the real `Loadout` and layers the honest gamification (level/xp/tier)
+/// computed by the snapshot helpers — invents no field the model lacks.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct LoadoutDto {
+    pub class: String,
+    pub emblem: String,
+    pub runtime: Option<String>,
+    pub model: Option<String>,
+    pub model_tier: String,
+    pub tier_pips: u8,
+    pub tier_sub: String,
+    pub doctrine: Option<String>,
+    pub perks: Vec<String>,
+    pub gear: Vec<String>,
+    pub subagents: Vec<String>,
+    pub missions: i64,
+    pub level: i64,
+    pub xp_pct: i64,
+}
+
+impl LoadoutDto {
+    pub fn from(lo: &Loadout, missions: i64) -> Self {
+        let (tier, pips, sub) = crate::snapshot::model_tier(lo.model.as_deref());
+        Self {
+            class: lo.class.clone(),
+            emblem: lo.emblem().to_string(),
+            runtime: lo.runtime.as_ref().map(|r| r.command.clone()),
+            model: lo.model.clone(),
+            model_tier: tier.to_string(),
+            tier_pips: pips,
+            tier_sub: sub.to_string(),
+            doctrine: lo.doctrine.clone(),
+            perks: lo.perks.clone(),
+            gear: lo.gear.clone(),
+            subagents: lo.subagents.clone(),
+            missions,
+            level: crate::snapshot::level_of(missions),
+            xp_pct: crate::snapshot::xp_pct(missions),
+        }
+    }
+}
+
 impl Loadout {
     pub fn new(class: &str) -> Self {
         Self {
@@ -883,5 +926,36 @@ mod tests {
         assert!(json.get("code-architect").is_some());
         assert!(json.get("ghost").is_none());
         assert!(warnings.iter().any(|w| w.contains("ghost")));
+    }
+}
+
+#[cfg(test)]
+mod dto_tests {
+    use super::*;
+
+    #[test]
+    fn loadout_dto_reads_the_real_model_and_derives_honestly() {
+        let mut lo = Loadout::new("coder"); // real builtin class
+        lo.model = Some("opus".into());
+        lo.gear = vec!["context7".into(), "socraticode".into()];
+        lo.perks = vec!["Strict red→green→commit".into()];
+        let dto = LoadoutDto::from(&lo, 4); // 4 class missions
+        assert_eq!(dto.class, "coder");
+        assert_eq!(dto.emblem, "λ"); // Loadout::emblem default
+        assert_eq!(dto.model.as_deref(), Some("opus"));
+        assert_eq!(dto.model_tier, "APEX");
+        assert_eq!(dto.tier_pips, 3);
+        assert_eq!(
+            dto.gear,
+            vec!["context7".to_string(), "socraticode".to_string()]
+        );
+        assert_eq!(dto.missions, 4);
+        assert_eq!(dto.level, 3); // 4 missions → L3 @ 0% (curve, not fabricated)
+        assert_eq!(dto.xp_pct, 0);
+        // A bare default class is honest, not blank-crashed: STANDARD tier, empty build.
+        let bare = LoadoutDto::from(&Loadout::new("worker"), 0);
+        assert_eq!(bare.model_tier, "STANDARD");
+        assert_eq!(bare.level, 1);
+        assert!(bare.gear.is_empty());
     }
 }
