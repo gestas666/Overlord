@@ -18,6 +18,8 @@ import AmbientField from "./components/AmbientField";
 import WorkspaceGate from "./components/WorkspaceGate";
 import TopNav from "./components/TopNav";
 import ObjectiveHeader from "./components/ObjectiveHeader";
+import RosterRail from "./components/RosterRail";
+import Arena from "./views/Arena";
 
 /** True when a keystroke should be left to the focused element, not hijacked. */
 function isTypingTarget(t: EventTarget | null): boolean {
@@ -127,13 +129,7 @@ export default function App() {
         <TopNav />
         <ObjectiveHeader />
         <div className="body">
-          <aside
-            className="rail"
-            id="rail"
-            role="listbox"
-            aria-label="Roster — the herd"
-            tabIndex={0}
-          />
+          <RosterRail />
           <div className="main">
             <section
               className={view === "arena" ? "view on" : "view"}
@@ -141,7 +137,9 @@ export default function App() {
               role="tabpanel"
               aria-labelledby="tab-arena"
               hidden={view !== "arena"}
-            />
+            >
+              <Arena />
+            </section>
             <section
               className={view === "armory" ? "view on" : "view"}
               id="armory"
