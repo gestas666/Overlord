@@ -291,6 +291,37 @@ alerts and dashboards — off by default. Full docs: **[docs/observability/READM
   (`DROVER_OTLP_USER`/`DROVER_OTLP_PASSWORD`, or `ZO_ROOT_USER_*`), never stored
   in the config file.
 
+## GUI (P3a — the arena)
+
+drover-gui is a Tauri v2 desktop app that observes any drover workspace as a
+cinematic, **read-only** spectator view over `.drover/herd.db` — two screens:
+
+- **ARENA** — a hero-select roster grouped into squads, a splash + lower-third
+  for the selected agent, the objective header with match progress + OPS TEMPO,
+  and a CHRONICLE kill-feed you can toggle to an OBJECTIVE-BOARD, plus a live
+  loadout preview.
+- **ARMORY** — a full character sheet for the selected agent: level plate + XP,
+  equipped build, doctrine ultimate, passive runes, MCP gear, summons, combat
+  stats, and the engine roster (re-arm is ghosted — the GUI never writes).
+
+**Honest gamification.** Every number is derived lib-side from the real herd:
+level/XP from missions completed (a quadratic curve), model → rarity tier
+(APEX/ELITE/SCOUT), presence → state from heartbeat thresholds. Nothing on
+screen is hand-authored — the mockup's illustrative values are not reproduced.
+
+**Read-only guarantee.** The GUI opens the database read-only (`query_only=ON`)
+and exposes no write command — it observes any workspace safely and never
+writes, even with a herd running.
+
+Prerequisites: **Node ≥ 20** and `cargo install tauri-cli --version "^2"`.
+
+```bash
+cd gui/src-tauri && cargo tauri dev
+```
+
+Pick a workspace in the gate (recents are remembered); the arena renders the
+persisted state even with no drover process running.
+
 ## Credits
 
 - [mco-org/squad](https://github.com/mco-org/squad) (MIT) — the coordination model
