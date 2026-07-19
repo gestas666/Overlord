@@ -64,6 +64,63 @@ pub struct AgentCardDto {
     pub velocity_per_day: f64,
     pub contribution_pct: i64,
     pub tenure_ms: i64,
+    pub task: Option<AgentTaskDto>,
+    pub comms: Vec<CommDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentTaskDto {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+    pub lease_pct: Option<f64>, // 0.0..1.0 remaining, if leased
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CommDto {
+    pub dir: String, // "out" | "in"
+    pub peer: String,
+    pub text: String,
+    pub ago: String,
+}
+
+const TASK_LEASE_MS: i64 = 15 * 60_000; // mirror the supervisor lease window
+
+fn agent_task(snap: &Snapshot, id: &str) -> Option<AgentTaskDto> {
+    // the most-recently-updated non-terminal task assigned to this agent
+    snap.tasks
+        .iter()
+        .filter(|t| t.assigned_to.as_deref() == Some(id) && matches!(t.status.as_str(), "claimed" | "review"))
+        .max_by_key(|t| t.updated_at)
+        .map(|t| AgentTaskDto {
+            id: t.id.clone(),
+            title: t.title.clone(),
+            status: t.status.clone(),
+            lease_pct: t.lease_expires_at.map(|exp| {
+                (((exp - snap.now) as f64) / (TASK_LEASE_MS as f64)).clamp(0.0, 1.0)
+            }),
+        })
+}
+
+fn agent_comms(snap: &Snapshot, id: &str) -> Vec<CommDto> {
+    let mut v: Vec<CommDto> = snap
+        .messages
+        .iter()
+        .filter(|m| m.from_agent == id || m.to_agent == id)
+        .map(|m| {
+            let out = m.from_agent == id;
+            CommDto {
+                dir: if out { "out" } else { "in" }.into(),
+                peer: if out { m.to_agent.clone() } else { m.from_agent.clone() },
+                text: m.content.clone(),
+                ago: fmt_ago(m.created_at, snap.now),
+            }
+        })
+        .collect();
+    // most-recent first, capped
+    v.reverse();
+    v.truncate(4);
+    v
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -371,6 +428,8 @@ pub fn build_arena_dto(snap: &Snapshot, workspace: &Path) -> ArenaDto {
                 velocity_per_day: missions as f64 / tenure_days,
                 contribution_pct: (100 * missions / total_missions),
                 tenure_ms,
+                task: agent_task(snap, &a.id),
+                comms: agent_comms(snap, &a.id),
             }
         })
         .collect();
@@ -649,6 +708,7 @@ mod tests {
                     "reviewer-1",
                     280_000,
                 ),
+                task("t-r00003", "Integrating reviewer-1's verdict", "review", "orchestrator", 120_000),
                 task(
                     "t-d00001",
                     "scaffold the crate",
@@ -695,10 +755,10 @@ mod tests {
                 ),
             ],
             counts: TaskCounts {
-                total: 16,
+                total: 17,
                 queued: 3,
                 claimed: 3,
-                review: 2,
+                review: 3,
                 done: 6,
                 cancelled: 2,
             },
@@ -771,6 +831,25 @@ mod tests {
     }
 
     #[test]
+    fn card_task_and_comms_enrich_from_snapshot() {
+        let ws = seed_workspace();
+        let dto = build_arena_dto(&fixture_snapshot(), ws.path());
+        let by: std::collections::HashMap<_, _> = dto.roster.iter().map(|c| (c.id.as_str(), c)).collect();
+        // worker-1 has an active claimed task (from fixture t-c00001)
+        let t = by["worker-1"].task.as_ref().expect("worker-1 has an active task");
+        assert_eq!(t.id, "t-c00001");
+        assert_eq!(t.status, "claimed");
+        // worker-1 sent 2 messages to reviewer-1 → outbound comms present, honest peer
+        let out = by["worker-1"].comms.iter().find(|c| c.dir == "out").expect("outbound comm");
+        assert_eq!(out.peer, "reviewer-1");
+        // an idle agent has no active task
+        assert!(by["worker-2"].task.is_none() || by["worker-2"].task.as_ref().unwrap().status != "claimed");
+        // orchestrator integrates reviewer-1's verdict (Finding 1 fixture task, honest review-lane)
+        assert_eq!(by["orchestrator"].task.as_ref().unwrap().title, "Integrating reviewer-1's verdict");
+        assert_eq!(by["orchestrator"].task.as_ref().unwrap().status, "review");
+    }
+
+    #[test]
     fn roster_derives_state_squad_and_honest_levels() {
         let ws = seed_workspace();
         let dto = build_arena_dto(&fixture_snapshot(), ws.path());
@@ -819,7 +898,7 @@ mod tests {
         let ws = seed_workspace();
         let dto = build_arena_dto(&fixture_snapshot(), ws.path());
         assert_eq!(dto.objective.done, 6);
-        assert_eq!(dto.objective.total, 16);
+        assert_eq!(dto.objective.total, 17);
         assert_eq!(dto.objective.tempo.len(), 60);
         assert_eq!(dto.objective.tempo_peak, 11);
         let lanes: HashMap<_, _> = dto.board.iter().map(|l| (l.key.as_str(), l)).collect();
