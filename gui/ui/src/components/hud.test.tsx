@@ -51,3 +51,16 @@ test("overview shows alerts, pulse and chronicle; alert click selects agent", ()
   fireEvent.click(screen.getByText(/researcher-1 DOWN/i));
   expect(useGui.getState().selected).toBe("researcher-1");
 });
+
+test("selecting a card shows the inspector; esc returns to overview", () => {
+  render(<App />);
+  fireEvent.keyDown(window, { key: "3" });
+  fireEvent.click(screen.getByTestId("agent-card-orchestrator"));
+  // inspector fields
+  expect(screen.getByText(/CURRENT TASK/i)).toBeInTheDocument();
+  expect(screen.getByText(/Integrating reviewer-1's verdict/i)).toBeInTheDocument();
+  expect(screen.getByText(/APEX/)).toBeInTheDocument();
+  // esc → overview
+  fireEvent.keyDown(window, { key: "Escape" });
+  expect(useGui.getState().selected == null || screen.queryByText(/CURRENT TASK/i) === null).toBe(true);
+});

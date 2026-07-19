@@ -136,6 +136,12 @@ export default function App() {
         <div className="body">
           <RosterRail />
           <div className="main">
+            {/* Only the active view's body is mounted — inactive tabpanels stay
+                empty (spec P3b Task 10). Beyond avoiding three views' effects
+                (FlowTracks measuring, persona fetches) running at once, this keeps
+                each view's text out of the others' queries: the selected hero's
+                loadout tier (e.g. APEX) is rendered by the arena/armory builds AND
+                the HUD inspector, so co-mounting would duplicate it. */}
             <section
               className={view === "arena" ? "view on" : "view"}
               id="arena"
@@ -143,7 +149,7 @@ export default function App() {
               aria-labelledby="tab-arena"
               hidden={view !== "arena"}
             >
-              <Arena />
+              {view === "arena" ? <Arena /> : null}
             </section>
             <section
               className={view === "armory" ? "view on" : "view"}
@@ -152,7 +158,7 @@ export default function App() {
               aria-labelledby="tab-armory"
               hidden={view !== "armory"}
             >
-              <Armory />
+              {view === "armory" ? <Armory /> : null}
             </section>
             <section
               className={view === "hud" ? "view on" : "view"}
@@ -161,7 +167,7 @@ export default function App() {
               aria-labelledby="tab-hud"
               hidden={view !== "hud"}
             >
-              <Hud />
+              {view === "hud" ? <Hud /> : null}
             </section>
           </div>
         </div>

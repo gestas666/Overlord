@@ -11,6 +11,7 @@ import { setSelectedHero } from "../api";
 import SystemAlerts from "./SystemAlerts";
 import HerdPulse from "./HerdPulse";
 import Chronicle from "./Chronicle";
+import AgentInspector from "./AgentInspector";
 
 export default function HudPanel({
   mode,
@@ -20,12 +21,25 @@ export default function HudPanel({
   setMode: (m: "overview" | "agent") => void;
 }) {
   const alerts = useGui((s) => s.arena?.alerts ?? []);
+  const roster = useGui((s) => s.arena?.roster ?? []);
+  const loadouts = useGui((s) => s.arena?.loadouts ?? []);
+  const selected = useGui((s) => s.selected);
+  const feed = useGui((s) => s.feed);
 
   const select = (agent: string) => {
     useGui.getState().selectHero(agent);
     setSelectedHero(agent);
     setMode("agent");
   };
+
+  // The inspected card is the coerced `selected` hero (never null — the store
+  // re-anchors to roster[0]); its loadout and this-agent activity are filtered
+  // client-side (spec HUD-N02) from the DTO, nothing derived.
+  const card = roster.find((c) => c.id === selected);
+  const loadout = card ? loadouts.find((l) => l.class === card.class) : undefined;
+  const activity = card
+    ? feed.filter((f) => f.agent === card.id).slice(-5).reverse()
+    : [];
 
   return (
     <aside className="panel" data-mode={mode}>
@@ -48,10 +62,14 @@ export default function HudPanel({
             <Chronicle />
           </div>
         </div>
-      ) : (
-        // AGENT INSPECTOR — filled in Task 10.
-        <div className="insp" />
-      )}
+      ) : card ? (
+        <AgentInspector
+          card={card}
+          loadout={loadout}
+          activity={activity}
+          onClose={() => setMode("overview")}
+        />
+      ) : null}
     </aside>
   );
 }

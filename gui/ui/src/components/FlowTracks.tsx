@@ -12,7 +12,7 @@
 
 import { useContext, useEffect, useRef } from "react";
 import { useGui } from "../store";
-import { FlashCtx } from "../views/Hud";
+import { FlashCtx, HudSelCtx } from "../views/Hud";
 import { routePath, type Route } from "../lib/tracks";
 
 const SVGNS = "http://www.w3.org/2000/svg";
@@ -59,6 +59,7 @@ export default function FlowTracks() {
   const edges = useGui((s) => s.arena?.graph.edges ?? []);
   const roster = useGui((s) => s.arena?.roster ?? []);
   const { setFlash } = useContext(FlashCtx);
+  const { mode, selected } = useContext(HudSelCtx);
   // The last feed item's id: a new value means a live event just arrived.
   const lastId = useGui((s) => s.feed[s.feed.length - 1]?.id);
   const primed = useRef(false);
@@ -183,6 +184,22 @@ export default function FlowTracks() {
     ro?.observe(stage);
     return () => { ro?.disconnect(); clearTimeout(rz); svg.remove(); };
   }, [edges, roster]);
+
+  // Selection emphasis (mockup's `applyHighlight`/`clearSel`): when a hero is
+  // inspected (mode==="agent"), raise incident edges and mute the rest; overview
+  // resets every edge. Re-runs after any rebuild (shares `edges`/`roster` deps).
+  useEffect(() => {
+    const svg = document.querySelector<SVGSVGElement>(".hudview .stage svg.tracks");
+    if (!svg) return;
+    const active = mode === "agent" && selected != null;
+    svg.querySelectorAll<SVGPathElement>("path[data-from]").forEach((p) => {
+      const inc = active && (p.dataset.from === selected || p.dataset.to === selected);
+      p.style.opacity = active ? (inc ? "1" : "0.12") : "1";
+      if (p.dataset.kind === "msg") {
+        p.setAttribute("stroke-width", active && inc ? "2.4" : "2.2");
+      }
+    });
+  }, [mode, selected, edges, roster]);
 
   return null;
 }

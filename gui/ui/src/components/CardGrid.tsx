@@ -2,9 +2,11 @@
 // RECON squad bands (spec P3b Task 6). Bands are derived from each card's
 // `class`; empty bands are skipped. Selection persists via the store + IPC.
 
+import { useContext } from "react";
 import { useGui } from "../store";
 import AgentGridCard from "./AgentGridCard";
 import { setSelectedHero } from "../api";
+import { HudSelCtx } from "../views/Hud";
 
 const BANDS: [string, string[]][] = [
   ["COMMAND", ["orchestrator"]],
@@ -15,12 +17,18 @@ const BANDS: [string, string[]][] = [
 export default function CardGrid() {
   const roster = useGui((s) => s.arena?.roster ?? []);
   const selected = useGui((s) => s.selected);
+  // Selection emphasis gates on `mode === "agent"` (Finding 2): overview shows no
+  // card lit even though the store keeps a coerced `selected`.
+  const { mode, setMode, adjacent } = useContext(HudSelCtx);
+  // Clicking a card selects the hero AND flips the panel to the inspector
+  // (Finding 2) — overview never emphasizes a card, so the flip is what lights it.
   const select = (id: string) => {
     useGui.getState().selectHero(id);
     setSelectedHero(id);
+    setMode("agent");
   };
   return (
-    <div className="stage">
+    <div className={`stage${mode === "agent" ? " hassel" : ""}`}>
       {BANDS.map(([squad, classes]) => {
         const cards = roster.filter((c) => classes.includes(c.class));
         if (cards.length === 0) return null;
@@ -37,7 +45,8 @@ export default function CardGrid() {
               <AgentGridCard
                 key={c.id}
                 card={c}
-                selected={selected === c.id}
+                selected={mode === "agent" && selected === c.id}
+                adjacent={mode === "agent" && adjacent.has(c.id)}
                 onSelect={() => select(c.id)}
               />
             ))}

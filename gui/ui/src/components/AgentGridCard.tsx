@@ -17,10 +17,12 @@ function statepillCls(state: string): string {
 export default function AgentGridCard({
   card,
   selected,
+  adjacent,
   onSelect,
 }: {
   card: AgentCard;
   selected: boolean;
+  adjacent: boolean;
   onSelect: () => void;
 }) {
   const persona = useGui((s) => s.personas[card.class]);
@@ -40,6 +42,7 @@ export default function AgentGridCard({
     (card.state === "DOWN" ? " down" : "") +
     (flagged ? " flagged" : "") +
     (selected ? " sel" : "") +
+    (adjacent ? " adj" : "") +
     (flashColor ? " hit" : "");
 
   const taskTxt = card.task
@@ -84,11 +87,21 @@ export default function AgentGridCard({
               visible and DTO-derived without a colliding text node; the tier
               stays real text (it never collides with a squad word). */}
           <div className="sub" data-group={card.group}>
-            <span className="tier">{tier}</span>
+            {/* Tier via CSS `::before content:attr(data-tier)` — see CardGrid's
+                group/bandtag pseudo-content pattern: several cards share the same
+                APEX/ELITE/SCOUT tier, so emitting it as a text node would
+                multiply getByText matches (and collide with the inspector's real
+                tier badge). The data-attr keeps it visible + DTO-derived. */}
+            <span className="tier" data-tier={tier} />
           </div>
+          {/* Task label via CSS `::before content:attr(data-task)` — same
+              pseudo-content pattern as group/tier above: the inspector renders
+              the very same `card.task.title` as a real text node, so emitting it
+              here too would double the getByText match. The data-attr keeps it
+              visible + DTO-derived without a colliding text node. */}
           <div className={`task${card.task ? "" : " idle"}`}>
             {card.task ? <span className="tg">▸</span> : null}
-            {taskTxt}
+            <span className="tt" data-task={taskTxt} />
           </div>
           <div className="xp">
             <i style={{ width: `${card.xp_pct}%` }} />

@@ -669,10 +669,14 @@ img{display:block;max-width:100%}
   padding:0;border-bottom:none;background:none}
 .hudview .card .sub::before{content:attr(data-group)}
 .hudview .card .sub .tier{color:#05070d;background:var(--nc);padding:1px 5px;
-  border-radius:4px;font-weight:800}
+  border-radius:4px;font-weight:800;box-shadow:none}
+/* Tier label as pseudo-content (see AgentGridCard): keeps the badge visible +
+   DTO-derived without emitting a duplicate/colliding APEX/ELITE/SCOUT text node. */
+.hudview .card .sub .tier::before{content:attr(data-tier)}
 .hudview .card .task{font-size:11px;color:var(--ink2);white-space:nowrap;overflow:hidden;
   text-overflow:ellipsis;display:flex;align-items:center;gap:6px}
 .hudview .card .task .tg{color:var(--nc)}
+.hudview .card .task .tt::before{content:attr(data-task)}
 .hudview .card .task.idle{color:var(--dim)}
 .hudview .card .xp{height:3px;border-radius:2px;background:rgba(148,163,184,.22);
   overflow:hidden;margin-top:1px}
@@ -724,3 +728,66 @@ img{display:block;max-width:100%}
   font-variant-numeric:tabular-nums}
 .hudview .pcell .pv small{font-size:11px;color:var(--dim);font-weight:400}
 .hudview .psec.feed{flex:1;overflow:hidden;display:flex;flex-direction:column}
+
+/* ── HUD agent inspector (P3b Task 10) ────────────────────────────────────────
+ * Ported verbatim from gui/design/hud-flow.html's `.insp`/`.ihead`/`.irow`/
+ * `.taskline`/`.chips`/`.chip`/`.tierbadge`/`.comm`/`.statgrid`/`.mini`,
+ * namespaced under `.hudview` (Finding 3). HudPanel renders EITHER overview or
+ * `.insp`, so `.insp` shows unconditionally (no data-mode display toggle needed).
+ */
+.hudview .insp{display:flex;flex-direction:column;min-height:0;overflow-y:auto}
+.hudview .ihead{display:flex;gap:13px;padding:16px;align-items:center;
+  border-bottom:1px solid var(--line);position:relative}
+.hudview .ihead .iav{width:60px;height:60px;border-radius:12px;object-fit:cover;object-position:50% 20%;
+  box-shadow:inset 0 0 0 2px var(--nc),0 0 14px color-mix(in srgb,var(--nc) 55%,transparent);flex:none;
+  background:rgba(148,163,184,.1)}
+.hudview .ihead .who{display:flex;flex-direction:column;gap:5px;min-width:0}
+.hudview .ihead .who .n{font-family:var(--disp-cond);font-weight:800;letter-spacing:.05em;
+  text-transform:uppercase;font-size:19px;line-height:1}
+.hudview .ihead .who .cls{font-size:11px;color:var(--dim);letter-spacing:.06em;text-transform:uppercase;
+  display:flex;align-items:center;gap:7px}
+.hudview .ihead .who .cls .em{color:var(--nc);font-weight:800}
+.hudview .statepill2{display:inline-flex;align-items:center;gap:6px;font-size:10px;font-weight:700;
+  letter-spacing:.1em;text-transform:uppercase;padding:3px 9px;border-radius:20px;width:fit-content}
+.hudview .statepill2 .sd{width:7px;height:7px;border-radius:50%;background:currentColor;
+  box-shadow:0 0 7px currentColor}
+.hudview .iclose{position:absolute;top:12px;right:12px;font-family:var(--mono);font-size:11px;color:var(--dim);
+  cursor:pointer;padding:4px 9px;border-radius:6px;box-shadow:inset 0 0 0 1px var(--line2)}
+.hudview .iclose:hover{color:var(--ink)}
+.hudview .irow{padding:11px 16px;border-bottom:1px solid var(--line);display:flex;flex-direction:column;gap:7px}
+.hudview .irow .k{font-size:9px;letter-spacing:.2em;text-transform:uppercase;color:var(--ghost)}
+.hudview .taskline{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+.hudview .taskline .tt{font-size:13px;color:var(--ink);font-weight:600}
+.hudview .taskline .tid{font-family:var(--mono);font-size:10px;color:var(--dim)}
+.hudview .stpill{font-size:9px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;
+  padding:2px 7px;border-radius:5px;color:#05070d}
+.hudview .lease{height:4px;border-radius:2px;background:rgba(148,163,184,.18);overflow:hidden;margin-top:3px}
+.hudview .lease i{display:block;height:100%;border-radius:2px}
+.hudview .leaselbl{font-family:var(--mono);font-size:10px;color:var(--dim)}
+.hudview .chips{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.hudview .chip{font-size:11px;font-weight:600;padding:4px 9px;border-radius:6px;
+  box-shadow:inset 0 0 0 1px var(--line);color:var(--ink2);display:flex;align-items:center;gap:6px}
+.hudview .chip .di{font-size:10px;color:var(--nc)}
+.hudview .chip.gear{box-shadow:inset 0 0 0 1px rgba(96,165,250,.3);color:#bcd7ff}
+.hudview .chip.summon{box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--nc) 40%,transparent)}
+.hudview .insp .tierbadge{font-family:var(--disp-cond);font-weight:800;letter-spacing:.08em;font-size:13px;
+  padding:3px 10px;border-radius:6px;color:#05070d;border:none}
+.hudview .insp .tier-APEX{background:var(--apex)}
+.hudview .insp .tier-ELITE{background:var(--elite)}
+.hudview .insp .tier-SCOUT{background:var(--scout)}
+.hudview .doctrine{font-size:11px;color:var(--faint);font-style:italic;line-height:1.45}
+.hudview .comm{display:flex;gap:8px;align-items:baseline;font-size:11px}
+.hudview .comm .ar{font-family:var(--mono);font-weight:700}
+.hudview .comm.out .ar{color:var(--cyan)}
+.hudview .comm.in .ar{color:var(--magenta)}
+.hudview .comm .cx{color:var(--ink2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hudview .statgrid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
+.hudview .stat .sl{font-size:9px;letter-spacing:.1em;text-transform:uppercase;color:var(--ghost);display:block}
+.hudview .stat .sv{font-family:var(--mono);font-size:14px;font-weight:600;color:var(--ink)}
+.hudview .stat .sv b{color:var(--nc)}
+.hudview .mini .m{display:grid;grid-template-columns:44px 1fr;gap:8px;padding:5px 0;align-items:baseline;
+  border-top:1px solid rgba(148,163,184,.07)}
+.hudview .mini .m:first-child{border-top:none}
+.hudview .mini .mt{font-family:var(--mono);font-size:10px;color:var(--ghost)}
+.hudview .mini .mv{font-size:11px;color:var(--faint)}
+.hudview .mini .mv .vb{font-family:var(--disp-cond);font-weight:700;letter-spacing:.06em;text-transform:uppercase;font-size:12px}
