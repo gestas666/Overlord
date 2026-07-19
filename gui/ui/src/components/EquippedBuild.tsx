@@ -5,6 +5,7 @@
 // `.equip-grid` / `.ultcard` markup + class names and `buildArmory` wiring.
 
 import type { LoadoutDto } from "../types";
+import { displayRuntime } from "../lib/loadout";
 
 /** Role → ultimate verb, mirroring arena-blend.html `ultVerb`. */
 function ultVerb(cls: string): string {
@@ -50,7 +51,7 @@ export default function EquippedBuild({
           <span className="kb">01</span>
           <div className="ek">Runtime · Weapon</div>
           <div className="eicon">◆</div>
-          <div className="ev">{loadout.runtime ?? "—"}</div>
+          <div className="ev">{displayRuntime(loadout)}</div>
           <div className="es">launch engine</div>
         </div>
         <div

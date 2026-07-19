@@ -51,12 +51,12 @@ impl Drop for WatcherHandle {
     }
 }
 
-pub fn spawn_watcher(workspace: PathBuf, sink: Box<dyn EventSink>) -> WatcherHandle {
+pub fn spawn_watcher(workspace: PathBuf, since: i64, sink: Box<dyn EventSink>) -> WatcherHandle {
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
     let join = std::thread::Builder::new()
         .name("drover-gui-watcher".into())
-        .spawn(move || run(workspace, sink, flag))
+        .spawn(move || run(workspace, since, sink, flag))
         .expect("failed to spawn watcher thread");
     WatcherHandle {
         stop,
@@ -64,7 +64,7 @@ pub fn spawn_watcher(workspace: PathBuf, sink: Box<dyn EventSink>) -> WatcherHan
     }
 }
 
-fn run(workspace: PathBuf, sink: Box<dyn EventSink>, stop: Arc<AtomicBool>) {
+fn run(workspace: PathBuf, since: i64, sink: Box<dyn EventSink>, stop: Arc<AtomicBool>) {
     let store = match Store::open_read_only(&drover::db_path(&workspace)) {
         Ok(store) => store,
         Err(e) => {
@@ -72,13 +72,13 @@ fn run(workspace: PathBuf, sink: Box<dyn EventSink>, stop: Arc<AtomicBool>) {
             return;
         }
     };
-    // Cursor = the max event id that exists right now; the command-layer
-    // backfill already covered history (spec D7 — never telemetry's key).
-    let mut cursor: i64 = store
-        .recent_events(1)
-        .ok()
-        .and_then(|evs| evs.last().map(|e| e.id))
-        .unwrap_or(0);
+    // Cursor = the max event id the command-layer backfill already covered
+    // (spec D7 — never telemetry's key). Seeding from the backfill boundary,
+    // rather than re-reading the live max here, closes the event-gap race:
+    // anything written between the backfill and this thread's first read is
+    // still tailed (store.ts dedupes by id, so re-emitting the boundary is
+    // harmless).
+    let mut cursor: i64 = since;
 
     let emit_all = |cursor: &mut i64| match Snapshot::load(&store, &workspace) {
         Ok(snap) => {
@@ -120,8 +120,16 @@ fn run(workspace: PathBuf, sink: Box<dyn EventSink>, stop: Arc<AtomicBool>) {
             }
             Ok(())
         });
-        if wait.is_err() {
-            break; // stop() aborted the poll tick
+        if let Err(e) = wait {
+            if stop.load(Ordering::Relaxed) {
+                break; // stop() aborted the poll tick
+            }
+            // A transient read failure (e.g. `data_version()` mid-write) also
+            // surfaces here. Don't kill the watcher — surface it, back off, and
+            // keep looping so the live view recovers once reads succeed again.
+            sink.error(&format!("watch poll failed: {e:#}"));
+            std::thread::sleep(Duration::from_millis(500));
+            continue;
         }
         if !emit_all(&mut cursor) {
             std::thread::sleep(Duration::from_millis(500)); // reload error backoff
@@ -169,6 +177,16 @@ mod tests {
         (ws, writer)
     }
 
+    /// The backfill boundary a command-layer would hand the watcher: the max
+    /// event id present right now (mirrors `open_workspace`'s backfill max).
+    fn max_event_id(store: &Store) -> i64 {
+        store
+            .recent_events(1)
+            .ok()
+            .and_then(|evs| evs.last().map(|e| e.id))
+            .unwrap_or(0)
+    }
+
     fn next_snap(rx: &std::sync::mpsc::Receiver<Emitted>, ms: u64) -> ArenaDto {
         let deadline = std::time::Instant::now() + Duration::from_millis(ms);
         loop {
@@ -184,7 +202,8 @@ mod tests {
     fn emits_initial_snapshot_then_reacts_to_writes() {
         let (ws, writer) = tmp_workspace();
         let (tx, rx) = channel();
-        let handle = spawn_watcher(ws.clone(), Box::new(ChannelSink(tx)));
+        let since = max_event_id(&writer);
+        let handle = spawn_watcher(ws.clone(), since, Box::new(ChannelSink(tx)));
 
         let first = next_snap(&rx, 3_000);
         assert_eq!(first.roster.len(), 1);
@@ -214,7 +233,8 @@ mod tests {
             .log_event("send", Some("worker-1"), None, Some("pre-start"))
             .unwrap();
         let (tx, rx) = channel();
-        let handle = spawn_watcher(ws.clone(), Box::new(ChannelSink(tx)));
+        let since = max_event_id(&writer); // backfill boundary (join + pre-start)
+        let handle = spawn_watcher(ws.clone(), since, Box::new(ChannelSink(tx)));
         let _ = next_snap(&rx, 3_000); // initial
 
         writer
@@ -239,9 +259,10 @@ mod tests {
 
     #[test]
     fn failsafe_emits_on_an_idle_herd_and_stop_terminates() {
-        let (ws, _writer) = tmp_workspace();
+        let (ws, writer) = tmp_workspace();
         let (tx, rx) = channel();
-        let handle = spawn_watcher(ws, Box::new(ChannelSink(tx)));
+        let since = max_event_id(&writer);
+        let handle = spawn_watcher(ws, since, Box::new(ChannelSink(tx)));
         let _ = next_snap(&rx, 3_000); // initial
         let a = next_snap(&rx, 2_500); // failsafe tick ~1s, no writes at all
         let b = next_snap(&rx, 2_500);
@@ -254,7 +275,8 @@ mod tests {
         let (ws, writer) = tmp_workspace();
         writer.set_meta("telemetry.last_shipped_id", "7").unwrap();
         let (tx, rx) = channel();
-        let handle = spawn_watcher(ws, Box::new(ChannelSink(tx)));
+        let since = max_event_id(&writer);
+        let handle = spawn_watcher(ws, since, Box::new(ChannelSink(tx)));
         let _ = next_snap(&rx, 3_000);
         writer.log_event("send", None, None, None).unwrap();
         std::thread::sleep(Duration::from_millis(300));

@@ -45,7 +45,7 @@ export default function OpsTempo() {
         {tempo.map((v, i) => (
           <i
             key={i}
-            className={v === peak ? "peak" : undefined}
+            className={peak > 0 && v === peak ? "peak" : undefined}
             data-h={peak > 0 ? v / peak : 0}
             style={{ height: 2 }}
           />
@@ -58,7 +58,7 @@ export default function OpsTempo() {
       <div className="tlabel">
         <div className="k">Reaction · avg</div>
         <div className="v" style={{ color: "var(--ok)" }}>
-          {objective.reaction_ms == null ? "—" : `${objective.reaction_ms}ms`}
+          {objective.reaction_ms == null ? "—" : `${Math.round(objective.reaction_ms)}ms`}
         </div>
       </div>
     </div>

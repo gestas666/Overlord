@@ -47,6 +47,9 @@ struct InitialPayload {
     workspace: String,
     arena: ArenaDto,
     feed: Vec<FeedItemDto>,
+    /// The GUI-local persisted hero selection (spec GUI-N03), if any — the
+    /// webview re-anchors it against the fresh roster (app-data only, read-only).
+    selected: Option<String>,
 }
 
 fn valid_workspace(path: &str) -> bool {
@@ -92,9 +95,14 @@ fn open_workspace(
     let arena = build_arena_dto(&snap, &workspace);
     // Backfill the chronicle with the most-recent events, each ago-stamped
     // against the same `now` the arena snapshot derived (spec D7).
-    let feed: Vec<FeedItemDto> = store
+    let events = store
         .recent_events(BACKFILL_CAP)
-        .map_err(|e| format!("{e:#}"))?
+        .map_err(|e| format!("{e:#}"))?;
+    // The backfill's max event id — handed to the watcher so it seeds its
+    // cursor from here, not the live max. Closes the event-gap race: anything
+    // written between this read and the watcher's first read is still tailed.
+    let backfill_max = events.last().map(|e| e.id).unwrap_or(0);
+    let feed: Vec<FeedItemDto> = events
         .iter()
         .map(|ev| {
             let mut f = feed_item(ev);
@@ -109,9 +117,14 @@ fn open_workspace(
     if let Some(old) = slot.take() {
         old.stop();
     }
-    *slot = Some(spawn_watcher(workspace.clone(), Box::new(TauriSink(app))));
+    *slot = Some(spawn_watcher(
+        workspace.clone(),
+        backfill_max,
+        Box::new(TauriSink(app)),
+    ));
 
     let mut prefs = load_prefs(&gui.data_dir);
+    let selected = prefs.selected.clone();
     push_recent(&mut prefs, &workspace.display().to_string());
     save_prefs(&gui.data_dir, &prefs);
 
@@ -119,6 +132,7 @@ fn open_workspace(
         workspace: workspace.display().to_string(),
         arena,
         feed,
+        selected,
     })
 }
 

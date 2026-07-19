@@ -11,7 +11,7 @@ import ObjectiveBoard from "./ObjectiveBoard";
 
 vi.mock("../api", () => ({ personaImage: vi.fn(async () => null), setSelectedHero: vi.fn(async () => {}) }));
 const arena = arenaFixture as unknown as Arena;
-const seed = () => useGui.getState().applyInitial({ workspace: "/ws", arena, feed: [] });
+const seed = () => useGui.getState().applyInitial({ workspace: "/ws", arena, feed: [], selected: null });
 
 describe("arena", () => {
   beforeEach(() => { useGui.getState().reset(); seed(); });
@@ -41,6 +41,9 @@ describe("arena", () => {
     expect(screen.getByText("APEX")).toBeInTheDocument();
     expect(screen.getByText("socraticode")).toBeInTheDocument();      // gear chip
     expect(screen.getByText("code-architect")).toBeInTheDocument();    // summon chip
+    // Honest runtime: the fixture's null runtime renders "—", never the mockup's "claude".
+    expect(document.querySelector("#ipRuntime")?.textContent).toBe("—");
+    expect(screen.queryByText("claude")).toBeNull();
   });
 
   it("chronicle maps kinds to verbs", () => {

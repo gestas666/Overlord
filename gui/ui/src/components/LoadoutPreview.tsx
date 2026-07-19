@@ -6,6 +6,7 @@
 
 import { useGui } from "../store";
 import { setSelectedHero } from "../api";
+import { displayRuntime } from "../lib/loadout";
 
 /** Gear glyphs, mirroring arena-blend.html GEAR_ICON. */
 const GEAR_ICON: Record<string, string> = {
@@ -53,7 +54,7 @@ export default function LoadoutPreview() {
           <div className="sk">Runtime</div>
           <div className="sv">
             <span className="gi">◆</span>
-            <span id="ipRuntime">{loadout.runtime ?? "claude"}</span>
+            <span id="ipRuntime">{displayRuntime(loadout)}</span>
           </div>
         </div>
         <div className="slot tier" id="ipTier" data-tier={tier}>

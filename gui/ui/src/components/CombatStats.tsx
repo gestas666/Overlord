@@ -61,9 +61,7 @@ export default function CombatStats({
         <div className="stat">
           <div className="top">
             <span className="sn">Level</span>
-            <span className="sval">
-              {agent.level}/{rosterMaxLevel}
-            </span>
+            <span className="sval">{agent.level}</span>
           </div>
           <Pips n={lvlPips} />
         </div>

@@ -121,6 +121,8 @@ export interface InitialPayload {
   workspace: string;
   arena: Arena;
   feed: FeedItem[];
+  /** GUI-local persisted hero selection (spec GUI-N03), re-anchored to the roster. */
+  selected: string | null;
 }
 
 /** The `list_recents` command's `RecentsDto`. */

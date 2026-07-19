@@ -22,7 +22,7 @@ describe("shell", () => {
   });
 
   it("topnav routes arena/armory tabs and shows the mission clock", () => {
-    useGui.getState().applyInitial({ workspace: "/ws", arena, feed: [] });
+    useGui.getState().applyInitial({ workspace: "/ws", arena, feed: [], selected: null });
     render(<TopNav />);
     const armory = screen.getByRole("tab", { name: /armory/i });
     expect(screen.getByRole("tab", { name: /arena/i })).toHaveAttribute("aria-selected", "true");
@@ -32,7 +32,7 @@ describe("shell", () => {
   });
 
   it("objective header shows progress done/total and keeps cancelled separate", () => {
-    useGui.getState().applyInitial({ workspace: "/ws", arena, feed: [] });
+    useGui.getState().applyInitial({ workspace: "/ws", arena, feed: [], selected: null });
     render(<ObjectiveHeader />);
     expect(screen.getByText("6/16")).toBeInTheDocument();
     expect(screen.getByText(/cancelled/i)).toBeInTheDocument();

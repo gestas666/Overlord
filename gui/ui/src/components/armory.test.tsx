@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import arenaFixture from "../fixtures/arena.json";
 import type { Arena } from "../types";
 import { useGui } from "../store";
@@ -11,7 +11,7 @@ const arena = arenaFixture as unknown as Arena;
 describe("armory", () => {
   beforeEach(() => {
     useGui.getState().reset();
-    useGui.getState().applyInitial({ workspace: "/ws", arena, feed: [] });
+    useGui.getState().applyInitial({ workspace: "/ws", arena, feed: [], selected: null });
     useGui.getState().selectHero("coder-1");
     useGui.getState().setView("armory");
   });
@@ -20,7 +20,11 @@ describe("armory", () => {
     render(<Armory />);
     // coder class: opus/APEX, class missions coder-1(4)+coder-2(2)=6 → LEVEL 3
     expect(screen.getByText("LEVEL")).toBeInTheDocument();
-    expect(screen.getByText("3")).toBeInTheDocument();
+    expect(document.querySelector(".lvlplate .ln")?.textContent).toBe("3"); // class level plate
+    // Combat Stats renders the bare level (no "/max" — the mockup's 12/12 form is gone).
+    const levelStat = screen.getByText("Level").closest(".stat")!;
+    expect(within(levelStat as HTMLElement).getByText("3")).toBeInTheDocument();
+    expect(within(levelStat as HTMLElement).queryByText("3/3")).toBeNull();
     expect(screen.getByText("APEX")).toBeInTheDocument();
     expect(screen.getByText(/Strict red/)).toBeInTheDocument();      // passive rune
     expect(screen.getByText("context7")).toBeInTheDocument();        // MCP gear cell

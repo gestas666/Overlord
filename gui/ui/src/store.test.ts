@@ -12,7 +12,7 @@ describe("gui store", () => {
   beforeEach(() => useGui.getState().reset());
 
   it("applyInitial seeds workspace, arena, feed and selects the first hero", () => {
-    useGui.getState().applyInitial({ workspace: "/ws", arena, feed });
+    useGui.getState().applyInitial({ workspace: "/ws", arena, feed, selected: null });
     const s = useGui.getState();
     expect(s.workspace).toBe("/ws");
     expect(s.arena?.roster.length).toBe(7);
@@ -21,8 +21,19 @@ describe("gui store", () => {
     expect(s.view).toBe("arena");
   });
 
+  it("applyInitial restores a persisted selection, re-anchoring to the roster", () => {
+    // A still-present persisted hero is honored (not clobbered by roster[0]).
+    const persisted = arena.roster[2].id;
+    useGui.getState().applyInitial({ workspace: "/ws", arena, feed, selected: persisted });
+    expect(useGui.getState().selected).toBe(persisted);
+    // A stale persisted hero (no longer in the roster) falls back to roster[0].
+    useGui.getState().reset();
+    useGui.getState().applyInitial({ workspace: "/ws", arena, feed, selected: "ghost-99" });
+    expect(useGui.getState().selected).toBe(arena.roster[0].id);
+  });
+
   it("selectHero + setView route both views", () => {
-    useGui.getState().applyInitial({ workspace: "/ws", arena, feed });
+    useGui.getState().applyInitial({ workspace: "/ws", arena, feed, selected: null });
     useGui.getState().selectHero("coder-1");
     useGui.getState().setView("armory");
     expect(useGui.getState().selected).toBe("coder-1");
@@ -30,7 +41,7 @@ describe("gui store", () => {
   });
 
   it("appendEvents dedupes by id and caps the ring buffer", () => {
-    useGui.getState().applyInitial({ workspace: "/ws", arena, feed });
+    useGui.getState().applyInitial({ workspace: "/ws", arena, feed, selected: null });
     useGui.getState().appendEvents(feed); // same id → no growth
     expect(useGui.getState().feed.length).toBe(1);
     const many: FeedItem[] = Array.from({ length: FEED_CAP + 50 }, (_, i) => ({ ...feed[0], id: 1000 + i }));
@@ -39,7 +50,7 @@ describe("gui store", () => {
   });
 
   it("applySnapshot preserves the selection unless it vanished", () => {
-    useGui.getState().applyInitial({ workspace: "/ws", arena, feed });
+    useGui.getState().applyInitial({ workspace: "/ws", arena, feed, selected: null });
     useGui.getState().selectHero("coder-1");
     useGui.getState().applySnapshot({ ...arena, now: arena.now + 1000 });
     expect(useGui.getState().selected).toBe("coder-1");

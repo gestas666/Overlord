@@ -32,6 +32,19 @@ export default function HeroStage() {
   useEffect(() => {
     const stage = stageRef.current;
     if (!stage || reduceMotion) return;
+    // Replay the signature motion on hero switch (full-motion only): restart
+    // the stage reveal sweep/popin and re-arm the STRIKE lock-in ring. Removing
+    // the class + forcing a reflow (`void offsetWidth`) before re-adding makes
+    // the CSS animation run again instead of staying settled at its end state.
+    stage.classList.remove("reveal");
+    void stage.offsetWidth;
+    stage.classList.add("reveal");
+    const lockring = stage.querySelector<HTMLElement>("#lockring");
+    if (lockring) {
+      lockring.classList.remove("go");
+      void lockring.offsetWidth;
+      lockring.classList.add("go");
+    }
     const onMove = (e: PointerEvent) => {
       const r = stage.getBoundingClientRect();
       const mx = ((e.clientX - r.left) / r.width - 0.5) * 2;

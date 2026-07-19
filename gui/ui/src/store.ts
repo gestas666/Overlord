@@ -71,7 +71,7 @@ export const useGui = create<GuiState>((set) => ({
       workspace: p.workspace,
       arena: p.arena,
       feed: p.feed.slice(-FEED_CAP),
-      selected: p.arena.roster[0]?.id ?? null,
+      selected: anchorSelection(p.selected, p.arena),
       conn: "live",
       view: "arena",
     }),
