@@ -130,11 +130,16 @@ export default function App() {
   return (
     <>
       <AmbientField />
-      <div className="app">
+      {/* The HUD is a full-page command console (spec P3b-D1): it owns the whole
+          canvas, so the arena chrome (objective sub-bar + roster rail) is hidden
+          and the grid collapses those tracks — matching gui/design/hud-flow.html
+          (header + stage + panel only). The right-rail HerdPulse carries the
+          tempo the objective bar would show. */}
+      <div className={view === "hud" ? "app hud-full" : "app"}>
         <TopNav />
-        <ObjectiveHeader />
+        {view !== "hud" && <ObjectiveHeader />}
         <div className="body">
-          <RosterRail />
+          {view !== "hud" && <RosterRail />}
           <div className="main">
             {/* Only the active view's body is mounted — inactive tabpanels stay
                 empty (spec P3b Task 10). Beyond avoiding three views' effects
@@ -179,7 +184,7 @@ export default function App() {
             <span className="kbd">⏎</span> Open armory
           </span>
           <span className="hint">
-            <span className="kbd">1</span>/<span className="kbd">2</span> Arena · Armory
+            <span className="kbd">1</span>/<span className="kbd">2</span>/<span className="kbd">3</span> Arena · Armory · HUD
           </span>
           <span className="spacer" />
           <span className="integ">

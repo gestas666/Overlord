@@ -43,13 +43,10 @@ export default function CardGrid() {
         if (cards.length === 0) return null;
         return (
           <div className="band" key={squad}>
-            {/* Label rendered via CSS `::before content:attr(data-squad)` — the
-                persistent RosterRail already carries a plain-text COMMAND/
-                OPERATIVES/RECON overline for the same groups, so emitting the
-                squad word as a text node here would collide with it. The
-                data-attr keeps the band label visible (and DTO-derived) without
-                a duplicate text node. */}
-            <span className="bandtag" data-squad={squad} />
+            {/* The HUD is full-page (App hides the arena RosterRail in hud view),
+                so the band owns its squad label as a plain-text node — no longer
+                a RosterRail collision to dodge. */}
+            <span className="bandtag">{squad}</span>
             {cards.map((c) => (
               <AgentGridCard
                 key={c.id}

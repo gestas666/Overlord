@@ -84,6 +84,10 @@ img{display:block;max-width:100%}
 .app{position:relative;z-index:2;display:grid;height:100%;
   grid-template-rows:58px 44px 1fr 30px;
   grid-template-areas:"head" "sub" "body" "foot"}
+/* HUD is full-page (spec P3b-D1): collapse the objective sub-bar row and the
+   roster-rail column so the stage + panel own the whole canvas. */
+.app.hud-full{grid-template-rows:58px 0 1fr 30px}
+.app.hud-full .body{grid-template-columns:1fr}
 
 /* ---- HEADER (objective header) ------------------------------------ */
 .head{grid-area:head;display:flex;align-items:center;gap:22px;padding:0 22px;
@@ -630,7 +634,6 @@ img{display:block;max-width:100%}
 .hudview .bandtag{position:absolute;left:0;top:50%;transform:translateY(-50%);
   writing-mode:vertical-rl;rotate:180deg;font-family:var(--disp-cond);font-weight:700;
   letter-spacing:.3em;text-transform:uppercase;font-size:10px;color:var(--ghost)}
-.hudview .bandtag::before{content:attr(data-squad)}
 .hudview .card{position:relative;flex:1 1 0;max-width:206px;min-width:0;height:184px;
   border-radius:14px;overflow:hidden;cursor:pointer;background:var(--panel-solid);
   box-shadow:inset 0 0 0 1px var(--line2),0 8px 24px rgba(0,0,0,.45);

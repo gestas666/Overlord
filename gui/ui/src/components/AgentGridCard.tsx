@@ -29,7 +29,10 @@ export default function AgentGridCard({
   const tier = useGui((s) =>
     s.arena?.loadouts.find((l) => l.class === card.class)?.model_tier ?? "",
   );
-  const flagged = useGui((s) => (s.arena?.alerts ?? []).some((a) => a.agent === card.id));
+  // The agent's alert (if any) drives both the `flagged` ring and the badge
+  // caption — the reason is honest/DTO-derived, not a static "FLAGGED" literal.
+  const alert = useGui((s) => (s.arena?.alerts ?? []).find((a) => a.agent === card.id));
+  const flagged = !!alert;
 
   // A live event burst targeting this card lights it up (`.hit` animates the
   // `.flash` overlay via `--fc`); the color is DTO-derived by FlowTracks.
@@ -69,7 +72,7 @@ export default function AgentGridCard({
         />
         <div className="scrim" />
         <div className="rim" />
-        <div className="abadge">! FLAGGED</div>
+        <div className="abadge">! {(alert?.kind ?? "flagged").toUpperCase()}</div>
         <div className="top">
           <span className="emblem">{card.emblem}</span>
           <span className={`statepill ${statepillCls(card.state)}`}>
