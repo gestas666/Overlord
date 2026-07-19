@@ -108,6 +108,73 @@ pub struct ObjectiveDto {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct EdgeDto {
+    pub from: String,
+    pub to: String,
+    pub kind: String, // "msg" | "assign"
+    pub count: i64,
+    pub last_kind: String,
+    pub color: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GraphDto {
+    pub edges: Vec<EdgeDto>,
+}
+
+/// Honest edges: message edges aggregate `messages` by (from,to); assignment
+/// edges are the distinct (created_by, assigned_to) of assigned tasks. No
+/// self-edges, no null endpoints, no fabricated topology (spec HUD-F04/D11).
+pub fn graph_of(snap: &Snapshot) -> GraphDto {
+    use std::collections::BTreeMap;
+    // message edges, aggregated + ordered by (from,to)
+    let mut agg: BTreeMap<(String, String), (i64, String)> = BTreeMap::new();
+    for m in &snap.messages {
+        if m.from_agent == m.to_agent {
+            continue;
+        }
+        let e = agg
+            .entry((m.from_agent.clone(), m.to_agent.clone()))
+            .or_insert((0, String::new()));
+        e.0 += 1;
+        e.1 = m.kind.clone(); // messages arrive in id order → last wins
+    }
+    let mut edges: Vec<EdgeDto> = agg
+        .into_iter()
+        .map(|((from, to), (count, last_kind))| {
+            let role = snap
+                .agents
+                .iter()
+                .find(|a| a.id == from)
+                .map(|a| a.role.as_str())
+                .unwrap_or("worker");
+            let color = snapshot::agent_hex(&from, role).to_string();
+            EdgeDto { from, to, kind: "msg".into(), count, last_kind, color }
+        })
+        .collect();
+    // task-assignment edges: distinct (created_by, assigned_to)
+    let mut seen: std::collections::BTreeSet<(String, String)> = Default::default();
+    for t in &snap.tasks {
+        if let Some(to) = &t.assigned_to {
+            if &t.created_by == to {
+                continue;
+            }
+            if seen.insert((t.created_by.clone(), to.clone())) {
+                edges.push(EdgeDto {
+                    from: t.created_by.clone(),
+                    to: to.clone(),
+                    kind: "assign".into(),
+                    count: 0,
+                    last_kind: String::new(),
+                    color: String::new(),
+                });
+            }
+        }
+    }
+    GraphDto { edges }
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct EngineRosterDto {
     pub known: Vec<String>,
     pub installed: Vec<String>,
@@ -126,6 +193,7 @@ pub struct ArenaDto {
     pub engines: EngineRosterDto,
     pub roster_max_level: i64,
     pub roster_max_missions: i64,
+    pub graph: GraphDto,
 }
 
 pub fn feed_item(ev: &EventRecord) -> FeedItemDto {
@@ -243,6 +311,7 @@ pub fn build_arena_dto(snap: &Snapshot, workspace: &Path) -> ArenaDto {
     let last_event_ts = snap.events.last().map(|e| e.ts);
     let roster_max_level = roster.iter().map(|a| a.level).max().unwrap_or(1).max(1);
     let roster_max_missions = roster.iter().map(|a| a.missions).max().unwrap_or(1).max(1);
+    let graph = graph_of(snap);
 
     ArenaDto {
         workspace: workspace.display().to_string(),
@@ -277,6 +346,7 @@ pub fn build_arena_dto(snap: &Snapshot, workspace: &Path) -> ArenaDto {
         },
         roster_max_level,
         roster_max_missions,
+        graph,
     }
 }
 
@@ -285,6 +355,7 @@ mod tests {
     use super::*;
     use drover::personas;
     use drover::snapshot::Snapshot;
+    use drover::store::MessageRecord;
     use drover::store::{AgentRecord, EventRecord, TaskCounts, TaskRecord};
     use std::collections::HashMap;
 
@@ -529,7 +600,17 @@ mod tests {
                 cancelled: 2,
             },
             throughput,
-            messages: Vec::new(),
+            messages: vec![
+                MessageRecord { id: 1, from_agent: "worker-1".into(), to_agent: "reviewer-1".into(),
+                    content: "please review".into(), created_at: now - 40_000, read_at: None,
+                    kind: "send".into(), task_id: Some("t-c00001".into()), reply_to: None },
+                MessageRecord { id: 2, from_agent: "worker-1".into(), to_agent: "reviewer-1".into(),
+                    content: "bump".into(), created_at: now - 20_000, read_at: None,
+                    kind: "send".into(), task_id: None, reply_to: Some(1) },
+                MessageRecord { id: 3, from_agent: "reviewer-1".into(), to_agent: "orchestrator".into(),
+                    content: "verdict READY".into(), created_at: now - 8_000, read_at: None,
+                    kind: "send".into(), task_id: None, reply_to: None },
+            ],
             events: vec![
                 event(101, "task_claim", Some("worker-1"), 30_000),
                 event(102, "task_fail", Some("coder-1"), 20_000),
@@ -548,6 +629,25 @@ mod tests {
             avg_delivery_ms: Some(84.0),
             personas: personas::defaults(),
         }
+    }
+
+    #[test]
+    fn graph_edges_derive_from_messages_and_tasks() {
+        let ws = seed_workspace();
+        let dto = build_arena_dto(&fixture_snapshot(), ws.path());
+        let edges = &dto.graph.edges;
+        // task-assignment: orchestrator created every task; assigned_to becomes a distinct assign edge
+        let assign: Vec<_> = edges.iter().filter(|e| e.kind == "assign").collect();
+        assert!(assign.iter().any(|e| e.from == "orchestrator" && e.to == "worker-1"));
+        // no self-edges, no null assignees
+        assert!(edges.iter().all(|e| e.from != e.to));
+        // message edges carry a real count + source color (agent_hex of `from`)
+        // fixture_snapshot() seeds two worker-1 -> reviewer-1 messages (added below)
+        let msg = edges.iter().find(|e| e.kind == "msg" && e.from == "worker-1" && e.to == "reviewer-1")
+            .expect("missing worker-1 -> reviewer-1 message edge");
+        assert_eq!(msg.count, 2);
+        assert_eq!(msg.last_kind, "send");
+        assert_eq!(msg.color, drover::snapshot::agent_hex("worker-1", "worker"));
     }
 
     #[test]
