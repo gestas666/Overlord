@@ -10,8 +10,9 @@
 // identity changes. The overlay sits UNDER the grid (`.tracks` z-index below the
 // bands) inside the stage.
 
-import { useEffect } from "react";
+import { useContext, useEffect, useRef } from "react";
 import { useGui } from "../store";
+import { FlashCtx } from "../views/Hud";
 import { routePath, type Route } from "../lib/tracks";
 
 const SVGNS = "http://www.w3.org/2000/svg";
@@ -30,9 +31,69 @@ function routeFor(from: number, to: number): Route {
   return from < to ? "down" : "up";
 }
 
+/** One bright, one-shot particle riding track `#trackId` (ported from the
+ *  mockup's non-loop `spawnParticle`: `repeatCount=1, fill=freeze, dur~1.15s`,
+ *  self-removing shortly after it lands). Fired on a live feed burst, not the
+ *  ambient loop. */
+function spawnBurst(svg: SVGSVGElement, trackId: string, color: string) {
+  const c = document.createElementNS(SVGNS, "circle");
+  c.setAttribute("r", "3.6");
+  c.setAttribute("fill", color);
+  c.setAttribute("filter", "url(#trk-glow)");
+  const an = document.createElementNS(SVGNS, "animateMotion");
+  an.setAttribute("dur", "1.15s");
+  an.setAttribute("begin", "0s");
+  an.setAttribute("rotate", "auto");
+  an.setAttribute("repeatCount", "1");
+  an.setAttribute("fill", "freeze");
+  const mp = document.createElementNS(SVGNS, "mpath");
+  mp.setAttribute("href", `#${trackId}`);
+  mp.setAttributeNS("http://www.w3.org/1999/xlink", "href", `#${trackId}`);
+  an.appendChild(mp);
+  c.appendChild(an);
+  svg.appendChild(c);
+  setTimeout(() => c.remove(), 1150 + 400);
+}
+
 export default function FlowTracks() {
   const edges = useGui((s) => s.arena?.graph.edges ?? []);
   const roster = useGui((s) => s.arena?.roster ?? []);
+  const { setFlash } = useContext(FlashCtx);
+  // The last feed item's id: a new value means a live event just arrived.
+  const lastId = useGui((s) => s.feed[s.feed.length - 1]?.id);
+  const primed = useRef(false);
+
+  // On each NEW feed item, find the edge the actor drives, fire a one-shot
+  // particle down it, and flash the target card (`.hit`). Every value is DTO-
+  // derived (edge/color/target) — nothing from the mockup sample (spec D11).
+  useEffect(() => {
+    // Skip the first run (initial paint): only post-mount appends are "live".
+    if (!primed.current) {
+      primed.current = true;
+      return;
+    }
+    if (lastId == null) return;
+    const st = useGui.getState();
+    const item = st.feed[st.feed.length - 1];
+    if (!item || !item.agent) return;
+    const es = st.arena?.graph.edges ?? [];
+    // Prefer the outgoing edge (from===actor) so a send lights the recipient;
+    // else the incoming edge (to===actor). The flashed target is the edge's `to`.
+    const edge = es.find((e) => e.from === item.agent) ?? es.find((e) => e.to === item.agent);
+    if (!edge) return;
+    // Event kind → burst color (mockup mapping): green done, red fail, else the
+    // source-colored edge.
+    const color =
+      item.kind === "task_done" ? "#4ade80" : item.kind === "task_fail" ? "#f87171" : edge.color;
+    const svg = document.querySelector<SVGSVGElement>(".hudview .stage svg.tracks");
+    const path = svg?.querySelector<SVGPathElement>(
+      `path[data-from="${edge.from}"][data-to="${edge.to}"]`,
+    );
+    if (svg && path && path.id) spawnBurst(svg, path.id, color);
+    setFlash({ id: edge.to, color });
+    const t = setTimeout(() => setFlash(null), 900);
+    return () => clearTimeout(t);
+  }, [lastId, setFlash]);
 
   useEffect(() => {
     const found = document.querySelector<HTMLElement>(".hudview .stage");

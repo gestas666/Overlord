@@ -31,3 +31,13 @@ test("HUD renders squad bands with one card per roster agent", () => {
   const down = screen.getByTestId("agent-card-researcher-1");
   expect(down.className).toMatch(/\bdown\b/);
 });
+
+test("a new event flashes the matching target card", async () => {
+  render(<App />);
+  fireEvent.keyDown(window, { key: "3" });
+  // worker-1 -> reviewer-1 send: append an event and assert reviewer-1 flashes
+  useGui.getState().appendEvents([{ id: 999, ts: Date.now(), ago: "now", kind: "send",
+    verb: "COMMS", color_class: "v-dim", agent: "worker-1", detail: "→ reviewer-1" }]);
+  const target = await screen.findByTestId("agent-card-reviewer-1");
+  expect(target.className).toMatch(/\bhit\b/);
+});

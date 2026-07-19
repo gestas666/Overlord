@@ -4,8 +4,9 @@
 // samples (data honesty, spec D11). Persona art is read from the store's cached
 // `personas` map (async/Tauri-only in prod); render never blocks on it.
 
-import type { CSSProperties } from "react";
+import { useContext, type CSSProperties } from "react";
 import { useGui } from "../store";
+import { FlashCtx } from "../views/Hud";
 import type { AgentCard } from "../types";
 
 /** Mockup's statepill class by lifecycle state. */
@@ -28,12 +29,18 @@ export default function AgentGridCard({
   );
   const flagged = useGui((s) => (s.arena?.alerts ?? []).some((a) => a.agent === card.id));
 
+  // A live event burst targeting this card lights it up (`.hit` animates the
+  // `.flash` overlay via `--fc`); the color is DTO-derived by FlowTracks.
+  const { flash } = useContext(FlashCtx);
+  const flashColor = flash && flash.id === card.id ? flash.color : null;
+
   const cls =
     "card" +
     (card.group === "COMMAND" ? " cmd" : "") +
     (card.state === "DOWN" ? " down" : "") +
     (flagged ? " flagged" : "") +
-    (selected ? " sel" : "");
+    (selected ? " sel" : "") +
+    (flashColor ? " hit" : "");
 
   const taskTxt = card.task
     ? card.task.title
@@ -50,7 +57,7 @@ export default function AgentGridCard({
         className={cls}
         data-testid={`agent-card-${card.id}`}
         data-id={card.id}
-        style={{ "--nc": card.color } as CSSProperties}
+        style={{ "--nc": card.color, ...(flashColor ? { "--fc": flashColor } : {}) } as CSSProperties}
         onClick={onSelect}
       >
         <div

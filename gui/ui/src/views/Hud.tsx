@@ -4,19 +4,37 @@
 // TopNav header already owns) so ported HUD CSS never collides with the header
 // status cells.
 
+import { createContext, useState } from "react";
 import { useGui } from "../store";
 import CardGrid from "../components/CardGrid";
 import FlowTracks from "../components/FlowTracks";
 
+/** A short-lived target-card flash: the agent id to light up plus the burst
+ *  color (green=task_done, red=task_fail, else source edge color). HUD-local
+ *  ephemeral presentation state only (spec HUD-N02 — never domain state); set by
+ *  FlowTracks on each live feed burst and read by AgentGridCard via this context
+ *  (context, not a prop, so CardGrid stays a pure passthrough). */
+export interface Flash {
+  id: string;
+  color: string;
+}
+export const FlashCtx = createContext<{
+  flash: Flash | null;
+  setFlash: (f: Flash | null) => void;
+}>({ flash: null, setFlash: () => {} });
+
 export default function Hud() {
   const arena = useGui((s) => s.arena);
+  const [flash, setFlash] = useState<Flash | null>(null);
   if (!arena) return null;
   return (
-    <div className="hudview" data-testid="hud-root">
-      {/* FlowTracks appends its SVG overlay into the CardGrid `.stage`, sitting
-          UNDER the persona bands (`.tracks` z-index below `.band`). */}
-      <CardGrid />
-      <FlowTracks />
-    </div>
+    <FlashCtx.Provider value={{ flash, setFlash }}>
+      <div className="hudview" data-testid="hud-root">
+        {/* FlowTracks appends its SVG overlay into the CardGrid `.stage`, sitting
+            UNDER the persona bands (`.tracks` z-index below `.band`). */}
+        <CardGrid />
+        <FlowTracks />
+      </div>
+    </FlashCtx.Provider>
   );
 }
