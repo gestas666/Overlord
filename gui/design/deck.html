@@ -1,0 +1,1198 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ctext y='13' font-size='13'%3E%E2%99%9B%3C/text%3E%3C/svg%3E">
+<title>DROVER — THE COMMAND DECK · P3c</title>
+<style>
+/* ============================================================= *
+ *  DROVER — THE COMMAND DECK (P3c mockup · view 4 · tab [DECK])  *
+ *  BLEND — base HANGAR (state theater · cli_caps gating · launch  *
+ *  sequence · honest counts · full log) reskinned to DRAFT ROOM's *
+ *  shipped rounded .hudview card + role-picker, upgraded with WAR  *
+ *  TABLE's consequence-list confirm modal + Order Ledger + esc().  *
+ *  Reuses theme.css tokens. Data = BRIEF.md only. Static CSS.      *
+ * ============================================================= */
+:root{
+  --bg0:#05070d; --bg1:#0b1120; --bg2:#0e1524;
+  --panel:rgba(12,18,30,.72); --glass:rgba(16,23,38,.66); --panel-solid:#0c1220;
+  --line:rgba(148,163,184,.14); --line2:rgba(148,163,184,.26);
+  --ink:#e2e8f0; --ink2:#cbd5e1; --dim:#94a3b8; --faint:#8b9ab0; --ghost:#72839a;
+  --ok:#4ade80; --warn:#fbbf24; --danger:#f87171;
+  --amber:#f59e0b; --magenta:#e879f9; --cyan:#22d3ee; --blue:#60a5fa;
+  --apex:#f5b942; --elite:#a78bfa; --scout:#4ade80;
+  --accent:#f59e0b; --accent-soft:rgba(245,158,11,.16);
+  --ease:cubic-bezier(.16,1,.3,1); --mx:0; --my:0;
+  --disp:"SF Pro Display",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  --cond:"Arial Narrow","Roboto Condensed","Saira Condensed","Oswald",var(--disp);
+  --mono:ui-monospace,"SF Mono",Menlo,"Cascadia Mono","Roboto Mono",monospace;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{background:var(--bg0);color:var(--ink);font-family:var(--disp);font-size:14px;line-height:1.4;
+  overflow:hidden;-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
+button{font-family:inherit;color:inherit;background:none;border:none;cursor:pointer}
+img{display:block;max-width:100%}
+input,textarea,select{font-family:inherit;color:inherit}
+::selection{background:var(--accent);color:#05070d}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+
+/* ---- ambient carrier-deck field ---------------------------------- */
+.field{position:fixed;inset:0;z-index:0;pointer-events:none;overflow:hidden}
+.field::before{content:"";position:absolute;inset:-10%;transition:background 1.1s ease;
+  transform:translate3d(calc(var(--mx)*-8px),calc(var(--my)*-6px),0);
+  background:
+    radial-gradient(58% 52% at 24% 12%, rgba(37,60,110,.32), transparent 60%),
+    radial-gradient(52% 50% at 84% 96%, var(--accent-soft), transparent 62%),
+    radial-gradient(80% 80% at 50% 120%, rgba(4,7,14,.9), transparent 70%), var(--bg0)}
+.field::after{content:"";position:absolute;inset:0;opacity:.5;mix-blend-mode:overlay;
+  background:repeating-linear-gradient(0deg,rgba(148,163,184,.05) 0 1px,transparent 1px 3px)}
+.embers{position:fixed;inset:0;z-index:0;pointer-events:none}
+.ember{position:absolute;bottom:-12px;width:2px;height:2px;border-radius:50%;
+  background:var(--amber);opacity:0;filter:drop-shadow(0 0 4px var(--amber));animation:rise linear infinite}
+@keyframes rise{0%{transform:translateY(0);opacity:0}8%{opacity:.6}92%{opacity:.4}100%{transform:translateY(-102vh);opacity:0}}
+
+/* ---- micro utilities --------------------------------------------- */
+.overline{font-size:10px;letter-spacing:.24em;text-transform:uppercase;color:var(--dim);font-weight:600}
+.mono{font-family:var(--mono);font-variant-numeric:tabular-nums}
+
+/* ============ APP GRID (shipped 58 / 44 / 1fr / 30) =============== */
+.app{position:relative;z-index:2;display:grid;height:100%;grid-template-rows:58px 44px 1fr 30px}
+
+/* ---- HEADER + TAB BAR (4 tabs, DECK selected) -------------------- */
+.head{display:flex;align-items:center;gap:22px;padding:0 22px;border-bottom:1px solid var(--line);position:relative;
+  background:linear-gradient(180deg,rgba(9,13,22,.92),rgba(9,13,22,.55))}
+.head::after{content:"";position:absolute;left:0;right:0;bottom:-1px;height:1px;opacity:.5;
+  background:linear-gradient(90deg,transparent,var(--accent),transparent)}
+.brand{display:flex;align-items:center;gap:12px;min-width:210px}
+.brand .sig{width:30px;height:30px;display:grid;place-items:center;font-size:17px;color:var(--amber);
+  border:1px solid rgba(245,158,11,.5);background:rgba(245,158,11,.08);box-shadow:inset 0 0 12px rgba(245,158,11,.2);
+  clip-path:polygon(50% 0,100% 25%,100% 75%,50% 100%,0 75%,0 25%)}
+.brand b{font-size:16px;font-weight:800;letter-spacing:.16em}
+.brand .sub{font-size:9px;letter-spacing:.32em;color:var(--dim);margin-top:2px}
+.tabs{display:flex;margin:0 auto}
+.tab{position:relative;display:flex;align-items:center;gap:9px;padding:9px 24px;font-size:12px;font-weight:700;
+  letter-spacing:.22em;text-transform:uppercase;color:var(--faint);border:1px solid transparent;transition:.2s var(--ease)}
+.tab .glyph{font-size:13px;opacity:.7}
+.tab .k{font-family:var(--mono);font-size:8.5px;letter-spacing:.08em;color:var(--ghost);margin-left:2px}
+.tab[aria-selected="true"]{color:var(--ink);border-color:var(--line2);
+  background:linear-gradient(180deg,var(--accent-soft),transparent);
+  box-shadow:inset 0 -2px 0 var(--accent),0 0 22px -6px var(--accent)}
+.tab[aria-selected="true"] .glyph{opacity:1;color:var(--accent)}
+.tab:hover{color:var(--ink2)}
+.hud{display:flex;align-items:center;gap:16px;min-width:210px;justify-content:flex-end}
+.alertpip{display:inline-flex;align-items:center;gap:6px;font-size:10px;font-weight:800;letter-spacing:.14em;
+  text-transform:uppercase;color:var(--warn);padding:4px 9px;border:1px solid rgba(251,191,36,.4);background:rgba(251,191,36,.07)}
+.alertpip .n{font-family:var(--mono);background:var(--warn);color:#05070d;padding:0 5px;font-weight:800}
+.live{display:inline-flex;align-items:center;gap:6px;font-size:11px;font-weight:700;letter-spacing:.14em;color:var(--ok)}
+.live .dot{width:7px;height:7px;border-radius:50%;background:var(--ok);box-shadow:0 0 8px var(--ok);animation:pulse 2.4s ease-in-out infinite}
+@keyframes pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.45;transform:scale(.8)}}
+.clock{font-family:var(--mono);font-size:16px;font-weight:600;letter-spacing:.04em;color:var(--ink);text-shadow:0 0 10px rgba(226,232,240,.2)}
+
+/* ---- SUB-BAR : mode toggle + objective + progress + tempo -------- */
+.sub{display:flex;align-items:center;gap:16px;min-width:0;padding:0 22px;border-bottom:1px solid var(--line);background:rgba(6,10,18,.55)}
+.modetog{display:flex;border:1px solid var(--line2);background:rgba(8,12,20,.6);flex:none;
+  --n:8px;clip-path:polygon(var(--n) 0,100% 0,100% calc(100% - var(--n)),calc(100% - var(--n)) 100%,0 100%,0 var(--n))}
+.modetog button{display:flex;align-items:center;gap:7px;padding:7px 15px;font-size:10px;font-weight:800;letter-spacing:.18em;text-transform:uppercase;color:var(--faint);transition:.16s var(--ease)}
+.modetog button .g{font-size:12px}
+.modetog button[aria-pressed="true"]{color:#05070d;background:linear-gradient(180deg,color-mix(in srgb,var(--amber) 92%,white),var(--amber));box-shadow:0 0 18px -6px var(--amber)}
+.modetog button:focus-visible{outline:2px solid var(--amber);outline-offset:-2px}
+.obj{display:flex;align-items:center;gap:11px;min-width:0}
+.obj .mode{font-size:9px;font-weight:800;letter-spacing:.18em;color:var(--amber);border:1px solid rgba(245,158,11,.4);padding:3px 8px;background:rgba(245,158,11,.08)}
+.obj .otitle{font-size:13px;font-weight:600;color:var(--ink2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:280px}
+.obj .otitle b{color:var(--amber);font-weight:700}
+.progress{display:flex;align-items:center;gap:9px;min-width:170px}
+.progress .bar{position:relative;flex:1;height:8px;background:rgba(148,163,184,.12);overflow:hidden;clip-path:polygon(4px 0,100% 0,calc(100% - 4px) 100%,0 100%)}
+.progress .bar>i{position:absolute;inset:0 auto 0 0;width:0;background:linear-gradient(90deg,rgba(74,222,128,.5),var(--ok));box-shadow:0 0 10px var(--ok);transition:width 1.1s var(--ease)}
+.progress .pct{font-family:var(--mono);font-size:12px;font-weight:600;color:var(--ok);white-space:nowrap}
+.counts{display:flex;gap:5px}
+.cchip{display:flex;align-items:center;gap:5px;padding:3px 8px;font-size:11px;font-weight:600;border:1px solid var(--line);background:rgba(148,163,184,.05)}
+.cchip .n{font-family:var(--mono);font-weight:700}
+.cchip .l{font-size:9px;letter-spacing:.1em;text-transform:uppercase;color:var(--faint)}
+.cchip.q{color:#94a3b8}.cchip.c{color:var(--cyan)}.cchip.r{color:var(--magenta)}.cchip.d{color:var(--ok)}.cchip.x{color:var(--ghost)}
+.tempo{margin-left:auto;display:flex;align-items:center;gap:10px}
+.tempo .tlabel{text-align:right;line-height:1.1}
+.tempo .tlabel .k{font-size:9px;letter-spacing:.16em;color:var(--faint);text-transform:uppercase}
+.tempo .tlabel .v{font-size:12px;font-weight:700;color:var(--warn);font-family:var(--mono)}
+
+/* ============ BODY : hangar (left) + dock (right) ================= */
+.body{display:grid;grid-template-columns:1fr 328px;min-height:0}
+.hangar{position:relative;min-width:0;display:flex;flex-direction:column;min-height:0}
+
+/* flight-control strip : title + grid selector + herd-wide command bar */
+.control{display:flex;align-items:center;gap:14px;padding:9px 20px;border-bottom:1px solid var(--line);
+  background:rgba(8,12,20,.5);flex:none;min-height:48px}
+.control .ctitle{display:flex;align-items:center;gap:9px}
+.control .ctitle .em{font-size:15px;color:var(--amber);filter:drop-shadow(0 0 6px rgba(245,158,11,.5))}
+.control .ctitle b{font-family:var(--cond);font-weight:800;letter-spacing:.16em;text-transform:uppercase;font-size:13px}
+.gridsel{display:flex;align-items:center;gap:6px}
+.gridsel .gl{font-size:9px;letter-spacing:.18em;text-transform:uppercase;color:var(--faint)}
+.gridsel .opts{display:flex;border:1px solid var(--line2)}
+.gridsel button{width:28px;padding:5px 0;font-family:var(--mono);font-size:11px;font-weight:700;color:var(--faint);border-right:1px solid var(--line)}
+.gridsel button:last-child{border-right:none}
+.gridsel button[aria-pressed="true"]{color:#05070d;background:var(--cyan);box-shadow:0 0 12px -4px var(--cyan)}
+.gridsel button:focus-visible{outline:2px solid var(--cyan);outline-offset:-2px}
+.herdbar{margin-left:auto;display:flex;gap:6px;align-items:center}
+.hcmd{position:relative;display:flex;flex-direction:column;align-items:flex-start;gap:1px;padding:6px 11px;
+  font-size:10px;font-weight:800;letter-spacing:.12em;text-transform:uppercase;color:var(--ink2);
+  border:1px solid var(--line2);background:rgba(148,163,184,.05);transition:.15s var(--ease)}
+.hcmd .cc{font-family:var(--mono);font-size:8px;font-weight:600;letter-spacing:.02em;color:var(--ghost);text-transform:none}
+.hcmd:hover{border-color:var(--accent);color:var(--ink);transform:translateY(-1px)}
+.hcmd:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.hcmd.danger{color:var(--danger);border-color:rgba(248,113,113,.4);background:rgba(248,113,113,.06)}
+.hcmd.danger:hover{border-color:var(--danger);color:#fecaca}
+.hcmd.danger .cc{color:rgba(248,113,113,.7)}
+.hcmd.toggle[data-on="PLAN"]{color:var(--warn);border-color:rgba(251,191,36,.4)}
+.hcmd .lk{position:absolute;top:4px;right:6px;font-size:7px;color:var(--danger);opacity:.8}
+
+/* ---- the bay grid ------------------------------------------------- */
+.deck{flex:1;min-height:0;overflow-y:auto;padding:18px 20px 24px}
+.deck::-webkit-scrollbar{width:7px}.deck::-webkit-scrollbar-thumb{background:rgba(148,163,184,.2)}
+.baygrid{display:grid;gap:14px;grid-template-columns:repeat(4,1fr)}
+
+/* ---- BAY CARD (live unit) — shipped rounded .hudview .card skin + STATE THEATER */
+.bay{position:relative;height:210px;overflow:hidden;background:var(--panel-solid);--nc:var(--amber);
+  border-radius:14px;box-shadow:inset 0 0 0 1px var(--line2),0 8px 24px rgba(0,0,0,.45);
+  transition:transform .18s var(--ease),box-shadow .18s var(--ease);
+  opacity:0;transform:translateY(12px);animation:bayIn .45s var(--ease) forwards;animation-delay:calc(var(--i,0)*55ms)}
+@keyframes bayIn{to{opacity:1;transform:none}}
+.bay:hover{transform:translateY(-3px);box-shadow:inset 0 0 0 1.5px color-mix(in srgb,var(--nc) 60%,transparent),0 0 26px -6px var(--nc),0 8px 24px rgba(0,0,0,.5)}
+.bay:focus-within{outline:2px solid var(--nc);outline-offset:2px}
+.bay .ph{position:absolute;inset:0;display:grid;place-items:center;font-size:60px;color:color-mix(in srgb,var(--nc) 35%,transparent);
+  background:radial-gradient(circle at 50% 35%,color-mix(in srgb,var(--nc) 14%,transparent),var(--bg1) 72%)}
+.bay .art{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:50% 28%;filter:saturate(1.05) contrast(1.03)}
+.bay .scrim{position:absolute;inset:0;background:linear-gradient(180deg,rgba(5,7,13,0) 26%,rgba(5,7,13,.72) 62%,rgba(5,7,13,.97) 100%)}
+.bay .rim{position:absolute;inset:0;border-radius:14px;pointer-events:none;
+  box-shadow:inset 0 0 0 1.5px color-mix(in srgb,var(--nc) 60%,transparent),inset 0 -60px 58px -30px color-mix(in srgb,var(--nc) 42%,transparent)}
+/* thrust glow at the bay floor when DEPLOYED */
+.bay .thrust{position:absolute;left:12%;right:12%;bottom:-14px;height:26px;pointer-events:none;opacity:0;
+  background:radial-gradient(60% 100% at 50% 100%,color-mix(in srgb,var(--nc) 70%,transparent),transparent 72%);
+  filter:blur(6px);animation:thrust 3.2s ease-in-out infinite}
+@keyframes thrust{0%,100%{opacity:.35;transform:scaleY(.85)}50%{opacity:.7;transform:scaleY(1.15)}}
+.bay .baytag{position:absolute;top:8px;left:9px;z-index:3;font-family:var(--mono);font-size:9px;font-weight:700;
+  letter-spacing:.1em;color:var(--ink2);background:rgba(5,7,13,.66);padding:2px 6px;border-left:2px solid var(--nc)}
+.bay .emblem{position:absolute;top:34px;left:11px;z-index:3;width:22px;height:22px;display:grid;place-items:center;
+  font-size:12px;font-weight:800;color:#05070d;background:var(--nc);box-shadow:0 0 10px color-mix(in srgb,var(--nc) 65%,transparent);border-radius:6px}
+.bay .stpill{position:absolute;top:8px;right:9px;z-index:3;display:inline-flex;align-items:center;gap:5px;
+  font-size:9px;font-weight:800;letter-spacing:.08em;text-transform:uppercase;padding:3px 7px;background:rgba(5,7,13,.66);border-radius:20px}
+.bay .stpill .sd{width:6px;height:6px;border-radius:50%;background:currentColor;box-shadow:0 0 6px currentColor}
+.sp-dep{color:var(--ok)}.sp-dep .sd{animation:pulse 2s ease-in-out infinite}
+.sp-hold{color:var(--warn)}
+.sp-down{color:var(--ghost)}
+.bay .pip{position:absolute;top:34px;right:11px;z-index:3;min-width:16px;height:16px;padding:0 4px;border-radius:9px;
+  display:grid;place-items:center;font-family:var(--mono);font-size:9px;font-weight:800;color:#05070d;background:var(--danger);box-shadow:0 0 8px var(--danger)}
+.bay .info{position:absolute;left:0;right:0;bottom:0;z-index:2;padding:11px 12px 12px;display:flex;flex-direction:column;gap:5px}
+.bay .nm{font-family:var(--cond);font-weight:800;letter-spacing:.04em;text-transform:uppercase;font-size:17px;line-height:1;display:flex;align-items:baseline;gap:8px}
+.bay .nm .lv{font-family:var(--mono);font-size:10px;font-weight:700;color:var(--nc);letter-spacing:.02em}
+.bay .role{font-size:9px;letter-spacing:.12em;text-transform:uppercase;color:var(--dim);display:flex;align-items:center;gap:6px}
+.bay .role .tier{color:#05070d;background:var(--nc);padding:1px 5px;border-radius:4px;font-weight:800}
+.bay .task{font-size:11px;color:var(--ink2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:flex;gap:6px;align-items:center}
+.bay .task .tg{color:var(--nc)}
+.bay .task.idle{color:var(--dim)}
+.bay .branch{font-family:var(--mono);font-size:9px;color:var(--faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bay .xp{height:3px;border-radius:2px;background:rgba(148,163,184,.22);overflow:hidden;margin-top:2px}
+.bay .xp i{display:block;height:100%;width:0;background:var(--nc);box-shadow:0 0 6px var(--nc);transition:width 1s var(--ease)}
+/* HOLDING = idling amber wash · DOWN = cold, powered-down ember ---- */
+.bay.hold .art{filter:saturate(.7) brightness(.82)}
+.bay.hold .rim{box-shadow:inset 0 0 0 1.5px rgba(251,191,36,.4),inset 0 -60px 58px -30px rgba(251,191,36,.28)}
+.bay.down .art,.bay.down .ph{filter:grayscale(1) brightness(.4)}
+.bay.down .nm{color:var(--dim)}
+.bay.down .rim{box-shadow:inset 0 0 0 1.5px rgba(114,131,154,.35)}
+.bay.down .coldember{position:absolute;left:50%;bottom:70px;z-index:2;width:5px;height:5px;border-radius:50%;transform:translateX(-50%);
+  background:#7dd3fc;opacity:.5;box-shadow:0 0 10px #7dd3fc;animation:cold 3.4s ease-in-out infinite}
+@keyframes cold{0%,100%{opacity:.25}50%{opacity:.6}}
+
+/* ---- ACTION RAIL (revealed on hover / focus / .railopen) --------- */
+.rail{position:absolute;left:0;right:0;bottom:0;z-index:5;padding:9px 9px 8px;border-radius:0 0 14px 14px;
+  background:linear-gradient(180deg,rgba(5,7,13,.2),rgba(5,7,13,.94) 40%);
+  transform:translateY(101%);opacity:0;transition:transform .22s var(--ease),opacity .18s var(--ease);pointer-events:none}
+.bay:hover .rail,.bay:focus-within .rail,.bay.railopen .rail{transform:translateY(0);opacity:1;pointer-events:auto}
+.rail .rrow{display:flex;gap:5px;flex-wrap:wrap}
+.ab{flex:1 1 auto;min-width:52px;position:relative;display:flex;flex-direction:column;align-items:center;gap:2px;padding:6px 4px;
+  font-size:9px;font-weight:800;letter-spacing:.06em;text-transform:uppercase;color:var(--ink2);
+  border:1px solid var(--line2);background:rgba(14,21,36,.7);transition:.14s var(--ease)}
+.ab .gi{font-size:12px;line-height:1}
+.ab:hover{transform:translateY(-1px);border-color:var(--nc);color:#fff}
+.ab:focus-visible{outline:2px solid var(--nc);outline-offset:2px}
+.ab .lk{position:absolute;top:2px;right:3px;font-size:7px;color:var(--danger)}
+.ab.rally{color:var(--cyan);border-color:rgba(34,211,238,.4)}
+.ab.rearm{color:var(--amber);border-color:rgba(245,158,11,.4)}
+.ab.requeue{color:var(--blue);border-color:rgba(96,165,250,.4)}
+.ab.abort,.ab.recall{color:var(--danger);border-color:rgba(248,113,113,.4)}
+.ab.abort:hover,.ab.recall:hover{border-color:var(--danger);color:#fecaca}
+.ab[disabled]{opacity:.32;cursor:not-allowed;filter:grayscale(.6)}
+.rail .cmdline{margin-top:6px;font-family:var(--mono);font-size:9px;color:var(--faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rail .cmdline b{color:var(--cyan)}
+.rail .cmdline.dng b{color:var(--danger)}
+
+/* ---- OPEN BAY (empty · invites deploy) + OFF-DECK overflow ------- */
+.bay.empty{background:rgba(8,12,20,.4);box-shadow:none;border:1px dashed var(--line2);border-radius:14px;
+  display:grid;place-items:center;cursor:pointer;animation-delay:calc(var(--i,0)*55ms)}
+.bay.empty:hover{border-color:var(--amber);background:rgba(245,158,11,.05)}
+.bay.empty .ec{text-align:center;color:var(--ghost)}
+.bay.empty .ec .plus{font-size:34px;line-height:1;color:var(--amber);text-shadow:0 0 14px rgba(245,158,11,.5)}
+.bay.empty .ec .et{font-size:10px;letter-spacing:.2em;text-transform:uppercase;margin-top:8px}
+.bay.empty .ec .es{font-family:var(--mono);font-size:9px;color:var(--faint);margin-top:4px}
+.bay.overflow{background:linear-gradient(160deg,rgba(14,21,36,.7),rgba(8,12,20,.5));border:1px solid var(--line2);border-radius:14px;
+  display:grid;place-items:center;cursor:pointer;text-align:center}
+.bay.overflow:hover{border-color:var(--amber);box-shadow:0 0 24px -8px var(--amber)}
+.ofc .ofn{font-family:var(--cond);font-weight:800;font-size:40px;color:var(--ink);line-height:1}
+.ofc .oft{font-size:9px;letter-spacing:.2em;text-transform:uppercase;color:var(--faint);margin-top:4px}
+.ofc .ofs{font-family:var(--mono);font-size:10px;color:var(--warn);margin-top:9px}
+.ofc .ofhint{font-size:9px;letter-spacing:.16em;text-transform:uppercase;color:var(--amber);margin-top:10px}
+
+/* ---- COMPOSE SLOTS (draft squad · angular dashed frames) --------- */
+.slot{position:relative;height:210px;padding:14px 13px;border:1px dashed var(--line2);background:rgba(8,12,20,.4);
+  display:flex;flex-direction:column;gap:9px;
+  clip-path:polygon(12px 0,100% 0,100% calc(100% - 12px),calc(100% - 12px) 100%,0 100%,0 12px);
+  opacity:0;transform:translateY(12px);animation:bayIn .45s var(--ease) forwards;animation-delay:calc(var(--i,0)*55ms)}
+.slot .sbay{font-family:var(--mono);font-size:9px;font-weight:700;letter-spacing:.1em;color:var(--faint)}
+.slot.filled{border-style:solid;--nc:var(--amber);border-color:color-mix(in srgb,var(--nc) 55%,transparent);background:rgba(14,21,36,.55);
+  box-shadow:inset 0 0 26px color-mix(in srgb,var(--nc) 10%,transparent)}
+.slot.filled.locking{animation:slotlock .6s var(--ease)}
+@keyframes slotlock{0%{transform:scale(1)}30%{transform:scale(1.03)}100%{transform:scale(1)}}
+.slot .lockring2{position:absolute;inset:0;border:2px solid var(--nc);opacity:0;pointer-events:none;
+  clip-path:polygon(12px 0,100% 0,100% calc(100% - 12px),calc(100% - 12px) 100%,0 100%,0 12px)}
+.slot.filled.locking .lockring2{animation:ring2 .6s ease-out}
+@keyframes ring2{0%{transform:scale(.95);opacity:.85}100%{transform:scale(1.04);opacity:0}}
+.slot.ghost{align-items:center;justify-content:center;text-align:center;cursor:pointer}
+.slot.ghost:hover{border-color:var(--amber);background:rgba(245,158,11,.05)}
+.slot.ghost .gc .plus{font-size:34px;color:var(--amber);text-shadow:0 0 14px rgba(245,158,11,.5);line-height:1}
+.slot.ghost .gc .gt{font-size:10px;letter-spacing:.2em;text-transform:uppercase;color:var(--ghost);margin-top:8px}
+.slot.ghost .sbay{position:absolute;top:12px;left:13px}
+.slot .srole{display:flex;align-items:center;gap:9px}
+.slot .srole .em{width:30px;height:30px;flex:none;display:grid;place-items:center;font-size:15px;font-weight:800;color:#05070d;
+  background:var(--nc);border-radius:7px;box-shadow:0 0 12px color-mix(in srgb,var(--nc) 55%,transparent)}
+.slot .srole .rn{font-family:var(--cond);font-weight:800;letter-spacing:.05em;text-transform:uppercase;font-size:16px}
+.slot .srole .rc{font-size:9px;letter-spacing:.12em;text-transform:uppercase;color:var(--dim)}
+.slot .sfield{display:flex;flex-direction:column;gap:4px}
+.slot .sfield .fl{font-size:9px;letter-spacing:.16em;text-transform:uppercase;color:var(--faint)}
+.slot select{width:100%;padding:6px 8px;font-size:11px;font-weight:600;color:var(--ink);background:rgba(8,12,20,.7);
+  border:1px solid var(--line2);appearance:none;cursor:pointer;clip-path:polygon(6px 0,100% 0,calc(100% - 6px) 100%,0 100%)}
+.slot select:focus-visible{outline:2px solid var(--amber);outline-offset:1px}
+.slot .lsum{margin-top:2px;padding-top:8px;border-top:1px solid var(--line);font-size:10px;color:var(--dim);display:flex;flex-wrap:wrap;gap:5px}
+.slot .lsum .lc{font-family:var(--mono);color:var(--ink2)}
+.slot .lsum .lc.warn{color:var(--warn)}
+.slot .srm{position:absolute;top:10px;right:11px;font-family:var(--mono);font-size:11px;color:var(--faint);width:20px;height:20px;
+  display:grid;place-items:center;border:1px solid var(--line2);z-index:2}
+.slot .srm:hover{color:var(--danger);border-color:var(--danger)}
+.slot .editld{margin-top:auto;font-size:9px;font-weight:800;letter-spacing:.14em;text-transform:uppercase;color:var(--amber);align-self:flex-start;padding:5px 0;border-bottom:1px solid transparent}
+.slot .editld:hover{border-color:var(--amber)}
+.slot .tier{font-family:var(--mono);font-size:9px;font-weight:800;padding:1px 5px;border-radius:3px;color:#05070d}
+.tier-APEX{background:var(--apex)}.tier-ELITE{background:var(--elite)}.tier-SCOUT{background:var(--scout)}
+
+/* role-picker popover (Draft Room graft) --------------------------- */
+.rolemenu{position:absolute;inset:0;z-index:6;display:none;flex-direction:column;padding:13px;gap:6px;
+  background:rgba(6,10,18,.96);border:1px solid var(--amber);
+  clip-path:polygon(12px 0,100% 0,100% calc(100% - 12px),calc(100% - 12px) 100%,0 100%,0 12px)}
+.slot.picking .rolemenu{display:flex;animation:menuIn .22s var(--ease)}
+@keyframes menuIn{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+.rolemenu .rmh{font-size:9px;letter-spacing:.22em;text-transform:uppercase;color:var(--faint);margin-bottom:2px}
+.rolemenu button{display:flex;align-items:center;gap:9px;padding:7px 9px;border:1px solid var(--line);background:rgba(148,163,184,.04);color:var(--ink);text-align:left;transition:.14s var(--ease)}
+.rolemenu button .re{width:20px;text-align:center;font-weight:800;color:var(--rc)}
+.rolemenu button .rn{font-family:var(--cond);font-weight:700;letter-spacing:.04em;text-transform:uppercase;font-size:13px}
+.rolemenu button .rd{margin-left:auto;font-family:var(--mono);font-size:9px;color:var(--faint)}
+.rolemenu button:hover{border-color:var(--rc);background:color-mix(in srgb,var(--rc) 14%,transparent);transform:translateX(2px)}
+.rolemenu button[disabled]{opacity:.4;cursor:not-allowed}
+
+/* ============ RIGHT DOCK ========================================= */
+.dock{border-left:1px solid var(--line);background:var(--glass);backdrop-filter:blur(14px);display:flex;flex-direction:column;min-height:0}
+.dockhead{display:flex;align-items:center;gap:10px;padding:14px 16px 10px}
+.dockhead .h{font-size:11px;font-weight:800;letter-spacing:.22em;text-transform:uppercase;color:var(--ink2)}
+.dockhead .line{flex:1;height:1px;background:var(--line)}
+.dockhead .idx{font-family:var(--mono);font-size:10px;color:var(--faint)}
+.docksec{padding:0 16px 14px}
+.readgrid{display:grid;grid-template-columns:1fr 1fr;gap:1px;background:var(--line);border:1px solid var(--line)}
+.rcell{background:var(--bg1);padding:10px 13px;display:flex;flex-direction:column;gap:3px}
+.rcell .pl{font-size:9px;letter-spacing:.14em;text-transform:uppercase;color:var(--ghost)}
+.rcell .pv{font-family:var(--mono);font-size:18px;font-weight:600;color:var(--ink)}
+.rcell .pv small{font-size:11px;color:var(--dim);font-weight:400}
+.rcell .pv.dep{color:var(--ok)}.rcell .pv.hold{color:var(--warn)}.rcell .pv.down{color:var(--danger)}
+/* order ledger (War Table graft) */
+.ledgersec{border-top:1px solid var(--line);padding:12px 16px 12px}
+.ledgersec h4{font-size:10px;letter-spacing:.22em;text-transform:uppercase;color:var(--dim);font-weight:700;display:flex;gap:8px;margin-bottom:9px}
+.ledgersec h4 .r{margin-left:auto;font-family:var(--mono);font-size:10px;color:var(--ghost)}
+.ledger{display:flex;flex-direction:column;gap:6px;max-height:132px;overflow-y:auto}
+.ledger::-webkit-scrollbar{width:6px}.ledger::-webkit-scrollbar-thumb{background:rgba(148,163,184,.2)}
+.lentry{display:flex;flex-direction:column;gap:2px;padding:7px 10px;border-left:2px solid var(--lc,var(--accent));background:rgba(8,12,20,.5);animation:logIn .35s var(--ease)}
+@keyframes logIn{from{opacity:0;transform:translateX(10px)}to{opacity:1;transform:none}}
+.lentry .lt{font-size:9px;font-weight:800;letter-spacing:.1em;text-transform:uppercase;color:var(--lc,var(--accent))}
+.lentry .lc{font-family:var(--mono);font-size:9.5px;color:var(--ink2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ledger .empty{font-size:11px;color:var(--faint);font-style:italic;padding:4px 2px}
+/* chronicle */
+.chron{flex:1;min-height:0;display:flex;flex-direction:column;border-top:1px solid var(--line)}
+.chron h4{font-size:10px;letter-spacing:.22em;text-transform:uppercase;color:var(--dim);padding:12px 16px 8px;font-weight:700;display:flex;gap:8px}
+.chron h4 .r{margin-left:auto;font-family:var(--mono);font-size:10px;color:var(--ghost)}
+.feed{flex:1;overflow-y:auto;padding:0 16px 14px}
+.feed::-webkit-scrollbar{width:6px}.feed::-webkit-scrollbar-thumb{background:rgba(148,163,184,.2)}
+.ev{display:grid;grid-template-columns:34px 1fr;gap:8px;padding:6px 0;align-items:baseline;border-top:1px solid rgba(148,163,184,.06)}
+.ev:first-child{border-top:none}
+.ev .t{font-family:var(--mono);font-size:10px;color:var(--ghost)}
+.ev .vb{font-family:var(--cond);font-weight:700;letter-spacing:.05em;text-transform:uppercase;font-size:12px;margin-right:5px}
+.ev .dt{font-size:11px;color:var(--faint)}
+.ev .dt b{color:var(--ink2)}
+.v-green{color:var(--ok)}.v-cyan{color:var(--cyan)}.v-red{color:var(--danger)}.v-amber{color:var(--warn)}.v-magenta{color:var(--magenta)}.v-dim{color:var(--faint)}
+
+/* ---- LAUNCH MANIFEST (compose dock) ----------------------------- */
+.manifest{display:none;flex-direction:column;min-height:0;overflow-y:auto}
+.manifest .mfield{padding:0 16px 14px}
+.manifest label.fl{display:block;font-size:9px;letter-spacing:.18em;text-transform:uppercase;color:var(--faint);margin-bottom:6px}
+.manifest textarea{width:100%;min-height:64px;resize:vertical;padding:10px 11px;font-size:13px;line-height:1.4;color:var(--ink);
+  background:rgba(8,12,20,.7);border:1px solid var(--line2);clip-path:polygon(8px 0,100% 0,calc(100% - 8px) 100%,0 100%)}
+.manifest textarea:focus-visible{outline:2px solid var(--amber);outline-offset:1px}
+.planmode{display:flex;border:1px solid var(--line2)}
+.planmode button{flex:1;padding:9px;font-size:10px;font-weight:800;letter-spacing:.16em;text-transform:uppercase;color:var(--faint)}
+.planmode button[aria-pressed="true"]{color:#05070d}
+.planmode button.plan[aria-pressed="true"]{background:var(--warn);box-shadow:0 0 16px -6px var(--warn)}
+.planmode button.create[aria-pressed="true"]{background:var(--ok);box-shadow:0 0 16px -6px var(--ok)}
+.planmode button:focus-visible{outline:2px solid var(--amber);outline-offset:-2px}
+.squadsum{padding:11px 13px;border:1px solid var(--line);background:rgba(8,12,20,.5);display:flex;flex-direction:column;gap:5px}
+.squadsum .row{display:flex;justify-content:space-between;font-size:11px}
+.squadsum .row .k{color:var(--faint)}
+.squadsum .row .v{font-family:var(--mono);font-weight:700;color:var(--ink)}
+.deploybtn{position:relative;margin:6px 16px 8px;padding:16px;font-family:var(--cond);font-size:20px;font-weight:800;letter-spacing:.14em;text-transform:uppercase;
+  text-align:center;color:#05070d;border:1px solid var(--ok);overflow:hidden;
+  background:linear-gradient(180deg,color-mix(in srgb,var(--ok) 92%,white),var(--ok));
+  box-shadow:0 0 30px -6px var(--ok),inset 0 0 14px rgba(255,255,255,.3);transition:.16s var(--ease);
+  clip-path:polygon(12px 0,100% 0,100% calc(100% - 12px),calc(100% - 12px) 100%,0 100%,0 12px)}
+.deploybtn:hover{filter:brightness(1.1);transform:translateY(-2px)}
+.deploybtn:active{transform:translateY(1px)}
+.deploybtn:focus-visible{outline:2px solid #fff;outline-offset:2px}
+.deploybtn .cc{display:block;font-family:var(--mono);font-size:8.5px;font-weight:700;letter-spacing:.04em;text-transform:none;opacity:.72;margin-top:4px}
+.deploybtn::after{content:"";position:absolute;inset:0;transform:translateX(-120%);
+  background:linear-gradient(105deg,transparent 44%,rgba(255,255,255,.45) 50%,transparent 56%);animation:sweepcta 3.4s ease-out infinite}
+@keyframes sweepcta{to{transform:translateX(120%)}}
+.readback{margin:4px 16px 12px;font-family:var(--mono);font-size:10px;color:var(--faint);line-height:1.5;word-break:break-all}
+.readback b{color:var(--ink2)}
+.app[data-mode="compose"] .dockstatus{display:none}
+.app[data-mode="compose"] .manifest{display:flex}
+
+/* ============ LOADOUT DRAWER (ARMORY BAY · RE-FIT) =============== */
+.scrim-dim{position:fixed;inset:0;z-index:40;background:rgba(3,6,12,.55);opacity:0;pointer-events:none;transition:opacity .25s ease}
+.scrim-dim.on{opacity:1;pointer-events:auto}
+.drawer{position:fixed;top:0;right:0;bottom:0;z-index:45;width:440px;max-width:94vw;--accent:var(--magenta);
+  background:linear-gradient(180deg,rgba(10,14,24,.98),rgba(8,12,20,.98));border-left:1px solid color-mix(in srgb,var(--accent) 45%,transparent);
+  box-shadow:-30px 0 80px -30px rgba(3,6,12,.9),inset 0 0 60px color-mix(in srgb,var(--accent) 8%,transparent);
+  transform:translateX(100%);transition:transform .32s var(--ease);display:flex;flex-direction:column}
+.drawer.on{transform:none}
+.drawer .dh{position:relative;display:flex;gap:13px;align-items:center;padding:18px 18px 15px;border-bottom:1px solid var(--line)}
+.drawer .dh .av{width:58px;height:58px;flex:none;object-fit:cover;object-position:50% 24%;border-radius:11px;
+  box-shadow:inset 0 0 0 2px var(--accent),0 0 16px color-mix(in srgb,var(--accent) 50%,transparent);background:rgba(148,163,184,.1)}
+.drawer .dh .avph{width:58px;height:58px;flex:none;display:grid;place-items:center;font-size:26px;font-weight:800;border-radius:11px;color:#05070d;background:var(--accent)}
+.drawer .dh .who .eyebrow{font-size:9px;font-weight:800;letter-spacing:.22em;text-transform:uppercase;color:var(--accent)}
+.drawer .dh .who .n{font-family:var(--cond);font-weight:800;letter-spacing:.04em;text-transform:uppercase;font-size:24px;line-height:1;margin-top:3px}
+.drawer .dh .who .cls{font-size:10px;letter-spacing:.12em;text-transform:uppercase;color:var(--dim);margin-top:4px}
+.drawer .dh .close{position:absolute;top:14px;right:14px;font-family:var(--mono);font-size:11px;color:var(--dim);padding:4px 8px;border:1px solid var(--line2)}
+.drawer .dh .close:hover{color:var(--ink);border-color:var(--accent)}
+.drawer .db{flex:1;overflow-y:auto;padding:16px 18px 18px}
+.drawer .db::-webkit-scrollbar{width:7px}.drawer .db::-webkit-scrollbar-thumb{background:rgba(148,163,184,.22)}
+.dsec{margin-bottom:16px}
+.dsec .dlab{display:flex;align-items:center;gap:8px;margin-bottom:8px}
+.dsec .dlab .t{font-size:9px;font-weight:800;letter-spacing:.2em;text-transform:uppercase;color:var(--faint)}
+.dsec .dlab .line{flex:1;height:1px;background:var(--line)}
+.dsec .dlab .gated{font-size:8px;font-weight:800;letter-spacing:.1em;color:var(--warn);border:1px solid rgba(251,191,36,.4);padding:1px 5px}
+.cycler{display:flex;align-items:center;justify-content:space-between;padding:10px 12px;border:1px solid var(--line2);background:rgba(8,12,20,.6);
+  clip-path:polygon(8px 0,100% 0,100% calc(100% - 8px),calc(100% - 8px) 100%,0 100%,0 8px)}
+.cycler .arw{font-family:var(--mono);font-size:16px;color:var(--accent);width:26px;height:26px;display:grid;place-items:center;border:1px solid var(--line2)}
+.cycler .arw:hover{border-color:var(--accent)}
+.cycler .cur{text-align:center}
+.cycler .cur .rt{font-family:var(--cond);font-weight:800;font-size:20px;letter-spacing:.06em;text-transform:uppercase;color:var(--ink)}
+.cycler .cur .cap{font-family:var(--mono);font-size:9px;color:var(--dim);margin-top:2px}
+.tiergauge{display:flex;gap:8px}
+.tierbtn{flex:1;position:relative;padding:9px 8px 10px;text-align:center;border:1px solid var(--line2);background:rgba(8,12,20,.55);transition:.15s var(--ease);
+  clip-path:polygon(8px 0,100% 0,100% calc(100% - 8px),calc(100% - 8px) 100%,0 100%,0 8px)}
+.tierbtn .tn{font-family:var(--cond);font-weight:800;font-size:15px;letter-spacing:.06em;color:var(--faint)}
+.tierbtn .tm{font-family:var(--mono);font-size:9px;color:var(--ghost);margin-top:1px}
+.tierbtn .tpips{display:flex;gap:3px;margin-top:7px}
+.tierbtn .tpips i{flex:1;height:5px;background:rgba(148,163,184,.16);clip-path:polygon(3px 0,100% 0,calc(100% - 3px) 100%,0 100%)}
+.tierbtn[data-t="APEX"]{--tc:var(--apex)}.tierbtn[data-t="ELITE"]{--tc:var(--elite)}.tierbtn[data-t="SCOUT"]{--tc:var(--scout)}
+.tierbtn[aria-pressed="true"]{border-color:var(--tc);box-shadow:inset 0 0 18px color-mix(in srgb,var(--tc) 16%,transparent),0 0 18px -8px var(--tc)}
+.tierbtn[aria-pressed="true"] .tn{color:var(--tc)}
+.tierbtn[aria-pressed="true"] .tpips i{background:var(--tc);box-shadow:0 0 6px var(--tc)}
+.tierbtn:focus-visible{outline:2px solid var(--tc);outline-offset:2px}
+.doctedit{width:100%;min-height:56px;resize:vertical;padding:9px 11px;font-size:12px;line-height:1.45;color:var(--ink2);font-style:italic;
+  background:rgba(8,12,20,.5);border:1px solid var(--line);border-left:2px solid var(--accent)}
+.doctedit:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.chipwrap{display:flex;flex-wrap:wrap;gap:6px}
+.chip{display:inline-flex;align-items:center;gap:7px;font-size:11px;font-weight:600;padding:5px 6px 5px 9px;
+  border:1px solid var(--line);background:rgba(148,163,184,.06);color:var(--ink2)}
+.chip .di{font-size:10px;color:var(--accent)}
+.chip .x{font-family:var(--mono);font-size:12px;color:var(--faint);width:15px;height:15px;display:grid;place-items:center;border:1px solid var(--line2)}
+.chip .x:hover{color:var(--danger);border-color:var(--danger)}
+.chip.gear{border-color:rgba(96,165,250,.3);color:#bcd7ff}.chip.gear .di{color:var(--blue)}
+.chip.summon{border-color:color-mix(in srgb,var(--accent) 40%,transparent)}
+.chipadd{display:inline-flex;align-items:center;gap:5px;font-family:var(--mono);font-size:10px;font-weight:700;letter-spacing:.06em;
+  padding:5px 10px;color:var(--accent);border:1px dashed color-mix(in srgb,var(--accent) 50%,transparent)}
+.chipadd:hover{background:color-mix(in srgb,var(--accent) 10%,transparent)}
+.chipadd[disabled]{opacity:.3;cursor:not-allowed}
+.gatemsg{display:none;align-items:center;gap:8px;margin-top:8px;padding:8px 10px;font-size:10px;line-height:1.4;color:var(--warn);
+  border:1px solid rgba(251,191,36,.35);background:rgba(251,191,36,.06)}
+.dsec.gated .chipwrap{opacity:.32;pointer-events:none;filter:grayscale(.7)}
+.dsec.gated .gatemsg{display:flex}
+.applybanner{display:flex;align-items:center;gap:9px;margin:4px 0 12px;padding:9px 12px;font-size:11px;color:var(--ink2);
+  border:1px solid rgba(245,158,11,.3);background:rgba(245,158,11,.06)}
+.applybanner .b{color:var(--amber);font-weight:800}
+.drawer .df{padding:14px 18px;border-top:1px solid var(--line);display:flex;gap:9px}
+.rearmnow{flex:1;position:relative;padding:13px;font-size:12px;font-weight:800;letter-spacing:.18em;text-transform:uppercase;text-align:center;
+  color:#05070d;border:1px solid var(--amber);background:linear-gradient(180deg,color-mix(in srgb,var(--amber) 92%,white),var(--amber));
+  box-shadow:0 0 24px -6px var(--amber);clip-path:polygon(10px 0,100% 0,100% calc(100% - 10px),calc(100% - 10px) 100%,0 100%,0 10px)}
+.rearmnow:hover{filter:brightness(1.1)}
+.rearmnow .cc{display:block;font-family:var(--mono);font-size:8px;font-weight:700;letter-spacing:.04em;text-transform:none;opacity:.68;margin-top:3px}
+.drawer .df .ghost{flex:none;padding:13px 18px;font-size:11px;font-weight:700;letter-spacing:.14em;text-transform:uppercase;color:var(--dim);border:1px solid var(--line2)}
+.drawer .df .ghost:hover{color:var(--ink);border-color:var(--accent)}
+
+/* ============ CONFIRM MODAL (War Table consequence list) ======== */
+.modalscrim{position:fixed;inset:0;z-index:55;background:rgba(3,6,12,.72);backdrop-filter:blur(3px);display:none}
+.modalscrim.on{display:block;animation:fadeIn .2s ease}
+@keyframes fadeIn{from{opacity:0}to{opacity:1}}
+.modal{position:fixed;left:50%;top:50%;transform:translate(-50%,-46%) scale(.97);z-index:60;width:min(500px,92vw);
+  background:var(--panel-solid);border:1px solid var(--line2);opacity:0;pointer-events:none;transition:opacity .2s var(--ease),transform .2s var(--ease);
+  box-shadow:0 40px 100px -30px rgba(3,6,12,.9),inset 0 0 40px color-mix(in srgb,var(--mac,var(--danger)) 8%,transparent);
+  --n:16px;clip-path:polygon(var(--n) 0,100% 0,100% calc(100% - var(--n)),calc(100% - var(--n)) 100%,0 100%,0 var(--n))}
+.modal.on{opacity:1;pointer-events:auto;transform:translate(-50%,-50%) scale(1)}
+.modal .mtop{position:relative;padding:18px 22px 14px;border-bottom:1px solid var(--line)}
+.modal .mtop::before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--mac,var(--danger));box-shadow:0 0 16px var(--mac,var(--danger))}
+.modal .meyebrow{font-size:9px;font-weight:800;letter-spacing:.28em;text-transform:uppercase;color:var(--mac,var(--danger));display:flex;align-items:center;gap:9px}
+.modal .meyebrow .warnglyph{font-size:12px}
+.modal .mtitle{font-family:var(--cond);font-size:28px;font-weight:800;letter-spacing:.03em;text-transform:uppercase;color:#fff;margin-top:8px;line-height:1}
+.modal .mbody{padding:18px 22px}
+.modal .conseq{padding:13px 15px;border:1px solid color-mix(in srgb,var(--mac,var(--danger)) 34%,transparent);
+  background:color-mix(in srgb,var(--mac,var(--danger)) 8%,transparent);margin-bottom:14px}
+.modal .conseq .ch{font-size:9px;font-weight:800;letter-spacing:.2em;text-transform:uppercase;color:var(--mac,var(--danger));margin-bottom:8px;display:flex;align-items:center;gap:7px}
+.modal .conseq ul{list-style:none;display:flex;flex-direction:column;gap:7px}
+.modal .conseq li{position:relative;padding-left:16px;font-size:12.5px;line-height:1.45;color:var(--ink)}
+.modal .conseq li::before{content:"\25B8";position:absolute;left:0;color:var(--mac,var(--danger))}
+.modal .cmdline{font-family:var(--mono);font-size:11px;color:var(--dim);padding:9px 12px;background:rgba(4,7,14,.7);border:1px solid var(--line);display:flex;align-items:center;gap:9px}
+.modal .cmdline .p{color:var(--ok)}
+.modal .cmdline .cx{color:var(--ink2);word-break:break-all}
+.modal .mfoot{padding:14px 22px 18px;display:flex;gap:11px;justify-content:flex-end;border-top:1px solid var(--line)}
+.modal .standdown{padding:12px 20px;font-size:11px;font-weight:700;letter-spacing:.14em;text-transform:uppercase;color:var(--dim);border:1px solid var(--line2)}
+.modal .standdown:hover{color:var(--ink);border-color:var(--ink2)}
+.modal .authorize{position:relative;padding:12px 24px;font-size:12px;font-weight:800;letter-spacing:.16em;text-transform:uppercase;color:#050810;
+  border:1px solid var(--mac,var(--danger));background:linear-gradient(180deg,color-mix(in srgb,var(--mac,var(--danger)) 92%,white),var(--mac,var(--danger)));
+  box-shadow:0 0 24px -6px var(--mac,var(--danger));--n:9px;clip-path:polygon(var(--n) 0,100% 0,100% calc(100% - var(--n)),calc(100% - var(--n)) 100%,0 100%,0 var(--n))}
+.modal .authorize:hover{filter:brightness(1.1)}
+.modal .authorize .s{display:block;font-family:var(--mono);font-size:8px;font-weight:700;opacity:.72;margin-top:2px}
+
+/* ============ TOAST + LAUNCH SEQUENCE (signature moment) ========= */
+.toastwrap{position:fixed;left:50%;bottom:48px;z-index:90;transform:translateX(-50%);display:flex;flex-direction:column;gap:8px;align-items:center;pointer-events:none}
+.toast{display:flex;align-items:center;gap:10px;padding:10px 16px;font-size:12px;font-weight:700;letter-spacing:.06em;color:var(--ink);
+  background:rgba(10,14,24,.96);border:1px solid var(--line2);box-shadow:0 14px 40px -12px rgba(3,6,12,.9);
+  clip-path:polygon(8px 0,100% 0,100% calc(100% - 8px),calc(100% - 8px) 100%,0 100%,0 8px);animation:toastIn .3s var(--ease)}
+.toast .ti{color:var(--ok);font-size:14px}
+.toast .cc{font-family:var(--mono);font-size:10px;color:var(--cyan)}
+@keyframes toastIn{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
+.launch{position:fixed;inset:0;z-index:95;display:none;place-items:center;background:radial-gradient(circle at 50% 60%,rgba(74,222,128,.12),rgba(3,6,12,.94) 60%)}
+.launch.on{display:grid}
+.launch .ring{position:absolute;width:180px;height:180px;border:2px solid var(--ok);border-radius:50%;opacity:0;animation:lring 1.1s ease-out forwards}
+.launch .ring:nth-child(2){animation-delay:.18s}.launch .ring:nth-child(3){animation-delay:.36s}
+@keyframes lring{0%{transform:scale(.4);opacity:.9}100%{transform:scale(3.4);opacity:0}}
+.launch .lt{position:relative;text-align:center}
+.launch .lt .lo{font-size:11px;font-weight:800;letter-spacing:.4em;text-transform:uppercase;color:var(--ok)}
+.launch .lt h1{font-family:var(--cond);font-weight:800;font-size:64px;letter-spacing:.06em;text-transform:uppercase;color:#fff;margin-top:8px;text-shadow:0 0 30px rgba(74,222,128,.6)}
+.launch .lt .lc{font-family:var(--mono);font-size:11px;color:var(--cyan);margin-top:10px}
+.launch .thrusts{position:absolute;left:0;right:0;bottom:0;height:40%;background:linear-gradient(0deg,rgba(74,222,128,.28),transparent);animation:thpush 1.1s ease-out}
+@keyframes thpush{from{opacity:0;transform:translateY(30%)}to{opacity:1;transform:none}}
+/* screen-edge accent flash (Draft Room graft) */
+.edgeflash{position:fixed;inset:0;z-index:96;pointer-events:none;opacity:0;box-shadow:inset 0 0 0 4px var(--ok),inset 0 0 120px rgba(74,222,128,.4)}
+.edgeflash.go{animation:edge 1s ease-out}
+@keyframes edge{0%{opacity:0}12%{opacity:1}100%{opacity:0}}
+
+/* ---- FOOTER ----------------------------------------------------- */
+.foot{display:flex;align-items:center;gap:18px;padding:0 22px;border-top:1px solid var(--line);background:rgba(6,10,18,.75);font-size:10px}
+.foot .hint{display:flex;align-items:center;gap:7px;color:var(--faint);letter-spacing:.08em;text-transform:uppercase}
+.foot .kbd{font-family:var(--mono);font-size:10px;color:var(--ink2);border:1px solid var(--line2);padding:1px 6px;background:rgba(148,163,184,.06)}
+.foot .spacer{flex:1}
+.foot .integ{color:var(--amber);font-weight:700;letter-spacing:.12em;text-transform:uppercase;display:flex;align-items:center;gap:7px}
+
+/* ---- responsive degrade ---------------------------------------- */
+@media (max-width:1200px){.body{grid-template-columns:1fr 288px}.baygrid{gap:10px}}
+@media (max-width:980px){.body{grid-template-columns:1fr}.dock{display:none}.tabs{margin:0 8px}}
+
+/* ---- reduced motion : freeze drift / particles / pulse / sweeps -- */
+@media (prefers-reduced-motion:reduce){
+  *{animation:none !important;transition:none !important}
+  .embers{display:none}
+  .field::before{transition:none;transform:none}
+  .live .dot,.sp-dep .sd,.bay .thrust,.bay.down .coldember{animation:none !important}
+  .bay .thrust{opacity:.5}
+  .deploybtn::after{display:none !important}
+  .bay,.slot{opacity:1 !important;transform:none !important}
+  .launch .ring{display:none}
+  .edgeflash{display:none !important}
+}
+</style>
+</head>
+<body>
+<div class="field" aria-hidden="true"></div>
+<div class="embers" id="embers" aria-hidden="true"></div>
+
+<div class="app" id="app" data-mode="command">
+
+  <!-- ============ HEADER + 4-TAB BAR ============ -->
+  <header class="head">
+    <div class="brand">
+      <span class="sig">♛</span>
+      <div><b>DROVER</b><div class="sub">COMMAND DECK</div></div>
+    </div>
+    <nav class="tabs" role="tablist" aria-label="Views">
+      <button class="tab" role="tab" aria-selected="false" data-view="arena"><span class="glyph">◈</span>ARENA<span class="k">1</span></button>
+      <button class="tab" role="tab" aria-selected="false" data-view="armory"><span class="glyph">⛨</span>ARMORY<span class="k">2</span></button>
+      <button class="tab" role="tab" aria-selected="false" data-view="hud"><span class="glyph">◊</span>HUD<span class="k">3</span></button>
+      <button class="tab" role="tab" aria-selected="true" data-view="deck"><span class="glyph">▦</span>DECK<span class="k">4</span></button>
+    </nav>
+    <div class="hud">
+      <span class="alertpip"><span class="n" id="unreadN">3</span>UNREAD</span>
+      <span class="live"><span class="dot"></span>LIVE</span>
+      <span class="clock" id="clock">01:42:17</span>
+    </div>
+  </header>
+
+  <!-- ============ SUB-BAR : mode + objective + progress + tempo ============ -->
+  <div class="sub">
+    <div class="modetog" role="group" aria-label="Deck mode">
+      <button id="mCommand" aria-pressed="true"><span class="g">▦</span>COMMAND</button>
+      <button id="mCompose" aria-pressed="false"><span class="g">＋</span>COMPOSE</button>
+    </div>
+    <div class="obj">
+      <span class="mode" id="objMode">CREATE</span>
+      <span class="otitle">OBJECTIVE · <b>ship the glassmorphic P3a dashboard</b></span>
+    </div>
+    <div class="progress" title="6 of 16 tasks done">
+      <div class="bar"><i id="progBar"></i></div>
+      <span class="pct">6/16</span>
+    </div>
+    <div class="counts">
+      <span class="cchip q"><span class="n">3</span><span class="l">queued</span></span>
+      <span class="cchip c"><span class="n">3</span><span class="l">claimed</span></span>
+      <span class="cchip r"><span class="n">2</span><span class="l">review</span></span>
+      <span class="cchip d"><span class="n">6</span><span class="l">done</span></span>
+      <span class="cchip x"><span class="n">2</span><span class="l">cancel</span></span>
+    </div>
+    <div class="tempo">
+      <div id="spark" aria-hidden="true"></div>
+      <div class="tlabel"><div class="k">OPS TEMPO</div><div class="v">peak 11</div></div>
+    </div>
+  </div>
+
+  <!-- ============ BODY : HANGAR + DOCK ============ -->
+  <div class="body">
+    <div class="hangar">
+      <div class="control">
+        <div class="ctitle"><span class="em" id="ctEm">▦</span><b id="ctTitle">HANGAR DECK</b></div>
+        <div class="gridsel">
+          <span class="gl">BAYS</span>
+          <div class="opts" role="group" aria-label="Grid size">
+            <button data-size="2">2</button>
+            <button data-size="4">4</button>
+            <button data-size="6">6</button>
+            <button data-size="8" aria-pressed="true">8</button>
+          </div>
+        </div>
+        <div class="herdbar" id="herdbar">
+          <button class="hcmd" data-act="redirect">REDIRECT<span class="cc">goal set</span></button>
+          <button class="hcmd" data-act="prompt">PROMPT<span class="cc">prompt · overlord</span></button>
+          <button class="hcmd toggle" data-act="planmode" data-on="CREATE">CREATE<span class="cc">plan / create</span></button>
+          <button class="hcmd danger" data-act="complete"><span class="lk">⬢</span>COMPLETE<span class="cc">goal done</span></button>
+          <button class="hcmd danger" data-act="fresh"><span class="lk">⬢</span>FRESH RESTART<span class="cc">up --fresh</span></button>
+        </div>
+      </div>
+      <div class="deck"><div class="baygrid" id="baygrid"></div></div>
+    </div>
+
+    <!-- ============ RIGHT DOCK ============ -->
+    <aside class="dock">
+      <!-- COMMAND : deck status + order ledger + chronicle -->
+      <div class="dockstatus" id="dockStatus" style="display:flex;flex-direction:column;min-height:0;flex:1">
+        <div class="dockhead"><span class="h">DECK STATUS</span><span class="line"></span><span class="idx">7 UNITS</span></div>
+        <div class="docksec">
+          <div class="readgrid">
+            <div class="rcell"><span class="pl">Online</span><span class="pv">6<small>/7</small></span></div>
+            <div class="rcell"><span class="pl">Avg delivery</span><span class="pv">84<small>ms</small></span></div>
+            <div class="rcell"><span class="pl">Deployed</span><span class="pv dep">4</span></div>
+            <div class="rcell"><span class="pl">Holding</span><span class="pv hold">2</span></div>
+            <div class="rcell"><span class="pl">Down</span><span class="pv down">1</span></div>
+            <div class="rcell"><span class="pl">Tempo peak</span><span class="pv">11<small>/s</small></span></div>
+          </div>
+        </div>
+        <div class="ledgersec">
+          <h4>ORDER LEDGER <span class="r" id="orderCount">0 issued</span></h4>
+          <div class="ledger" id="ledger"><div class="empty">No orders issued this session.</div></div>
+        </div>
+        <div class="chron">
+          <h4>CHRONICLE <span class="r">live</span></h4>
+          <div class="feed" id="feed"></div>
+        </div>
+      </div>
+
+      <!-- COMPOSE : launch manifest -->
+      <div class="manifest" id="manifest">
+        <div class="dockhead"><span class="h">LAUNCH MANIFEST</span><span class="line"></span><span class="idx" id="mfIdx">—</span></div>
+        <div class="mfield">
+          <label class="fl" for="mfObj">Objective</label>
+          <textarea id="mfObj" aria-label="Objective">ship the glassmorphic P3a dashboard</textarea>
+        </div>
+        <div class="mfield">
+          <label class="fl">Launch mode</label>
+          <div class="planmode" role="group" aria-label="Launch mode">
+            <button class="plan" id="pfPlan" aria-pressed="false">PLAN</button>
+            <button class="create" id="pfCreate" aria-pressed="true">CREATE</button>
+          </div>
+        </div>
+        <div class="mfield">
+          <label class="fl">Squad</label>
+          <div class="squadsum">
+            <div class="row"><span class="k">Units queued</span><span class="v" id="mfUnits">2</span></div>
+            <div class="row"><span class="k">Open bays</span><span class="v" id="mfOpen">6</span></div>
+            <div class="row"><span class="k">Runtime overrides</span><span class="v" id="mfOver">1</span></div>
+          </div>
+        </div>
+        <button class="deploybtn" id="deployBtn">DEPLOY SQUAD<span class="cc">team save · drover up --team p3a-strike --goal … --no-attach</span></button>
+        <div class="readback" id="deployReadback"></div>
+      </div>
+    </aside>
+  </div>
+
+  <!-- ============ FOOTER ============ -->
+  <footer class="foot">
+    <span class="hint"><span class="kbd">1</span><span class="kbd">2</span><span class="kbd">3</span><span class="kbd">4</span> Arena · Armory · HUD · Deck</span>
+    <span class="hint"><span class="kbd">C</span> Toggle compose</span>
+    <span class="hint"><span class="kbd">hover</span> Unit action rail</span>
+    <span class="hint"><span class="kbd">esc</span> Close</span>
+    <span class="spacer"></span>
+    <span class="integ"><span>♛</span> Overlord · sole integrator · master</span>
+  </footer>
+</div>
+
+<!-- ============ LOADOUT DRAWER (ARMORY BAY) ============ -->
+<div class="scrim-dim" id="drawerScrim"></div>
+<aside class="drawer" id="drawer" aria-hidden="true" aria-label="Loadout editor">
+  <div class="dh">
+    <div id="drAvWrap"></div>
+    <div class="who">
+      <div class="eyebrow">ARMORY BAY · RE-FIT</div>
+      <div class="n" id="drName">REVIEWER-1</div>
+      <div class="cls" id="drCls">◉ reviewer · equip its build</div>
+    </div>
+    <button class="close" id="drClose">esc ✕</button>
+  </div>
+  <div class="db">
+    <div class="applybanner"><span class="b">⚡ APPLIES ON NEXT SPAWN</span> — the running pane keeps its current build until re-armed.</div>
+
+    <div class="dsec">
+      <div class="dlab"><span class="t">Runtime</span><span class="line"></span></div>
+      <div class="cycler">
+        <button class="arw" id="rtPrev" aria-label="Previous runtime">‹</button>
+        <div class="cur"><div class="rt" id="rtName">claude</div><div class="cap" id="rtCap">MCP gear + subagents supported</div></div>
+        <button class="arw" id="rtNext" aria-label="Next runtime">›</button>
+      </div>
+    </div>
+
+    <div class="dsec">
+      <div class="dlab"><span class="t">Model tier</span><span class="line"></span></div>
+      <div class="tiergauge" role="group" aria-label="Model tier">
+        <button class="tierbtn" data-t="APEX" aria-pressed="true"><div class="tn">APEX</div><div class="tm">opus</div><div class="tpips"><i></i><i></i><i></i></div></button>
+        <button class="tierbtn" data-t="ELITE" aria-pressed="false"><div class="tn">ELITE</div><div class="tm">sonnet</div><div class="tpips"><i></i><i></i></div></button>
+        <button class="tierbtn" data-t="SCOUT" aria-pressed="false"><div class="tn">SCOUT</div><div class="tm">haiku</div><div class="tpips"><i></i></div></button>
+      </div>
+    </div>
+
+    <div class="dsec">
+      <div class="dlab"><span class="t">Doctrine</span><span class="line"></span></div>
+      <textarea class="doctedit" id="drDoct" aria-label="Doctrine">Two-lens adversarial review — refute before you approve.</textarea>
+    </div>
+
+    <div class="dsec">
+      <div class="dlab"><span class="t">Perks</span><span class="line"></span></div>
+      <div class="chipwrap" id="drPerks"></div>
+    </div>
+
+    <div class="dsec" id="secGear">
+      <div class="dlab"><span class="t">Gear · MCP servers</span><span class="line"></span><span class="gated">claude only</span></div>
+      <div class="chipwrap" id="drGear"></div>
+      <div class="gatemsg"><span>⚠</span><span id="gateGear">Selected runtime has no MCP support — gear applies on claude only.</span></div>
+    </div>
+
+    <div class="dsec" id="secSum">
+      <div class="dlab"><span class="t">Subagents · summons</span><span class="line"></span><span class="gated">claude only</span></div>
+      <div class="chipwrap" id="drSum"></div>
+      <div class="gatemsg"><span>⚠</span><span id="gateSum">Selected runtime cannot spawn subagents — summons apply on claude only.</span></div>
+    </div>
+  </div>
+  <div class="df">
+    <button class="rearmnow" id="rearmNow">RE-ARM NOW<span class="cc">drover respawn reviewer-1</span></button>
+    <button class="ghost" id="drSave">STAGE</button>
+  </div>
+</aside>
+
+<!-- ============ CONFIRM MODAL (consequence list) ============ -->
+<div class="modalscrim" id="modalScrim"></div>
+<div class="modal" id="modal" role="alertdialog" aria-modal="true" aria-labelledby="mTitle">
+  <div class="mtop">
+    <div class="meyebrow"><span class="warnglyph">⬢</span><span id="mEyebrow">IRREVERSIBLE ORDER</span></div>
+    <div class="mtitle" id="mTitle">AUTHORIZE</div>
+  </div>
+  <div class="mbody">
+    <div class="conseq">
+      <div class="ch"><span>⚠</span>CONSEQUENCE</div>
+      <ul id="mLines"></ul>
+    </div>
+    <div class="cmdline"><span class="p">$</span><span class="cx" id="mCmd"></span></div>
+  </div>
+  <div class="mfoot">
+    <button class="standdown" id="mCancel">STAND DOWN</button>
+    <button class="authorize" id="mAuth">AUTHORIZE<span class="s" id="mAuthSub">execute order</span></button>
+  </div>
+</div>
+
+<div class="toastwrap" id="toastWrap"></div>
+<div class="edgeflash" id="edgeflash" aria-hidden="true"></div>
+<div class="launch" id="launch" aria-hidden="true"><div class="ring"></div><div class="ring"></div><div class="ring"></div>
+  <div class="thrusts"></div>
+  <div class="lt"><div class="lo">LAUNCH SEQUENCE</div><h1>DEPLOYING</h1><div class="lc" id="launchCmd">drover up --team p3a-strike --no-attach</div></div>
+</div>
+
+<script>
+"use strict";
+const RM = matchMedia("(prefers-reduced-motion: reduce)").matches;
+const esc = s => String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+
+/* ---- CANONICAL DATA (BRIEF.md — nothing invented) ---- */
+const IMG = {orchestrator:"personas/overlord-2.jpg",worker:"personas/worker.png",coder:"personas/coder.png",reviewer:"personas/reviewer.png",researcher:"personas/researcher.png"};
+const RUNTIMES = ["claude","codex","gemini","opencode","grok","agy","droid","pi","omp","devin"];
+const ROLES = ["orchestrator","worker","coder","reviewer","researcher"];
+const MODEL_TIER = {opus:"APEX",sonnet:"ELITE",haiku:"SCOUT"};
+
+const LOADOUT = {
+  orchestrator:{model:"opus",doctrine:"Sole integrator — writing agents never share a tree; the Overlord alone merges.",
+    perks:["Runs the herd to completion — no gates","Sole merge authority","Spawns & nudges the herd"],gear:["socraticode","lean-ctx"],summons:["code-architect"]},
+  worker:{model:"sonnet",doctrine:"Generalist executor — claim any task, deliver in an isolated worktree.",
+    perks:["Worktree + branch isolation","No shared working tree"],gear:["exa"],summons:[]},
+  coder:{model:"opus",doctrine:"Code-only specialist — TDD, no scope creep.",
+    perks:["Strict red→green→commit","Code changes only"],gear:["context7","socraticode"],summons:[]},
+  reviewer:{model:"opus",doctrine:"Two-lens adversarial review — refute before you approve.",
+    perks:["Blocks on -D warnings","Independent verification"],gear:["lean-ctx"],summons:["code-reviewer"]},
+  researcher:{model:"sonnet",doctrine:"Verify, don't fabricate — cross-validate every claim.",
+    perks:["Cross-validates sources","Cites or it didn't happen"],gear:["exa","parallel-search"],summons:["web-researcher"]}
+};
+
+/* the 7-agent roster (state · seen · unread · missions · level · xp% · branch) — researcher-1 task=null (no fabricated tid) */
+const AGENTS = [
+ {bay:1,id:"orchestrator",cls:"orchestrator",emblem:"♛",color:"#f59e0b",state:"DEPLOYED",seen:"2s",unread:0,missions:"6 integrations",lv:12,xp:60,branch:"master · sole integrator",task:"Integrating the herd · sole merge authority",tid:null},
+ {bay:2,id:"worker-1",cls:"worker",emblem:"⚔",color:"#22d3ee",state:"DEPLOYED",seen:"3s",unread:2,missions:"5 missions",lv:9,xp:85,branch:"drover/worker-1",task:"build persona cards",tid:"t-c00001"},
+ {bay:3,id:"coder-1",cls:"coder",emblem:"λ",color:"#60a5fa",state:"DEPLOYED",seen:"5s",unread:0,missions:"4 missions",lv:8,xp:70,branch:"drover/coder-1",task:"lift Snapshot read-model",tid:"t-c00002"},
+ {bay:4,id:"coder-2",cls:"coder",emblem:"λ",color:"#38bdf8",state:"HOLDING",seen:"38s",unread:0,missions:"2 missions",lv:5,xp:30,branch:"drover/coder-2",task:"generate golden fixtures",tid:"t-c00003"},
+ {bay:5,id:"worker-2",cls:"worker",emblem:"⚔",color:"#2dd4bf",state:"HOLDING",seen:"52s",unread:0,missions:"1 mission",lv:3,xp:20,branch:"drover/worker-2",task:null,tid:null},
+ {bay:6,id:"reviewer-1",cls:"reviewer",emblem:"◉",color:"#e879f9",state:"DEPLOYED",seen:"8s",unread:1,missions:"3 reviews",lv:7,xp:45,branch:"drover/reviewer-1",task:"review kanban lanes",tid:"t-r00001"},
+ {bay:7,id:"researcher-1",cls:"researcher",emblem:"✦",color:"#7dd3fc",state:"DOWN",seen:"6m",unread:0,missions:"2 briefs",lv:4,xp:40,branch:"drover/researcher-1",task:null,tid:null,downreason:"offline · lease expired: index events"}
+];
+const byId = Object.fromEntries(AGENTS.map(a=>[a.id,a]));
+
+const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
+const app=$("#app");
+let gridSize=8, mode="command", railPinned="worker-1";
+const COLS = {2:2,4:2,6:3,8:4};                     /* MUST-FIX: 6 → 3 columns (3×2) */
+
+/* compose draft — fixed-length slot array (2 seeded), null = open bay */
+let slots = [{role:"orchestrator",rt:"claude"},{role:"coder",rt:"codex"},null,null,null,null,null,null];
+
+/* ---- helpers ---- */
+function tierOf(cls){return MODEL_TIER[LOADOUT[cls].model];}
+function stateCls(s){return s==="DEPLOYED"?"sp-dep":s==="HOLDING"?"sp-hold":"sp-down";}
+function stateGlyph(s){return s==="DEPLOYED"?"●":s==="HOLDING"?"◐":"○";}
+function persImg(cls){return IMG[cls]||IMG.worker;}
+function colorFor(role){return {orchestrator:"#f59e0b",worker:"#22d3ee",coder:"#60a5fa",reviewer:"#e879f9",researcher:"#7dd3fc"}[role];}
+function emblemFor(role){return {orchestrator:"♛",worker:"⚔",coder:"λ",reviewer:"◉",researcher:"✦"}[role];}
+
+/* ---- render the bay grid (command OR compose) ---- */
+function renderDeck(){
+  const grid=$("#baygrid");
+  grid.style.gridTemplateColumns="repeat("+COLS[gridSize]+",1fr)";
+  grid.innerHTML="";
+  if(mode==="command") renderCommand(grid); else renderCompose(grid);
+}
+
+/* MUST-FIX: a supervisor deck must never HIDE a down/stalled unit.
+   When the grid can't fit the whole roster, order attention-first
+   (DOWN → HOLDING → unread → DEPLOYED) and surface an OFF-DECK tile
+   that counts every hidden unit by state. */
+function renderCommand(grid){
+  let shown, hidden=[];
+  if(gridSize>=AGENTS.length){ shown=AGENTS.slice(); }
+  else{
+    const pri=a=>a.state==="DOWN"?0:a.state==="HOLDING"?1:(a.unread>0?2:3);
+    const sorted=[...AGENTS].sort((x,y)=>pri(x)-pri(y)||x.bay-y.bay);
+    const cap=gridSize-1;                 // reserve one cell for the OFF-DECK tile
+    shown=sorted.slice(0,cap); hidden=sorted.slice(cap);
+  }
+  shown.forEach((a,i)=>grid.appendChild(bayCard(a,i)));
+  if(hidden.length) grid.appendChild(overflowTile(hidden,shown.length));
+  else grid.appendChild(openBay(shown.length));
+  requestAnimationFrame(()=>$$(".bay .xp i").forEach(i=>i.style.width=i.dataset.xp+"%"));
+}
+
+function bayCard(a,i){
+  const card=document.createElement("article");
+  const hold=a.state==="HOLDING", down=a.state==="DOWN";
+  card.className="bay"+(hold?" hold":"")+(down?" down":"")+(a.id===railPinned?" railopen":"");
+  card.style.setProperty("--nc",a.color);card.style.setProperty("--i",i);card.tabIndex=0;
+  const tier=tierOf(a.cls);
+  const taskTxt = a.task ? `<span class="tg">▸</span><span>${esc(a.task)}</span>` : (down?esc(a.downreason||"offline"):"idle — awaiting task");
+  card.innerHTML=`
+    <div class="ph">${a.emblem}</div>
+    <img class="art" alt="${esc(a.id)}" src="${persImg(a.cls)}" onerror="this.style.display='none'">
+    <div class="scrim"></div>
+    ${down?'':'<div class="thrust"></div>'}
+    ${down?'<div class="coldember"></div>':''}
+    <div class="rim"></div>
+    <div class="baytag">BAY 0${a.bay}</div>
+    <div class="emblem">${a.emblem}</div>
+    <div class="stpill ${stateCls(a.state)}"><span class="sd"></span>${stateGlyph(a.state)} ${a.state}</div>
+    ${a.unread?`<div class="pip" title="${a.unread} unread">${a.unread}</div>`:''}
+    <div class="info">
+      <div class="nm">${esc(a.id)}<span class="lv">LV ${a.lv}</span></div>
+      <div class="role">${esc(a.cls)} <span class="tier">${tier}</span></div>
+      <div class="task${a.task?'':' idle'}">${taskTxt}</div>
+      <div class="branch">⑂ ${esc(a.branch)}</div>
+      <div class="xp"><i data-xp="${a.xp}"></i></div>
+    </div>
+    <div class="rail"><div class="rrow">${railButtons(a)}</div><div class="cmdline" id="cmd-${a.id}">$ drover — hover an action</div></div>`;
+  card.querySelectorAll(".ab").forEach(b=>{
+    const cmd=b.dataset.cmd, danger=b.dataset.danger==="1";
+    const line=card.querySelector(".cmdline");
+    const show=()=>{line.innerHTML="$ drover <b>"+esc(cmd)+"</b>";line.classList.toggle("dng",danger);};
+    b.addEventListener("mouseenter",show); b.addEventListener("focus",show);
+    b.addEventListener("click",e=>{e.stopPropagation();if(b.hasAttribute("disabled"))return;HANDLERS[b.dataset.handler](a);});
+  });
+  return card;
+}
+
+function railButtons(a){
+  const down=a.state==="DOWN", hasTask=!!a.tid;
+  const B=[];
+  B.push(`<button class="ab rally" data-cmd="nudge ${a.id}" data-handler="rally" ${down?'disabled':''}><span class="gi">⇈</span>RALLY</button>`);
+  B.push(`<button class="ab rearm" data-cmd="respawn ${a.id}" data-handler="rearm"><span class="lk">⬢</span><span class="gi">⟳</span>RE-ARM</button>`);
+  if(hasTask) B.push(`<button class="ab requeue" data-cmd="task requeue ${a.tid}" data-handler="requeue"><span class="gi">↺</span>REQUEUE</button>`);
+  if(hasTask && !down) B.push(`<button class="ab abort" data-cmd="task cancel ${a.tid}" data-danger="1" data-handler="abort"><span class="lk">⬢</span><span class="gi">✕</span>ABORT</button>`);
+  B.push(`<button class="ab recall" data-cmd="leave ${a.id}" data-danger="1" data-handler="recall"><span class="lk">⬢</span><span class="gi">⏻</span>RECALL</button>`);
+  return B.join("");
+}
+
+function overflowTile(hidden,idx){
+  const c=document.createElement("button");
+  c.className="bay overflow";c.style.setProperty("--i",idx);
+  const d=hidden.filter(a=>a.state==="DOWN").length, h=hidden.filter(a=>a.state==="HOLDING").length, dep=hidden.filter(a=>a.state==="DEPLOYED").length;
+  const parts=[]; if(d)parts.push(d+" down"); if(h)parts.push(h+" holding"); if(dep)parts.push(dep+" deployed");
+  c.setAttribute("aria-label","Show all "+AGENTS.length+" units");
+  c.innerHTML=`<div class="ofc"><div class="ofn">+${hidden.length}</div><div class="oft">UNITS OFF-DECK</div>
+    <div class="ofs">${parts.join(" · ")}</div><div class="ofhint">show all →</div></div>`;
+  c.onclick=()=>{ gridSize=8; $$(".gridsel button").forEach(x=>x.setAttribute("aria-pressed",x.dataset.size==="8")); renderDeck(); };
+  return c;
+}
+function openBay(idx){
+  const e=document.createElement("button");
+  e.className="bay empty";e.style.setProperty("--i",idx);
+  e.setAttribute("aria-label","Open bay — compose a new unit");
+  e.innerHTML=`<div class="ec"><div class="plus">+</div><div class="et">OPEN BAY 08</div><div class="es">deploy a unit</div></div>`;
+  e.onclick=()=>setMode("compose");
+  return e;
+}
+
+/* ---- render compose slots (role-picker popover on empties) ---- */
+function renderCompose(grid){
+  slots.slice(0,gridSize).forEach((s,i)=> grid.appendChild(s?composeFilled(s,i):composeGhost(i)));
+  updateManifest();
+}
+function composeGhost(i){
+  const el=document.createElement("div");
+  el.className="slot ghost";el.style.setProperty("--i",i);el.dataset.slot=i;
+  el.innerHTML=`<span class="sbay">BAY 0${i+1}</span>
+    <div class="gc"><div class="plus">+</div><div class="gt">ADD UNIT</div></div>
+    <div class="rolemenu"><div class="rmh">SELECT ROLE</div>
+      ${ROLES.map(r=>`<button data-role="${r}" style="--rc:${colorFor(r)}"><span class="re">${emblemFor(r)}</span><span class="rn">${r}</span><span class="rd">${MODEL_TIER[LOADOUT[r].model]}</span></button>`).join("")}
+      <button disabled><span class="re">⛨</span><span class="rn">security</span><span class="rd">future</span></button>
+    </div>`;
+  el.addEventListener("click",e=>{ if(e.target.closest("button[data-role]"))return;
+    $$(".slot.picking").forEach(x=>{if(x!==el)x.classList.remove("picking");}); el.classList.toggle("picking"); });
+  el.querySelectorAll("button[data-role]").forEach(b=>b.addEventListener("click",()=>pickRole(i,b.dataset.role)));
+  return el;
+}
+function pickRole(i,role){
+  slots[i]={role,rt:"claude"};
+  renderDeck();
+  if(!RM){ const s=$(`.slot[data-slot="${i}"]`); if(s){s.classList.add("locking");setTimeout(()=>s.classList.remove("locking"),650);} }
+}
+function composeFilled(d,i){
+  const lo=LOADOUT[d.role], tier=MODEL_TIER[lo.model], rtWarn=d.rt!=="claude";
+  const el=document.createElement("div");
+  el.className="slot filled";el.dataset.slot=i;
+  el.style.setProperty("--nc",colorFor(d.role));el.style.setProperty("--i",i);
+  el.innerHTML=`
+    <span class="lockring2"></span>
+    <div class="sbay">BAY 0${i+1} · <span style="color:var(--ok)">LOCKED</span></div>
+    <button class="srm" title="clear bay" aria-label="clear bay">✕</button>
+    <div class="srole"><span class="em">${emblemFor(d.role)}</span><div><div class="rn">${esc(d.role)}</div><div class="rc">builtin role · ${tier}</div></div></div>
+    <div class="sfield"><label class="fl" for="rt-bay${i+1}">Runtime override</label>${rtSelect(d.rt,i)}</div>
+    <div class="lsum">
+      <span class="tier tier-${tier}">${tier}</span>
+      <span class="lc">◆ ${lo.model}</span>
+      <span class="lc ${rtWarn?'warn':''}">⚙ ${rtWarn?'gear off ('+esc(d.rt)+')':lo.gear.length+' gear'}</span>
+      <span class="lc ${rtWarn?'warn':''}">✦ ${rtWarn?'no summons':(lo.summons.length+' summon'+(lo.summons.length===1?'':'s'))}</span>
+    </div>
+    <button class="editld" data-edit="${d.role}">EDIT LOADOUT ▸ RE-ARM</button>`;
+  el.querySelector(".srm").onclick=()=>{slots[i]=null;renderDeck();};
+  el.querySelector(".rtsel").onchange=e=>{slots[i].rt=e.target.value;renderDeck();};
+  el.querySelector("[data-edit]").onclick=()=>openDrawer({id:d.role,cls:d.role,color:colorFor(d.role),isRole:true});
+  return el;
+}
+function rtSelect(sel,i){return `<select class="rtsel" id="rt-bay${i+1}" name="rt-bay${i+1}" aria-label="Runtime override for bay ${i+1}">${RUNTIMES.map(r=>`<option ${r===sel?'selected':''}>${r}</option>`).join("")}</select>`;}
+function updateManifest(){
+  const arr=slots.slice(0,gridSize);
+  const units=arr.filter(Boolean).length, open=gridSize-units, over=arr.filter(d=>d&&d.rt!=="claude").length;
+  $("#mfUnits").textContent=units;$("#mfOpen").textContent=open;$("#mfOver").textContent=over;
+  $("#mfIdx").textContent=units+" QUEUED";
+}
+
+/* ---- mode + grid selectors ---- */
+function setMode(m){
+  mode=m;app.dataset.mode=m;
+  $("#mCommand").setAttribute("aria-pressed",m==="command");
+  $("#mCompose").setAttribute("aria-pressed",m==="compose");
+  $("#ctTitle").textContent = m==="command"?"HANGAR DECK":"SQUAD BUILDER";
+  $("#herdbar").style.display = m==="command"?"flex":"none";
+  renderDeck();
+}
+$("#mCommand").onclick=()=>setMode("command");
+$("#mCompose").onclick=()=>setMode("compose");
+$$(".gridsel button").forEach(b=>b.onclick=()=>{
+  gridSize=+b.dataset.size;
+  $$(".gridsel button").forEach(x=>x.setAttribute("aria-pressed",x===b));
+  renderDeck();
+});
+
+/* ---- herd-wide command bar ---- */
+$$(".herdbar .hcmd").forEach(b=>b.onclick=()=>{
+  const act=b.dataset.act;
+  if(act==="redirect") fireOrder("REDIRECT",'drover goal set "ship the glassmorphic P3a dashboard"',"var(--amber)","◈");
+  else if(act==="prompt") fireOrder("PROMPT","drover prompt orchestrator","var(--amber)","◈");
+  else if(act==="planmode"){
+    const nx=b.dataset.on==="CREATE"?"PLAN":"CREATE";b.dataset.on=nx;b.firstChild.textContent=nx;
+    $("#objMode").textContent=nx;fireOrder(nx+" MODE","drover goal set --mode "+nx.toLowerCase(),"var(--amber)","◈");
+  }
+  else if(act==="complete") openModal("complete");
+  else if(act==="fresh") openModal("fresh");
+});
+
+/* ---- per-unit action handlers ---- */
+const HANDLERS={
+  rally:a=>fireOrder("RALLY — "+a.id,"drover nudge "+a.id,"var(--cyan)","⇈"),
+  requeue:a=>fireOrder("REQUEUE — "+a.tid,"drover task requeue "+a.tid,"var(--blue)","↺"),
+  rearm:a=>openDrawer({id:a.id,cls:a.cls,color:a.color,isRole:false}),
+  abort:a=>openModal("abort",a),
+  recall:a=>openModal("recall",a)
+};
+
+/* ---- CONFIRM / AUTHORIZE MODAL (consequence list, per-action accent) ---- */
+const CONSEQ={
+  abort:a=>({eyebrow:"IRREVERSIBLE ORDER",title:"ABORT TASK",mac:"var(--danger)",color:"var(--danger)",glyph:"✕",label:"ABORT",cmd:`drover task cancel ${a.tid}`,
+    lines:[`Permanently cancels “${a.task}” (${a.tid}).`,`Claimed by ${a.id}; uncommitted work in ${a.branch} is discarded.`,`This cannot be undone.`]}),
+  recall:a=>({eyebrow:"IRREVERSIBLE ORDER",title:"RECALL UNIT",mac:"var(--danger)",color:"var(--danger)",glyph:"⏻",label:"RECALL",cmd:`drover leave ${a.id}`,
+    lines:[`Removes ${a.id} from the herd — its pane is killed and its lease released.`,`Its worktree ${a.branch} is detached; it cannot rejoin without a redeploy.`,`This cannot be undone.`]}),
+  rearm:a=>({eyebrow:"GUARDED ORDER",title:"RE-ARM UNIT",mac:"var(--warn)",color:"var(--warn)",glyph:"⟳",label:"RE-ARM",cmd:a.isRole?`drover respawn --class ${a.cls}`:`drover respawn ${a.id}`,
+    lines:[`Respawns ${a.isRole?("every "+a.cls+" pane"):a.id} with the edited ${a.cls} loadout.`,`The current pane is killed; a fresh one arms with the new build.`,`In-flight work on this pane is lost.`]}),
+  complete:()=>({eyebrow:"IRREVERSIBLE ORDER",title:"COMPLETE OBJECTIVE",mac:"var(--ok)",color:"var(--ok)",glyph:"✔",label:"COMPLETE",cmd:`drover goal done`,
+    lines:[`Marks “ship the glassmorphic P3a dashboard” done and stops the herd.`,`8 tasks are still in flight (3 queued · 3 claimed · 2 review) — they will be abandoned.`,`This cannot be undone.`]}),
+  fresh:()=>({eyebrow:"IRREVERSIBLE ORDER",title:"FRESH RESTART",mac:"var(--danger)",color:"var(--danger)",glyph:"⚑",label:"FRESH RESTART",cmd:`drover up --fresh`,
+    lines:[`Tears down the deck and relaunches from a clean slate.`,`Kills all running panes (6 live · 1 down) and respawns all 7 units.`,`Every in-flight mission is lost — this cannot be undone.`]})
+};
+let pendingAuth=null;
+function openModal(kind,a){
+  const cfg=CONSEQ[kind](a||{});
+  pendingAuth={label:cfg.label,cmd:cfg.cmd,color:cfg.color,glyph:cfg.glyph,kind};
+  const modal=$("#modal");modal.style.setProperty("--mac",cfg.mac);
+  $("#mEyebrow").textContent=cfg.eyebrow;$("#mTitle").textContent=cfg.title;
+  $("#mLines").innerHTML=cfg.lines.map(l=>`<li>${esc(l)}</li>`).join("");
+  $("#mCmd").textContent=cfg.cmd;
+  $("#mAuthSub").textContent=kind==="rearm"?"kill pane · respawn":"execute order";
+  $("#modalScrim").classList.add("on");modal.classList.add("on");$("#mAuth").focus();
+}
+function closeModal(){$("#modal").classList.remove("on");$("#modalScrim").classList.remove("on");pendingAuth=null;}
+$("#mCancel").onclick=closeModal;
+$("#modalScrim").onclick=closeModal;
+$("#mAuth").onclick=()=>{ if(pendingAuth){const p=pendingAuth;fireOrder(p.label,p.cmd,p.color,p.glyph);if(p.kind==="rearm")closeDrawer();} closeModal(); };
+
+/* ---- ORDER LEDGER + TOAST ---- */
+let orderN=0;
+function logOrder(label,cmd,color){
+  const led=$("#ledger");const empty=led.querySelector(".empty");if(empty)empty.remove();
+  const e=document.createElement("div");e.className="lentry";e.style.setProperty("--lc",color||"var(--accent)");
+  e.innerHTML=`<span class="lt">${esc(label)} · fired</span><span class="lc">$ ${esc(cmd)}</span>`;
+  led.prepend(e);orderN++;$("#orderCount").textContent=orderN+" issued";
+}
+function fireOrder(label,cmd,color,glyph){ logOrder(label,cmd,color); toast(glyph||"◈",label,cmd); }
+function toast(icon,msg,cmd){
+  const t=document.createElement("div");t.className="toast";
+  t.innerHTML=`<span class="ti">${icon}</span><span>${esc(msg)}</span>${cmd?`<span class="cc">$ ${esc(cmd)}</span>`:''}`;
+  $("#toastWrap").appendChild(t);
+  setTimeout(()=>{t.style.transition="opacity .3s,transform .3s";t.style.opacity="0";t.style.transform="translateY(10px)";setTimeout(()=>t.remove(),320);},2600);
+}
+
+/* ---- LOADOUT DRAWER (Armory Bay · re-fit) — cli_caps gating in TWO places ---- */
+let drawerCtx=null, drState=null;
+const GEAR_POOL=["exa","context7","socraticode","lean-ctx","parallel-search"];
+const SUM_POOL=["code-architect","code-reviewer","web-researcher","test-runner"];
+function openDrawer(spec){
+  const lo=LOADOUT[spec.cls]; drawerCtx=spec;
+  drState={rtIdx:RUNTIMES.indexOf("claude"),tier:MODEL_TIER[lo.model],perks:[...lo.perks],gear:[...lo.gear],summons:[...lo.summons]};
+  const dr=$("#drawer");dr.style.setProperty("--accent",spec.color);
+  $("#drName").textContent=esc(spec.id).toUpperCase();
+  $("#drCls").textContent=emblemFor(spec.cls)+" "+spec.cls+(spec.isRole?" · class loadout":" · equip its build");
+  $("#drDoct").value=lo.doctrine;
+  $("#rearmNow").querySelector(".cc").textContent="drover "+(spec.isRole?"respawn --class "+spec.cls:"respawn "+spec.id);
+  const w=$("#drAvWrap");
+  w.innerHTML=`<img class="av" src="${persImg(spec.cls)}" alt="${esc(spec.id)}" onerror="this.outerHTML='<div class=&quot;avph&quot;>'+this.alt.charAt(0).toUpperCase()+'</div>'">`;
+  paintTier();paintChips();paintRuntime();
+  dr.classList.add("on");dr.setAttribute("aria-hidden","false");$("#drawerScrim").classList.add("on");
+}
+function closeDrawer(){$("#drawer").classList.remove("on");$("#drawer").setAttribute("aria-hidden","true");$("#drawerScrim").classList.remove("on");}
+function paintRuntime(){
+  const rt=RUNTIMES[drState.rtIdx], isClaude=rt==="claude";
+  $("#rtName").textContent=rt;
+  $("#rtCap").textContent=isClaude?"MCP gear + subagents supported":"no MCP / no subagents (cli_caps)";
+  $("#secGear").classList.toggle("gated",!isClaude);
+  $("#secSum").classList.toggle("gated",!isClaude);
+  $("#gateGear").textContent=rt+" has no MCP support — gear applies on claude only.";
+  $("#gateSum").textContent=rt+" cannot spawn subagents — summons apply on claude only.";
+}
+function paintTier(){$$(".tierbtn").forEach(b=>b.setAttribute("aria-pressed",b.dataset.t===drState.tier));}
+function paintChips(){
+  const isClaude=RUNTIMES[drState.rtIdx]==="claude";
+  $("#drPerks").innerHTML=drState.perks.map((p,i)=>chip(p,"perk",i)).join("")
+    +`<button class="chipadd" data-add="perk" ${drState.perks.length>=4?'disabled':''}>+ PERK</button>`;
+  $("#drGear").innerHTML=drState.gear.map((g,i)=>chip(g,"gear",i)).join("")
+    +`<button class="chipadd" data-add="gear" ${(!isClaude||nextFrom(GEAR_POOL,drState.gear)==null)?'disabled':''}>+ GEAR</button>`;
+  $("#drSum").innerHTML=drState.summons.map((s,i)=>chip(s,"summon",i)).join("")
+    +`<button class="chipadd" data-add="summon" ${(!isClaude||nextFrom(SUM_POOL,drState.summons)==null)?'disabled':''}>+ SUMMON</button>`;
+  wireChips();
+}
+function chip(txt,kind,i){
+  const cls=kind==="gear"?"chip gear":kind==="summon"?"chip summon":"chip";
+  const gi=kind==="gear"?"▪":kind==="summon"?"✦":"◈";
+  return `<span class="${cls}"><span class="di">${gi}</span>${esc(txt)}<button class="x" data-rm="${kind}" data-i="${i}" aria-label="remove ${esc(txt)}">✕</button></span>`;
+}
+function nextFrom(pool,have){return pool.find(x=>!have.includes(x))||null;}
+function wireChips(){
+  $$("#drawer .chip .x").forEach(x=>x.onclick=()=>{
+    const k=x.dataset.rm,i=+x.dataset.i;
+    (k==="gear"?drState.gear:k==="summon"?drState.summons:drState.perks).splice(i,1);paintChips();
+  });
+  $$("#drawer .chipadd").forEach(b=>b.onclick=()=>{
+    if(b.hasAttribute("disabled"))return;
+    const k=b.dataset.add;
+    if(k==="gear"){const n=nextFrom(GEAR_POOL,drState.gear);if(n)drState.gear.push(n);}
+    else if(k==="summon"){const n=nextFrom(SUM_POOL,drState.summons);if(n)drState.summons.push(n);}
+    else drState.perks.push("Custom perk "+(drState.perks.length+1));
+    paintChips();
+  });
+}
+$("#rtPrev").onclick=()=>{drState.rtIdx=(drState.rtIdx-1+RUNTIMES.length)%RUNTIMES.length;paintRuntime();paintChips();};
+$("#rtNext").onclick=()=>{drState.rtIdx=(drState.rtIdx+1)%RUNTIMES.length;paintRuntime();paintChips();};
+$$(".tierbtn").forEach(b=>b.onclick=()=>{drState.tier=b.dataset.t;paintTier();});
+$("#drClose").onclick=closeDrawer;
+$("#drawerScrim").onclick=closeDrawer;
+$("#drSave").onclick=()=>{fireOrder("STAGE","loadout staged for "+(drawerCtx?drawerCtx.id:"")+" — applies on next spawn","var(--amber)","⚡");closeDrawer();};
+$("#rearmNow").onclick=()=>{ const c=drawerCtx; openModal("rearm",{id:c.id,cls:c.cls,isRole:c.isRole,branch:(byId[c.id]||{}).branch}); };
+
+/* ---- DEPLOY : the signature LAUNCH SEQUENCE ---- */
+$("#deployBtn").onclick=()=>{
+  const filled=slots.slice(0,gridSize).filter(Boolean);
+  const goal=$("#mfObj").value.trim()||"ship the glassmorphic P3a dashboard";
+  const team="p3a-strike";
+  const cmd=`drover team save ${team} && drover up --team ${team} --goal "${goal.slice(0,40)}" --no-attach`;
+  $("#deployReadback").innerHTML=`<b>${filled.length} units</b> · ${esc(filled.map(f=>f.role).join(", ")||"—")}<br>$ ${esc(cmd)}`;
+  const done=()=>{ setMode("command"); fireOrder("DEPLOY — "+filled.length+" units",cmd,"var(--ok)","⚑"); };
+  if(RM){ done(); return; }
+  [...$("#baygrid").children].forEach((s,i)=>{ if(s.classList.contains("filled")) setTimeout(()=>{s.classList.add("locking");setTimeout(()=>s.classList.remove("locking"),600);}, i*80); });
+  $("#launchCmd").textContent=`drover up --team ${team} --no-attach`;
+  const L=$("#launch"),EF=$("#edgeflash");
+  L.classList.add("on");EF.classList.remove("go");void EF.offsetWidth;EF.classList.add("go");
+  setTimeout(()=>{L.classList.remove("on");EF.classList.remove("go");done();},1350);
+};
+
+/* ---- compose plan/create toggle ---- */
+$("#pfPlan").onclick=()=>{$("#pfPlan").setAttribute("aria-pressed","true");$("#pfCreate").setAttribute("aria-pressed","false");$("#objMode").textContent="PLAN";};
+$("#pfCreate").onclick=()=>{$("#pfCreate").setAttribute("aria-pressed","true");$("#pfPlan").setAttribute("aria-pressed","false");$("#objMode").textContent="CREATE";};
+
+/* ---- tabs (mockup: DECK is the live view) ---- */
+$$(".tab").forEach(t=>t.onclick=()=>{
+  if(t.dataset.view==="deck")return;
+  toast("◊",t.textContent.replace(/\d/,"").trim()+" — view "+t.querySelector(".k").textContent+" · shipped P3a/P3b","");
+});
+
+/* ---- keyboard ---- */
+addEventListener("keydown",e=>{
+  if(e.key==="Escape"){
+    if($("#modal").classList.contains("on"))closeModal();
+    else if($("#drawer").classList.contains("on"))closeDrawer();
+    else $$(".slot.picking").forEach(x=>x.classList.remove("picking"));
+    return;
+  }
+  if(e.target.matches("input,textarea,select"))return;
+  if(e.key==="c"||e.key==="C") setMode(mode==="command"?"compose":"command");
+});
+
+/* ---- OPS TEMPO sparkline (60 buckets, peak 11) ---- */
+(function(){
+  const t=[0,0,1,0,0,2,1,0,3,1,0,0,2,4,1,0,2,1,3,2,0,1,5,3,2,4,1,0,2,6,3,1,4,2,5,3,2,7,4,2,1,3,6,4,8,5,3,2,6,9,5,4,7,3,6,4,8,5,7,11];
+  const W=116,H=28,max=11,step=W/(t.length-1);let d=`M 0 ${H}`,ld="";
+  t.forEach((v,i)=>{const x=(i*step).toFixed(1),y=(H-(v/max)*(H-3)).toFixed(1);d+=` L ${x} ${y}`;ld+=(i?"L":"M")+` ${x} ${y} `;});d+=` L ${W} ${H} Z`;
+  $("#spark").innerHTML=`<svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" aria-hidden="true"><defs><linearGradient id="sg" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="#f59e0b" stop-opacity=".4"/><stop offset="1" stop-color="#f59e0b" stop-opacity="0"/></linearGradient></defs><path d="${d}" fill="url(#sg)"/><path d="${ld}" fill="none" stroke="#f59e0b" stroke-width="1.4"/><circle cx="${W}" cy="${(H-(11/max)*(H-3)).toFixed(1)}" r="2.4" fill="#f5b942"/></svg>`;
+})();
+
+/* ---- CHRONICLE (full 14-entry combat log — BRIEF.md, newest first) ---- */
+const VERB={task_done:["MISSION COMPLETE","v-green"],task_claim:["CLAIMED","v-cyan"],task_fail:["FAILED","v-red"],
+  loop_break:["LOOP GUARD","v-amber"],lease_expired:["LEASE EXPIRED","v-amber"],send:["COMMS","v-dim"],
+  nudge:["NUDGE","v-amber"],agent_join:["DEPLOYED","v-green"],task_review:["REVIEW","v-magenta"],heartbeat:["PULSE","v-dim"]};
+const LOG=[
+  ["task_done","worker-1","wire the watcher → done","3s"],
+  ["send","orchestrator","→ coder-1: lift Snapshot read-model","6s"],
+  ["task_claim","coder-2","generate golden fixtures","14s"],
+  ["task_fail","coder-1","cargo test failed: 2 assertions","22s"],
+  ["loop_break","worker-2","loop guard tripped (3 cycles)","40s"],
+  ["task_review","reviewer-1","review requested: scaffold crate","58s"],
+  ["nudge","orchestrator","nudged worker-2 (stalled 45s)","1m"],
+  ["lease_expired","researcher-1","lease expired: index events","2m"],
+  ["task_done","coder-1","read-only Store → done","3m"],
+  ["send","reviewer-1","→ orchestrator: 2 changes requested","4m"],
+  ["agent_join","worker-2","worker-2 joined the herd","5m"],
+  ["task_done","worker-1","presence thresholds → done","6m"],
+  ["task_claim","worker-1","build persona cards","7m"],
+  ["heartbeat","coder-1","coder-1 alive","8m"]
+];
+$("#feed").innerHTML=LOG.map(([k,who,det,ago])=>{const v=VERB[k]||["PULSE","v-dim"];
+  return `<div class="ev"><span class="t">${ago}</span><span><span class="vb ${v[1]}">${v[0]}</span><span class="dt"><b>${esc(who)}</b> · ${esc(det)}</span></span></div>`;}).join("");
+
+/* ---- clock tick from 01:42:17 ---- */
+let cs=1*3600+42*60+17;const two=x=>String(x).padStart(2,"0");
+if(!RM) setInterval(()=>{cs++;$("#clock").textContent=`${two(cs/3600|0)}:${two(cs%3600/60|0)}:${two(cs%60)}`;},1000);
+
+/* ---- embers ---- */
+if(!RM){const box=$("#embers");for(let i=0;i<16;i++){const e=document.createElement("div");e.className="ember";
+  e.style.left=(Math.random()*100)+"%";e.style.animationDuration=(7+Math.random()*8)+"s";e.style.animationDelay=(-Math.random()*10)+"s";box.appendChild(e);}}
+
+/* ---- pointer parallax on the ambient field ---- */
+if(!RM) addEventListener("pointermove",e=>{const x=(e.clientX/innerWidth-.5),y=(e.clientY/innerHeight-.5);
+  document.documentElement.style.setProperty("--mx",x.toFixed(3));document.documentElement.style.setProperty("--my",y.toFixed(3));},{passive:true});
+
+/* ---- BOOT ---- */
+renderDeck();
+requestAnimationFrame(()=>{
+  $("#progBar").style.width="37.5%"; // 6 / 16
+  $$(".bay .xp i").forEach(i=>i.style.width=i.dataset.xp+"%");
+});
+// key states visible on load: worker-1's rail pinned open + the Armory drawer open (reviewer-1)
+openDrawer({id:"reviewer-1",cls:"reviewer",color:"#e879f9",isRole:false});
+</script>
+</body>
+</html>
