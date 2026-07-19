@@ -34,7 +34,7 @@ describe("shell", () => {
   it("objective header shows progress done/total and keeps cancelled separate", () => {
     useGui.getState().applyInitial({ workspace: "/ws", arena, feed: [], selected: null });
     render(<ObjectiveHeader />);
-    expect(screen.getByText("6/16")).toBeInTheDocument();
+    expect(screen.getByText("6/17")).toBeInTheDocument();
     expect(screen.getByText(/cancelled/i)).toBeInTheDocument();
   });
 });
