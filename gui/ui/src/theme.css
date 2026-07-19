@@ -611,3 +611,72 @@ img{display:block;max-width:100%}
   padding:4px 9px;border:1px solid rgba(248,113,113,.5);background:rgba(248,113,113,.09)}
 .stale .dot{width:7px;height:7px;border-radius:50%;background:var(--danger);
   box-shadow:0 0 8px var(--danger)}
+
+/* ---- HUD squad-band card grid (P3b Task 6) ------------------------ *
+ * Ported verbatim from gui/design/hud-flow.html, namespaced under
+ * `.hudview` so it never collides with the TopNav header's `.hud` cells.
+ * Every rendered value is DTO-derived (data honesty, spec D11).        */
+.hudview{position:relative;flex:1;min-height:0;display:flex;flex-direction:column}
+.hudview .stage{position:relative;min-width:0;display:flex;flex-direction:column;
+  justify-content:center;padding:16px 34px 14px;gap:42px;overflow:hidden}
+.hudview .band{display:flex;align-items:stretch;justify-content:center;gap:76px;
+  flex:0 0 auto;position:relative;z-index:2}
+.hudview .bandtag{position:absolute;left:0;top:50%;transform:translateY(-50%);
+  writing-mode:vertical-rl;rotate:180deg;font-family:var(--disp-cond);font-weight:700;
+  letter-spacing:.3em;text-transform:uppercase;font-size:10px;color:var(--ghost)}
+.hudview .bandtag::before{content:attr(data-squad)}
+.hudview .card{position:relative;flex:1 1 0;max-width:206px;min-width:0;height:184px;
+  border-radius:14px;overflow:hidden;cursor:pointer;background:var(--panel-solid);
+  box-shadow:inset 0 0 0 1px var(--line2),0 8px 24px rgba(0,0,0,.45);
+  transition:transform .18s var(--ease),box-shadow .18s var(--ease),opacity .2s var(--ease)}
+.hudview .card.cmd{max-width:250px;height:196px}
+.hudview .card .art{position:absolute;inset:0;background-size:cover;background-position:50% 18%}
+.hudview .card .scrim{position:absolute;inset:0;background:
+  linear-gradient(180deg,rgba(5,7,13,0) 30%,rgba(5,7,13,.72) 66%,rgba(5,7,13,.96) 100%)}
+.hudview .card .rim{position:absolute;inset:0;border-radius:14px;
+  box-shadow:inset 0 0 0 1.5px color-mix(in srgb,var(--nc) 60%,transparent),
+  inset 0 -60px 60px -30px color-mix(in srgb,var(--nc) 40%,transparent);pointer-events:none}
+.hudview .card .top{position:absolute;top:9px;left:9px;right:9px;display:flex;
+  align-items:flex-start;justify-content:space-between}
+.hudview .card .emblem{width:24px;height:24px;border-radius:7px;display:grid;
+  place-items:center;font-size:13px;color:#05070d;font-weight:800;background:var(--nc);
+  box-shadow:0 0 10px color-mix(in srgb,var(--nc) 65%,transparent)}
+.hudview .card .statepill{display:inline-flex;align-items:center;gap:5px;font-size:9px;
+  font-weight:700;letter-spacing:.08em;text-transform:uppercase;padding:3px 7px;
+  border-radius:20px;background:rgba(5,7,13,.6)}
+.hudview .card .statepill .sd{width:6px;height:6px;border-radius:50%;
+  background:currentColor;box-shadow:0 0 6px currentColor}
+.hudview .sp-dep{color:var(--ok)}
+.hudview .sp-hold{color:var(--warn)}
+.hudview .sp-down{color:var(--ghost)}
+.hudview .card .abadge{position:absolute;top:8px;left:50%;transform:translateX(-50%);
+  display:none;align-items:center;gap:5px;font-family:var(--mono);font-size:9px;
+  font-weight:800;letter-spacing:.06em;text-transform:uppercase;color:#05070d;
+  background:var(--warn);padding:3px 8px;border-radius:11px;box-shadow:0 0 12px var(--warn);z-index:3}
+.hudview .card.flagged .abadge{display:flex}
+.hudview .card .body{position:absolute;left:0;right:0;bottom:0;padding:11px 12px 12px;
+  display:flex;flex-direction:column;gap:5px}
+.hudview .card .nm{font-family:var(--disp-cond);font-weight:800;letter-spacing:.04em;
+  text-transform:uppercase;font-size:16px;line-height:1}
+.hudview .card .sub{font-size:9px;letter-spacing:.1em;text-transform:uppercase;
+  color:var(--dim);display:flex;gap:6px;align-items:center}
+.hudview .card .sub::before{content:attr(data-group)}
+.hudview .card .sub .tier{color:#05070d;background:var(--nc);padding:1px 5px;
+  border-radius:4px;font-weight:800}
+.hudview .card .task{font-size:11px;color:var(--ink2);white-space:nowrap;overflow:hidden;
+  text-overflow:ellipsis;display:flex;align-items:center;gap:6px}
+.hudview .card .task .tg{color:var(--nc)}
+.hudview .card .task.idle{color:var(--dim)}
+.hudview .card .xp{height:3px;border-radius:2px;background:rgba(148,163,184,.22);
+  overflow:hidden;margin-top:1px}
+.hudview .card .xp i{display:block;height:100%;background:var(--nc);box-shadow:0 0 6px var(--nc)}
+.hudview .card .lvtag{position:absolute;bottom:11px;right:12px;font-family:var(--mono);
+  font-size:10px;font-weight:700;color:var(--nc)}
+.hudview .card.down .art{filter:grayscale(1) brightness(.4)}
+.hudview .card.down .nm{color:var(--dim)}
+.hudview .card:hover{transform:translateY(-3px)}
+.hudview .card.sel{transform:translateY(-3px);
+  box-shadow:inset 0 0 0 2px var(--nc),0 0 26px -4px var(--nc),0 8px 24px rgba(0,0,0,.5)}
+.hudview .stage.hassel .card:not(.sel):not(.adj){opacity:.4}
+.hudview .card .flash{position:absolute;inset:0;border-radius:14px;pointer-events:none;
+  opacity:0;box-shadow:inset 0 0 0 2px var(--fc),0 0 26px -2px var(--fc)}
