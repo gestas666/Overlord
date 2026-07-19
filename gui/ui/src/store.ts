@@ -11,7 +11,7 @@ export const FEED_CAP = 500;
 
 /** Connection lifecycle: no workspace → live paint → stale (>3s silent). */
 export type Conn = "gate" | "live" | "stale";
-export type View = "arena" | "armory";
+export type View = "arena" | "armory" | "hud";
 
 export interface GuiState {
   workspace: string | null;

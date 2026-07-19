@@ -21,6 +21,7 @@ import ObjectiveHeader from "./components/ObjectiveHeader";
 import RosterRail from "./components/RosterRail";
 import Arena from "./views/Arena";
 import Armory from "./views/Armory";
+import Hud from "./views/Hud";
 
 /** True when a keystroke should be left to the focused element, not hijacked. */
 function isTypingTarget(t: EventTarget | null): boolean {
@@ -72,6 +73,9 @@ export default function App() {
           break;
         case "2":
           st.setView("armory");
+          break;
+        case "3":
+          st.setView("hud");
           break;
         case "Enter": {
           // Let native activation win on buttons/tabs/links (the tab guard).
@@ -149,6 +153,15 @@ export default function App() {
               hidden={view !== "armory"}
             >
               <Armory />
+            </section>
+            <section
+              className={view === "hud" ? "view on" : "view"}
+              id="hud"
+              role="tabpanel"
+              aria-labelledby="tab-hud"
+              hidden={view !== "hud"}
+            >
+              <Hud />
             </section>
           </div>
         </div>
