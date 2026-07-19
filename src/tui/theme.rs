@@ -33,14 +33,7 @@ pub fn agent_color(id: &str, role: &str) -> Color {
         "orchestrator" => ORCHESTRATOR,
         "reviewer" => REVIEWER,
         "drover" => DROVER,
-        _ => {
-            let mut hash: u32 = 2166136261;
-            for b in id.bytes() {
-                hash ^= b as u32;
-                hash = hash.wrapping_mul(16777619);
-            }
-            WORKER_SHADES[(hash as usize) % WORKER_SHADES.len()]
-        }
+        _ => WORKER_SHADES[crate::snapshot::worker_shade_index(id)],
     }
 }
 

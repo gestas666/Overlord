@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "P3a read-only dashboard capabilities",
+  "windows": ["main"],
+  "permissions": ["core:default", "dialog:default", "window-state:default"]
+}

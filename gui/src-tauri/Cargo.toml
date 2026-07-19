@@ -1,0 +1,23 @@
+[package]
+name = "drover-gui"
+version = "0.5.0"
+edition = "2021"
+license = "MIT"
+description = "drover ARENA GUI — read-only hero-select over a live herd (P3a)"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-window-state = "2"
+drover = { path = "../..", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+base64 = "0.22"
+
+[dev-dependencies]
+tempfile = "3"
+uuid = { version = "1", features = ["v4"] }

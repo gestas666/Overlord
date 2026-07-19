@@ -73,6 +73,7 @@ pub struct EventRecord {
     pub detail: Option<String>,
 }
 
+#[derive(Debug)]
 pub struct Store {
     conn: Connection,
 }
@@ -216,6 +217,30 @@ impl Store {
         )?;
         ensure_column(&conn, "agents", "branch", "TEXT")?;
         ensure_column(&conn, "agents", "worktree", "TEXT")?;
+        Ok(Self { conn })
+    }
+
+    /// Open an existing herd DB as a pure observer (the GUI path, GUI-N01).
+    /// Never creates the file, never migrates schema. Prefers the OS-level
+    /// read-only flag; if SQLite refuses (a WAL db whose -shm cannot be
+    /// created by a read-only handle), falls back to a normal open — and in
+    /// BOTH cases pins the connection with `PRAGMA query_only=ON`, so every
+    /// write statement errors at the SQL layer.
+    pub fn open_read_only(path: &Path) -> Result<Self> {
+        use rusqlite::OpenFlags;
+        if !path.exists() {
+            bail!(
+                "no herd database at {} — start a herd with `drover up` first",
+                path.display()
+            );
+        }
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = match Connection::open_with_flags(path, flags) {
+            Ok(conn) => conn,
+            Err(_) => Connection::open(path)
+                .with_context(|| format!("failed to open database: {}", path.display()))?,
+        };
+        conn.execute_batch("PRAGMA query_only=ON; PRAGMA busy_timeout=5000;")?;
         Ok(Self { conn })
     }
 
@@ -1258,5 +1283,61 @@ mod store_p1_tests {
         assert_eq!(s.goal_mode().unwrap(), "create");
         s.set_goal_mode("plan").unwrap();
         assert_eq!(s.goal_mode().unwrap(), "plan");
+    }
+}
+
+#[cfg(test)]
+mod store_p3a_tests {
+    use super::*;
+
+    fn tmp_db() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("drover-ro-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("herd.db")
+    }
+
+    #[test]
+    fn read_only_reads_a_wal_db_but_cannot_write() {
+        let path = tmp_db();
+        let writer = Store::open(&path).unwrap();
+        writer
+            .register_agent_unique("worker-1", Some("worker"), None, None)
+            .unwrap();
+
+        let ro = Store::open_read_only(&path).unwrap();
+        // Reads see the writer's data…
+        assert_eq!(ro.list_agents(false).unwrap().len(), 1);
+        assert!(ro.data_version().is_ok());
+        // …and every write path errors (query_only=ON / RO flag).
+        assert!(ro.set_meta("k", "v").is_err());
+        assert!(ro.log_event("send", None, None, None).is_err());
+        // The writer keeps writing while the reader is open (WAL, GUI-N04).
+        writer.set_meta("after", "1").unwrap();
+        assert_eq!(ro.get_meta("after").unwrap().as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn read_only_refuses_to_create_a_missing_db() {
+        let path = tmp_db(); // never opened by a writer — file does not exist
+        let err = Store::open_read_only(&path).unwrap_err().to_string();
+        assert!(err.contains("no herd database"), "got: {err}");
+        assert!(!path.exists(), "read-only open must not create the file");
+    }
+
+    #[test]
+    fn read_only_never_touches_the_telemetry_checkpoint() {
+        let path = tmp_db();
+        let writer = Store::open(&path).unwrap();
+        writer.set_meta("telemetry.last_shipped_id", "42").unwrap();
+        let ro = Store::open_read_only(&path).unwrap();
+        let _ = ro.recent_events(10).unwrap();
+        let _ = ro.events_after(0, 10).unwrap();
+        assert_eq!(
+            writer
+                .get_meta("telemetry.last_shipped_id")
+                .unwrap()
+                .as_deref(),
+            Some("42")
+        );
     }
 }

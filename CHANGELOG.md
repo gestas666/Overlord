@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.5.0] — 2026-07-18 — P3a GUI ARENA
+
+- drover-gui (Tauri v2): read-only cinematic ARENA + ARMORY over `.drover/herd.db` —
+  workspace gate with recents + session restore; grouped hero-select roster, hero splash +
+  lower-third, objective header with match progress + OPS TEMPO, CHRONICLE kill-feed +
+  OBJECTIVE-BOARD toggle, loadout preview; ARMORY character sheet (level plate + XP,
+  equipped build, doctrine ultimate, passive runes, MCP gear, summons, combat stats,
+  engine roster, ghosted re-arm).
+- Honest gamification: level/XP from missions (quadratic curve), model→rarity tier
+  (APEX/ELITE/SCOUT), presence→state — all derived lib-side; nothing fabricated.
+- lib: Snapshot read-model lifted to `drover::snapshot` (+presence/palette-hex/severity
+  +level-xp/rarity), `LoadoutDto`, `Store::open_read_only`, `find_workspace_from`.
+- New joined gate: `./gate.sh` (cargo suites + clippy + fmt + lean build + Vitest + Vite build).
+
 ## [0.4.0] — 2026-07-18
 - Loadouts: per-class `subagents:` list — Claude Code subagents wired into the
   `claude` spawn via `--agents`

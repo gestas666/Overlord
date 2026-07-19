@@ -1,0 +1,255 @@
+//! One consistent read of the herd per refresh — the shared read-model.
+//! Lifted out of the TUI in P3a so the GUI (a second DB reader) renders the
+//! same snapshot; both re-query only when `PRAGMA data_version` moves.
+//! Presence thresholds, palette hex values, and event severity live here so
+//! every surface (TUI, GUI, OTLP export) derives them from one place.
+
+use anyhow::Result;
+use serde::Serialize;
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+
+use crate::personas::Persona;
+use crate::store::{AgentRecord, EventRecord, MessageRecord, Store, TaskCounts, TaskRecord};
+use crate::util::now_ms;
+
+/// Silence below this is a live agent (pulsing dot).
+pub const FRESH_MS: i64 = 15_000;
+/// Silence below this is stale (hollow dot); beyond it, dead.
+pub const STALE_MS: i64 = 120_000;
+
+#[derive(Serialize)]
+pub struct Snapshot {
+    pub now: i64,
+    pub goal: Option<String>,
+    pub goal_mode: String,
+    pub goal_set_at: i64,
+    pub goal_done_at: Option<i64>,
+    pub goal_summary: Option<String>,
+    pub agents: Vec<AgentRecord>,
+    pub unread: HashMap<String, i64>,
+    pub tasks: Vec<TaskRecord>,
+    pub counts: TaskCounts,
+    pub throughput: Vec<u64>,
+    pub messages: Vec<MessageRecord>,
+    pub events: Vec<EventRecord>,
+    pub done_by_agent: HashMap<String, i64>,
+    pub avg_delivery_ms: Option<f64>,
+    pub personas: BTreeMap<String, Persona>,
+}
+
+impl Snapshot {
+    pub fn load(store: &Store, workspace: &Path) -> Result<Self> {
+        let goal_done_at = store
+            .get_meta("goal_done_at")?
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|v| *v > 0);
+        Ok(Self {
+            now: now_ms(),
+            goal: store.goal()?,
+            goal_mode: store.goal_mode()?,
+            goal_set_at: store
+                .get_meta("goal_set_at")?
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0),
+            goal_done_at,
+            goal_summary: store.get_meta("goal_summary")?,
+            agents: store.list_agents(false)?,
+            unread: store.unread_counts()?.into_iter().collect(),
+            tasks: store.list_tasks(None, None)?,
+            counts: store.task_counts()?,
+            throughput: store.throughput(2_000, 60)?,
+            messages: store.recent_messages(200)?,
+            events: store.recent_events(40)?,
+            done_by_agent: store.completed_by_agent()?.into_iter().collect(),
+            avg_delivery_ms: store.avg_delivery_ms()?,
+            personas: crate::personas::load(workspace),
+        })
+    }
+
+    pub fn role_of(&self, agent_id: &str) -> String {
+        self.agents
+            .iter()
+            .find(|a| a.id == agent_id)
+            .map(|a| a.role.clone())
+            .unwrap_or_else(|| "?".to_string())
+    }
+
+    pub fn persona_of(&self, role: &str) -> String {
+        crate::personas::resolve_name(&self.personas, role)
+    }
+}
+
+/// Presence bucket for an agent: the TUI roster's 15s/120s silence thresholds.
+pub fn presence(last_seen: Option<i64>, joined_at: i64, now: i64) -> &'static str {
+    let seen = last_seen.unwrap_or(joined_at);
+    let silent = now - seen;
+    if silent < FRESH_MS {
+        "fresh"
+    } else if silent < STALE_MS {
+        "stale"
+    } else {
+        "dead"
+    }
+}
+
+/// FNV-1a shade index for non-fixed roles — the single source the TUI's
+/// `theme::agent_color` and the GUI's hex palette both use.
+pub fn worker_shade_index(id: &str) -> usize {
+    let mut hash: u32 = 2166136261;
+    for b in id.bytes() {
+        hash ^= b as u32;
+        hash = hash.wrapping_mul(16777619);
+    }
+    (hash as usize) % WORKER_SHADE_HEX.len()
+}
+
+const WORKER_SHADE_HEX: &[&str] = &["#22D3EE", "#60A5FA", "#2DD4BF", "#7DD3FC", "#38BDF8"];
+
+/// Stable role/agent color as a CSS hex — mirrors `tui::theme::agent_color`.
+pub fn agent_hex(id: &str, role: &str) -> &'static str {
+    match crate::roles::canonical_role(role) {
+        "orchestrator" => "#F59E0B",
+        "reviewer" => "#E879F9",
+        "drover" => "#4ADE80",
+        _ => WORKER_SHADE_HEX[worker_shade_index(id)],
+    }
+}
+
+/// Task-status color as a CSS hex — mirrors `tui::theme::status_color`.
+pub fn status_hex(status: &str) -> &'static str {
+    match status {
+        "queued" => "#94A3B8",
+        "claimed" => "#22D3EE",
+        "review" => "#E879F9",
+        "done" => "#4ADE80",
+        _ => "#475569",
+    }
+}
+
+/// (severityNumber, severityText) per spec OBS-F03 — shared by the OTLP
+/// exporter and the GUI feed tinting.
+pub fn event_severity(kind: &str) -> (i64, &'static str) {
+    match kind {
+        "task_fail" => (17, "ERROR"),
+        "loop_break" | "lease_expired" => (13, "WARN"),
+        _ => (9, "INFO"),
+    }
+}
+
+/// XP granted per completed mission (a real integer count, spec §7).
+pub const XP_PER_MISSION: i64 = 100;
+
+/// Cumulative XP required to *reach* level `L` (quadratic curve).
+fn xp_at(level: i64) -> i64 {
+    let l = (level - 1).max(0);
+    XP_PER_MISSION * l * l
+}
+
+/// Level from missions: `1 + floor(sqrt(missions))` (spec §7, honest — no
+/// hand-authored levels; the mockup's L12 is illustrative only).
+pub fn level_of(missions: i64) -> i64 {
+    let m = missions.max(0) as f64;
+    1 + m.sqrt().floor() as i64
+}
+
+/// Percent progress into the current level (integer / truncating math so the
+/// spec's worked examples hold: 3 missions → 66, not 67).
+pub fn xp_pct(missions: i64) -> i64 {
+    let m = missions.max(0);
+    let level = level_of(m);
+    let total = XP_PER_MISSION * m;
+    let floor = xp_at(level);
+    let span = xp_at(level + 1) - floor;
+    if span <= 0 {
+        return 0;
+    }
+    (100 * (total - floor) / span).clamp(0, 100)
+}
+
+/// Rarity tier from the loadout model (spec §7 / D12): (tier, pips, sub).
+pub fn model_tier(model: Option<&str>) -> (&'static str, u8, &'static str) {
+    match model {
+        Some("opus") => ("APEX", 3, "Legendary"),
+        Some("sonnet") => ("ELITE", 2, "Epic"),
+        Some("haiku") => ("SCOUT", 1, "Rare"),
+        _ => ("STANDARD", 0, "Standard"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presence_thresholds_match_the_tui() {
+        let now = 1_000_000;
+        assert_eq!(presence(Some(now - 14_999), 0, now), "fresh");
+        assert_eq!(presence(Some(now - 15_000), 0, now), "stale");
+        assert_eq!(presence(Some(now - 119_999), 0, now), "stale");
+        assert_eq!(presence(Some(now - 120_000), 0, now), "dead");
+        // No last_seen → joined_at is the reference, exactly like the TUI roster.
+        assert_eq!(presence(None, now - 5_000, now), "fresh");
+    }
+
+    #[test]
+    fn hex_palette_matches_theme_rgb() {
+        assert_eq!(agent_hex("any", "orchestrator"), "#F59E0B");
+        assert_eq!(agent_hex("any", "manager"), "#F59E0B"); // alias → canonical
+        assert_eq!(agent_hex("any", "reviewer"), "#E879F9");
+        assert_eq!(agent_hex("any", "drover"), "#4ADE80");
+        let shades = ["#22D3EE", "#60A5FA", "#2DD4BF", "#7DD3FC", "#38BDF8"];
+        assert_eq!(
+            agent_hex("worker-1", "worker"),
+            shades[worker_shade_index("worker-1")]
+        );
+        assert_eq!(status_hex("queued"), "#94A3B8");
+        assert_eq!(status_hex("claimed"), "#22D3EE");
+        assert_eq!(status_hex("review"), "#E879F9");
+        assert_eq!(status_hex("done"), "#4ADE80");
+        assert_eq!(status_hex("cancelled"), "#475569");
+    }
+
+    #[test]
+    fn severity_is_the_p2_map() {
+        assert_eq!(event_severity("task_fail"), (17, "ERROR"));
+        assert_eq!(event_severity("loop_break"), (13, "WARN"));
+        assert_eq!(event_severity("lease_expired"), (13, "WARN"));
+        assert_eq!(event_severity("send"), (9, "INFO"));
+    }
+
+    #[test]
+    fn snapshot_serializes_with_goal_mode() {
+        let dir = std::env::temp_dir().join(format!("drover-snap-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join(".drover")).unwrap();
+        let store = crate::store::Store::open(&dir.join(".drover").join("herd.db")).unwrap();
+        store
+            .register_agent_unique("worker-1", Some("worker"), None, None)
+            .unwrap();
+        let snap = Snapshot::load(&store, &dir).unwrap();
+        let json = serde_json::to_value(&snap).unwrap();
+        assert_eq!(json["goal_mode"], "create");
+        assert_eq!(json["agents"][0]["id"], "worker-1");
+    }
+
+    #[test]
+    fn level_and_xp_follow_the_quadratic_curve() {
+        // Pinned worked examples from the spec (integer / truncating math).
+        for (m, lvl, xp) in [(0, 1, 0), (1, 2, 0), (3, 2, 66), (4, 3, 0), (6, 3, 40)] {
+            assert_eq!(level_of(m), lvl, "level({m})");
+            assert_eq!(xp_pct(m), xp, "xp_pct({m})");
+        }
+        // Monotonic, bounded, and nothing hardcoded to the mock's illustrative L12.
+        assert!((0..=100).contains(&xp_pct(999)));
+        assert_eq!(level_of(6), 3); // NOT 12 — the mockup value is illustrative only
+    }
+
+    #[test]
+    fn model_tier_maps_rarity() {
+        assert_eq!(model_tier(Some("opus")), ("APEX", 3, "Legendary"));
+        assert_eq!(model_tier(Some("sonnet")), ("ELITE", 2, "Epic"));
+        assert_eq!(model_tier(Some("haiku")), ("SCOUT", 1, "Rare"));
+        assert_eq!(model_tier(None), ("STANDARD", 0, "Standard"));
+        assert_eq!(model_tier(Some("gpt-9")), ("STANDARD", 0, "Standard"));
+    }
+}

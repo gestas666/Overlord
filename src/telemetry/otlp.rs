@@ -11,11 +11,7 @@ use crate::telemetry::Resource;
 
 /// (severityNumber, severityText) per spec OBS-F03.
 pub fn severity(kind: &str) -> (i64, &'static str) {
-    match kind {
-        "task_fail" => (17, "ERROR"),
-        "loop_break" | "lease_expired" => (13, "WARN"),
-        _ => (9, "INFO"),
-    }
+    crate::snapshot::event_severity(kind)
 }
 
 /// One OTLP LogRecord for an events-table row.

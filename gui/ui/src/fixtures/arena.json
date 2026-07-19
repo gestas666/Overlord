@@ -1,0 +1,490 @@
+{
+  "activity_ago": "5s",
+  "board": [
+    {
+      "color": "#94A3B8",
+      "key": "queued",
+      "label": "Queued",
+      "tasks": [
+        {
+          "assignee": "worker-1",
+          "id": "t-q00001",
+          "title": "wire the watcher"
+        },
+        {
+          "assignee": "worker-2",
+          "id": "t-q00002",
+          "title": "draft the objective bar"
+        },
+        {
+          "assignee": "coder-1",
+          "id": "t-q00003",
+          "title": "seed the engine roster"
+        }
+      ]
+    },
+    {
+      "color": "#22D3EE",
+      "key": "claimed",
+      "label": "Claimed",
+      "tasks": [
+        {
+          "assignee": "worker-1",
+          "id": "t-c00001",
+          "title": "build persona cards"
+        },
+        {
+          "assignee": "coder-2",
+          "id": "t-c00002",
+          "title": "port arena tokens"
+        },
+        {
+          "assignee": "coder-1",
+          "id": "t-c00003",
+          "title": "assemble the roster rail"
+        }
+      ]
+    },
+    {
+      "color": "#E879F9",
+      "key": "review",
+      "label": "In Review",
+      "tasks": [
+        {
+          "assignee": "reviewer-1",
+          "id": "t-r00001",
+          "title": "review kanban lanes"
+        },
+        {
+          "assignee": "reviewer-1",
+          "id": "t-r00002",
+          "title": "audit the honesty pins"
+        }
+      ]
+    },
+    {
+      "color": "#4ADE80",
+      "key": "done",
+      "label": "Complete",
+      "tasks": [
+        {
+          "assignee": "coder-1",
+          "id": "t-d00001",
+          "title": "scaffold the crate"
+        },
+        {
+          "assignee": "coder-2",
+          "id": "t-d00002",
+          "title": "lift snapshot into the lib"
+        },
+        {
+          "assignee": "coder-1",
+          "id": "t-d00003",
+          "title": "read-only store"
+        },
+        {
+          "assignee": "coder-2",
+          "id": "t-d00004",
+          "title": "derive the level curve"
+        },
+        {
+          "assignee": "worker-1",
+          "id": "t-d00005",
+          "title": "wire the palette hex"
+        },
+        {
+          "assignee": "worker-2",
+          "id": "t-d00006",
+          "title": "map the squads"
+        }
+      ]
+    },
+    {
+      "color": "#475569",
+      "key": "cancelled",
+      "label": "Cancelled",
+      "tasks": [
+        {
+          "assignee": "worker-1",
+          "id": "t-x00001",
+          "title": "cancelled experiment"
+        },
+        {
+          "assignee": "worker-2",
+          "id": "t-x00002",
+          "title": "cancel the faked LV12"
+        }
+      ]
+    }
+  ],
+  "engines": {
+    "installed": [
+      "claude",
+      "codex",
+      "gemini",
+      "opencode",
+      "grok",
+      "agy",
+      "droid",
+      "pi",
+      "omp",
+      "devin"
+    ],
+    "known": [
+      "claude",
+      "codex",
+      "gemini",
+      "opencode",
+      "grok",
+      "agy",
+      "droid",
+      "pi",
+      "omp",
+      "devin"
+    ]
+  },
+  "idle": false,
+  "loadouts": [
+    {
+      "class": "orchestrator",
+      "doctrine": "Sole integrator — writing agents never share a tree; the Overlord alone merges.",
+      "emblem": "♛",
+      "gear": [
+        "socraticode",
+        "lean-ctx"
+      ],
+      "level": 3,
+      "missions": 6,
+      "model": "opus",
+      "model_tier": "APEX",
+      "perks": [
+        "Runs the herd to completion — no gates",
+        "Sole merge authority",
+        "Spawns & nudges the herd"
+      ],
+      "runtime": null,
+      "subagents": [
+        "code-architect"
+      ],
+      "tier_pips": 3,
+      "tier_sub": "Legendary",
+      "xp_pct": 40
+    },
+    {
+      "class": "worker",
+      "doctrine": "Generalist executor — claim any task, deliver in an isolated worktree.",
+      "emblem": "⚔",
+      "gear": [
+        "exa"
+      ],
+      "level": 3,
+      "missions": 6,
+      "model": "sonnet",
+      "model_tier": "ELITE",
+      "perks": [
+        "Worktree + branch isolation",
+        "No shared working tree"
+      ],
+      "runtime": null,
+      "subagents": [],
+      "tier_pips": 2,
+      "tier_sub": "Epic",
+      "xp_pct": 40
+    },
+    {
+      "class": "coder",
+      "doctrine": "Code-only specialist — TDD, no scope creep.",
+      "emblem": "λ",
+      "gear": [
+        "context7",
+        "socraticode"
+      ],
+      "level": 3,
+      "missions": 6,
+      "model": "opus",
+      "model_tier": "APEX",
+      "perks": [
+        "Strict red→green→commit",
+        "Code changes only"
+      ],
+      "runtime": null,
+      "subagents": [],
+      "tier_pips": 3,
+      "tier_sub": "Legendary",
+      "xp_pct": 40
+    },
+    {
+      "class": "reviewer",
+      "doctrine": "Two-lens adversarial review — refute before you approve.",
+      "emblem": "◉",
+      "gear": [
+        "lean-ctx"
+      ],
+      "level": 2,
+      "missions": 3,
+      "model": "opus",
+      "model_tier": "APEX",
+      "perks": [
+        "Blocks on -D warnings",
+        "Independent verification"
+      ],
+      "runtime": null,
+      "subagents": [
+        "code-reviewer"
+      ],
+      "tier_pips": 3,
+      "tier_sub": "Legendary",
+      "xp_pct": 66
+    },
+    {
+      "class": "researcher",
+      "doctrine": "Verify, don't fabricate — cross-validate every claim.",
+      "emblem": "✦",
+      "gear": [
+        "exa",
+        "parallel-search"
+      ],
+      "level": 2,
+      "missions": 2,
+      "model": "sonnet",
+      "model_tier": "ELITE",
+      "perks": [
+        "Cross-validates sources",
+        "Cites or it didn't happen"
+      ],
+      "runtime": null,
+      "subagents": [
+        "web-researcher"
+      ],
+      "tier_pips": 2,
+      "tier_sub": "Epic",
+      "xp_pct": 33
+    }
+  ],
+  "now": 1752820000000,
+  "objective": {
+    "clock_ms": 1800000,
+    "counts": {
+      "cancelled": 2,
+      "claimed": 3,
+      "done": 6,
+      "queued": 3,
+      "review": 2,
+      "total": 16
+    },
+    "done": 6,
+    "live": true,
+    "mode": "create",
+    "reaction_ms": 84.0,
+    "tempo": [
+      0,
+      0,
+      1,
+      0,
+      0,
+      2,
+      1,
+      0,
+      3,
+      1,
+      0,
+      0,
+      2,
+      4,
+      1,
+      0,
+      2,
+      1,
+      3,
+      2,
+      0,
+      1,
+      5,
+      3,
+      2,
+      4,
+      1,
+      0,
+      2,
+      6,
+      3,
+      1,
+      4,
+      2,
+      5,
+      3,
+      2,
+      7,
+      4,
+      2,
+      1,
+      3,
+      6,
+      4,
+      8,
+      5,
+      3,
+      2,
+      6,
+      9,
+      5,
+      4,
+      7,
+      3,
+      6,
+      4,
+      8,
+      5,
+      7,
+      11
+    ],
+    "tempo_peak": 11,
+    "text": "ship the arena hero-select",
+    "total": 16
+  },
+  "roster": [
+    {
+      "branch": "drover/orchestrator",
+      "class": "orchestrator",
+      "color": "#F59E0B",
+      "contribution_pct": 26,
+      "emblem": "♛",
+      "group": "COMMAND",
+      "id": "orchestrator",
+      "level": 3,
+      "mission_unit": "integrations",
+      "missions": 6,
+      "name": "Overlord",
+      "seen_ago": "4s",
+      "seen_ts": 1752819996000,
+      "state": "DEPLOYED",
+      "tenure_ms": 3600000,
+      "unread": 0,
+      "velocity_per_day": 144.0,
+      "xp_pct": 40
+    },
+    {
+      "branch": "drover/worker-1",
+      "class": "worker",
+      "color": "#38BDF8",
+      "contribution_pct": 21,
+      "emblem": "⚔",
+      "group": "OPERATIVES",
+      "id": "worker-1",
+      "level": 3,
+      "mission_unit": "missions",
+      "missions": 5,
+      "name": "Worker",
+      "seen_ago": "45s",
+      "seen_ts": 1752819955000,
+      "state": "HOLDING",
+      "tenure_ms": 3600000,
+      "unread": 2,
+      "velocity_per_day": 120.0,
+      "xp_pct": 20
+    },
+    {
+      "branch": "drover/coder-1",
+      "class": "coder",
+      "color": "#7DD3FC",
+      "contribution_pct": 17,
+      "emblem": "λ",
+      "group": "OPERATIVES",
+      "id": "coder-1",
+      "level": 3,
+      "mission_unit": "missions",
+      "missions": 4,
+      "name": "Coder",
+      "seen_ago": "8s",
+      "seen_ts": 1752819992000,
+      "state": "DEPLOYED",
+      "tenure_ms": 3600000,
+      "unread": 0,
+      "velocity_per_day": 96.0,
+      "xp_pct": 0
+    },
+    {
+      "branch": "drover/reviewer-1",
+      "class": "reviewer",
+      "color": "#E879F9",
+      "contribution_pct": 13,
+      "emblem": "◉",
+      "group": "RECON",
+      "id": "reviewer-1",
+      "level": 2,
+      "mission_unit": "missions",
+      "missions": 3,
+      "name": "Reviewer",
+      "seen_ago": "30s",
+      "seen_ts": 1752819970000,
+      "state": "HOLDING",
+      "tenure_ms": 3600000,
+      "unread": 0,
+      "velocity_per_day": 72.0,
+      "xp_pct": 66
+    },
+    {
+      "branch": "drover/coder-2",
+      "class": "coder",
+      "color": "#22D3EE",
+      "contribution_pct": 8,
+      "emblem": "λ",
+      "group": "OPERATIVES",
+      "id": "coder-2",
+      "level": 2,
+      "mission_unit": "missions",
+      "missions": 2,
+      "name": "Coder",
+      "seen_ago": "45s",
+      "seen_ts": 1752819955000,
+      "state": "HOLDING",
+      "tenure_ms": 3600000,
+      "unread": 0,
+      "velocity_per_day": 48.0,
+      "xp_pct": 33
+    },
+    {
+      "branch": "drover/researcher-1",
+      "class": "researcher",
+      "color": "#2DD4BF",
+      "contribution_pct": 8,
+      "emblem": "✦",
+      "group": "RECON",
+      "id": "researcher-1",
+      "level": 2,
+      "mission_unit": "missions",
+      "missions": 2,
+      "name": "Researcher",
+      "seen_ago": "10m",
+      "seen_ts": 1752819400000,
+      "state": "DOWN",
+      "tenure_ms": 3600000,
+      "unread": 0,
+      "velocity_per_day": 48.0,
+      "xp_pct": 33
+    },
+    {
+      "branch": "drover/worker-2",
+      "class": "worker",
+      "color": "#2DD4BF",
+      "contribution_pct": 4,
+      "emblem": "⚔",
+      "group": "OPERATIVES",
+      "id": "worker-2",
+      "level": 2,
+      "mission_unit": "missions",
+      "missions": 1,
+      "name": "Worker",
+      "seen_ago": "1m",
+      "seen_ts": 1752819910000,
+      "state": "HOLDING",
+      "tenure_ms": 3600000,
+      "unread": 0,
+      "velocity_per_day": 24.0,
+      "xp_pct": 0
+    }
+  ],
+  "roster_max_level": 3,
+  "roster_max_missions": 6,
+  "workspace": "/workspace"
+}

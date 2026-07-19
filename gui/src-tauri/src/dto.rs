@@ -1,0 +1,686 @@
+//! Fully-derived ArenaDto (spec D6): every state, color, level, tier, lane, and
+//! ago-string is computed HERE from the lib's single honest sources so the
+//! webview is a dumb renderer. No local-timezone strings — fixtures stay
+//! machine-independent; the frontend renders wall clocks from `ts`/`clock_ms`.
+//!
+//! `build_arena_dto`, `feed_item`, and the DTO types are the read-only contract
+//! the watcher (Task 6) and every Vitest suite (Tasks 8–11) consume. They are
+//! not yet wired into `main`, so the bin target sees them as unused — the
+//! module-level allow keeps clippy honest until Task 6 emits them over IPC.
+#![allow(dead_code)]
+
+use drover::loadout::{self, LoadoutDto};
+use drover::roles::canonical_role;
+use drover::snapshot::{self, Snapshot, STALE_MS};
+use drover::store::{EventRecord, TaskCounts, TaskRecord};
+use drover::util::fmt_ago;
+use serde::Serialize;
+use std::path::Path;
+
+pub const BACKFILL_CAP: i64 = 200;
+
+/// Roster rail squads (spec GUI-F07 role→squad map).
+fn squad_of(role: &str) -> &'static str {
+    match canonical_role(role) {
+        "orchestrator" => "COMMAND",
+        "worker" | "coder" => "OPERATIVES",
+        _ => "RECON", // researcher, reviewer, future security
+    }
+}
+
+/// Chronicle kind → (verb, color_class) — GUI-F03, mirrors arena-blend.html LOG.
+fn verb_of(kind: &str) -> (&'static str, &'static str) {
+    match kind {
+        "task_done" => ("MISSION COMPLETE", "v-green"),
+        "task_claim" => ("CLAIMED", "v-cyan"),
+        "task_fail" => ("FAILED", "v-red"),
+        "loop_break" => ("LOOP GUARD", "v-amber"),
+        "lease_expired" => ("LEASE EXPIRED", "v-amber"),
+        "send" => ("COMMS", "v-dim"),
+        "nudge" => ("NUDGE", "v-amber"),
+        "agent_join" => ("DEPLOYED", "v-green"),
+        "task_review" => ("REVIEW", "v-magenta"),
+        _ => ("PULSE", "v-dim"), // heartbeat + anything else
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentCardDto {
+    pub id: String,
+    pub name: String,
+    pub class: String,
+    pub emblem: String,
+    pub color: String,
+    pub group: String,
+    pub state: String,
+    pub seen_ts: i64,
+    pub seen_ago: String,
+    pub unread: i64,
+    pub missions: i64,
+    pub mission_unit: String,
+    pub level: i64,
+    pub xp_pct: i64,
+    pub branch: Option<String>,
+    pub velocity_per_day: f64,
+    pub contribution_pct: i64,
+    pub tenure_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FeedItemDto {
+    pub id: i64,
+    pub ts: i64,
+    pub ago: String,
+    pub kind: String,
+    pub verb: String,
+    pub color_class: String,
+    pub agent: Option<String>,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskNodeDto {
+    pub id: String,
+    pub title: String,
+    pub assignee: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskLaneDto {
+    pub key: String,
+    pub label: String,
+    pub color: String,
+    pub tasks: Vec<TaskNodeDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ObjectiveDto {
+    pub text: Option<String>,
+    pub mode: String,
+    pub live: bool,
+    pub clock_ms: i64,
+    pub done: i64,
+    pub total: i64,
+    pub counts: TaskCounts,
+    pub tempo: Vec<u64>,
+    pub tempo_peak: u64,
+    pub reaction_ms: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EngineRosterDto {
+    pub known: Vec<String>,
+    pub installed: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ArenaDto {
+    pub workspace: String,
+    pub now: i64,
+    pub idle: bool,
+    pub activity_ago: Option<String>,
+    pub objective: ObjectiveDto,
+    pub roster: Vec<AgentCardDto>,
+    pub loadouts: Vec<LoadoutDto>,
+    pub board: Vec<TaskLaneDto>,
+    pub engines: EngineRosterDto,
+    pub roster_max_level: i64,
+    pub roster_max_missions: i64,
+}
+
+pub fn feed_item(ev: &EventRecord) -> FeedItemDto {
+    let (verb, color_class) = verb_of(&ev.kind);
+    FeedItemDto {
+        id: ev.id,
+        ts: ev.ts,
+        ago: String::new(), // filled by build_arena_dto where `now` is known
+        kind: ev.kind.clone(),
+        verb: verb.to_string(),
+        color_class: color_class.to_string(),
+        agent: ev.agent.clone(),
+        detail: ev.detail.clone(),
+    }
+}
+
+fn lane(key: &str, label: &str, tasks: &[TaskRecord], now_status: &str) -> TaskLaneDto {
+    let nodes = tasks
+        .iter()
+        .filter(|t| t.status == now_status)
+        .map(|t| TaskNodeDto {
+            id: t.id.clone(),
+            title: t.title.clone(),
+            assignee: t.assigned_to.clone(),
+        })
+        .collect();
+    TaskLaneDto {
+        key: key.into(),
+        label: label.into(),
+        color: snapshot::status_hex(now_status).to_string(),
+        tasks: nodes,
+    }
+}
+
+pub fn build_arena_dto(snap: &Snapshot, workspace: &Path) -> ArenaDto {
+    let now = snap.now;
+    let total_missions: i64 = snap.done_by_agent.values().copied().sum::<i64>().max(1);
+
+    // roster — keyed by agent
+    let roster: Vec<AgentCardDto> = snap
+        .agents
+        .iter()
+        .map(|a| {
+            let missions = snap.done_by_agent.get(&a.id).copied().unwrap_or(0);
+            let seen_ts = a.last_seen.unwrap_or(a.joined_at);
+            let state = match snapshot::presence(a.last_seen, a.joined_at, now) {
+                "fresh" => "DEPLOYED",
+                "stale" => "HOLDING",
+                _ => "DOWN",
+            };
+            let role = canonical_role(&a.role);
+            let tenure_ms = (now - a.joined_at).max(0);
+            let tenure_days = (tenure_ms as f64 / 86_400_000.0).max(1e-6);
+            AgentCardDto {
+                id: a.id.clone(),
+                name: drover::personas::resolve_name(&snap.personas, &a.role),
+                class: role.to_string(),
+                emblem: loadout::default_emblem(role).to_string(),
+                color: snapshot::agent_hex(&a.id, &a.role).to_string(),
+                group: squad_of(&a.role).to_string(),
+                state: state.to_string(),
+                seen_ts,
+                seen_ago: fmt_ago(seen_ts, now),
+                unread: snap.unread.get(&a.id).copied().unwrap_or(0),
+                missions,
+                mission_unit: if role == "orchestrator" {
+                    "integrations".into()
+                } else {
+                    "missions".into()
+                },
+                level: snapshot::level_of(missions),
+                xp_pct: snapshot::xp_pct(missions),
+                branch: a.branch.clone(),
+                velocity_per_day: missions as f64 / tenure_days,
+                contribution_pct: (100 * missions / total_missions),
+                tenure_ms,
+            }
+        })
+        .collect();
+
+    // loadouts — keyed by class (builtins ∪ live roles), class missions = Σ agent missions
+    let mut classes: Vec<String> = loadout::BUILTIN_CLASSES
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    for a in &snap.agents {
+        let r = canonical_role(&a.role).to_string();
+        if !classes.contains(&r) {
+            classes.push(r);
+        }
+    }
+    let loadouts: Vec<LoadoutDto> = classes
+        .iter()
+        .map(|class| {
+            let class_missions: i64 = snap
+                .agents
+                .iter()
+                .filter(|a| canonical_role(&a.role) == class)
+                .map(|a| snap.done_by_agent.get(&a.id).copied().unwrap_or(0))
+                .sum();
+            let lo =
+                loadout::load(workspace, class).unwrap_or_else(|_| loadout::Loadout::new(class));
+            LoadoutDto::from(&lo, class_missions)
+        })
+        .collect();
+
+    let board = vec![
+        lane("queued", "Queued", &snap.tasks, "queued"),
+        lane("claimed", "Claimed", &snap.tasks, "claimed"),
+        lane("review", "In Review", &snap.tasks, "review"),
+        lane("done", "Complete", &snap.tasks, "done"),
+        lane("cancelled", "Cancelled", &snap.tasks, "cancelled"),
+    ];
+
+    let last_event_ts = snap.events.last().map(|e| e.ts);
+    let roster_max_level = roster.iter().map(|a| a.level).max().unwrap_or(1).max(1);
+    let roster_max_missions = roster.iter().map(|a| a.missions).max().unwrap_or(1).max(1);
+
+    ArenaDto {
+        workspace: workspace.display().to_string(),
+        now,
+        idle: last_event_ts.map(|ts| now - ts >= STALE_MS).unwrap_or(true),
+        activity_ago: last_event_ts.map(|ts| fmt_ago(ts, now)),
+        objective: ObjectiveDto {
+            text: snap.goal.clone(),
+            mode: snap.goal_mode.clone(),
+            live: last_event_ts.map(|ts| now - ts < STALE_MS).unwrap_or(false),
+            clock_ms: if snap.goal_set_at > 0 {
+                (now - snap.goal_set_at).max(0)
+            } else {
+                0
+            },
+            done: snap.counts.done,
+            total: snap.counts.total,
+            counts: snap.counts,
+            tempo: snap.throughput.clone(),
+            tempo_peak: snap.throughput.iter().copied().max().unwrap_or(0),
+            reaction_ms: snap.avg_delivery_ms,
+        },
+        roster,
+        loadouts,
+        board,
+        engines: EngineRosterDto {
+            known: loadout::KNOWN_RUNTIMES
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            installed: loadout::installed_runtimes(),
+        },
+        roster_max_level,
+        roster_max_missions,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use drover::personas;
+    use drover::snapshot::Snapshot;
+    use drover::store::{AgentRecord, EventRecord, TaskCounts, TaskRecord};
+    use std::collections::HashMap;
+
+    /// Seeds a throwaway workspace with real loadout YAML for the five builtin
+    /// classes (mirroring gui/design/BRIEF.md's LOADOUTS). `build_arena_dto` reads
+    /// these rich builds back, so nothing is hardcoded in the DTO layer. `runtime`
+    /// stays None (the DTO shows the class default); model/gear/perks/subagents/
+    /// doctrine drive the rarity/rune/gear/summon assertions.
+    fn seed_workspace() -> tempfile::TempDir {
+        use drover::loadout::Loadout;
+        let dir = tempfile::tempdir().unwrap();
+        let seeds = [
+            Loadout {
+                model: Some("opus".into()),
+                doctrine: Some(
+                    "Sole integrator — writing agents never share a tree; the Overlord alone merges.".into(),
+                ),
+                perks: vec![
+                    "Runs the herd to completion — no gates".into(),
+                    "Sole merge authority".into(),
+                    "Spawns & nudges the herd".into(),
+                ],
+                gear: vec!["socraticode".into(), "lean-ctx".into()],
+                subagents: vec!["code-architect".into()],
+                ..Loadout::new("orchestrator")
+            },
+            Loadout {
+                model: Some("sonnet".into()),
+                doctrine: Some("Generalist executor — claim any task, deliver in an isolated worktree.".into()),
+                perks: vec!["Worktree + branch isolation".into(), "No shared working tree".into()],
+                gear: vec!["exa".into()],
+                subagents: vec![],
+                ..Loadout::new("worker")
+            },
+            Loadout {
+                model: Some("opus".into()),
+                doctrine: Some("Code-only specialist — TDD, no scope creep.".into()),
+                perks: vec!["Strict red→green→commit".into(), "Code changes only".into()],
+                gear: vec!["context7".into(), "socraticode".into()],
+                subagents: vec![],
+                ..Loadout::new("coder")
+            },
+            Loadout {
+                model: Some("opus".into()),
+                doctrine: Some("Two-lens adversarial review — refute before you approve.".into()),
+                perks: vec!["Blocks on -D warnings".into(), "Independent verification".into()],
+                gear: vec!["lean-ctx".into()],
+                subagents: vec!["code-reviewer".into()],
+                ..Loadout::new("reviewer")
+            },
+            Loadout {
+                model: Some("sonnet".into()),
+                doctrine: Some("Verify, don't fabricate — cross-validate every claim.".into()),
+                perks: vec!["Cross-validates sources".into(), "Cites or it didn't happen".into()],
+                gear: vec!["exa".into(), "parallel-search".into()],
+                subagents: vec!["web-researcher".into()],
+                ..Loadout::new("researcher")
+            },
+        ];
+        for lo in &seeds {
+            drover::loadout::save(dir.path(), lo).unwrap();
+        }
+        dir
+    }
+
+    /// A handcrafted, fully deterministic snapshot (fixed `now`, no wall clock),
+    /// extended to the seven-agent mockup roster so the honest level curve, the
+    /// five task lanes, and the 60-bucket TEMPO series are all exercised.
+    fn fixture_snapshot() -> Snapshot {
+        let now = 1_752_820_000_000_i64;
+        let agent = |id: &str, role: &str, seen_delta: i64| AgentRecord {
+            id: id.into(),
+            role: role.into(),
+            joined_at: now - 3_600_000,
+            last_seen: Some(now - seen_delta),
+            status: "active".into(),
+            archived_at: None,
+            client_type: Some("claude".into()),
+            pane_id: Some("%7".into()),
+            branch: Some(format!("drover/{id}")),
+            worktree: Some(format!("/tmp/wt/{id}")),
+        };
+        let task = |id: &str, title: &str, status: &str, to: &str, age: i64| TaskRecord {
+            id: id.into(),
+            title: title.into(),
+            body: String::new(),
+            created_by: "orchestrator".into(),
+            assigned_to: Some(to.into()),
+            status: status.into(),
+            priority: 1,
+            lease_expires_at: None,
+            attempts: if status == "queued" { 1 } else { 0 },
+            result_summary: None,
+            review_note: None,
+            created_at: now - age,
+            updated_at: now - age / 2,
+            completed_at: if status == "done" {
+                Some(now - age / 4)
+            } else {
+                None
+            },
+        };
+        let event = |id: i64, kind: &str, agent: Option<&str>, delta: i64| EventRecord {
+            id,
+            ts: now - delta,
+            kind: kind.into(),
+            agent: agent.map(str::to_string),
+            task_id: None,
+            detail: Some(format!("{kind} detail")),
+        };
+        // The mockup's OPS TEMPO meter: 60 buckets, peak 11 (arena-blend.html).
+        let throughput: Vec<u64> = vec![
+            0, 0, 1, 0, 0, 2, 1, 0, 3, 1, 0, 0, 2, 4, 1, 0, 2, 1, 3, 2, 0, 1, 5, 3, 2, 4, 1, 0, 2,
+            6, 3, 1, 4, 2, 5, 3, 2, 7, 4, 2, 1, 3, 6, 4, 8, 5, 3, 2, 6, 9, 5, 4, 7, 3, 6, 4, 8, 5,
+            7, 11,
+        ];
+        Snapshot {
+            now,
+            goal: Some("ship the arena hero-select".into()),
+            goal_mode: "create".into(),
+            goal_set_at: now - 1_800_000,
+            goal_done_at: None,
+            goal_summary: None,
+            agents: vec![
+                agent("orchestrator", "orchestrator", 4_000),
+                agent("worker-1", "worker", 45_000),
+                agent("coder-1", "coder", 8_000),
+                agent("reviewer-1", "reviewer", 30_000),
+                agent("coder-2", "coder", 45_000),
+                agent("researcher-1", "researcher", 600_000),
+                agent("worker-2", "worker", 90_000),
+            ],
+            unread: HashMap::from([("worker-1".to_string(), 2_i64)]),
+            tasks: vec![
+                task(
+                    "t-q00001",
+                    "wire the watcher",
+                    "queued",
+                    "worker-1",
+                    900_000,
+                ),
+                task(
+                    "t-q00002",
+                    "draft the objective bar",
+                    "queued",
+                    "worker-2",
+                    850_000,
+                ),
+                task(
+                    "t-q00003",
+                    "seed the engine roster",
+                    "queued",
+                    "coder-1",
+                    800_000,
+                ),
+                task(
+                    "t-c00001",
+                    "build persona cards",
+                    "claimed",
+                    "worker-1",
+                    600_000,
+                ),
+                task(
+                    "t-c00002",
+                    "port arena tokens",
+                    "claimed",
+                    "coder-2",
+                    560_000,
+                ),
+                task(
+                    "t-c00003",
+                    "assemble the roster rail",
+                    "claimed",
+                    "coder-1",
+                    520_000,
+                ),
+                task(
+                    "t-r00001",
+                    "review kanban lanes",
+                    "review",
+                    "reviewer-1",
+                    300_000,
+                ),
+                task(
+                    "t-r00002",
+                    "audit the honesty pins",
+                    "review",
+                    "reviewer-1",
+                    280_000,
+                ),
+                task(
+                    "t-d00001",
+                    "scaffold the crate",
+                    "done",
+                    "coder-1",
+                    1_200_000,
+                ),
+                task(
+                    "t-d00002",
+                    "lift snapshot into the lib",
+                    "done",
+                    "coder-2",
+                    1_150_000,
+                ),
+                task("t-d00003", "read-only store", "done", "coder-1", 1_100_000),
+                task(
+                    "t-d00004",
+                    "derive the level curve",
+                    "done",
+                    "coder-2",
+                    1_050_000,
+                ),
+                task(
+                    "t-d00005",
+                    "wire the palette hex",
+                    "done",
+                    "worker-1",
+                    1_000_000,
+                ),
+                task("t-d00006", "map the squads", "done", "worker-2", 950_000),
+                task(
+                    "t-x00001",
+                    "cancelled experiment",
+                    "cancelled",
+                    "worker-1",
+                    2_000_000,
+                ),
+                task(
+                    "t-x00002",
+                    "cancel the faked LV12",
+                    "cancelled",
+                    "worker-2",
+                    1_900_000,
+                ),
+            ],
+            counts: TaskCounts {
+                total: 16,
+                queued: 3,
+                claimed: 3,
+                review: 2,
+                done: 6,
+                cancelled: 2,
+            },
+            throughput,
+            messages: Vec::new(),
+            events: vec![
+                event(101, "task_claim", Some("worker-1"), 30_000),
+                event(102, "task_fail", Some("coder-1"), 20_000),
+                event(103, "loop_break", Some("worker-1"), 10_000),
+                event(104, "task_done", Some("coder-1"), 5_000),
+            ],
+            done_by_agent: HashMap::from([
+                ("orchestrator".to_string(), 6_i64),
+                ("worker-1".to_string(), 5_i64),
+                ("coder-1".to_string(), 4_i64),
+                ("reviewer-1".to_string(), 3_i64),
+                ("coder-2".to_string(), 2_i64),
+                ("researcher-1".to_string(), 2_i64),
+                ("worker-2".to_string(), 1_i64),
+            ]),
+            avg_delivery_ms: Some(84.0),
+            personas: personas::defaults(),
+        }
+    }
+
+    #[test]
+    fn roster_derives_state_squad_and_honest_levels() {
+        let ws = seed_workspace();
+        let dto = build_arena_dto(&fixture_snapshot(), ws.path());
+        let by: HashMap<_, _> = dto.roster.iter().map(|a| (a.id.as_str(), a)).collect();
+        // presence → state
+        assert_eq!(by["orchestrator"].state, "DEPLOYED");
+        assert_eq!(by["coder-2"].state, "HOLDING");
+        assert_eq!(by["researcher-1"].state, "DOWN");
+        // squad map (spec GUI-F07, computed from role — not the mockup's hand-placement)
+        assert_eq!(by["orchestrator"].group, "COMMAND");
+        assert_eq!(by["coder-1"].group, "OPERATIVES");
+        assert_eq!(by["reviewer-1"].group, "RECON");
+        // HONEST levels: 6 missions → L3 (NOT the mock's L12); 4 → L3; 1 → L2
+        assert_eq!(by["orchestrator"].missions, 6);
+        assert_eq!(by["orchestrator"].level, 3);
+        assert_eq!(by["orchestrator"].xp_pct, 40);
+        assert_eq!(by["orchestrator"].mission_unit, "integrations");
+        assert_eq!(by["worker-2"].level, 2);
+        // palette parity — this hex comes from Task 1's lifted `agent_hex` /
+        // `worker_shade_index` (Task 1 precedes Task 4, so it is already available).
+        assert_eq!(by["worker-1"].color, "#38BDF8");
+    }
+
+    #[test]
+    fn loadouts_are_per_class_with_rarity_and_class_missions() {
+        let ws = seed_workspace();
+        let dto = build_arena_dto(&fixture_snapshot(), ws.path());
+        let lo: HashMap<_, _> = dto.loadouts.iter().map(|l| (l.class.as_str(), l)).collect();
+        // one loadout per builtin class, keyed by CLASS not agent (D13)
+        for c in drover::loadout::BUILTIN_CLASSES {
+            assert!(lo.contains_key(c), "missing {c}");
+        }
+        // class missions = Σ over agents of that role: coder-1(4)+coder-2(2)=6 → L3
+        assert_eq!(lo["coder"].missions, 6);
+        assert_eq!(lo["coder"].level, 3);
+        // rich build read back from the seeded YAML (mirrors BRIEF.md's LOADOUTS):
+        assert_eq!(lo["orchestrator"].model_tier, "APEX"); // opus → APEX
+        assert_eq!(lo["worker"].model_tier, "ELITE"); // sonnet → ELITE
+        assert_eq!(lo["orchestrator"].gear, vec!["socraticode", "lean-ctx"]);
+        assert_eq!(lo["reviewer"].subagents, vec!["code-reviewer"]);
+        assert_eq!(dto.engines.known, drover::loadout::KNOWN_RUNTIMES);
+    }
+
+    #[test]
+    fn objective_reads_progress_tempo_and_board_keeps_cancelled_separate() {
+        let ws = seed_workspace();
+        let dto = build_arena_dto(&fixture_snapshot(), ws.path());
+        assert_eq!(dto.objective.done, 6);
+        assert_eq!(dto.objective.total, 16);
+        assert_eq!(dto.objective.tempo.len(), 60);
+        assert_eq!(dto.objective.tempo_peak, 11);
+        let lanes: HashMap<_, _> = dto.board.iter().map(|l| (l.key.as_str(), l)).collect();
+        assert!(lanes.contains_key("cancelled")); // its own terminal lane
+        assert!(!lanes["done"]
+            .tasks
+            .iter()
+            .any(|t| t.title.contains("cancel")));
+    }
+
+    #[test]
+    fn feed_items_map_kind_to_verb_and_color() {
+        let snap = fixture_snapshot();
+        let items: Vec<FeedItemDto> = snap.events.iter().map(feed_item).collect();
+        let by_kind: HashMap<_, _> = items.iter().map(|i| (i.kind.as_str(), i)).collect();
+        assert_eq!(by_kind["task_done"].verb, "MISSION COMPLETE");
+        assert_eq!(by_kind["task_done"].color_class, "v-green");
+        assert_eq!(by_kind["task_fail"].verb, "FAILED");
+        assert_eq!(by_kind["loop_break"].verb, "LOOP GUARD");
+        assert_eq!(by_kind["task_claim"].verb, "CLAIMED");
+    }
+
+    /// Data-honesty pin (spec D12): nothing gamified is hardcoded — every level
+    /// derives from the documented curve applied to the real missions count.
+    #[test]
+    fn every_level_derives_from_missions_not_a_literal() {
+        let ws = seed_workspace();
+        let dto = build_arena_dto(&fixture_snapshot(), ws.path());
+        for a in &dto.roster {
+            assert_eq!(
+                a.level,
+                drover::snapshot::level_of(a.missions),
+                "{} level not derived",
+                a.id
+            );
+            assert_eq!(
+                a.xp_pct,
+                drover::snapshot::xp_pct(a.missions),
+                "{} xp not derived",
+                a.id
+            );
+        }
+        // roster maxima are real, not the mockup's 12/6
+        assert_eq!(dto.roster_max_missions, 6);
+        assert_eq!(dto.roster_max_level, drover::snapshot::level_of(6));
+    }
+
+    /// Asserts the committed golden fixture the Vitest suites render from is current
+    /// — it does NOT rewrite the file. Deterministic: `fixture_snapshot()` pins `now`
+    /// and `seed_workspace()` writes the loadouts the DTO reads, so there is no wall
+    /// clock and no local-timezone string. Regenerate via the ignored test below.
+    #[test]
+    fn golden_fixture_is_current() {
+        let ws = seed_workspace();
+        let mut dto = build_arena_dto(&fixture_snapshot(), ws.path());
+        dto.workspace = "/workspace".into(); // env-specific tempdir path — pin so the fixture stays machine-independent
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ui/src/fixtures/arena.json");
+        let want = std::fs::read_to_string(&path)
+            .expect("arena.json missing — regenerate with `cargo test regenerate_golden_fixture -- --ignored`");
+        let got =
+            serde_json::to_string_pretty(&serde_json::to_value(&dto).unwrap()).unwrap() + "\n";
+        assert_eq!(
+            want, got,
+            "arena.json out of date — regenerate with `cargo test regenerate_golden_fixture -- --ignored`",
+        );
+    }
+
+    /// Writes the committed golden fixture. `#[ignore]`d so a normal `cargo test` run
+    /// never mutates the tree; run explicitly after an intentional DTO/fixture change:
+    /// `cargo test regenerate_golden_fixture -- --ignored`.
+    #[test]
+    #[ignore = "writes the golden fixture; run explicitly to regenerate"]
+    fn regenerate_golden_fixture() {
+        let ws = seed_workspace();
+        let mut dto = build_arena_dto(&fixture_snapshot(), ws.path());
+        dto.workspace = "/workspace".into(); // env-specific tempdir path — pin so the fixture stays machine-independent
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ui/src/fixtures");
+        std::fs::create_dir_all(&dir).unwrap();
+        let next =
+            serde_json::to_string_pretty(&serde_json::to_value(&dto).unwrap()).unwrap() + "\n";
+        std::fs::write(dir.join("arena.json"), next).unwrap();
+    }
+}

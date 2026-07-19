@@ -1,0 +1,1169 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DROVER · THE ARENA</title>
+<style>
+/* ============================================================= *
+ *  DROVER — THE ARENA  ·  DIRECTION "ASCENSION"                  *
+ *  Champion-select + character-sheet front-end. All CSS static. *
+ * ============================================================= */
+
+:root{
+  --bg0:#05070d; --bg1:#0b1120; --bg2:#0e1524;
+  --panel:rgba(12,18,30,.72); --panel-solid:#0c1220;
+  --glass:rgba(16,23,38,.66);
+  --line:rgba(148,163,184,.14); --line2:rgba(148,163,184,.26);
+  --ink:#e2e8f0; --ink2:#cbd5e1;
+  --dim:#94a3b8; --faint:#64748b; --ghost:#475569;
+  --ok:#4ade80; --warn:#fbbf24; --danger:#f87171;
+  --amber:#f59e0b; --magenta:#e879f9; --cyan:#22d3ee; --blue:#60a5fa;
+  /* per-hero, overwritten in JS */
+  --accent:#f59e0b;
+  --accent-soft:rgba(245,158,11,.16);
+  /* tier / rarity */
+  --apex:#f5b942; --elite:#a78bfa; --scout:#4ade80;
+  --ease:cubic-bezier(.16,1,.3,1);
+  --ease-in:cubic-bezier(.4,0,1,1);
+  --mx:0; --my:0;
+  --disp:"SF Pro Display",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  --mono:ui-monospace,"SF Mono",Menlo,"Cascadia Mono","Roboto Mono",monospace;
+}
+
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{
+  background:var(--bg0);
+  color:var(--ink);
+  font-family:var(--disp);
+  font-size:14px;
+  line-height:1.4;
+  overflow:hidden;
+  -webkit-font-smoothing:antialiased;
+  text-rendering:optimizeLegibility;
+}
+button{font-family:inherit;color:inherit;background:none;border:none;cursor:pointer}
+img{display:block;max-width:100%}
+
+/* ---- ambient field ------------------------------------------------ */
+.field{position:fixed;inset:0;z-index:0;pointer-events:none;overflow:hidden}
+.field::before{content:"";position:absolute;inset:-10%;
+  background:
+    radial-gradient(60% 55% at 22% 18%, rgba(37,60,110,.35), transparent 60%),
+    radial-gradient(50% 50% at 82% 82%, var(--accent-soft), transparent 62%),
+    radial-gradient(80% 80% at 50% 120%, rgba(4,7,14,.9), transparent 70%),
+    var(--bg0);
+  transition:background 1.2s ease;
+}
+.field::after{content:"";position:absolute;inset:0;opacity:.5;
+  background:repeating-linear-gradient(0deg,rgba(148,163,184,.05) 0 1px,transparent 1px 3px);
+  mix-blend-mode:overlay}
+.embers{position:fixed;inset:0;z-index:0;pointer-events:none}
+.ember{position:absolute;bottom:-12px;width:2px;height:2px;border-radius:50%;
+  background:var(--accent);opacity:0;filter:drop-shadow(0 0 4px var(--accent));
+  animation:rise linear infinite}
+@keyframes rise{
+  0%{transform:translateY(0);opacity:0}
+  8%{opacity:.7}
+  92%{opacity:.5}
+  100%{transform:translateY(-102vh);opacity:0}
+}
+
+/* micro utilities ---------------------------------------------------- */
+.overline{font-size:10px;letter-spacing:.24em;text-transform:uppercase;color:var(--dim);font-weight:600}
+.mono{font-family:var(--mono);font-variant-numeric:tabular-nums}
+.accent{color:var(--accent)}
+.chamfer{--n:12px;clip-path:polygon(var(--n) 0,100% 0,100% calc(100% - var(--n)),calc(100% - var(--n)) 100%,0 100%,0 var(--n))}
+.bracket{position:relative}
+.bracket::before{content:"";position:absolute;top:-1px;left:-1px;width:11px;height:11px;
+  border-top:1.5px solid var(--accent);border-left:1.5px solid var(--accent)}
+
+/* ================= APP GRID ======================================== */
+.app{position:relative;z-index:2;display:grid;height:100vh;
+  grid-template-rows:58px 44px 1fr 30px;
+  grid-template-areas:"head" "sub" "body" "foot"}
+
+/* ---- HEADER -------------------------------------------------------- */
+.head{grid-area:head;display:flex;align-items:center;gap:22px;padding:0 22px;
+  border-bottom:1px solid var(--line);
+  background:linear-gradient(180deg,rgba(9,13,22,.92),rgba(9,13,22,.55))}
+.brand{display:flex;align-items:center;gap:12px;min-width:220px}
+.brand .sig{width:30px;height:30px;display:grid;place-items:center;font-size:17px;color:var(--amber);
+  border:1px solid rgba(245,158,11,.5);background:rgba(245,158,11,.08);
+  box-shadow:inset 0 0 12px rgba(245,158,11,.2);
+  clip-path:polygon(50% 0,100% 25%,100% 75%,50% 100%,0 75%,0 25%)}
+.brand b{font-size:16px;font-weight:800;letter-spacing:.16em}
+.brand .sub{font-size:9px;letter-spacing:.34em;color:var(--dim);margin-top:2px}
+
+.tabs{display:flex;gap:0;margin-left:auto;margin-right:auto}
+.tab{position:relative;display:flex;align-items:center;gap:9px;padding:9px 26px;
+  font-size:12px;font-weight:700;letter-spacing:.22em;text-transform:uppercase;color:var(--faint);
+  border:1px solid transparent;transition:.2s var(--ease)}
+.tab .glyph{font-size:13px;opacity:.7}
+.tab[aria-selected="true"]{color:var(--ink);border-color:var(--line2);
+  background:linear-gradient(180deg,var(--accent-soft),transparent);
+  box-shadow:inset 0 -2px 0 var(--accent),0 0 22px -6px var(--accent)}
+.tab[aria-selected="true"] .glyph{opacity:1;color:var(--accent)}
+.tab:hover{color:var(--ink2)}
+.tab:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+
+.hud{display:flex;align-items:center;gap:18px;min-width:220px;justify-content:flex-end}
+.hud .cell{text-align:right;line-height:1.1}
+.hud .cell .k{font-size:9px;letter-spacing:.2em;color:var(--faint);text-transform:uppercase}
+.hud .cell .v{font-size:14px;font-weight:700;color:var(--ink)}
+.live{display:inline-flex;align-items:center;gap:6px;font-size:11px;font-weight:700;letter-spacing:.14em;color:var(--ok)}
+.live .dot{width:7px;height:7px;border-radius:50%;background:var(--ok);box-shadow:0 0 8px var(--ok);animation:pulse 2.4s ease-in-out infinite}
+@keyframes pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.45;transform:scale(.8)}}
+.clock{font-family:var(--mono);font-size:17px;font-weight:600;letter-spacing:.04em;color:var(--ink);
+  text-shadow:0 0 10px rgba(226,232,240,.2)}
+
+/* ---- SUB-BAR (objective + tempo) ---------------------------------- */
+.sub{grid-area:sub;display:flex;align-items:center;gap:16px;min-width:0;padding:0 22px;
+  border-bottom:1px solid var(--line);background:rgba(6,10,18,.55)}
+.obj{display:flex;align-items:center;gap:12px;min-width:0}
+.obj .mode{font-size:9px;font-weight:800;letter-spacing:.18em;color:var(--amber);
+  border:1px solid rgba(245,158,11,.4);padding:3px 8px;background:rgba(245,158,11,.08)}
+.obj .otitle{font-size:13px;font-weight:600;color:var(--ink2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.obj .otitle .accent{font-weight:700}
+
+.progress{display:flex;align-items:center;gap:10px;min-width:196px;flex-shrink:1}
+.progress .bar{position:relative;flex:1;height:8px;background:rgba(148,163,184,.12);overflow:hidden;
+  clip-path:polygon(4px 0,100% 0,calc(100% - 4px) 100%,0 100%)}
+.progress .bar>i{position:absolute;inset:0 auto 0 0;width:0;
+  background:linear-gradient(90deg,rgba(74,222,128,.5),var(--ok));
+  box-shadow:0 0 10px var(--ok);transition:width 1.1s var(--ease)}
+.progress .pct{font-family:var(--mono);font-size:12px;font-weight:600;color:var(--ok);white-space:nowrap}
+
+.counts{display:flex;gap:6px}
+.cchip{display:flex;align-items:center;gap:5px;padding:3px 9px;font-size:11px;font-weight:600;
+  border:1px solid var(--line);background:rgba(148,163,184,.05)}
+.cchip .n{font-family:var(--mono);font-weight:700}
+.cchip .l{font-size:9px;letter-spacing:.12em;text-transform:uppercase;color:var(--faint)}
+.cchip.q{color:#94a3b8}.cchip.c{color:var(--cyan)}.cchip.r{color:var(--magenta)}
+.cchip.d{color:var(--ok)}.cchip.x{color:var(--ghost)}
+
+.tempo{margin-left:auto;display:flex;align-items:center;gap:10px}
+.tempo .spark{display:flex;align-items:flex-end;gap:1px;height:26px}
+.tempo .spark i{width:2px;background:linear-gradient(180deg,var(--accent),rgba(245,158,11,.25));
+  min-height:2px;transition:height .9s var(--ease);opacity:.8}
+.tempo .spark i.peak{background:var(--warn);box-shadow:0 0 8px var(--warn);opacity:1}
+.tempo .tlabel{text-align:right;line-height:1.1}
+.tempo .tlabel .k{font-size:9px;letter-spacing:.16em;color:var(--faint);text-transform:uppercase}
+.tempo .tlabel .v{font-size:12px;font-weight:700;color:var(--warn);font-family:var(--mono)}
+
+/* ================= BODY ============================================ */
+.body{grid-area:body;display:grid;grid-template-columns:246px 1fr;min-height:0}
+
+/* ---- ROSTER RAIL --------------------------------------------------- */
+.rail{border-right:1px solid var(--line);background:rgba(6,10,18,.5);
+  overflow-y:auto;overflow-x:hidden;padding:12px 12px 20px}
+.rail::-webkit-scrollbar{width:6px}
+.rail::-webkit-scrollbar-thumb{background:rgba(148,163,184,.2)}
+.rgroup{margin:14px 4px 8px;display:flex;align-items:center;gap:8px}
+.rgroup:first-child{margin-top:2px}
+.rgroup .line{flex:1;height:1px;background:var(--line)}
+.rcard{position:relative;display:flex;gap:11px;align-items:center;padding:9px;margin-bottom:7px;
+  border:1px solid var(--line);background:rgba(14,21,36,.5);overflow:hidden;
+  transition:transform .16s var(--ease),border-color .16s,box-shadow .2s;
+  --n:10px;clip-path:polygon(var(--n) 0,100% 0,100% calc(100% - var(--n)),calc(100% - var(--n)) 100%,0 100%,0 var(--n))}
+.rcard:hover{transform:translateX(3px);border-color:color-mix(in srgb,var(--rc) 60%,transparent);
+  box-shadow:-3px 0 0 var(--rc),0 0 20px -8px var(--rc)}
+.rcard[aria-current="true"]{border-color:var(--rc);
+  background:linear-gradient(100deg,color-mix(in srgb,var(--rc) 18%,transparent),rgba(14,21,36,.6));
+  box-shadow:-3px 0 0 var(--rc),0 0 26px -6px var(--rc)}
+.rcard:focus-visible{outline:2px solid var(--rc);outline-offset:2px}
+.rport{position:relative;width:52px;height:64px;flex:none;overflow:hidden;border:1px solid color-mix(in srgb,var(--rc) 45%,transparent);
+  --n:8px;clip-path:polygon(var(--n) 0,100% 0,100% calc(100% - var(--n)),calc(100% - var(--n)) 100%,0 100%,0 var(--n))}
+.rport img{width:100%;height:100%;object-fit:cover;object-position:50% 26%;
+  filter:saturate(1.05) contrast(1.03)}
+.rport::after{content:"";position:absolute;inset:0;
+  background:linear-gradient(180deg,transparent 40%,color-mix(in srgb,var(--rc) 40%,transparent) 140%)}
+.rcard.down .rport img{filter:grayscale(1) brightness(.5)}
+.remb{position:absolute;top:3px;left:4px;font-size:12px;color:var(--rc);
+  text-shadow:0 0 6px var(--rc);z-index:2}
+.rmeta{min-width:0;flex:1}
+.rmeta .rname{font-size:13px;font-weight:700;letter-spacing:.02em;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rmeta .rclass{font-size:9px;letter-spacing:.16em;text-transform:uppercase;color:var(--faint);margin-top:1px}
+.rmeta .rline{display:flex;align-items:center;gap:6px;margin-top:6px}
+.rlvl{font-family:var(--mono);font-size:10px;font-weight:700;color:var(--rc);
+  padding:1px 5px;border:1px solid color-mix(in srgb,var(--rc) 40%,transparent);background:color-mix(in srgb,var(--rc) 10%,transparent)}
+.rxp{flex:1;height:3px;background:rgba(148,163,184,.16)}
+.rxp>i{display:block;height:100%;width:0;background:var(--rc);box-shadow:0 0 5px var(--rc);transition:width 1s var(--ease)}
+.rstate{position:absolute;top:8px;right:9px;display:flex;align-items:center;gap:4px;
+  font-size:8px;font-weight:800;letter-spacing:.1em}
+.rstate .sd{width:6px;height:6px;border-radius:50%}
+.st-DEPLOYED{color:var(--ok)} .st-DEPLOYED .sd{background:var(--ok);box-shadow:0 0 7px var(--ok);animation:pulse 2.2s infinite}
+.st-HOLDING{color:var(--warn)} .st-HOLDING .sd{background:var(--warn);box-shadow:0 0 6px var(--warn)}
+.st-DOWN{color:var(--faint)} .st-DOWN .sd{background:var(--ghost)}
+.rpip{position:absolute;bottom:8px;right:9px;min-width:15px;height:15px;padding:0 4px;border-radius:8px;
+  display:grid;place-items:center;font-family:var(--mono);font-size:9px;font-weight:800;color:#05070d;
+  background:var(--danger);box-shadow:0 0 8px var(--danger)}
+
+/* ---- MAIN CONTENT (stage swaps) ----------------------------------- */
+.main{position:relative;min-width:0;min-height:0;overflow:hidden}
+.view{position:absolute;inset:0;display:none}
+.view.on{display:grid}
+
+/* ===== ARENA VIEW ===== */
+#arena{grid-template-columns:1fr 396px}
+
+/* stage */
+.stage{position:relative;overflow:hidden;background:var(--bg1)}
+.stage .plate{position:absolute;inset:-6% -6% -6% -6%;background-size:cover;background-position:52% 22%;
+  filter:blur(26px) brightness(.4) saturate(1.1);
+  transform:translate3d(calc(var(--mx)*-8px),calc(var(--my)*-6px),0) scale(1.12)}
+.splash-wrap{position:absolute;inset:0;
+  transform:translate3d(calc(var(--mx)*-16px),calc(var(--my)*-11px),0)}
+.splash{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:52% 20%;
+  filter:saturate(1.08) contrast(1.05)
+    drop-shadow(0 0 40px color-mix(in srgb,var(--accent) 30%,transparent));
+  transform:scale(1.05);transform-origin:52% 36%;
+  animation:kenburns 26s ease-in-out infinite alternate}
+@keyframes kenburns{from{transform:scale(1.05) translate(0,0)}to{transform:scale(1.12) translate(-1.5%,-1.5%)}}
+.stage .vig{position:absolute;inset:0;pointer-events:none;
+  background:
+    radial-gradient(115% 88% at 50% 34%, transparent 40%, rgba(3,6,12,.86) 100%),
+    linear-gradient(to top, rgba(4,7,14,.96) 0%, rgba(4,7,14,.2) 38%, transparent 55%),
+    linear-gradient(to right, transparent 60%, rgba(4,7,14,.55) 100%)}
+.stage .scan{position:absolute;inset:0;pointer-events:none;opacity:.06;
+  background:repeating-linear-gradient(0deg,#bcd 0 1px,transparent 1px 4px);mix-blend-mode:overlay;
+  animation:scandrift 8s linear infinite}
+@keyframes scandrift{to{background-position:0 24px}}
+.stage .rim{position:absolute;inset:0;pointer-events:none;
+  box-shadow:inset 0 0 220px rgba(3,6,12,.9), inset 0 -3px 0 color-mix(in srgb,var(--accent) 40%,transparent)}
+.stage .sweep{position:absolute;inset:0;pointer-events:none;
+  background:linear-gradient(105deg,transparent 42%,rgba(255,255,255,.16) 50%,transparent 58%);
+  transform:translateX(-120%)}
+.stage.reveal .sweep{animation:sweep .7s ease-out}
+@keyframes sweep{to{transform:translateX(120%)}}
+.stage.reveal .splash{animation:kenburns 26s ease-in-out infinite alternate, popin .55s var(--ease)}
+@keyframes popin{from{opacity:0;transform:scale(1.11) translateY(14px)}to{opacity:1}}
+
+/* stage sigil rank ring (top-left ornate) */
+.sigil{position:absolute;top:22px;left:24px;z-index:3;display:flex;align-items:center;gap:12px}
+.sigil .ring{position:relative;width:60px;height:60px;display:grid;place-items:center;
+  clip-path:polygon(50% 0,93% 25%,93% 75%,50% 100%,7% 75%,7% 25%);
+  background:radial-gradient(circle at 50% 35%,color-mix(in srgb,var(--accent) 30%,transparent),rgba(6,10,18,.9));
+  border:1px solid var(--accent);box-shadow:inset 0 0 20px color-mix(in srgb,var(--accent) 35%,transparent),0 0 24px -6px var(--accent)}
+.sigil .ring b{font-size:26px;color:var(--accent);text-shadow:0 0 12px var(--accent)}
+.sigil .rk{line-height:1.2}
+.sigil .rk .k{font-size:9px;letter-spacing:.24em;color:var(--dim);text-transform:uppercase}
+.sigil .rk .v{font-size:15px;font-weight:800;letter-spacing:.08em;color:var(--ink)}
+
+/* stage lower-third identity */
+.lower{position:absolute;left:34px;right:34px;bottom:30px;z-index:3}
+.lower .tag{display:flex;align-items:center;gap:10px;margin-bottom:8px}
+.lower .tag .role{font-size:11px;font-weight:800;letter-spacing:.26em;text-transform:uppercase;color:var(--accent);
+  text-shadow:0 0 10px color-mix(in srgb,var(--accent) 60%,transparent)}
+.lower .tag .rule{width:44px;height:1px;background:var(--accent);box-shadow:0 0 6px var(--accent)}
+.lower .tag .depl{margin-left:auto}
+.lower h1{font-size:74px;font-weight:800;line-height:.86;letter-spacing:-.02em;text-transform:uppercase;
+  color:#fff;text-shadow:0 4px 30px rgba(0,0,0,.8)}
+.lower .doctrine{margin-top:12px;max-width:60%;font-size:13px;color:var(--ink2);
+  border-left:2px solid var(--accent);padding-left:12px;text-shadow:0 1px 6px rgba(0,0,0,.9)}
+.lower .quickstats{display:flex;gap:26px;margin-top:16px}
+.lower .qs{line-height:1.1}
+.lower .qs .k{font-size:9px;letter-spacing:.18em;color:var(--dim);text-transform:uppercase}
+.lower .qs .v{font-size:22px;font-weight:800;color:#fff;font-family:var(--mono);text-shadow:0 2px 12px rgba(0,0,0,.8)}
+.lower .qs .v small{font-size:11px;color:var(--dim);font-weight:600}
+
+/* ---- ARENA right column (intel + chronicle) ----------------------- */
+.rightcol{border-left:1px solid var(--line);background:var(--glass);backdrop-filter:blur(14px);
+  display:grid;grid-template-rows:auto 1fr;min-height:0}
+.intel{padding:18px 18px 14px;border-bottom:1px solid var(--line)}
+.panelhead{display:flex;align-items:center;gap:10px;margin-bottom:14px}
+.panelhead .h{font-size:11px;font-weight:800;letter-spacing:.24em;text-transform:uppercase;color:var(--ink2)}
+.panelhead .line{flex:1;height:1px;background:var(--line)}
+.panelhead .idx{font-family:var(--mono);font-size:10px;color:var(--faint)}
+
+.build-row{display:flex;gap:9px;margin-bottom:12px}
+.slot{position:relative;flex:1;padding:11px 10px 10px;background:rgba(8,12,20,.6);border:1px solid var(--line);
+  --n:10px;clip-path:polygon(var(--n) 0,100% 0,100% calc(100% - var(--n)),calc(100% - var(--n)) 100%,0 100%,0 var(--n))}
+.slot .sk{font-size:9px;letter-spacing:.18em;text-transform:uppercase;color:var(--faint);margin-bottom:5px}
+.slot .sv{font-size:14px;font-weight:700;color:var(--ink);display:flex;align-items:center;gap:7px}
+.slot .sv .gi{font-size:14px}
+.slot .corner{position:absolute;top:6px;right:8px;font-family:var(--mono);font-size:9px;color:var(--faint)}
+
+/* tier gauge */
+.tier[data-tier]{--t:var(--scout)}
+.tier[data-tier="APEX"]{--t:var(--apex)} .tier[data-tier="ELITE"]{--t:var(--elite)} .tier[data-tier="SCOUT"]{--t:var(--scout)}
+.tier{border-color:color-mix(in srgb,var(--t) 45%,transparent) !important;
+  box-shadow:inset 0 0 16px color-mix(in srgb,var(--t) 16%,transparent)}
+.tier .sv{color:var(--t)}
+.tier .pips{display:flex;gap:3px;margin-top:7px}
+.tier .pips i{flex:1;height:5px;background:rgba(148,163,184,.16);
+  clip-path:polygon(3px 0,100% 0,calc(100% - 3px) 100%,0 100%)}
+.tier .pips i.on{background:var(--t);box-shadow:0 0 6px var(--t)}
+.tierbadge{font-family:var(--mono);font-size:9px;font-weight:800;color:var(--t);
+  padding:1px 5px;border:1px solid color-mix(in srgb,var(--t) 45%,transparent)}
+
+.doct{font-size:12px;line-height:1.45;color:var(--ink2);margin:2px 0 12px;
+  padding:9px 11px;background:rgba(8,12,20,.5);border-left:2px solid var(--accent)}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}
+.chip{font-size:11px;font-weight:600;padding:4px 9px;border:1px solid var(--line);
+  background:rgba(148,163,184,.06);color:var(--ink2);display:inline-flex;align-items:center;gap:6px}
+.chip .di{font-size:10px;color:var(--accent)}
+.chip.gear{border-color:rgba(96,165,250,.3);color:#bcd7ff}
+.chip.gear .di{color:var(--blue)}
+.chip.summon{border-color:color-mix(in srgb,var(--accent) 40%,transparent);color:var(--ink)}
+.chip.summon .di{color:var(--accent)}
+
+.cta{display:flex;gap:9px;margin-top:4px}
+.btn{flex:1;position:relative;padding:12px;font-size:12px;font-weight:800;letter-spacing:.2em;text-transform:uppercase;
+  text-align:center;border:1px solid var(--accent);color:#050810;
+  background:linear-gradient(180deg,color-mix(in srgb,var(--accent) 92%,white),var(--accent));
+  box-shadow:0 0 24px -6px var(--accent),inset 0 0 12px rgba(255,255,255,.25);
+  transition:.16s var(--ease);
+  --n:10px;clip-path:polygon(var(--n) 0,100% 0,100% calc(100% - var(--n)),calc(100% - var(--n)) 100%,0 100%,0 var(--n))}
+.btn:hover{filter:brightness(1.12);transform:translateY(-1px)}
+.btn:focus-visible{outline:2px solid #fff;outline-offset:2px}
+.btn.ghost{background:rgba(148,163,184,.05);border-color:var(--line2);color:var(--dim);
+  box-shadow:none;flex:none;padding:12px 16px}
+.btn.ghost:hover{color:var(--ink);border-color:var(--accent);filter:none}
+
+/* chronicle / board */
+.lower-panel{display:grid;grid-template-rows:auto 1fr;min-height:0}
+.subtabs{display:flex;gap:2px;padding:12px 18px 0}
+.subtab{padding:7px 14px;font-size:10px;font-weight:700;letter-spacing:.18em;text-transform:uppercase;
+  color:var(--faint);border-bottom:2px solid transparent}
+.subtab[aria-selected="true"]{color:var(--ink);border-color:var(--accent)}
+.subtab:hover{color:var(--ink2)}
+.subtab:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.scroller{overflow-y:auto;padding:10px 14px 18px;min-height:0}
+.scroller::-webkit-scrollbar{width:6px}.scroller::-webkit-scrollbar-thumb{background:rgba(148,163,184,.2)}
+
+/* combat log */
+.logrow{display:flex;gap:9px;align-items:baseline;
+  padding:7px 4px;border-bottom:1px solid rgba(148,163,184,.07);
+  opacity:0;transform:translateX(10px);animation:logIn .4s var(--ease) forwards}
+@keyframes logIn{to{opacity:1;transform:none}}
+.logrow .who{font-size:11px;font-weight:700;white-space:nowrap}
+.logrow .lgbody{flex:1;min-width:0}
+.logrow .verb{font-size:9px;font-weight:800;letter-spacing:.1em;margin-right:6px}
+.logrow .detail{font-size:11px;color:var(--dim)}
+.logrow .ago{font-family:var(--mono);font-size:10px;color:var(--faint);white-space:nowrap}
+.v-green{color:var(--ok)}.v-cyan{color:var(--cyan)}.v-red{color:var(--danger)}
+.v-amber{color:var(--warn)}.v-magenta{color:var(--magenta)}.v-dim{color:var(--faint)}
+.logrow .kill{width:5px;height:5px;border-radius:50%;align-self:center}
+
+/* objective board lanes */
+.lanes{display:flex;flex-direction:column;gap:12px}
+.lane .lhead{display:flex;align-items:center;gap:8px;margin-bottom:7px}
+.lane .lhead .lt{font-size:10px;font-weight:800;letter-spacing:.16em;text-transform:uppercase}
+.lane .lhead .cn{font-family:var(--mono);font-size:10px;font-weight:700;color:var(--faint)}
+.lane .lhead .line{flex:1;height:1px;background:var(--line)}
+.obj-node{position:relative;display:flex;align-items:center;gap:9px;padding:8px 10px;margin-bottom:5px;
+  background:rgba(8,12,20,.5);border:1px solid var(--line);border-left:2px solid var(--lc,var(--faint));
+  font-size:12px;color:var(--ink2)}
+.obj-node .dot{width:6px;height:6px;flex:none;transform:rotate(45deg);background:var(--lc,var(--faint));box-shadow:0 0 6px var(--lc)}
+.obj-node .owner{margin-left:auto;font-family:var(--mono);font-size:9px;color:var(--faint);white-space:nowrap}
+.obj-node.done{color:var(--dim);text-decoration:line-through;text-decoration-color:rgba(74,222,128,.5)}
+.obj-node.cancel{color:var(--ghost);border-left-color:var(--ghost);opacity:.6}
+
+/* ===== ARMORY VIEW ===== */
+#armory{grid-template-columns:1fr 470px}
+.arm-splash{position:relative;overflow:hidden;background:var(--bg1)}
+.arm-splash .plate{position:absolute;inset:-6%;background-size:cover;background-position:52% 22%;
+  filter:blur(30px) brightness(.32) saturate(.9);transform:scale(1.14)
+    translate3d(calc(var(--mx)*-6px),calc(var(--my)*-4px),0)}
+.arm-splash .fig{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:52% 18%;
+  filter:saturate(.72) contrast(1.04) brightness(.94)
+    drop-shadow(0 0 34px color-mix(in srgb,var(--accent) 26%,transparent));
+  transform:scale(1.04) translate3d(calc(var(--mx)*-10px),calc(var(--my)*-7px),0)}
+.arm-splash .vig{position:absolute;inset:0;pointer-events:none;
+  background:radial-gradient(120% 90% at 45% 32%,transparent 44%,rgba(3,6,12,.9) 100%),
+    linear-gradient(to top,rgba(4,7,14,.95),transparent 46%),
+    linear-gradient(to right,transparent 58%,rgba(4,7,14,.6) 100%)}
+.arm-splash .scan{position:absolute;inset:0;pointer-events:none;opacity:.05;
+  background:repeating-linear-gradient(0deg,#bcd 0 1px,transparent 1px 4px);mix-blend-mode:overlay}
+.arm-splash .rim{position:absolute;inset:0;pointer-events:none;
+  box-shadow:inset 0 0 200px rgba(3,6,12,.92),inset 3px 0 0 color-mix(in srgb,var(--accent) 34%,transparent)}
+.arm-id{position:absolute;left:34px;bottom:34px;right:34px;z-index:3}
+.arm-id .role{font-size:11px;font-weight:800;letter-spacing:.28em;text-transform:uppercase;color:var(--accent);
+  text-shadow:0 0 12px color-mix(in srgb,var(--accent) 60%,transparent)}
+.arm-id h1{font-size:62px;font-weight:800;line-height:.88;letter-spacing:-.02em;text-transform:uppercase;color:#fff;
+  margin-top:6px;text-shadow:0 4px 26px rgba(0,0,0,.85)}
+.arm-id .idbranch{margin-top:10px;font-family:var(--mono);font-size:12px;color:var(--dim)}
+.arm-sig{position:absolute;top:26px;left:30px;z-index:3;display:flex;gap:12px;align-items:center}
+.arm-sig .em{width:64px;height:64px;display:grid;place-items:center;font-size:30px;color:var(--accent);
+  clip-path:polygon(50% 0,93% 25%,93% 75%,50% 100%,7% 75%,7% 25%);
+  border:1px solid var(--accent);background:radial-gradient(circle at 50% 35%,color-mix(in srgb,var(--accent) 32%,transparent),rgba(6,10,18,.9));
+  box-shadow:inset 0 0 22px color-mix(in srgb,var(--accent) 35%,transparent),0 0 26px -6px var(--accent);
+  text-shadow:0 0 14px var(--accent)}
+
+/* build sheet (right) */
+.sheet{border-left:1px solid var(--line);background:var(--glass);backdrop-filter:blur(14px);
+  overflow-y:auto;padding:20px 20px 26px}
+.sheet::-webkit-scrollbar{width:7px}.sheet::-webkit-scrollbar-thumb{background:rgba(148,163,184,.22)}
+.sec{margin-bottom:20px}
+.sec.reveal-stagger>*{opacity:0;transform:translateY(12px);animation:fadeUp .45s var(--ease) forwards;animation-delay:calc(var(--i,0)*55ms)}
+@keyframes fadeUp{to{opacity:1;transform:none}}
+
+/* xp mega */
+.xpblock{display:flex;align-items:center;gap:16px;padding:16px;margin-bottom:20px;
+  border:1px solid color-mix(in srgb,var(--accent) 35%,transparent);
+  background:linear-gradient(120deg,var(--accent-soft),rgba(8,12,20,.6));
+  box-shadow:inset 0 0 30px color-mix(in srgb,var(--accent) 12%,transparent);
+  --n:14px;clip-path:polygon(var(--n) 0,100% 0,100% calc(100% - var(--n)),calc(100% - var(--n)) 100%,0 100%,0 var(--n))}
+.lvlplate{position:relative;width:74px;height:82px;flex:none;display:grid;place-items:center;
+  clip-path:polygon(50% 0,100% 22%,100% 78%,50% 100%,0 78%,0 22%);
+  background:radial-gradient(circle at 50% 32%,color-mix(in srgb,var(--accent) 40%,transparent),rgba(6,10,18,.92));
+  border:1.5px solid var(--accent);box-shadow:inset 0 0 24px color-mix(in srgb,var(--accent) 40%,transparent),0 0 30px -8px var(--accent)}
+.lvlplate .lk{font-size:8px;letter-spacing:.24em;color:var(--dim);position:absolute;top:14px}
+.lvlplate .ln{font-size:38px;font-weight:800;color:#fff;font-family:var(--mono);text-shadow:0 0 16px var(--accent);line-height:1;margin-top:6px}
+.xpmeta{flex:1;min-width:0}
+.xpmeta .top{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:8px}
+.xpmeta .top .m{font-size:13px;font-weight:700;color:var(--ink)}
+.xpmeta .top .m small{color:var(--dim);font-weight:600;font-size:11px}
+.xpmeta .top .nx{font-size:10px;letter-spacing:.16em;text-transform:uppercase;color:var(--faint)}
+.xpbar{position:relative;height:10px;background:rgba(148,163,184,.14);overflow:hidden;
+  clip-path:polygon(5px 0,100% 0,calc(100% - 5px) 100%,0 100%)}
+.xpbar>i{position:absolute;inset:0 auto 0 0;width:0;
+  background:linear-gradient(90deg,color-mix(in srgb,var(--accent) 45%,transparent),var(--accent));
+  box-shadow:0 0 12px var(--accent);transition:width 1.1s var(--ease)}
+.xpbar>i::after{content:"";position:absolute;right:0;top:0;bottom:0;width:3px;background:#fff;
+  box-shadow:0 0 10px 2px #fff;opacity:.85}
+.xpbar .nodes{position:absolute;inset:0;display:flex;justify-content:space-between;padding:0 3px;align-items:center;pointer-events:none}
+.xpbar .nodes i{width:3px;height:3px;background:rgba(4,7,14,.7);transform:rotate(45deg)}
+.xptrail{display:flex;justify-content:space-between;margin-top:6px;font-family:var(--mono);font-size:10px;color:var(--faint)}
+
+/* equip slots big */
+.equip-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+.eslot{position:relative;padding:13px 11px;background:rgba(8,12,20,.6);border:1px solid var(--line);min-height:92px;
+  display:flex;flex-direction:column;
+  --n:12px;clip-path:polygon(var(--n) 0,100% 0,100% calc(100% - var(--n)),calc(100% - var(--n)) 100%,0 100%,0 var(--n))}
+.eslot .ek{font-size:9px;letter-spacing:.16em;text-transform:uppercase;color:var(--faint)}
+.eslot .eicon{font-size:22px;margin:8px 0 6px;color:var(--accent);text-shadow:0 0 12px color-mix(in srgb,var(--accent) 60%,transparent)}
+.eslot .ev{font-size:14px;font-weight:800;color:var(--ink);letter-spacing:.02em;margin-top:auto}
+.eslot .es{font-size:10px;color:var(--dim);margin-top:2px}
+.eslot .kb{position:absolute;top:9px;right:10px;font-family:var(--mono);font-size:9px;color:var(--faint);
+  border:1px solid var(--line);padding:0 4px}
+.eslot.ult{border-color:color-mix(in srgb,var(--accent) 45%,transparent);
+  background:linear-gradient(160deg,var(--accent-soft),rgba(8,12,20,.6));
+  box-shadow:inset 0 0 22px color-mix(in srgb,var(--accent) 14%,transparent)}
+.eslot.rare[data-tier="APEX"]{--t:var(--apex)}
+.eslot.rare[data-tier="ELITE"]{--t:var(--elite)}
+.eslot.rare[data-tier="SCOUT"]{--t:var(--scout)}
+.eslot.rare{border-color:color-mix(in srgb,var(--t) 50%,transparent);
+  box-shadow:inset 0 0 20px color-mix(in srgb,var(--t) 16%,transparent),0 0 20px -10px var(--t)}
+.eslot.rare .eicon,.eslot.rare .ev{color:var(--t);text-shadow:0 0 12px color-mix(in srgb,var(--t) 50%,transparent)}
+.eslot.rare .pips{display:flex;gap:3px;margin-top:8px}
+.eslot.rare .pips i{flex:1;height:5px;background:rgba(148,163,184,.16);clip-path:polygon(3px 0,100% 0,calc(100% - 3px) 100%,0 100%)}
+.eslot.rare .pips i.on{background:var(--t);box-shadow:0 0 6px var(--t)}
+
+/* full doctrine */
+.ultcard{margin-top:10px;padding:12px 14px;border:1px solid color-mix(in srgb,var(--accent) 40%,transparent);
+  background:linear-gradient(120deg,var(--accent-soft),rgba(8,12,20,.55));position:relative;
+  --n:12px;clip-path:polygon(var(--n) 0,100% 0,100% calc(100% - var(--n)),calc(100% - var(--n)) 100%,0 100%,0 var(--n))}
+.ultcard .ut{font-size:10px;font-weight:800;letter-spacing:.2em;text-transform:uppercase;color:var(--accent);margin-bottom:6px}
+.ultcard .ud{font-size:13px;line-height:1.5;color:var(--ink2)}
+
+/* perks / runes */
+.runes{display:flex;flex-direction:column;gap:8px}
+.rune{display:flex;align-items:center;gap:11px;padding:9px 11px;background:rgba(8,12,20,.5);border:1px solid var(--line)}
+.rune .glyph{width:30px;height:30px;flex:none;display:grid;place-items:center;font-size:15px;color:var(--accent);
+  border:1px solid color-mix(in srgb,var(--accent) 40%,transparent);background:var(--accent-soft);
+  clip-path:polygon(50% 0,100% 50%,50% 100%,0 50%)}
+.rune .rt{font-size:12px;font-weight:600;color:var(--ink2);line-height:1.35}
+.rune .rp{margin-left:auto;font-size:9px;font-weight:800;letter-spacing:.12em;color:var(--accent);white-space:nowrap}
+
+/* gear + summons grids */
+.inv-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:9px}
+.inv-cell{position:relative;display:flex;align-items:center;gap:10px;padding:10px 11px;
+  background:rgba(8,12,20,.55);border:1px solid var(--line);
+  --n:10px;clip-path:polygon(var(--n) 0,100% 0,100% calc(100% - var(--n)),calc(100% - var(--n)) 100%,0 100%,0 var(--n))}
+.inv-cell .ii{width:34px;height:34px;flex:none;display:grid;place-items:center;font-size:15px;
+  border:1px solid var(--ic,var(--line2));background:rgba(148,163,184,.06);color:var(--ic,var(--ink))}
+.inv-cell .in{font-size:12px;font-weight:700;color:var(--ink)}
+.inv-cell .is{font-size:9px;letter-spacing:.12em;text-transform:uppercase;color:var(--faint)}
+.inv-cell.gear{--ic:var(--blue)}
+.inv-cell.summon{--ic:var(--accent)}
+.inv-empty{display:flex;align-items:center;justify-content:center;gap:8px;padding:10px;
+  border:1px dashed var(--line2);color:var(--ghost);font-size:11px;letter-spacing:.1em;text-transform:uppercase;
+  --n:10px;clip-path:polygon(var(--n) 0,100% 0,100% calc(100% - var(--n)),calc(100% - var(--n)) 100%,0 100%,0 var(--n))}
+
+/* stats pip block */
+.stats{display:grid;grid-template-columns:1fr 1fr;gap:12px 18px}
+.stat .top{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:5px}
+.stat .sn{font-size:10px;letter-spacing:.14em;text-transform:uppercase;color:var(--dim)}
+.stat .sval{font-family:var(--mono);font-size:14px;font-weight:700;color:var(--ink)}
+.stat .pips{display:flex;gap:3px}
+.stat .pips i{flex:1;height:6px;background:rgba(148,163,184,.14);clip-path:polygon(3px 0,100% 0,calc(100% - 3px) 100%,0 100%)}
+.stat .pips i.on{background:var(--accent);box-shadow:0 0 6px var(--accent)}
+.stat.mono-track .track{height:6px;background:rgba(148,163,184,.14);position:relative;overflow:hidden;
+  clip-path:polygon(3px 0,100% 0,calc(100% - 3px) 100%,0 100%)}
+.stat.mono-track .track>i{position:absolute;inset:0 auto 0 0;width:0;background:var(--accent);
+  box-shadow:0 0 6px var(--accent);transition:width 1s var(--ease)}
+
+/* engine roster */
+.engines{display:flex;flex-wrap:wrap;gap:6px}
+.eng{font-family:var(--mono);font-size:11px;font-weight:600;padding:5px 10px;border:1px solid var(--line);
+  color:var(--faint);background:rgba(148,163,184,.04)}
+.eng.on{color:#050810;background:linear-gradient(180deg,color-mix(in srgb,var(--accent) 92%,white),var(--accent));
+  border-color:var(--accent);box-shadow:0 0 18px -6px var(--accent);font-weight:800}
+
+/* ---- FOOTER -------------------------------------------------------- */
+.foot{grid-area:foot;display:flex;align-items:center;gap:20px;padding:0 22px;
+  border-top:1px solid var(--line);background:rgba(6,10,18,.75);font-size:10px}
+.foot .hint{display:flex;align-items:center;gap:7px;color:var(--faint);letter-spacing:.1em;text-transform:uppercase}
+.foot .kbd{font-family:var(--mono);font-size:10px;color:var(--ink2);border:1px solid var(--line2);
+  padding:1px 6px;background:rgba(148,163,184,.06)}
+.foot .spacer{flex:1}
+.foot .integ{color:var(--amber);font-weight:700;letter-spacing:.14em;text-transform:uppercase;display:flex;align-items:center;gap:7px}
+.foot .integ .em{color:var(--amber)}
+
+/* narrow degrade */
+@media (max-width:1200px){
+  #arena{grid-template-columns:1fr 340px}
+  #armory{grid-template-columns:1fr 400px}
+  .lower h1{font-size:56px}
+  .tabs{margin:0 12px}
+}
+@media (max-width:980px){
+  #arena,#armory{grid-template-columns:1fr}
+  .rightcol,.sheet{display:none}
+}
+
+/* reduced motion — freeze all drift/particles/pulse */
+@media (prefers-reduced-motion:reduce){
+  *{animation:none !important;transition:none !important}
+  .splash-wrap,.arm-splash .fig,.arm-splash .plate,.stage .plate{transform:none !important}
+  .field::before{transition:none}
+  .live .dot,.st-DEPLOYED .sd{animation:none !important}
+  .embers{display:none}
+  .stage.reveal .splash{animation:none !important}
+}
+</style>
+</head>
+<body class="view-arena">
+<div class="field"></div>
+<div class="embers" id="embers" aria-hidden="true"></div>
+
+<div class="app">
+  <!-- ============ HEADER ============ -->
+  <header class="head">
+    <div class="brand">
+      <div class="sig" aria-hidden="true">♛</div>
+      <div>
+        <b>DROVER</b>
+        <div class="sub">THE ARENA</div>
+      </div>
+    </div>
+
+    <nav class="tabs" role="tablist" aria-label="Views">
+      <button class="tab" id="tab-arena" role="tab" aria-selected="true" aria-controls="arena">
+        <span class="glyph">◈</span>Arena
+      </button>
+      <button class="tab" id="tab-armory" role="tab" aria-selected="false" aria-controls="armory">
+        <span class="glyph">⛨</span>Armory
+      </button>
+    </nav>
+
+    <div class="hud">
+      <div class="cell">
+        <div class="k">Mode</div>
+        <div class="v" style="color:var(--amber)">CREATE</div>
+      </div>
+      <div class="cell">
+        <div class="k">Herd</div>
+        <div class="v"><span class="live"><span class="dot"></span>LIVE</span></div>
+      </div>
+      <div class="cell">
+        <div class="k">Mission Clock</div>
+        <div class="v clock">01:42:17</div>
+      </div>
+    </div>
+  </header>
+
+  <!-- ============ SUB-BAR ============ -->
+  <div class="sub">
+    <div class="obj">
+      <span class="mode">OBJECTIVE</span>
+      <span class="otitle">ship the <span class="accent">glassmorphic P3a dashboard</span></span>
+    </div>
+    <div class="progress" title="6 of 16 missions complete">
+      <span class="overline" style="color:var(--faint)">Progress</span>
+      <div class="bar"><i id="matchbar"></i></div>
+      <span class="pct mono">6/16</span>
+    </div>
+    <div class="counts" aria-label="task counts">
+      <span class="cchip q"><span class="n">3</span><span class="l">Queued</span></span>
+      <span class="cchip c"><span class="n">3</span><span class="l">Claimed</span></span>
+      <span class="cchip r"><span class="n">2</span><span class="l">Review</span></span>
+      <span class="cchip d"><span class="n">6</span><span class="l">Done</span></span>
+      <span class="cchip x"><span class="n">2</span><span class="l">Cancelled</span></span>
+    </div>
+    <div class="tempo">
+      <div class="spark" id="spark" aria-label="ops tempo, 60 buckets, peak 11"></div>
+      <div class="tlabel">
+        <div class="k">Ops Tempo · Peak</div>
+        <div class="v">11</div>
+      </div>
+      <div class="tlabel">
+        <div class="k">Reaction</div>
+        <div class="v" style="color:var(--ok)">84ms</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============ BODY ============ -->
+  <div class="body">
+    <!-- roster rail (persists across both views) -->
+    <aside class="rail" id="rail" role="listbox" aria-label="Roster — the herd"></aside>
+
+    <!-- swappable main -->
+    <div class="main">
+      <!-- ===== ARENA ===== -->
+      <section class="view on" id="arena" role="tabpanel" aria-labelledby="tab-arena">
+        <div class="stage" id="stage">
+          <div class="plate" id="stagePlate"></div>
+          <div class="splash-wrap"><img class="splash" id="splashImg" alt="" src=""></div>
+          <div class="scan" aria-hidden="true"></div>
+          <div class="vig" aria-hidden="true"></div>
+          <div class="rim" aria-hidden="true"></div>
+          <div class="sweep" aria-hidden="true"></div>
+
+          <div class="sigil">
+            <div class="ring"><b id="sigilEmblem">♛</b></div>
+            <div class="rk">
+              <div class="k">Rank</div>
+              <div class="v" id="sigilRank">LVL 12</div>
+            </div>
+          </div>
+
+          <div class="lower">
+            <div class="tag">
+              <span class="rule"></span>
+              <span class="role" id="stgRole">ORCHESTRATOR</span>
+              <span class="depl"><span class="rstate st-DEPLOYED" id="stgState" style="position:static"><span class="sd"></span><span id="stgStateT">DEPLOYED</span></span></span>
+            </div>
+            <h1 id="stgName">OVERLORD</h1>
+            <div class="doctrine" id="stgDoctrine"></div>
+            <div class="quickstats">
+              <div class="qs"><div class="k">Missions</div><div class="v" id="qsMissions">6<small> integ</small></div></div>
+              <div class="qs"><div class="k">Level</div><div class="v" id="qsLevel">12</div></div>
+              <div class="qs"><div class="k">Last Seen</div><div class="v" id="qsSeen">2<small>s</small></div></div>
+              <div class="qs"><div class="k">Branch</div><div class="v" id="qsBranch" style="font-size:13px;font-weight:600;color:var(--ink2)">master</div></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- right column: intel + chronicle -->
+        <div class="rightcol">
+          <div class="intel">
+            <div class="panelhead">
+              <span class="h bracket">Loadout Preview</span>
+              <span class="line"></span>
+              <span class="idx" id="intelId">orchestrator</span>
+            </div>
+            <div class="build-row">
+              <div class="slot">
+                <div class="corner mono">ENGINE</div>
+                <div class="sk">Runtime</div>
+                <div class="sv"><span class="gi">◆</span><span id="ipRuntime">claude</span></div>
+              </div>
+              <div class="slot tier" id="ipTier" data-tier="APEX">
+                <div class="sk">Model Tier</div>
+                <div class="sv"><span id="ipModel">opus</span> <span class="tierbadge" id="ipTierBadge">APEX</span></div>
+                <div class="pips" id="ipPips"></div>
+              </div>
+            </div>
+            <div class="doct" id="ipDoctrine"></div>
+            <div class="chips" id="ipPerks"></div>
+            <div class="chips" id="ipGear"></div>
+            <div class="chips" id="ipSummons"></div>
+            <div class="cta">
+              <button class="btn" id="openArmory">Open Armory ▸</button>
+              <button class="btn ghost" id="cycleHero" title="Next hero">↻</button>
+            </div>
+          </div>
+
+          <div class="lower-panel">
+            <div class="subtabs" role="tablist" aria-label="Feed">
+              <button class="subtab" role="tab" aria-selected="true" id="st-chron" data-panel="chron">Chronicle</button>
+              <button class="subtab" role="tab" aria-selected="false" id="st-board" data-panel="board">Objective Board</button>
+            </div>
+            <div class="scroller" id="chron"></div>
+            <div class="scroller" id="board" style="display:none"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ===== ARMORY ===== -->
+      <section class="view" id="armory" role="tabpanel" aria-labelledby="tab-armory" hidden>
+        <div class="arm-splash">
+          <div class="plate" id="armPlate"></div>
+          <img class="fig" id="armImg" alt="" src="">
+          <div class="scan" aria-hidden="true"></div>
+          <div class="vig" aria-hidden="true"></div>
+          <div class="rim" aria-hidden="true"></div>
+          <div class="arm-sig"><div class="em" id="armEmblem">♛</div>
+            <div class="rk"><div class="overline">Signature Class</div>
+              <div style="font-size:16px;font-weight:800;letter-spacing:.1em" id="armClass">ORCHESTRATOR</div></div>
+          </div>
+          <div class="arm-id">
+            <div class="role" id="armRole">ORCHESTRATOR · SOLE INTEGRATOR</div>
+            <h1 id="armName">OVERLORD</h1>
+            <div class="idbranch" id="armBranch">master · sole integrator</div>
+          </div>
+        </div>
+
+        <div class="sheet" id="sheet"></div>
+      </section>
+    </div>
+  </div>
+
+  <!-- ============ FOOTER ============ -->
+  <footer class="foot">
+    <span class="hint"><span class="kbd">↑↓</span> Navigate herd</span>
+    <span class="hint"><span class="kbd">⏎</span> Open armory</span>
+    <span class="hint"><span class="kbd">A</span>/<span class="kbd">R</span> Arena · Armory</span>
+    <span class="spacer"></span>
+    <span class="integ"><span class="em">♛</span> Overlord — sole merge authority · 6 integrations</span>
+  </footer>
+</div>
+
+<script>
+"use strict";
+/* =============================================================
+ *  DATA — every value derives from the brief. No invented totals.
+ * ============================================================= */
+const IMG = {
+  orchestrator:{src:"../../assets/personas/overlord-2.jpg", pos:"50% 30%"},
+  worker:{src:"../../assets/personas/worker.png", pos:"50% 24%"},
+  coder:{src:"../../assets/personas/coder.png", pos:"50% 24%"},
+  reviewer:{src:"../../assets/personas/reviewer.png", pos:"50% 24%"},
+  researcher:{src:"../../assets/personas/researcher.png", pos:"50% 24%"}
+};
+const TIER = {
+  opus:{label:"APEX", pips:3, sub:"Legendary"},
+  sonnet:{label:"ELITE", pips:2, sub:"Epic"},
+  haiku:{label:"SCOUT", pips:1, sub:"Rare"}
+};
+const LOADOUT = {
+  orchestrator:{runtime:"claude", model:"opus",
+    doctrine:"Sole integrator — writing agents never share a tree; the Overlord alone merges.",
+    perks:["Runs the herd to completion — no gates","Sole merge authority","Spawns & nudges the herd"],
+    gear:["socraticode","lean-ctx"], subagents:["code-architect"]},
+  worker:{runtime:"claude", model:"sonnet",
+    doctrine:"Generalist executor — claim any task, deliver in an isolated worktree.",
+    perks:["Worktree + branch isolation","No shared working tree"],
+    gear:["exa"], subagents:[]},
+  coder:{runtime:"claude", model:"opus",
+    doctrine:"Code-only specialist — TDD, no scope creep.",
+    perks:["Strict red→green→commit","Code changes only"],
+    gear:["context7","socraticode"], subagents:[]},
+  reviewer:{runtime:"claude", model:"opus",
+    doctrine:"Two-lens adversarial review — refute before you approve.",
+    perks:["Blocks on -D warnings","Independent verification"],
+    gear:["lean-ctx"], subagents:["code-reviewer"]},
+  researcher:{runtime:"claude", model:"sonnet",
+    doctrine:"Verify, don't fabricate — cross-validate every claim.",
+    perks:["Cross-validates sources","Cites or it didn't happen"],
+    gear:["exa","parallel-search"], subagents:["web-researcher"]}
+};
+const ROSTER = [
+  {id:"orchestrator", cls:"orchestrator", name:"Overlord",   emb:"♛", color:"#F59E0B", state:"DEPLOYED", seen:"2s",  unread:0, missions:6, mUnit:"integrations", level:12, xp:60, branch:"master · sole integrator", group:"COMMAND"},
+  {id:"worker-1",     cls:"worker",       name:"Worker",     emb:"⚔", color:"#22D3EE", state:"DEPLOYED", seen:"3s",  unread:2, missions:5, mUnit:"missions",     level:9,  xp:85, branch:"drover/worker-1", group:"OPERATIVES"},
+  {id:"coder-1",      cls:"coder",        name:"Coder",      emb:"λ", color:"#60A5FA", state:"DEPLOYED", seen:"5s",  unread:0, missions:4, mUnit:"missions",     level:8,  xp:70, branch:"drover/coder-1", group:"OPERATIVES"},
+  {id:"reviewer-1",   cls:"reviewer",     name:"Reviewer",   emb:"◉", color:"#E879F9", state:"DEPLOYED", seen:"8s",  unread:1, missions:3, mUnit:"missions",     level:7,  xp:45, branch:"drover/reviewer-1", group:"OPERATIVES"},
+  {id:"coder-2",      cls:"coder",        name:"Coder",      emb:"λ", color:"#38BDF8", state:"HOLDING",  seen:"38s", unread:0, missions:2, mUnit:"missions",     level:5,  xp:30, branch:"drover/coder-2", group:"OPERATIVES"},
+  {id:"researcher-1", cls:"researcher",   name:"Researcher", emb:"✦", color:"#7DD3FC", state:"DOWN",     seen:"6m",  unread:0, missions:2, mUnit:"missions",     level:4,  xp:40, branch:"drover/researcher-1", group:"RECON"},
+  {id:"worker-2",     cls:"worker",       name:"Worker",     emb:"⚔", color:"#2DD4BF", state:"HOLDING",  seen:"52s", unread:0, missions:1, mUnit:"missions",     level:3,  xp:20, branch:"drover/worker-2", group:"OPERATIVES"}
+];
+const TEMPO = [0,0,1,0,0,2,1,0,3,1,0,0,2,4,1,0,2,1,3,2,0,1,5,3,2,4,1,0,2,6,3,1,4,2,5,3,2,7,4,2,1,3,6,4,8,5,3,2,6,9,5,4,7,3,6,4,8,5,7,11];
+const TEMPO_PEAK = 11;
+const LOG = [
+  {agent:"worker-1",    verb:"MISSION COMPLETE", cl:"v-green",   detail:"wire the watcher → done", ago:"3s"},
+  {agent:"orchestrator",verb:"COMMS",            cl:"v-dim",     detail:"→ coder-1: lift Snapshot read-model", ago:"6s"},
+  {agent:"coder-2",     verb:"CLAIMED",          cl:"v-cyan",    detail:"generate golden fixtures", ago:"14s"},
+  {agent:"coder-1",     verb:"FAILED",           cl:"v-red",     detail:"cargo test failed: 2 assertions", ago:"22s"},
+  {agent:"worker-2",    verb:"LOOP GUARD",       cl:"v-amber",   detail:"loop guard tripped (3 cycles)", ago:"40s"},
+  {agent:"reviewer-1",  verb:"REVIEW",           cl:"v-magenta", detail:"review requested: scaffold crate", ago:"58s"},
+  {agent:"orchestrator",verb:"NUDGE",            cl:"v-amber",   detail:"nudged worker-2 (stalled 45s)", ago:"1m"},
+  {agent:"researcher-1",verb:"LEASE EXPIRED",    cl:"v-amber",   detail:"lease expired: index events", ago:"2m"},
+  {agent:"coder-1",     verb:"MISSION COMPLETE", cl:"v-green",   detail:"read-only Store → done", ago:"3m"},
+  {agent:"reviewer-1",  verb:"COMMS",            cl:"v-dim",     detail:"→ orchestrator: 2 changes requested", ago:"4m"},
+  {agent:"worker-2",    verb:"DEPLOYED",         cl:"v-green",   detail:"worker-2 joined the herd", ago:"5m"},
+  {agent:"worker-1",    verb:"MISSION COMPLETE", cl:"v-green",   detail:"presence thresholds → done", ago:"6m"},
+  {agent:"worker-1",    verb:"CLAIMED",          cl:"v-cyan",    detail:"build persona cards", ago:"7m"},
+  {agent:"coder-1",     verb:"PULSE",            cl:"v-dim",     detail:"coder-1 alive", ago:"8m"}
+];
+const BOARD = {
+  queued:  [{t:"index the events table"},{t:"wire the OTLP exporter"},{t:"add busy_timeout guard"}],
+  claimed: [{t:"build persona cards",owner:"worker-1"},{t:"lift Snapshot read-model",owner:"coder-1"},{t:"generate golden fixtures",owner:"coder-2"}],
+  review:  [{t:"review kanban lanes",owner:"reviewer-1"},{t:"scaffold drover-gui crate",owner:"reviewer-1"}],
+  done:    [{t:"watcher poll loop"},{t:"presence thresholds"},{t:"palette hex map"},{t:"read-only Store"},{t:"DTO derivation"},{t:"recents persistence"}],
+  cancelled:[{t:"cancelled objective"},{t:"cancelled objective"}]
+};
+const ENGINES = ["claude","codex","gemini","opencode","grok","agy","droid","pi","omp","devin"];
+const GEAR_ICON = {socraticode:"⌘","lean-ctx":"⧉",exa:"⌕",context7:"⛃","parallel-search":"⇉"};
+const colorMap = Object.fromEntries(ROSTER.map(r=>[r.id,r.color]));
+const reduceMotion = window.matchMedia("(prefers-reduced-motion:reduce)").matches;
+
+let current = ROSTER[0];
+
+/* ---------- helpers ---------- */
+const $ = s=>document.querySelector(s);
+const el = (t,c,h)=>{const e=document.createElement(t); if(c)e.className=c; if(h!=null)e.innerHTML=h; return e;};
+const soft = hex=>{ // rgba from hex at .16
+  const n=parseInt(hex.slice(1),16); return `rgba(${n>>16&255},${n>>8&255},${n&255},.16)`;};
+function applyAccent(hex){
+  document.body.style.setProperty("--accent",hex);
+  document.body.style.setProperty("--accent-soft",soft(hex));
+}
+
+/* ---------- roster rail ---------- */
+function buildRail(){
+  const rail=$("#rail"); rail.innerHTML="";
+  let lastGroup=null;
+  ROSTER.forEach(r=>{
+    if(r.group!==lastGroup){
+      lastGroup=r.group;
+      const g=el("div","rgroup",`<span class="overline">${r.group}</span><span class="line"></span>`);
+      rail.appendChild(g);
+    }
+    const im=IMG[r.cls];
+    const card=el("button","rcard"+(r.state==="DOWN"?" down":""));
+    card.setAttribute("role","option");
+    card.style.setProperty("--rc",r.color);
+    card.dataset.id=r.id;
+    card.setAttribute("aria-label",`${r.name} — ${r.cls}, level ${r.level}, ${r.state}`);
+    card.innerHTML=`
+      <div class="rport"><img src="${im.src}" alt="" style="object-position:${im.pos}"><span class="remb">${r.emb}</span></div>
+      <div class="rmeta">
+        <div class="rname">${r.name}</div>
+        <div class="rclass">${r.cls}</div>
+        <div class="rline">
+          <span class="rlvl">LV ${r.level}</span>
+          <span class="rxp"><i data-xp="${r.xp}"></i></span>
+        </div>
+      </div>
+      <span class="rstate st-${r.state}"><span class="sd"></span>${r.state}</span>
+      ${r.unread?`<span class="rpip">${r.unread}</span>`:""}
+    `;
+    card.addEventListener("click",()=>selectHero(r.id));
+    card.addEventListener("dblclick",()=>{selectHero(r.id);setView("armory");});
+    rail.appendChild(card);
+  });
+}
+
+/* ---------- tempo sparkline ---------- */
+function buildSpark(){
+  const s=$("#spark"); s.innerHTML="";
+  TEMPO.forEach(v=>{
+    const i=el("i"+(v===TEMPO_PEAK?"":""));
+    if(v===TEMPO_PEAK) i.className="peak";
+    i.dataset.h = (v/TEMPO_PEAK*100);
+    i.style.height="2px";
+    s.appendChild(i);
+  });
+}
+
+/* ---------- chronicle + board ---------- */
+function buildChron(){
+  const c=$("#chron"); c.innerHTML="";
+  LOG.forEach((l,i)=>{
+    const color=colorMap[l.agent]||"#94a3b8";
+    const row=el("div","logrow");
+    row.style.animationDelay=(reduceMotion?0:i*45)+"ms";
+    row.innerHTML=`
+      <span class="who" style="color:${color}">${l.agent}</span>
+      <span class="lgbody"><span class="verb ${l.cl}">${l.verb}</span><span class="detail">${l.detail}</span></span>
+      <span class="ago">${l.ago}</span>`;
+    c.appendChild(row);
+  });
+}
+function buildBoard(){
+  const b=$("#board"); b.innerHTML="";
+  const lanes=[
+    {key:"queued",  lt:"Queued",   c:"#94a3b8", n:BOARD.queued.length},
+    {key:"claimed", lt:"Claimed",  c:"#22d3ee", n:BOARD.claimed.length},
+    {key:"review",  lt:"In Review",c:"#e879f9", n:BOARD.review.length},
+    {key:"done",    lt:"Complete", c:"#4ade80", n:BOARD.done.length},
+    {key:"cancelled",lt:"Cancelled",c:"#475569",n:BOARD.cancelled.length}
+  ];
+  const wrap=el("div","lanes");
+  lanes.forEach(L=>{
+    const lane=el("div","lane");
+    lane.innerHTML=`<div class="lhead"><span class="lt" style="color:${L.c}">${L.lt}</span><span class="cn">${L.n}</span><span class="line"></span></div>`;
+    BOARD[L.key].forEach(task=>{
+      const cancel=L.key==="cancelled", done=L.key==="done";
+      const node=el("div","obj-node"+(done?" done":"")+(cancel?" cancel":""));
+      node.style.setProperty("--lc",L.c);
+      const label=cancel?"— objective cancelled —":task.t;
+      node.innerHTML=`<span class="dot"></span><span>${label}</span>${task.owner?`<span class="owner">${task.owner}</span>`:""}`;
+      lane.appendChild(node);
+    });
+    wrap.appendChild(lane);
+  });
+  b.appendChild(wrap);
+}
+
+/* ---------- select hero → update stage + intel ---------- */
+function chipRow(items,cls,icon){
+  if(!items.length) return `<span class="chip" style="opacity:.5">— none —</span>`;
+  return items.map(x=>`<span class="chip ${cls}"><span class="di">${icon}</span>${x}</span>`).join("");
+}
+function selectHero(id){
+  const r=ROSTER.find(x=>x.id===id); if(!r) return;
+  current=r;
+  applyAccent(r.color);
+  const lo=LOADOUT[r.cls], im=IMG[r.cls], tier=TIER[lo.model];
+
+  // rail current
+  document.querySelectorAll(".rcard").forEach(c=>c.setAttribute("aria-current",c.dataset.id===id?"true":"false"));
+
+  /* stage */
+  const stage=$("#stage");
+  const splash=$("#splashImg");
+  splash.src=im.src; splash.style.objectPosition=im.pos;
+  $("#stagePlate").style.backgroundImage=`url('${im.src}')`;
+  $("#sigilEmblem").textContent=r.emb;
+  $("#sigilRank").textContent="LVL "+r.level;
+  $("#stgRole").textContent=r.cls.toUpperCase();
+  $("#stgName").textContent=r.name.toUpperCase();
+  const stState=$("#stgState"); stState.className="rstate st-"+r.state; stState.style.position="static";
+  $("#stgStateT").textContent=r.state;
+  $("#stgDoctrine").textContent=lo.doctrine;
+  $("#qsMissions").innerHTML=`${r.missions}<small> ${r.mUnit==="integrations"?"integ":"msn"}</small>`;
+  $("#qsLevel").textContent=r.level;
+  $("#qsSeen").innerHTML=r.seen.replace(/([a-z]+)/,"<small>$1</small>");
+  $("#qsBranch").textContent=r.branch.split(" · ")[0];
+
+  // reveal animation
+  if(!reduceMotion){ stage.classList.remove("reveal"); void stage.offsetWidth; stage.classList.add("reveal"); }
+
+  /* intel preview */
+  $("#intelId").textContent=r.id;
+  $("#ipRuntime").textContent=lo.runtime;
+  $("#ipModel").textContent=lo.model;
+  const tw=$("#ipTier"); tw.dataset.tier=tier.label;
+  $("#ipTierBadge").textContent=tier.label;
+  $("#ipPips").innerHTML=[0,1,2].map(i=>`<i class="${i<tier.pips?"on":""}"></i>`).join("");
+  $("#ipDoctrine").textContent=lo.doctrine;
+  $("#ipPerks").innerHTML=chipRow(lo.perks,"","◈");
+  $("#ipGear").innerHTML=lo.gear.length?lo.gear.map(g=>`<span class="chip gear"><span class="di">${GEAR_ICON[g]||"▣"}</span>${g}</span>`).join(""):`<span class="chip" style="opacity:.5">— no gear —</span>`;
+  $("#ipSummons").innerHTML=lo.subagents.length?lo.subagents.map(s=>`<span class="chip summon"><span class="di">✦</span>${s}</span>`).join(""):`<span class="chip" style="opacity:.5">— no summons —</span>`;
+
+  // rail xp animate for selected
+  buildArmory(r,lo,tier,im);
+}
+
+/* ---------- ARMORY character sheet ---------- */
+function buildArmory(r,lo,tier,im){
+  // splash
+  $("#armImg").src=im.src; $("#armImg").style.objectPosition=im.pos;
+  $("#armPlate").style.backgroundImage=`url('${im.src}')`;
+  $("#armEmblem").textContent=r.emb;
+  $("#armClass").textContent=r.cls.toUpperCase();
+  $("#armRole").textContent=r.cls.toUpperCase()+(r.cls==="orchestrator"?" · SOLE INTEGRATOR":"");
+  $("#armName").textContent=r.name.toUpperCase();
+  $("#armBranch").textContent=r.branch;
+
+  const gear=lo.gear, summ=lo.subagents;
+  const gearCells = gear.map(g=>`<div class="inv-cell gear"><span class="ii">${GEAR_ICON[g]||"▣"}</span><div><div class="in">${g}</div><div class="is">MCP · Equipped</div></div></div>`).join("")
+     || `<div class="inv-empty">＋ no gear equipped</div>`;
+  const summCells = summ.length
+     ? summ.map(s=>`<div class="inv-cell summon"><span class="ii">✦</span><div><div class="in">${s}</div><div class="is">Summon · Ready</div></div></div>`).join("")
+     : `<div class="inv-empty">＋ no summons bound</div>`;
+  const perkRunes = lo.perks.map(p=>`<div class="rune"><span class="glyph">◈</span><span class="rt">${p}</span><span class="rp">PASSIVE</span></div>`).join("");
+  const engineChips = ENGINES.map(e=>`<span class="eng ${e===lo.runtime?"on":""}">${e}</span>`).join("");
+  const pip3 = n=>[0,1,2].map(i=>`<i class="${i<n?"on":""}"></i>`).join("");
+
+  // honest stat pips: level scaled to herd-max 12, missions scaled to herd-max 6, xp% direct, tier pips
+  const maxLvl=12, maxMsn=6;
+  const lvlPips = Math.max(1,Math.round(r.level/maxLvl*5));
+  const msnPips = Math.max(1,Math.round(r.missions/maxMsn*5));
+
+  $("#sheet").innerHTML=`
+    <div class="xpblock" role="group" aria-label="Level and experience">
+      <div class="lvlplate"><span class="lk">LEVEL</span><span class="ln">${r.level}</span></div>
+      <div class="xpmeta">
+        <div class="top">
+          <span class="m">${r.missions} <small>${r.mUnit} complete</small></span>
+          <span class="nx">${r.xp}% → LVL ${r.level+1}</span>
+        </div>
+        <div class="xpbar"><i data-xp="${r.xp}"></i>
+          <div class="nodes"><i></i><i></i><i></i><i></i><i></i></div>
+        </div>
+        <div class="xptrail"><span>LVL ${r.level}</span><span>MISSIONS FEED THE LEVEL</span><span>LVL ${r.level+1}</span></div>
+      </div>
+    </div>
+
+    <div class="sec reveal-stagger" style="--i:0">
+      <div class="panelhead"><span class="h bracket">Equipped Build</span><span class="line"></span><span class="idx">${r.id}</span></div>
+      <div class="equip-grid">
+        <div class="eslot" style="--i:0"><span class="kb">01</span><div class="ek">Runtime · Weapon</div><div class="eicon">◆</div><div class="ev">${lo.runtime}</div><div class="es">launch engine</div></div>
+        <div class="eslot rare" data-tier="${tier.label}" style="--i:1"><span class="kb">02</span><div class="ek">Model · Tier</div><div class="eicon">${tier.label==="APEX"?"★":tier.label==="ELITE"?"◈":"✧"}</div><div class="ev">${lo.model}</div><div class="es">${tier.label} · ${tier.sub}</div><div class="pips">${pip3(tier.pips)}</div></div>
+        <div class="eslot ult" style="--i:2"><span class="kb">R</span><div class="ek">Doctrine · Ultimate</div><div class="eicon">⚡</div><div class="ev">${r.cls==="orchestrator"?"INTEGRATE":r.cls==="reviewer"?"ADJUDICATE":r.cls==="researcher"?"VERIFY":r.cls==="coder"?"COMMIT":"EXECUTE"}</div><div class="es">role directive</div></div>
+      </div>
+      <div class="ultcard"><div class="ut">⚡ Ultimate — Doctrine</div><div class="ud">${lo.doctrine}</div></div>
+    </div>
+
+    <div class="sec reveal-stagger" style="--i:1">
+      <div class="panelhead"><span class="h bracket">Passive Runes · Perks</span><span class="line"></span><span class="idx">${lo.perks.length}</span></div>
+      <div class="runes">${perkRunes}</div>
+    </div>
+
+    <div class="sec reveal-stagger" style="--i:2">
+      <div class="panelhead"><span class="h bracket">Equipment · MCP Gear</span><span class="line"></span><span class="idx">${gear.length}</span></div>
+      <div class="inv-grid">${gearCells}</div>
+    </div>
+
+    <div class="sec reveal-stagger" style="--i:3">
+      <div class="panelhead"><span class="h bracket">Summons · Subagents</span><span class="line"></span><span class="idx">${summ.length}</span></div>
+      <div class="inv-grid">${summCells}</div>
+    </div>
+
+    <div class="sec reveal-stagger" style="--i:4">
+      <div class="panelhead"><span class="h bracket">Combat Stats</span><span class="line"></span><span class="idx">${r.state}</span></div>
+      <div class="stats">
+        <div class="stat"><div class="top"><span class="sn">Missions</span><span class="sval">${r.missions}</span></div><div class="pips">${pip3s(msnPips)}</div></div>
+        <div class="stat"><div class="top"><span class="sn">Level</span><span class="sval">${r.level}</span></div><div class="pips">${pip3s(lvlPips)}</div></div>
+        <div class="stat mono-track"><div class="top"><span class="sn">XP to next</span><span class="sval">${r.xp}%</span></div><div class="track"><i data-xp="${r.xp}"></i></div></div>
+        <div class="stat mono-track"><div class="top"><span class="sn">Reaction · avg</span><span class="sval">84ms</span></div><div class="track"><i data-xp="82"></i></div></div>
+        <div class="stat"><div class="top"><span class="sn">Presence</span><span class="sval" style="color:${r.state==='DEPLOYED'?'var(--ok)':r.state==='HOLDING'?'var(--warn)':'var(--faint)'}">${r.state}</span></div><div class="pips">${pip3s(r.state==='DEPLOYED'?5:r.state==='HOLDING'?2:0)}</div></div>
+        <div class="stat"><div class="top"><span class="sn">Unread Comms</span><span class="sval">${r.unread}</span></div><div class="pips">${pip3s(r.unread?Math.min(5,r.unread+1):0)}</div></div>
+      </div>
+    </div>
+
+    <div class="sec reveal-stagger" style="--i:5">
+      <div class="panelhead"><span class="h bracket">Engine Roster · Launchable Runtimes</span><span class="line"></span><span class="idx">${ENGINES.length}</span></div>
+      <div class="engines">${engineChips}</div>
+    </div>
+
+    <div class="cta" style="margin-top:6px">
+      <button class="btn" id="rearmBtn" aria-disabled="true" title="Reads-only in P3a">⚔ Re-Arm · Next Respawn</button>
+      <button class="btn ghost" id="backArena">◂ Arena</button>
+    </div>
+  `;
+
+  // 5-pip helper injected as global (defined below)
+  animateBars();
+  $("#rearmBtn").addEventListener("click",e=>{e.preventDefault(); flashRearm();});
+  $("#backArena").addEventListener("click",()=>setView("arena"));
+}
+// 5-pip generator
+function pip3s(n){return [0,1,2,3,4].map(i=>`<i class="${i<n?"on":""}"></i>`).join("");}
+
+function flashRearm(){
+  const b=$("#rearmBtn"); if(!b||reduceMotion) return;
+  b.animate([{transform:"scale(1)"},{transform:"scale(1.04)"},{transform:"scale(1)"}],{duration:260,easing:"ease-out"});
+}
+
+/* ---------- animate all bars (xp / tracks) ---------- */
+function animateBars(){
+  requestAnimationFrame(()=>{
+    document.querySelectorAll("[data-xp]").forEach(i=>{ i.style.width=i.dataset.xp+"%"; });
+    $("#matchbar").style.width=(6/16*100)+"%";
+    document.querySelectorAll("#spark i").forEach(i=>{ i.style.height=Math.max(2,i.dataset.h*0.26)+"px"; });
+  });
+}
+
+/* ---------- view switching ---------- */
+function setView(v){
+  const arena=v==="arena";
+  $("#tab-arena").setAttribute("aria-selected",arena);
+  $("#tab-armory").setAttribute("aria-selected",!arena);
+  $("#arena").classList.toggle("on",arena);
+  $("#armory").classList.toggle("on",!arena);
+  $("#arena").hidden=!arena; $("#armory").hidden=arena;
+  document.body.classList.toggle("view-arena",arena);
+  document.body.classList.toggle("view-armory",!arena);
+  if(!arena && !reduceMotion){
+    const secs=document.querySelectorAll("#sheet .reveal-stagger");
+    secs.forEach(s=>{s.style.animation="none"; void s.offsetWidth; s.style.animation="";});
+  }
+  animateBars();
+}
+
+/* ---------- sub-tabs (chronicle / board) ---------- */
+function bindSubtabs(){
+  document.querySelectorAll(".subtab").forEach(t=>{
+    t.addEventListener("click",()=>{
+      document.querySelectorAll(".subtab").forEach(x=>x.setAttribute("aria-selected","false"));
+      t.setAttribute("aria-selected","true");
+      const panel=t.dataset.panel;
+      $("#chron").style.display=panel==="chron"?"block":"none";
+      $("#board").style.display=panel==="board"?"block":"none";
+    });
+  });
+}
+
+/* ---------- embers ---------- */
+function buildEmbers(){
+  if(reduceMotion) return;
+  const box=$("#embers");
+  for(let i=0;i<26;i++){
+    const e=el("i","ember");
+    e.style.left=Math.random()*100+"%";
+    const dur=9+Math.random()*12;
+    e.style.animationDuration=dur+"s";
+    e.style.animationDelay=(-Math.random()*dur)+"s";
+    const sz=1+Math.random()*2.4; e.style.width=sz+"px"; e.style.height=sz+"px";
+    box.appendChild(e);
+  }
+}
+
+/* ---------- parallax ---------- */
+function bindParallax(){
+  if(reduceMotion) return;
+  let raf=null,tx=0,ty=0;
+  window.addEventListener("pointermove",ev=>{
+    tx=(ev.clientX/window.innerWidth-.5)*2;
+    ty=(ev.clientY/window.innerHeight-.5)*2;
+    if(raf) return;
+    raf=requestAnimationFrame(()=>{
+      document.body.style.setProperty("--mx",tx.toFixed(3));
+      document.body.style.setProperty("--my",ty.toFixed(3));
+      raf=null;
+    });
+  },{passive:true});
+}
+
+/* ---------- keyboard ---------- */
+function bindKeys(){
+  window.addEventListener("keydown",e=>{
+    if(e.key==="a"||e.key==="A") setView("arena");
+    else if(e.key==="r"||e.key==="R") setView("armory");
+    else if(e.key==="ArrowDown"||e.key==="ArrowUp"){
+      e.preventDefault();
+      const idx=ROSTER.findIndex(x=>x.id===current.id);
+      const next=e.key==="ArrowDown"?(idx+1)%ROSTER.length:(idx-1+ROSTER.length)%ROSTER.length;
+      selectHero(ROSTER[next].id);
+      const card=document.querySelector(`.rcard[data-id="${ROSTER[next].id}"]`);
+      if(card) card.focus();
+    } else if(e.key==="Enter"){
+      if(document.activeElement && document.activeElement.classList.contains("rcard")) setView("armory");
+    }
+  });
+}
+
+/* ---------- boot ---------- */
+function boot(){
+  buildRail();
+  buildSpark();
+  buildChron();
+  buildBoard();
+  buildEmbers();
+  bindSubtabs();
+  bindParallax();
+  bindKeys();
+
+  $("#tab-arena").addEventListener("click",()=>setView("arena"));
+  $("#tab-armory").addEventListener("click",()=>setView("armory"));
+  $("#openArmory").addEventListener("click",()=>setView("armory"));
+  $("#cycleHero").addEventListener("click",()=>{
+    const idx=ROSTER.findIndex(x=>x.id===current.id);
+    selectHero(ROSTER[(idx+1)%ROSTER.length].id);
+  });
+
+  selectHero(ROSTER[0].id);
+  animateBars();
+}
+document.addEventListener("DOMContentLoaded",boot);
+</script>
+</body>
+</html>
