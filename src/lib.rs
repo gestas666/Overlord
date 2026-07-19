@@ -24,7 +24,13 @@ use std::path::{Path, PathBuf};
 
 /// Walk up from cwd looking for a .drover workspace.
 pub fn find_workspace() -> Result<PathBuf> {
-    let mut dir = std::env::current_dir()?;
+    find_workspace_from(&std::env::current_dir()?)
+}
+
+/// Walk up from `start` looking for a .drover workspace — the GUI hands a
+/// picked directory in here (a Dock-launched app has no meaningful cwd).
+pub fn find_workspace_from(start: &Path) -> Result<PathBuf> {
+    let mut dir = start.to_path_buf();
     loop {
         if dir.join(".drover").exists() {
             return Ok(dir);
@@ -68,4 +74,19 @@ pub fn session_name(workspace: &Path) -> String {
         })
         .collect();
     format!("drover-{safe}")
+}
+
+#[cfg(test)]
+mod lib_tests {
+    #[test]
+    fn find_workspace_from_walks_up() {
+        let root = std::env::temp_dir().join(format!("drover-ws-{}", uuid::Uuid::new_v4()));
+        let nested = root.join("a").join("b");
+        std::fs::create_dir_all(root.join(".drover")).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+        assert_eq!(super::find_workspace_from(&nested).unwrap(), root);
+        let stray = std::env::temp_dir().join(format!("drover-none-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&stray).unwrap();
+        assert!(super::find_workspace_from(&stray).is_err());
+    }
 }
