@@ -1,0 +1,546 @@
+<meta charset="utf-8">
+<style>
+/* ============================================================= *
+ *  DROVER — THE HUD (P3b mockup v3)  ·  herd command-view        *
+ *  Main stage = portrait persona cards in a squad grid (herdr-   *
+ *  pane style), flow tracks routed between the cards. Right rail  *
+ *  = herd overview (alerts + pulse + chronicle) / deep AGENT      *
+ *  INSPECTOR on select. Honors the shipped ARENA token system.   *
+ * ============================================================= */
+:root{
+  --bg0:#05070d; --bg1:#0b1120; --bg2:#0e1524;
+  --panel:rgba(12,18,30,.72); --glass:rgba(16,23,38,.66); --panel-solid:#0c1220;
+  --line:rgba(148,163,184,.14); --line2:rgba(148,163,184,.26);
+  --ink:#e2e8f0; --ink2:#cbd5e1; --dim:#94a3b8; --faint:#8b9ab0; --ghost:#72839a;
+  --ok:#4ade80; --warn:#fbbf24; --danger:#f87171;
+  --amber:#f59e0b; --magenta:#e879f9; --cyan:#22d3ee; --blue:#60a5fa;
+  --apex:#f5b942; --elite:#a78bfa; --scout:#4ade80;
+  --ease:cubic-bezier(.16,1,.3,1);
+  --disp:"SF Pro Display",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  --cond:"Arial Narrow","Roboto Condensed","Saira Condensed","Oswald",var(--disp);
+  --mono:ui-monospace,"SF Mono",Menlo,"Cascadia Mono","Roboto Mono",monospace;
+}
+*{box-sizing:border-box}
+#hud{ position:fixed; inset:0; background:
+    radial-gradient(1200px 640px at 44% -10%, rgba(245,158,11,.08), transparent 60%),
+    radial-gradient(900px 720px at 90% 120%, rgba(96,165,250,.07), transparent 60%), var(--bg0);
+  color:var(--ink); font-family:var(--disp); font-size:14px; line-height:1.4;
+  overflow:hidden; -webkit-font-smoothing:antialiased; display:flex; flex-direction:column; }
+#hud::before{ content:""; position:absolute; inset:0; pointer-events:none; z-index:12;
+  background:radial-gradient(130% 125% at 44% 42%, transparent 62%, rgba(0,0,0,.5) 100%); mix-blend-mode:multiply; }
+
+/* nav */
+.nav{ display:flex; align-items:center; gap:20px; padding:12px 20px 11px; border-bottom:1px solid var(--line);
+  position:relative; z-index:13; background:linear-gradient(180deg, rgba(8,12,20,.92), rgba(8,12,20,.4)); }
+.brand{ font-family:var(--cond); font-weight:800; letter-spacing:.14em; text-transform:uppercase; font-size:15px;
+  display:flex; gap:9px; align-items:center; }
+.brand .mk{ color:var(--amber); font-size:16px; filter:drop-shadow(0 0 8px rgba(245,158,11,.6)); }
+.tabs{ display:flex; gap:3px; }
+.tab{ font-size:12px; letter-spacing:.13em; text-transform:uppercase; color:var(--ghost); padding:6px 13px;
+  border-radius:7px; font-weight:600; position:relative; }
+.tab .k{ font-size:9px; opacity:.6; margin-right:6px; font-family:var(--mono); }
+.tab.on{ color:var(--ink); background:var(--glass); box-shadow:inset 0 0 0 1px var(--line2); }
+.tab.on::after{ content:""; position:absolute; left:12px; right:12px; bottom:-12px; height:2px; background:var(--amber);
+  box-shadow:0 0 10px var(--amber); border-radius:2px; }
+.nav .spacer{ flex:1; }
+.alertchip{ display:flex; align-items:center; gap:7px; font-size:11px; letter-spacing:.08em; text-transform:uppercase;
+  color:var(--warn); font-weight:700; font-family:var(--mono); padding:5px 11px; border-radius:20px; cursor:pointer;
+  box-shadow:inset 0 0 0 1px rgba(251,191,36,.32); background:rgba(251,191,36,.06); }
+.alertchip .n{ background:var(--warn); color:#05070d; border-radius:9px; padding:0 6px; font-weight:800; }
+.livepill{ display:flex; align-items:center; gap:8px; font-size:11px; letter-spacing:.14em; text-transform:uppercase;
+  color:var(--ok); font-weight:700; font-family:var(--mono); padding:5px 12px; border-radius:20px;
+  box-shadow:inset 0 0 0 1px rgba(74,222,128,.3); background:rgba(74,222,128,.06); }
+.livepill .d{ width:8px; height:8px; border-radius:50%; background:var(--ok); box-shadow:0 0 10px var(--ok);
+  animation:beat 2.2s var(--ease) infinite; }
+@keyframes beat{ 0%,100%{opacity:1; transform:scale(1)} 50%{opacity:.4; transform:scale(.68)} }
+
+/* metrics strip */
+.metrics{ display:flex; align-items:center; padding:0 20px; height:54px; border-bottom:1px solid var(--line);
+  position:relative; z-index:13; }
+.metrics .goalwrap{ display:flex; align-items:center; gap:13px; flex:1; min-width:0; }
+.metrics .lbl{ font-size:10px; letter-spacing:.2em; text-transform:uppercase; color:var(--dim); }
+.metrics .goal{ font-family:var(--cond); font-weight:700; font-size:17px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.metrics .mode{ font-size:10px; letter-spacing:.14em; text-transform:uppercase; color:var(--amber); padding:3px 8px;
+  border-radius:5px; box-shadow:inset 0 0 0 1px rgba(245,158,11,.35); }
+.tiles{ display:flex; }
+.tile{ display:flex; flex-direction:column; justify-content:center; gap:2px; padding:0 18px; border-left:1px solid var(--line); min-width:78px; }
+.tile .tl{ font-size:9px; letter-spacing:.16em; text-transform:uppercase; color:var(--ghost); }
+.tile .tv{ font-family:var(--mono); font-size:15px; font-weight:600; color:var(--ink); font-variant-numeric:tabular-nums;
+  display:flex; align-items:baseline; gap:4px; }
+.tile .tv small{ font-size:10px; color:var(--dim); font-weight:400; }
+.tile.spark{ min-width:120px; }
+
+/* body */
+.body{ flex:1; display:grid; grid-template-columns:1fr 372px; min-height:0; position:relative; z-index:5; }
+
+/* ---- card-grid stage ---- */
+.stage{ position:relative; min-width:0; display:flex; flex-direction:column; justify-content:center; padding:16px 30px 14px; gap:30px; overflow:hidden; }
+.legend{ position:absolute; left:22px; top:12px; display:flex; gap:16px; z-index:6;
+  font-size:10px; letter-spacing:.09em; text-transform:uppercase; color:var(--dim); }
+.legend .row{ display:flex; align-items:center; gap:8px; }
+.legend .ln{ width:22px; height:0; border-top:2px solid var(--cyan); box-shadow:0 0 6px var(--cyan); }
+.legend .ln.assign{ border-top:2px dashed var(--ghost); box-shadow:none; }
+#tracks{ position:absolute; inset:0; width:100%; height:100%; z-index:1; pointer-events:none; overflow:visible; }
+.band{ display:flex; align-items:stretch; justify-content:center; gap:38px; flex:0 0 auto; position:relative; z-index:2; }
+.bandtag{ position:absolute; left:0; top:50%; transform:translateY(-50%); writing-mode:vertical-rl; rotate:180deg;
+  font-family:var(--cond); font-weight:700; letter-spacing:.3em; text-transform:uppercase; font-size:10px; color:var(--ghost); }
+
+.card{ position:relative; flex:1 1 0; max-width:206px; min-width:0; height:184px; border-radius:14px; overflow:hidden;
+  cursor:pointer; background:var(--panel-solid); box-shadow:inset 0 0 0 1px var(--line2), 0 8px 24px rgba(0,0,0,.45);
+  transition:transform .18s var(--ease), box-shadow .18s var(--ease), opacity .2s var(--ease); }
+.card.cmd{ max-width:250px; height:196px; }
+.card .art{ position:absolute; inset:0; background-size:cover; background-position:50% 18%; }
+.card .scrim{ position:absolute; inset:0; background:
+    linear-gradient(180deg, rgba(5,7,13,0) 30%, rgba(5,7,13,.72) 66%, rgba(5,7,13,.96) 100%); }
+.card .rim{ position:absolute; inset:0; border-radius:14px; box-shadow:inset 0 0 0 1.5px color-mix(in srgb,var(--nc) 60%,transparent),
+    inset 0 -60px 60px -30px color-mix(in srgb,var(--nc) 40%,transparent); pointer-events:none; }
+.card .top{ position:absolute; top:9px; left:9px; right:9px; display:flex; align-items:flex-start; justify-content:space-between; }
+.card .emblem{ width:24px; height:24px; border-radius:7px; display:grid; place-items:center; font-size:13px; color:#05070d;
+  font-weight:800; background:var(--nc); box-shadow:0 0 10px color-mix(in srgb,var(--nc) 65%,transparent); }
+.card .statepill{ display:inline-flex; align-items:center; gap:5px; font-size:9px; font-weight:700; letter-spacing:.08em;
+  text-transform:uppercase; padding:3px 7px; border-radius:20px; background:rgba(5,7,13,.6); }
+.card .statepill .sd{ width:6px; height:6px; border-radius:50%; background:currentColor; box-shadow:0 0 6px currentColor; }
+.sp-dep{ color:var(--ok) } .sp-hold{ color:var(--warn) } .sp-down{ color:var(--ghost) }
+.card .abadge{ position:absolute; top:8px; left:50%; transform:translateX(-50%); display:none; align-items:center; gap:5px;
+  font-family:var(--mono); font-size:9px; font-weight:800; letter-spacing:.06em; text-transform:uppercase; color:#05070d;
+  background:var(--warn); padding:3px 8px; border-radius:11px; box-shadow:0 0 12px var(--warn); z-index:3; }
+.card.flagged .abadge{ display:flex; }
+.card .body{ position:absolute; left:0; right:0; bottom:0; padding:11px 12px 12px; display:flex; flex-direction:column; gap:5px; }
+.card .nm{ font-family:var(--cond); font-weight:800; letter-spacing:.04em; text-transform:uppercase; font-size:16px; line-height:1; }
+.card .sub{ font-size:9px; letter-spacing:.1em; text-transform:uppercase; color:var(--dim); display:flex; gap:6px; align-items:center; }
+.card .sub .tier{ color:#05070d; background:var(--nc); padding:1px 5px; border-radius:4px; font-weight:800; }
+.card .task{ font-size:11px; color:var(--ink2); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+  display:flex; align-items:center; gap:6px; }
+.card .task .tg{ color:var(--nc); }
+.card .task.idle{ color:var(--dim); }
+.card .xp{ height:3px; border-radius:2px; background:rgba(148,163,184,.22); overflow:hidden; margin-top:1px; }
+.card .xp i{ display:block; height:100%; background:var(--nc); box-shadow:0 0 6px var(--nc); }
+.card .lvtag{ position:absolute; bottom:11px; right:12px; font-family:var(--mono); font-size:10px; font-weight:700; color:var(--nc); }
+.card.down .art{ filter:grayscale(1) brightness(.4); }
+.card.down .nm{ color:var(--dim); }
+.card:hover{ transform:translateY(-3px); }
+.card.sel{ transform:translateY(-3px); box-shadow:inset 0 0 0 2px var(--nc), 0 0 26px -4px var(--nc), 0 8px 24px rgba(0,0,0,.5); }
+.stage.hassel .card:not(.sel):not(.adj){ opacity:.4; }
+.card .flash{ position:absolute; inset:0; border-radius:14px; pointer-events:none; opacity:0; box-shadow:inset 0 0 0 2px var(--fc), 0 0 26px -2px var(--fc); }
+.card.hit .flash{ animation:hit .9s var(--ease); }
+@keyframes hit{ 0%{opacity:0} 20%{opacity:1} 100%{opacity:0} }
+
+/* right rail (identical grammar to arena panels) */
+.panel{ border-left:1px solid var(--line); background:linear-gradient(180deg, rgba(8,12,20,.55), rgba(8,12,20,.25));
+  display:flex; flex-direction:column; min-height:0; position:relative; z-index:6; }
+.panel .overview{ display:flex; flex-direction:column; min-height:0; }
+.psec{ border-bottom:1px solid var(--line); }
+.psec h4{ font-size:10px; letter-spacing:.22em; text-transform:uppercase; color:var(--dim); padding:12px 16px 8px;
+  font-weight:700; display:flex; align-items:center; gap:8px; }
+.psec h4 .r{ margin-left:auto; font-family:var(--mono); font-size:10px; color:var(--ghost); letter-spacing:.04em; }
+.alerts{ display:flex; flex-direction:column; padding-bottom:8px; }
+.arow{ display:grid; grid-template-columns:14px 1fr; gap:10px; padding:7px 16px; align-items:start; cursor:pointer; }
+.arow:hover{ background:rgba(148,163,184,.05); }
+.arow .sv{ width:8px; height:8px; border-radius:50%; margin-top:5px; }
+.arow.warn .sv{ background:var(--warn); box-shadow:0 0 8px var(--warn); }
+.arow.danger .sv{ background:var(--danger); box-shadow:0 0 8px var(--danger); }
+.arow .at b{ font-family:var(--cond); font-weight:700; letter-spacing:.04em; text-transform:uppercase; font-size:12px; color:var(--ink); }
+.arow.danger .at b{ color:var(--danger) } .arow.warn .at b{ color:var(--warn) }
+.arow .aa{ font-size:11px; color:var(--faint); }
+.pulse{ display:grid; grid-template-columns:1fr 1fr; gap:1px; background:var(--line); }
+.pcell{ background:var(--bg1); padding:11px 16px; display:flex; flex-direction:column; gap:3px; }
+.pcell .pl{ font-size:9px; letter-spacing:.14em; text-transform:uppercase; color:var(--ghost); }
+.pcell .pv{ font-family:var(--mono); font-size:19px; font-weight:600; color:var(--ink); font-variant-numeric:tabular-nums; }
+.pcell .pv small{ font-size:11px; color:var(--dim); font-weight:400; }
+.feed{ flex:1; overflow:hidden; display:flex; flex-direction:column; }
+.feedlist{ overflow:hidden; padding:4px 0; }
+.ev{ display:grid; grid-template-columns:40px 1fr; gap:9px; padding:6px 16px; align-items:baseline; animation:evin .5s var(--ease); }
+@keyframes evin{ from{opacity:0; transform:translateY(-6px)} to{opacity:1; transform:none} }
+.ev .t{ font-family:var(--mono); font-size:10px; color:var(--ghost); font-variant-numeric:tabular-nums; }
+.ev .vb{ font-family:var(--cond); font-weight:700; letter-spacing:.06em; text-transform:uppercase; font-size:12px; }
+.ev .dt{ font-size:11px; color:var(--faint); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.ev .dt b{ color:var(--ink2); }
+.v-green{ color:var(--ok) } .v-cyan{ color:var(--cyan) } .v-red{ color:var(--danger) }
+.v-amber{ color:var(--warn) } .v-magenta{ color:var(--magenta) } .v-dim{ color:var(--dim) }
+
+/* inspector */
+.insp{ display:none; flex-direction:column; min-height:0; overflow-y:auto; }
+.panel[data-mode="agent"] .overview{ display:none; }
+.panel[data-mode="agent"] .insp{ display:flex; }
+.ihead{ display:flex; gap:13px; padding:16px; align-items:center; border-bottom:1px solid var(--line); position:relative; }
+.ihead .iav{ width:60px; height:60px; border-radius:12px; object-fit:cover; object-position:50% 20%;
+  box-shadow:inset 0 0 0 2px var(--nc), 0 0 14px color-mix(in srgb,var(--nc) 55%,transparent); flex:none; }
+.ihead .who{ display:flex; flex-direction:column; gap:5px; min-width:0; }
+.ihead .who .n{ font-family:var(--cond); font-weight:800; letter-spacing:.05em; text-transform:uppercase; font-size:19px; line-height:1; }
+.ihead .who .cls{ font-size:11px; color:var(--dim); letter-spacing:.06em; text-transform:uppercase; display:flex; align-items:center; gap:7px; }
+.ihead .who .cls .em{ color:var(--nc); font-weight:800; }
+.statepill2{ display:inline-flex; align-items:center; gap:6px; font-size:10px; font-weight:700; letter-spacing:.1em;
+  text-transform:uppercase; padding:3px 9px; border-radius:20px; width:fit-content; }
+.statepill2 .sd{ width:7px; height:7px; border-radius:50%; background:currentColor; box-shadow:0 0 7px currentColor; }
+.iclose{ position:absolute; top:12px; right:12px; font-family:var(--mono); font-size:11px; color:var(--dim); cursor:pointer;
+  padding:4px 9px; border-radius:6px; box-shadow:inset 0 0 0 1px var(--line2); }
+.iclose:hover{ color:var(--ink); }
+.irow{ padding:11px 16px; border-bottom:1px solid var(--line); display:flex; flex-direction:column; gap:7px; }
+.irow .k{ font-size:9px; letter-spacing:.2em; text-transform:uppercase; color:var(--ghost); }
+.taskline{ display:flex; align-items:center; gap:9px; flex-wrap:wrap; }
+.taskline .tt{ font-size:13px; color:var(--ink); font-weight:600; }
+.taskline .tid{ font-family:var(--mono); font-size:10px; color:var(--dim); }
+.stpill{ font-size:9px; font-weight:700; letter-spacing:.08em; text-transform:uppercase; padding:2px 7px; border-radius:5px; color:#05070d; }
+.lease{ height:4px; border-radius:2px; background:rgba(148,163,184,.18); overflow:hidden; margin-top:3px; }
+.lease i{ display:block; height:100%; border-radius:2px; }
+.leaselbl{ font-family:var(--mono); font-size:10px; color:var(--dim); }
+.chips{ display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
+.chip{ font-size:11px; font-weight:600; padding:4px 9px; border-radius:6px; box-shadow:inset 0 0 0 1px var(--line); color:var(--ink2); display:flex; align-items:center; gap:6px; }
+.chip .di{ font-size:10px; color:var(--nc); }
+.chip.gear{ box-shadow:inset 0 0 0 1px rgba(96,165,250,.3); color:#bcd7ff; }
+.chip.summon{ box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--nc) 40%,transparent); }
+.tierbadge{ font-family:var(--cond); font-weight:800; letter-spacing:.08em; font-size:13px; padding:3px 10px; border-radius:6px; color:#05070d; }
+.tier-APEX{ background:var(--apex) } .tier-ELITE{ background:var(--elite) } .tier-SCOUT{ background:var(--scout) }
+.doctrine{ font-size:11px; color:var(--faint); font-style:italic; line-height:1.45; }
+.comm{ display:flex; gap:8px; align-items:baseline; font-size:11px; }
+.comm .ar{ font-family:var(--mono); font-weight:700; }
+.comm.out .ar{ color:var(--cyan) } .comm.in .ar{ color:var(--magenta) }
+.comm .cx{ color:var(--ink2); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.statgrid{ display:grid; grid-template-columns:repeat(3,1fr); gap:12px; }
+.stat .sl{ font-size:9px; letter-spacing:.1em; text-transform:uppercase; color:var(--ghost); display:block; }
+.stat .sv{ font-family:var(--mono); font-size:14px; font-weight:600; color:var(--ink); }
+.stat .sv b{ color:var(--nc); }
+.mini .m{ display:grid; grid-template-columns:44px 1fr; gap:8px; padding:5px 0; align-items:baseline; border-top:1px solid rgba(148,163,184,.07); }
+.mini .m:first-child{ border-top:none; }
+.mini .mt{ font-family:var(--mono); font-size:10px; color:var(--ghost); }
+.mini .mv{ font-size:11px; color:var(--faint); }
+
+/* footer */
+.foot{ display:flex; align-items:center; gap:18px; padding:8px 20px; border-top:1px solid var(--line); position:relative; z-index:13; background:rgba(8,12,20,.6); }
+.foot .hint{ font-size:11px; color:var(--dim); display:flex; align-items:center; gap:7px; }
+.kbd{ font-family:var(--mono); font-size:10px; color:var(--ink2); padding:2px 6px; border-radius:5px; box-shadow:inset 0 0 0 1px var(--line2); background:rgba(148,163,184,.08); }
+.foot .spacer{ flex:1; }
+.foot .note{ font-size:10px; letter-spacing:.12em; text-transform:uppercase; color:var(--ghost); }
+@media (prefers-reduced-motion: reduce){ .livepill .d{ animation:none } }
+</style>
+
+<div id="hud">
+  <div class="nav">
+    <div class="brand"><span class="mk">♛</span> Drover</div>
+    <div class="tabs">
+      <div class="tab"><span class="k">1</span>Arena</div>
+      <div class="tab"><span class="k">2</span>Armory</div>
+      <div class="tab on"><span class="k">3</span>HUD</div>
+    </div>
+    <div class="spacer"></div>
+    <div class="alertchip" id="alertchip"><span class="n">5</span> Alerts</div>
+    <div class="livepill"><span class="d"></span> Live · 25ms</div>
+  </div>
+
+  <div class="metrics">
+    <div class="goalwrap">
+      <span class="lbl">Objective</span>
+      <span class="goal">Ship the arena hero-select</span>
+      <span class="mode">create</span>
+    </div>
+    <div class="tiles">
+      <div class="tile spark"><span class="tl">Ops tempo</span><div class="spark" id="spark"></div></div>
+      <div class="tile"><span class="tl">Tasks</span><span class="tv">6<small>/16</small></span></div>
+      <div class="tile"><span class="tl">Delivery</span><span class="tv">84<small>ms</small></span></div>
+      <div class="tile"><span class="tl">Active</span><span class="tv">5<small>/7</small></span></div>
+      <div class="tile"><span class="tl">Elapsed</span><span class="tv" id="clock">00:31:12</span></div>
+    </div>
+  </div>
+
+  <div class="body">
+    <div class="stage" id="stage">
+      <div class="legend">
+        <div class="row"><span class="ln"></span> message flow</div>
+        <div class="row"><span class="ln assign"></span> task assignment</div>
+      </div>
+      <svg id="tracks" preserveAspectRatio="none" aria-hidden="true"></svg>
+      <!-- bands injected by JS -->
+    </div>
+
+    <aside class="panel" id="panel" data-mode="overview">
+      <div class="overview">
+        <div class="psec">
+          <h4>System Alerts <span class="r">5 active</span></h4>
+          <div class="alerts" id="alerts"></div>
+        </div>
+        <div class="psec">
+          <h4>Herd Pulse</h4>
+          <div class="pulse">
+            <div class="pcell"><span class="pl">Throughput 60s</span><span class="pv">4.1<small>/s peak 11</small></span></div>
+            <div class="pcell"><span class="pl">Avg delivery</span><span class="pv">84<small>ms</small></span></div>
+            <div class="pcell"><span class="pl">Tasks complete</span><span class="pv">6<small>/16</small></span></div>
+            <div class="pcell"><span class="pl">Agents live</span><span class="pv">5<small>/7</small></span></div>
+          </div>
+        </div>
+        <div class="psec feed">
+          <h4>Chronicle <span class="r">live</span></h4>
+          <div class="feedlist" id="feed"></div>
+        </div>
+      </div>
+      <div class="insp" id="insp"></div>
+    </aside>
+  </div>
+
+  <div class="foot">
+    <span class="hint"><span class="kbd">1</span><span class="kbd">2</span><span class="kbd">3</span> Arena · Armory · HUD</span>
+    <span class="hint"><span class="kbd">click</span> Inspect agent</span>
+    <span class="hint"><span class="kbd">esc</span> Back to overview</span>
+    <span class="spacer"></span>
+    <span class="note">Mockup · flow illustrative · every field maps to real herd data</span>
+  </div>
+</div>
+
+<script>
+const PERSONAS = __PERSONAS__;
+const SVGNS="http://www.w3.org/2000/svg";
+
+const NODES = [
+  {id:"orchestrator", cls:"orchestrator", emblem:"♛", color:"#f59e0b", squad:"COMMAND", state:"DEPLOYED",
+   lv:3, xp:40, missions:6, mission_unit:"integrations", pass:100, vel:1.5, branch:null,
+   runtime:"claude", model:"opus", tier:"APEX", gear:["socraticode","lean-ctx"], summons:["code-architect"],
+   doctrine:"Sole integrator — writing agents never share a tree; the Overlord alone merges.",
+   task:"Integrating reviewer-1's verdict", tid:"—", tstatus:"integrating", lease:null,
+   out:["→ worker-1 · claim t-c00001","→ coder-2 · rebase onto master"], inb:["← reviewer-1 · verdict READY"],
+   act:[["task_done","integrated t-d00006","5s"],["send","dispatched worker-2","41s"],["goal_set","create mode","31m"]]},
+  {id:"worker-1", cls:"worker", emblem:"⚔", color:"#38bdf8", squad:"OPERATIVES", state:"DEPLOYED",
+   lv:2, xp:100, missions:5, mission_unit:"missions", pass:83, vel:2.1, branch:"drover/worker-1",
+   runtime:"claude", model:"sonnet", tier:"ELITE", gear:["exa"], summons:[],
+   doctrine:"Generalist executor — claim any task, deliver in an isolated worktree.",
+   task:"build persona cards", tid:"t-c00001", tstatus:"claimed", lease:0.74,
+   out:["→ reviewer-1 · submit for review"], inb:["← orchestrator · claim t-c00001"],
+   act:[["loop_break","repeat guard tripped","10s"],["task_claim","t-c00001","2m"],["task_done","t-d00005","16m"]], alert:"loop"},
+  {id:"coder-1", cls:"coder", emblem:"λ", color:"#60a5fa", squad:"OPERATIVES", state:"DEPLOYED",
+   lv:3, xp:80, missions:4, mission_unit:"missions", pass:100, vel:1.7, branch:"drover/coder-1",
+   runtime:"claude", model:"opus", tier:"APEX", gear:["context7","socraticode"], summons:[],
+   doctrine:"Code-only specialist — strict red→green→commit, no scope creep.",
+   task:"assemble the roster rail", tid:"t-c00003", tstatus:"claimed", lease:0.55,
+   out:["→ reviewer-1 · port arena tokens"], inb:["← orchestrator · claim t-c00003"],
+   act:[["task_claim","t-c00003","4m"],["task_done","t-d00001","19m"],["task_done","t-d00003","24m"]]},
+  {id:"coder-2", cls:"coder", emblem:"λ", color:"#22d3ee", squad:"OPERATIVES", state:"HOLDING",
+   lv:2, xp:40, missions:2, mission_unit:"missions", pass:67, vel:0.9, branch:"drover/coder-2",
+   runtime:"claude", model:"opus", tier:"APEX", gear:["context7","socraticode"], summons:[],
+   doctrine:"Code-only specialist — strict red→green→commit, no scope creep.",
+   task:"port arena tokens", tid:"t-c00002", tstatus:"claimed", lease:0.11,
+   out:["→ orchestrator · needs rebase"], inb:["← researcher-1 · G6 vs React Flow"],
+   act:[["momentum","slowing — 90s idle","30s"],["task_claim","t-c00002","9m"],["task_done","t-d00004","28m"]], alert:"lease"},
+  {id:"worker-2", cls:"worker", emblem:"⚔", color:"#818cf8", squad:"OPERATIVES", state:"HOLDING",
+   lv:2, xp:20, missions:1, mission_unit:"missions", pass:100, vel:0.5, branch:"drover/worker-2",
+   runtime:"claude", model:"sonnet", tier:"ELITE", gear:["exa"], summons:[],
+   doctrine:"Generalist executor — claim any task, deliver in an isolated worktree.",
+   task:null, tid:null, tstatus:"idle", lease:null, out:[], inb:["← orchestrator · claim a task"],
+   act:[["nudge","idle 46s — supervisor nudge","3s"],["task_done","t-d00006","15m"]], alert:"idle"},
+  {id:"reviewer-1", cls:"reviewer", emblem:"◉", color:"#e879f9", squad:"RECON", state:"DEPLOYED",
+   lv:2, xp:60, missions:3, mission_unit:"reviews", pass:100, vel:1.2, branch:null,
+   runtime:"claude", model:"opus", tier:"APEX", gear:["lean-ctx"], summons:["code-reviewer"],
+   doctrine:"Two-lens adversarial review — refute before you approve. Blocks on -D warnings.",
+   task:"review kanban lanes", tid:"t-r00001", tstatus:"review", lease:0.4,
+   out:["→ orchestrator · verdict READY"], inb:["← worker-1 · submit for review","← coder-1 · port arena tokens"],
+   act:[["task_review","t-r00001","just now"],["task_done","t-r00000","6m"]], alert:"bottleneck"},
+  {id:"researcher-1", cls:"researcher", emblem:"✦", color:"#4ade80", squad:"RECON", state:"DOWN",
+   lv:2, xp:40, missions:2, mission_unit:"briefs", pass:100, vel:0.3, branch:null,
+   runtime:"claude", model:"sonnet", tier:"ELITE", gear:["exa","parallel-search"], summons:["web-researcher"],
+   doctrine:"Verify, don't fabricate — cross-validate every claim, cite or it didn't happen.",
+   task:null, tid:null, tstatus:"down", lease:null, out:["→ coder-2 · G6 vs React Flow findings"], inb:[],
+   act:[["leave","last seen 10m ago","10m"],["send","→ coder-2 findings","11m"]], alert:"down"},
+];
+const N = Object.fromEntries(NODES.map(n=>[n.id,n]));
+const SQUADS = [["COMMAND",["orchestrator"]],["OPERATIVES",["worker-1","coder-1","coder-2","worker-2"]],["RECON",["reviewer-1","researcher-1"]]];
+
+// route: down (src bottom→tgt top) · up (src top→tgt bottom) · leftReturn (around left)
+const EDGES = [
+  {from:"orchestrator", to:"worker-1", kind:"assign", route:"down"},
+  {from:"orchestrator", to:"coder-1",  kind:"assign", route:"down"},
+  {from:"orchestrator", to:"coder-2",  kind:"assign", route:"down"},
+  {from:"orchestrator", to:"worker-2", kind:"assign", route:"down"},
+  {from:"worker-1", to:"reviewer-1", kind:"msg", route:"down"},
+  {from:"coder-1",  to:"reviewer-1", kind:"msg", route:"down"},
+  {from:"coder-2",  to:"reviewer-1", kind:"msg", route:"down"},
+  {from:"reviewer-1", to:"orchestrator", kind:"msg", route:"leftReturn"},
+  {from:"researcher-1", to:"coder-2", kind:"msg", route:"up"},
+];
+const ALERTS = [
+  {sev:"danger", node:"researcher-1", head:"researcher-1 DOWN", body:"Last seen 10m ago · relaunch to resume"},
+  {sev:"warn",   node:"reviewer-1",   head:"Review bottleneck", body:"reviewer-1 · 3 tasks converging"},
+  {sev:"warn",   node:"coder-2",      head:"Lease expiring",    body:"coder-2 · t-c00002 · 1:40 left"},
+  {sev:"warn",   node:"worker-1",     head:"Loop guard tripped", body:"worker-1 · repeat detected, nudged"},
+  {sev:"warn",   node:"worker-2",     head:"Agent idle",        body:"worker-2 · 46s silent · nudged"},
+];
+
+const stage=document.getElementById("stage");
+const tracks=document.getElementById("tracks");
+const panel=document.getElementById("panel");
+function reduced(){ return matchMedia("(prefers-reduced-motion: reduce)").matches; }
+function statepillCls(s){ return s==="DEPLOYED"?"sp-dep":s==="HOLDING"?"sp-hold":"sp-down"; }
+function statusHex(s){ return {claimed:"#22d3ee",review:"#e879f9",queued:"#64748b",done:"#4ade80",integrating:"#f59e0b",idle:"#64748b",down:"#72839a"}[s]||"#64748b"; }
+
+// ---- render card grid ----
+SQUADS.forEach(([squad,ids])=>{
+  const band=document.createElement("div"); band.className="band";
+  band.innerHTML=`<span class="bandtag">${squad}</span>`;
+  ids.forEach(id=>{
+    const n=N[id];
+    const card=document.createElement("div");
+    card.className="card"+(squad==="COMMAND"?" cmd":"")+(n.state==="DOWN"?" down":"")+(n.alert?" flagged":"");
+    card.style.setProperty("--nc",n.color); card.dataset.id=id;
+    const stc=statepillCls(n.state);
+    const taskTxt = n.task ? `<span class="tg">▸</span>${n.task}` : (n.state==="DOWN"?"offline":"idle — awaiting task");
+    card.innerHTML=`
+      <div class="art" style="background-image:url('${PERSONAS[n.cls]||PERSONAS.worker}')"></div>
+      <div class="scrim"></div><div class="rim"></div>
+      <div class="abadge">! ${ (n.alert||'').toUpperCase() }</div>
+      <div class="top">
+        <span class="emblem">${n.emblem}</span>
+        <span class="statepill ${stc}"><span class="sd"></span>${n.state}</span>
+      </div>
+      <div class="lvtag">LV ${n.lv}</div>
+      <div class="body">
+        <div class="nm">${n.id}</div>
+        <div class="sub">${n.squad} <span class="tier">${n.tier}</span></div>
+        <div class="task${n.task?'':' idle'}">${taskTxt}</div>
+        <div class="xp"><i style="width:${n.xp}%"></i></div>
+      </div>
+      <div class="flash"></div>`;
+    card.addEventListener("click",()=>selectNode(id));
+    n._el=card; band.appendChild(card);
+  });
+  stage.appendChild(band);
+});
+
+// ---- flow tracks between cards (measured at runtime) ----
+const defs=document.createElementNS(SVGNS,"defs");
+defs.innerHTML=`<filter id="glow" x="-140%" y="-140%" width="380%" height="380%"><feGaussianBlur stdDeviation="2.2" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>`;
+tracks.appendChild(defs);
+let edgePaths=[]; // {edge, path}
+function anchor(rect, side, sref){ // side rel to stage
+  const cx=rect.left-sref.left+rect.width/2, l=rect.left-sref.left, r=rect.right-sref.left;
+  const t=rect.top-sref.top, b=rect.bottom-sref.top, cy=rect.top-sref.top+rect.height/2;
+  return {top:[cx,t], bottom:[cx,b], left:[l,cy], right:[r,cy]}[side];
+}
+function buildTracks(){
+  [...tracks.querySelectorAll("path,circle")].forEach(e=>e.remove());
+  edgePaths=[];
+  const sref=stage.getBoundingClientRect();
+  tracks.setAttribute("viewBox",`0 0 ${sref.width} ${sref.height}`);
+  const R=id=>N[id]._el.getBoundingClientRect();
+  EDGES.forEach((e,i)=>{
+    const a=R(e.from), b=R(e.to); let d;
+    if(e.route==="down"){ const [sx,sy]=anchor(a,"bottom",sref),[tx,ty]=anchor(b,"top",sref);
+      const my=(sy+ty)/2; d=`M ${sx} ${sy} C ${sx} ${my} ${tx} ${my} ${tx} ${ty}`; }
+    else if(e.route==="up"){ const [sx,sy]=anchor(a,"top",sref),[tx,ty]=anchor(b,"bottom",sref);
+      const my=(sy+ty)/2; d=`M ${sx} ${sy} C ${sx} ${my} ${tx} ${my} ${tx} ${ty}`; }
+    else { const [sx,sy]=anchor(a,"left",sref),[tx,ty]=anchor(b,"left",sref); const lx=Math.min(sx,tx)-26;
+      d=`M ${sx} ${sy} C ${lx} ${sy} ${lx} ${ty} ${tx} ${ty}`; }
+    const p=document.createElementNS(SVGNS,"path"); p.setAttribute("id",`trk${i}`); p.setAttribute("d",d); p.setAttribute("fill","none");
+    if(e.kind==="assign"){ p.setAttribute("stroke","rgba(130,148,170,.46)"); p.setAttribute("stroke-width","1.5"); p.setAttribute("stroke-dasharray","3 7"); }
+    else { p.setAttribute("stroke",hexA(N[e.from].color,.52)); p.setAttribute("stroke-width","2.2"); }
+    p.dataset.from=e.from; p.dataset.to=e.to; p.dataset.kind=e.kind;
+    tracks.appendChild(p); e._i=i; edgePaths.push({edge:e,path:p});
+    if(e.kind==="msg" && !reduced()) for(let k=0;k<4;k++) spawnParticle(e,N[e.from].color,2.6,2.8,(k/4)*2.8,true);
+  });
+  if(selected) applyHighlight(selected);
+}
+function hexA(hex,a){ const n=parseInt(hex.replace("#",""),16); return `rgba(${(n>>16)&255},${(n>>8)&255},${n&255},${a})`; }
+function spawnParticle(edge,color,r,dur,begin,loop){
+  const c=document.createElementNS(SVGNS,"circle"); c.setAttribute("r",r); c.setAttribute("fill",color); c.setAttribute("filter","url(#glow)");
+  const an=document.createElementNS(SVGNS,"animateMotion"); an.setAttribute("dur",dur+"s"); an.setAttribute("begin",(begin||0)+"s"); an.setAttribute("rotate","auto");
+  if(loop) an.setAttribute("repeatCount","indefinite"); else { an.setAttribute("repeatCount","1"); an.setAttribute("fill","freeze"); }
+  const mp=document.createElementNS(SVGNS,"mpath"); mp.setAttribute("href",`#trk${edge._i}`); mp.setAttributeNS("http://www.w3.org/1999/xlink","href",`#trk${edge._i}`);
+  an.appendChild(mp); c.appendChild(an); tracks.appendChild(c);
+  if(!loop) setTimeout(()=>c.remove(),dur*1000+400);
+}
+
+// ---- selection ----
+let selected=null;
+function neighborsOf(id){ const s=new Set(); EDGES.forEach(e=>{ if(e.from===id)s.add(e.to); if(e.to===id)s.add(e.from); }); return s; }
+function applyHighlight(id){
+  const nb=neighborsOf(id);
+  NODES.forEach(m=> m._el.classList.toggle("adj", nb.has(m.id)));
+  N[id]._el.classList.add("sel");
+  edgePaths.forEach(({edge,path})=>{ const inc=edge.from===id||edge.to===id;
+    path.style.opacity=inc?"1":"0.12"; if(inc&&edge.kind==="msg") path.setAttribute("stroke-width","2.4"); else if(edge.kind==="msg") path.setAttribute("stroke-width","2.2"); });
+}
+function selectNode(id){
+  selected=id; NODES.forEach(m=> m._el.classList.remove("sel","adj"));
+  stage.classList.add("hassel"); applyHighlight(id); renderInspector(N[id]); panel.dataset.mode="agent"; pulseNode(id,N[id].color);
+}
+function clearSel(){ selected=null; NODES.forEach(m=> m._el.classList.remove("sel","adj")); stage.classList.remove("hassel");
+  edgePaths.forEach(({edge,path})=>{ path.style.opacity="1"; if(edge.kind==="msg") path.setAttribute("stroke-width","2.2"); }); panel.dataset.mode="overview"; }
+function pulseNode(id,color){ const n=N[id]; if(!n)return; n._el.style.setProperty("--fc",color); n._el.classList.remove("hit"); void n._el.offsetWidth; n._el.classList.add("hit"); }
+addEventListener("keydown",e=>{ if(e.key==="Escape") clearSel(); });
+document.getElementById("alertchip").addEventListener("click",clearSel);
+
+// ---- inspector ----
+const VERB={ task_claim:["CLAIMED","v-cyan"], send:["COMMS","v-dim"], task_review:["REVIEW","v-magenta"],
+  task_done:["MISSION COMPLETE","v-green"], nudge:["NUDGE","v-amber"], loop_break:["LOOP GUARD","v-amber"],
+  task_fail:["FAILED","v-red"], agent_join:["DEPLOYED","v-green"], momentum:["MOMENTUM","v-amber"], leave:["LEFT","v-dim"], goal_set:["GOAL SET","v-amber"] };
+function renderInspector(n){
+  const insp=document.getElementById("insp"); insp.style.setProperty("--nc",n.color);
+  const gear=n.gear.map(g=>`<span class="chip gear"><span class="di">▪</span>${g}</span>`).join("")||'<span class="chip" style="opacity:.5">none</span>';
+  const sum=n.summons.map(s=>`<span class="chip summon"><span class="di">✦</span>${s}</span>`).join("")||'<span class="chip" style="opacity:.5">none</span>';
+  const taskBlock = n.task ? `<div class="taskline"><span class="tt">${n.task}</span><span class="tid">${n.tid}</span>
+      <span class="stpill" style="background:${statusHex(n.tstatus)}">${n.tstatus}</span></div>
+      ${n.lease!=null?`<div class="lease"><i style="width:${Math.round(n.lease*100)}%;background:${n.lease<.2?'var(--danger)':n.lease<.4?'var(--warn)':'var(--ok)'}"></i></div>
+      <span class="leaselbl">lease ${Math.floor(n.lease*15)}:${String(Math.round((n.lease*15%1)*60)).padStart(2,"0")} remaining</span>`:''}`
+    : `<div class="taskline"><span class="tt" style="color:var(--dim)">${n.state==="DOWN"?"Offline — no active task":"Idle — awaiting assignment"}</span></div>`;
+  const comms=[...n.out.map(t=>`<div class="comm out"><span class="ar">▲</span><span class="cx">${t}</span></div>`),
+    ...n.inb.map(t=>`<div class="comm in"><span class="ar">▼</span><span class="cx">${t}</span></div>`)].join("")||`<div class="comm"><span class="cx" style="color:var(--dim)">no recent comms</span></div>`;
+  const acts=n.act.map(a=>{const v=VERB[a[0]]||["PULSE","v-dim"];return `<div class="m"><span class="mt">${a[2]}</span><span class="mv"><span class="vb ${v[1]}">${v[0]}</span> ${a[1]}</span></div>`;}).join("");
+  insp.innerHTML=`
+    <div class="ihead">
+      <img class="iav" src="${PERSONAS[n.cls]||PERSONAS.worker}" alt="${n.id}"/>
+      <div class="who"><span class="n">${n.id}</span>
+        <span class="cls"><span class="em">${n.emblem}</span> ${n.cls} · ${n.squad}</span>
+        <span class="statepill2 ${statepillCls(n.state)}"><span class="sd"></span>${n.state}</span></div>
+      <span class="iclose" id="iclose">esc ✕</span>
+    </div>
+    <div class="irow"><span class="k">Current task</span>${taskBlock}</div>
+    <div class="irow"><span class="k">Loadout</span>
+      <div class="chips"><span class="tierbadge tier-${n.tier}">${n.tier}</span>
+        <span class="chip"><span class="di">◆</span>${n.runtime} · ${n.model}</span>${n.branch?`<span class="chip"><span class="di">⑂</span>${n.branch}</span>`:''}</div>
+      <div class="chips"><span class="k" style="width:34px">Gear</span>${gear}</div>
+      <div class="chips"><span class="k" style="width:34px">Summons</span>${sum}</div>
+      <div class="doctrine">“${n.doctrine}”</div></div>
+    <div class="irow"><span class="k">Recent comms</span>${comms}</div>
+    <div class="irow"><span class="k">Stats</span><div class="statgrid">
+      <div class="stat"><span class="sl">Level</span><span class="sv"><b>${n.lv}</b> · ${n.xp}%</span></div>
+      <div class="stat"><span class="sl">${n.mission_unit}</span><span class="sv">${n.missions}</span></div>
+      <div class="stat"><span class="sl">Pass rate</span><span class="sv">${n.pass}%</span></div></div></div>
+    <div class="irow"><span class="k">Recent activity</span><div class="mini">${acts}</div></div>`;
+  document.getElementById("iclose").addEventListener("click",clearSel);
+}
+
+// ---- alerts ----
+const alertsEl=document.getElementById("alerts");
+ALERTS.forEach(a=>{ const el=document.createElement("div"); el.className="arow "+a.sev;
+  el.innerHTML=`<span class="sv"></span><span class="at"><b>${a.head}</b><br><span class="aa">${a.body}</span></span>`;
+  el.addEventListener("click",()=>selectNode(a.node)); alertsEl.appendChild(el); });
+
+// ---- sparkline ----
+(function(){ const t=[0,0,1,0,0,2,1,0,3,1,0,0,2,4,1,0,2,1,3,2,0,1,5,3,2,4,1,0,2,6,3,1,4,2,5,3,2,7,4,2,1,3,6,4,8,5,3,2,6,9,5,4,7,3,6,4,8,5,7,11];
+  const W=112,H=30,max=11,step=W/(t.length-1); let d=`M 0 ${H}`,ld="";
+  t.forEach((v,i)=>{ const x=(i*step).toFixed(1),y=(H-(v/max)*(H-3)).toFixed(1); d+=` L ${x} ${y}`; ld+=(i?"L":"M")+` ${x} ${y} `; }); d+=` L ${W} ${H} Z`;
+  document.getElementById("spark").innerHTML=`<svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}"><defs><linearGradient id="sg" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="#f59e0b" stop-opacity=".38"/><stop offset="1" stop-color="#f59e0b" stop-opacity="0"/></linearGradient></defs><path d="${d}" fill="url(#sg)"/><path d="${ld}" fill="none" stroke="#f59e0b" stroke-width="1.4"/><circle cx="${W}" cy="${(H-(11/max)*(H-3)).toFixed(1)}" r="2.2" fill="#f5b942"/></svg>`;
+})();
+
+// ---- live chronicle ----
+const SCRIPT=[
+  {kind:"task_claim", agent:"worker-1", detail:"t-c00001 · build persona cards", edge:["orchestrator","worker-1"]},
+  {kind:"send", agent:"coder-1", detail:"→ reviewer-1 · port arena tokens", edge:["coder-1","reviewer-1"]},
+  {kind:"task_review", agent:"reviewer-1", detail:"t-r00001 · review kanban lanes", node:"reviewer-1"},
+  {kind:"send", agent:"researcher-1", detail:"→ coder-2 · G6 vs React Flow", edge:["researcher-1","coder-2"]},
+  {kind:"task_done", agent:"reviewer-1", detail:"→ orchestrator · verdict READY", edge:["reviewer-1","orchestrator"]},
+  {kind:"task_claim", agent:"coder-2", detail:"t-c00002 · assemble roster rail", edge:["orchestrator","coder-2"]},
+  {kind:"send", agent:"worker-1", detail:"→ reviewer-1 · submit for review", edge:["worker-1","reviewer-1"]},
+  {kind:"nudge", agent:"worker-2", detail:"idle 46s · supervisor nudge", node:"worker-2"},
+  {kind:"task_done", agent:"coder-1", detail:"t-d00006 · map the squads", edge:["coder-1","reviewer-1"]},
+  {kind:"loop_break", agent:"worker-1", detail:"repeat guard tripped", node:"worker-1"},
+];
+let clockS=31*60+12, si=0; const feed=document.getElementById("feed"); const two=x=>String(x).padStart(2,"0");
+setInterval(()=>{ clockS++; const h=(clockS/3600)|0,m=(clockS%3600/60)|0,s=clockS%60; document.getElementById("clock").textContent=`${two(h)}:${two(m)}:${two(s)}`; },1000);
+function fire(){ const e=SCRIPT[si++%SCRIPT.length]; const v=VERB[e.kind]||["PULSE","v-dim"]; const m=(clockS%3600/60)|0,s=clockS%60;
+  const row=document.createElement("div"); row.className="ev";
+  row.innerHTML=`<span class="t">${two(m)}:${two(s)}</span><span><span class="vb ${v[1]}">${v[0]}</span> <span class="dt"><b>${e.agent}</b> · ${e.detail}</span></span>`;
+  feed.prepend(row); while(feed.children.length>9) feed.lastChild.remove();
+  if(e.edge && !reduced()){ const ed=EDGES.find(x=>x.from===e.edge[0]&&x.to===e.edge[1]); const col=v[1]==="v-green"?"#4ade80":v[1]==="v-red"?"#f87171":N[e.edge[0]].color;
+    if(ed&&ed._i!=null) spawnParticle(ed,col,3.6,1.15,0,false); pulseNode(e.edge[1],col);
+  } else if(e.node) pulseNode(e.node, v[1]==="v-amber"?"#fbbf24":N[e.node].color); }
+
+// ---- boot: build tracks after layout, then stream ----
+function boot(){ buildTracks(); if(!reduced()){ fire(); setTimeout(fire,700); setTimeout(fire,1400); setInterval(fire,2100); } else for(let i=0;i<6;i++) fire(); }
+requestAnimationFrame(()=>requestAnimationFrame(boot));
+let rz; addEventListener("resize",()=>{ clearTimeout(rz); rz=setTimeout(buildTracks,150); });
