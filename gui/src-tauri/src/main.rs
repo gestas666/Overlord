@@ -2,6 +2,8 @@
 //! drover-gui: a read-only observer of one drover workspace (P3a).
 //! The DB is the bus — this backend is a second reader of .drover/herd.db.
 
+mod dto;
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
