@@ -175,6 +175,106 @@ pub fn graph_of(snap: &Snapshot) -> GraphDto {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct AlertDto {
+    pub severity: String, // "danger" | "warn"
+    pub agent: String,
+    pub kind: String, // "down" | "bottleneck" | "lease" | "loop" | "idle"
+    pub head: String,
+    pub body: String,
+}
+
+const LEASE_WARN_MS: i64 = 3 * 60_000; // surface a lease within 3 min of expiry
+const REVIEW_BOTTLENECK: usize = 2; // >=2 review-lane tasks on one reviewer
+
+/// Health alerts derived from real state, ordered danger-first (spec HUD-F08).
+pub fn alerts_of(snap: &Snapshot) -> Vec<AlertDto> {
+    let now = snap.now;
+    let mut out: Vec<AlertDto> = Vec::new();
+
+    // DOWN agents (danger)
+    for a in &snap.agents {
+        if snapshot::presence(a.last_seen, a.joined_at, now) == "dead" {
+            let ago = fmt_ago(a.last_seen.unwrap_or(a.joined_at), now);
+            out.push(AlertDto {
+                severity: "danger".into(), agent: a.id.clone(), kind: "down".into(),
+                head: format!("{} DOWN", a.id),
+                body: format!("Last seen {ago} · relaunch to resume"),
+            });
+        }
+    }
+    // review bottleneck (warn): >=2 review-lane tasks on one assignee
+    {
+        use std::collections::BTreeMap;
+        let mut by: BTreeMap<&str, usize> = BTreeMap::new();
+        for t in &snap.tasks {
+            if t.status == "review" {
+                if let Some(to) = &t.assigned_to {
+                    *by.entry(to.as_str()).or_insert(0) += 1;
+                }
+            }
+        }
+        for (agent, n) in by {
+            if n >= REVIEW_BOTTLENECK {
+                out.push(AlertDto {
+                    severity: "warn".into(), agent: agent.into(), kind: "bottleneck".into(),
+                    head: "Review bottleneck".into(),
+                    body: format!("{agent} · {n} tasks converging"),
+                });
+            }
+        }
+    }
+    // lease expiring (warn)
+    for t in &snap.tasks {
+        if let (Some(exp), Some(to)) = (t.lease_expires_at, &t.assigned_to) {
+            let left = exp - now;
+            if left > 0 && left <= LEASE_WARN_MS {
+                out.push(AlertDto {
+                    severity: "warn".into(), agent: to.clone(), kind: "lease".into(),
+                    head: "Lease expiring".into(),
+                    body: format!("{to} · {} · {}m left", t.id, (left / 60_000).max(0) + 1),
+                });
+            }
+        }
+    }
+    // loop guard (warn): an agent with a loop_break event
+    {
+        use std::collections::BTreeSet;
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        for e in &snap.events {
+            if e.kind == "loop_break" {
+                if let Some(a) = &e.agent {
+                    if seen.insert(a.as_str()) {
+                        out.push(AlertDto {
+                            severity: "warn".into(), agent: a.clone(), kind: "loop".into(),
+                            head: "Loop guard tripped".into(),
+                            body: format!("{a} · repeat detected, nudged"),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    // idle/nudged (warn): a stale agent that was recently nudged
+    for a in &snap.agents {
+        let stale = snapshot::presence(a.last_seen, a.joined_at, now) == "stale";
+        let nudged = snap
+            .events
+            .iter()
+            .any(|e| e.kind == "nudge" && e.agent.as_deref() == Some(a.id.as_str()));
+        if stale && nudged {
+            let ago = fmt_ago(a.last_seen.unwrap_or(a.joined_at), now);
+            out.push(AlertDto {
+                severity: "warn".into(), agent: a.id.clone(), kind: "idle".into(),
+                head: "Agent idle".into(),
+                body: format!("{} · {ago} silent · nudged", a.id),
+            });
+        }
+    }
+    out.sort_by_key(|x| if x.severity == "danger" { 0 } else { 1 });
+    out
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct EngineRosterDto {
     pub known: Vec<String>,
     pub installed: Vec<String>,
@@ -194,6 +294,7 @@ pub struct ArenaDto {
     pub roster_max_level: i64,
     pub roster_max_missions: i64,
     pub graph: GraphDto,
+    pub alerts: Vec<AlertDto>,
 }
 
 pub fn feed_item(ev: &EventRecord) -> FeedItemDto {
@@ -312,6 +413,7 @@ pub fn build_arena_dto(snap: &Snapshot, workspace: &Path) -> ArenaDto {
     let roster_max_level = roster.iter().map(|a| a.level).max().unwrap_or(1).max(1);
     let roster_max_missions = roster.iter().map(|a| a.missions).max().unwrap_or(1).max(1);
     let graph = graph_of(snap);
+    let alerts = alerts_of(snap);
 
     ArenaDto {
         workspace: workspace.display().to_string(),
@@ -347,6 +449,7 @@ pub fn build_arena_dto(snap: &Snapshot, workspace: &Path) -> ArenaDto {
         roster_max_level,
         roster_max_missions,
         graph,
+        alerts,
     }
 }
 
@@ -616,6 +719,7 @@ mod tests {
                 event(102, "task_fail", Some("coder-1"), 20_000),
                 event(103, "loop_break", Some("worker-1"), 10_000),
                 event(104, "task_done", Some("coder-1"), 5_000),
+                event(105, "nudge", Some("worker-2"), 3_000),
             ],
             done_by_agent: HashMap::from([
                 ("orchestrator".to_string(), 6_i64),
@@ -648,6 +752,22 @@ mod tests {
         assert_eq!(msg.count, 2);
         assert_eq!(msg.last_kind, "send");
         assert_eq!(msg.color, drover::snapshot::agent_hex("worker-1", "worker"));
+    }
+
+    #[test]
+    fn alerts_derive_danger_first_from_state() {
+        let ws = seed_workspace();
+        let dto = build_arena_dto(&fixture_snapshot(), ws.path());
+        let a = &dto.alerts;
+        assert!(!a.is_empty());
+        // danger (a DOWN agent) sorts before any warn
+        assert_eq!(a[0].severity, "danger");
+        assert_eq!(a[0].agent, "researcher-1"); // presence == dead in the fixture
+        assert!(a.iter().all(|x| x.severity == "danger" || x.severity == "warn"));
+        // a review bottleneck warn exists (reviewer-1 holds 2 review-lane tasks)
+        assert!(a.iter().any(|x| x.kind == "bottleneck" && x.agent == "reviewer-1"));
+        // a loop-guard warn exists (fixture logs loop_break for worker-1)
+        assert!(a.iter().any(|x| x.kind == "loop" && x.agent == "worker-1"));
     }
 
     #[test]
