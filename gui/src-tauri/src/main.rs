@@ -3,6 +3,7 @@
 //! The DB is the bus — this backend is a second reader of .drover/herd.db.
 
 mod dto;
+mod personas;
 
 fn main() {
     tauri::Builder::default()
