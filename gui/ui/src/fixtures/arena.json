@@ -1,5 +1,35 @@
 {
-  "activity_ago": "5s",
+  "activity_ago": "3s",
+  "alerts": [
+    {
+      "agent": "researcher-1",
+      "body": "Last seen 10m · relaunch to resume",
+      "head": "researcher-1 DOWN",
+      "kind": "down",
+      "severity": "danger"
+    },
+    {
+      "agent": "reviewer-1",
+      "body": "reviewer-1 · 2 tasks converging",
+      "head": "Review bottleneck",
+      "kind": "bottleneck",
+      "severity": "warn"
+    },
+    {
+      "agent": "worker-1",
+      "body": "worker-1 · repeat detected, nudged",
+      "head": "Loop guard tripped",
+      "kind": "loop",
+      "severity": "warn"
+    },
+    {
+      "agent": "worker-2",
+      "body": "worker-2 · 1m silent · nudged",
+      "head": "Agent idle",
+      "kind": "idle",
+      "severity": "warn"
+    }
+  ],
   "board": [
     {
       "color": "#94A3B8",
@@ -59,6 +89,11 @@
           "assignee": "reviewer-1",
           "id": "t-r00002",
           "title": "audit the honesty pins"
+        },
+        {
+          "assignee": "orchestrator",
+          "id": "t-r00003",
+          "title": "Integrating reviewer-1's verdict"
         }
       ]
     },
@@ -141,6 +176,66 @@
       "pi",
       "omp",
       "devin"
+    ]
+  },
+  "graph": {
+    "edges": [
+      {
+        "color": "#E879F9",
+        "count": 1,
+        "from": "reviewer-1",
+        "kind": "msg",
+        "last_kind": "send",
+        "to": "orchestrator"
+      },
+      {
+        "color": "#38BDF8",
+        "count": 2,
+        "from": "worker-1",
+        "kind": "msg",
+        "last_kind": "send",
+        "to": "reviewer-1"
+      },
+      {
+        "color": "",
+        "count": 0,
+        "from": "orchestrator",
+        "kind": "assign",
+        "last_kind": "",
+        "to": "worker-1"
+      },
+      {
+        "color": "",
+        "count": 0,
+        "from": "orchestrator",
+        "kind": "assign",
+        "last_kind": "",
+        "to": "worker-2"
+      },
+      {
+        "color": "",
+        "count": 0,
+        "from": "orchestrator",
+        "kind": "assign",
+        "last_kind": "",
+        "to": "coder-1"
+      },
+      {
+        "color": "",
+        "count": 0,
+        "from": "orchestrator",
+        "kind": "assign",
+        "last_kind": "",
+        "to": "coder-2"
+      },
+      {
+        "color": "",
+        "count": 0,
+        "from": "orchestrator",
+        "kind": "assign",
+        "last_kind": "",
+        "to": "reviewer-1"
+      }
     ]
   },
   "idle": false,
@@ -269,8 +364,8 @@
       "claimed": 3,
       "done": 6,
       "queued": 3,
-      "review": 2,
-      "total": 16
+      "review": 3,
+      "total": 17
     },
     "done": 6,
     "live": true,
@@ -340,13 +435,21 @@
     ],
     "tempo_peak": 11,
     "text": "ship the arena hero-select",
-    "total": 16
+    "total": 17
   },
   "roster": [
     {
       "branch": "drover/orchestrator",
       "class": "orchestrator",
       "color": "#F59E0B",
+      "comms": [
+        {
+          "ago": "8s",
+          "dir": "in",
+          "peer": "reviewer-1",
+          "text": "verdict READY"
+        }
+      ],
       "contribution_pct": 26,
       "emblem": "♛",
       "group": "COMMAND",
@@ -358,6 +461,12 @@
       "seen_ago": "4s",
       "seen_ts": 1752819996000,
       "state": "DEPLOYED",
+      "task": {
+        "id": "t-r00003",
+        "lease_pct": null,
+        "status": "review",
+        "title": "Integrating reviewer-1's verdict"
+      },
       "tenure_ms": 3600000,
       "unread": 0,
       "velocity_per_day": 144.0,
@@ -367,6 +476,20 @@
       "branch": "drover/worker-1",
       "class": "worker",
       "color": "#38BDF8",
+      "comms": [
+        {
+          "ago": "20s",
+          "dir": "out",
+          "peer": "reviewer-1",
+          "text": "bump"
+        },
+        {
+          "ago": "40s",
+          "dir": "out",
+          "peer": "reviewer-1",
+          "text": "please review"
+        }
+      ],
       "contribution_pct": 21,
       "emblem": "⚔",
       "group": "OPERATIVES",
@@ -378,6 +501,12 @@
       "seen_ago": "45s",
       "seen_ts": 1752819955000,
       "state": "HOLDING",
+      "task": {
+        "id": "t-c00001",
+        "lease_pct": null,
+        "status": "claimed",
+        "title": "build persona cards"
+      },
       "tenure_ms": 3600000,
       "unread": 2,
       "velocity_per_day": 120.0,
@@ -387,6 +516,7 @@
       "branch": "drover/coder-1",
       "class": "coder",
       "color": "#7DD3FC",
+      "comms": [],
       "contribution_pct": 17,
       "emblem": "λ",
       "group": "OPERATIVES",
@@ -398,6 +528,12 @@
       "seen_ago": "8s",
       "seen_ts": 1752819992000,
       "state": "DEPLOYED",
+      "task": {
+        "id": "t-c00003",
+        "lease_pct": null,
+        "status": "claimed",
+        "title": "assemble the roster rail"
+      },
       "tenure_ms": 3600000,
       "unread": 0,
       "velocity_per_day": 96.0,
@@ -407,6 +543,26 @@
       "branch": "drover/reviewer-1",
       "class": "reviewer",
       "color": "#E879F9",
+      "comms": [
+        {
+          "ago": "8s",
+          "dir": "out",
+          "peer": "orchestrator",
+          "text": "verdict READY"
+        },
+        {
+          "ago": "20s",
+          "dir": "in",
+          "peer": "worker-1",
+          "text": "bump"
+        },
+        {
+          "ago": "40s",
+          "dir": "in",
+          "peer": "worker-1",
+          "text": "please review"
+        }
+      ],
       "contribution_pct": 13,
       "emblem": "◉",
       "group": "RECON",
@@ -418,6 +574,12 @@
       "seen_ago": "30s",
       "seen_ts": 1752819970000,
       "state": "HOLDING",
+      "task": {
+        "id": "t-r00002",
+        "lease_pct": null,
+        "status": "review",
+        "title": "audit the honesty pins"
+      },
       "tenure_ms": 3600000,
       "unread": 0,
       "velocity_per_day": 72.0,
@@ -427,6 +589,7 @@
       "branch": "drover/coder-2",
       "class": "coder",
       "color": "#22D3EE",
+      "comms": [],
       "contribution_pct": 8,
       "emblem": "λ",
       "group": "OPERATIVES",
@@ -438,6 +601,12 @@
       "seen_ago": "45s",
       "seen_ts": 1752819955000,
       "state": "HOLDING",
+      "task": {
+        "id": "t-c00002",
+        "lease_pct": null,
+        "status": "claimed",
+        "title": "port arena tokens"
+      },
       "tenure_ms": 3600000,
       "unread": 0,
       "velocity_per_day": 48.0,
@@ -447,6 +616,7 @@
       "branch": "drover/researcher-1",
       "class": "researcher",
       "color": "#2DD4BF",
+      "comms": [],
       "contribution_pct": 8,
       "emblem": "✦",
       "group": "RECON",
@@ -458,6 +628,7 @@
       "seen_ago": "10m",
       "seen_ts": 1752819400000,
       "state": "DOWN",
+      "task": null,
       "tenure_ms": 3600000,
       "unread": 0,
       "velocity_per_day": 48.0,
@@ -467,6 +638,7 @@
       "branch": "drover/worker-2",
       "class": "worker",
       "color": "#2DD4BF",
+      "comms": [],
       "contribution_pct": 4,
       "emblem": "⚔",
       "group": "OPERATIVES",
@@ -478,6 +650,7 @@
       "seen_ago": "1m",
       "seen_ts": 1752819910000,
       "state": "HOLDING",
+      "task": null,
       "tenure_ms": 3600000,
       "unread": 0,
       "velocity_per_day": 24.0,
