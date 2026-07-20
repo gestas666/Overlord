@@ -74,6 +74,8 @@ fn list_recents(gui: State<'_, Gui>) -> RecentsDto {
             last: last_valid.clone(),
             selected: prefs.selected,
             drover_path: prefs.drover_path,
+            announcer_muted: prefs.announcer_muted,
+            agent_voice_path: prefs.agent_voice_path,
         },
     );
     RecentsDto {
@@ -151,6 +153,16 @@ fn set_selected_hero(gui: State<'_, Gui>, id: String) {
     let mut prefs = load_prefs(&gui.data_dir);
     prefs.selected = Some(id);
     save_prefs(&gui.data_dir, &prefs);
+}
+
+/// Persist the VOX mute flag (spec VOX-F07). Returns the applied value so the
+/// webview never guesses at what landed on disk.
+#[tauri::command]
+fn set_announcer_muted(gui: State<'_, Gui>, muted: bool) -> bool {
+    let mut prefs = load_prefs(&gui.data_dir);
+    prefs.announcer_muted = muted;
+    save_prefs(&gui.data_dir, &prefs);
+    muted
 }
 
 /// Token-free supervisor verbs the GUI may shell out (spec D9). Maps a stable
@@ -422,6 +434,7 @@ fn main() {
             open_workspace,
             persona_image,
             set_selected_hero,
+            set_announcer_muted,
             herd_action,
             save_team,
             save_loadout,
