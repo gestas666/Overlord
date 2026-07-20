@@ -103,6 +103,36 @@ fn sentence_case(verb: &str) -> String {
     }
 }
 
+/// Trim a task title to `VOX_TITLE_WORDS` words on a word boundary. No
+/// ellipsis: the operator hears a clause, not a punctuation artefact.
+fn truncate_title(title: &str) -> String {
+    let words: Vec<&str> = title.split_whitespace().collect();
+    if words.len() <= VOX_TITLE_WORDS {
+        words.join(" ")
+    } else {
+        words[..VOX_TITLE_WORDS].join(" ")
+    }
+}
+
+/// Build the spoken line (spec D7 / VOX-F05):
+///   `<Agent name>. <Verb>. <Task title>.`
+/// The task clause is omitted entirely when there is no task. Task **ids** are
+/// never spoken — they are base36 randoms (`src/util.rs::short_task_id`).
+pub fn compose(c: &Candidate) -> String {
+    let mut s = format!("{}. {}.", c.agent_name, c.verb);
+    if let Some(title) = &c.task_title {
+        let clause = truncate_title(title);
+        if !clause.is_empty() {
+            // A title may already end in '.', '!' or '?' — don't double up.
+            let tail = clause.trim_end_matches(['.', '!', '?']);
+            s.push(' ');
+            s.push_str(tail);
+            s.push('.');
+        }
+    }
+    s
+}
+
 pub struct Announcer {
     /// Alert onset keys currently held (VOX-F03).
     onset: HashSet<String>,
@@ -750,5 +780,70 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].agent_id, "orchestrator-1");
         assert_eq!(out[0].agent_name, "Overlord");
+    }
+
+    fn cand(name: &str, verb: &str, title: Option<&str>) -> Candidate {
+        Candidate {
+            agent_id: "x".into(),
+            agent_name: name.into(),
+            verb: verb.into(),
+            task_title: title.map(str::to_string),
+            severity: "warn".into(),
+        }
+    }
+
+    #[test]
+    fn compose_matches_d7_callsign_verb_task() {
+        assert_eq!(
+            compose(&cand("Coder", "Lease expired", Some("Refactor the parser"))),
+            "Coder. Lease expired. Refactor the parser."
+        );
+    }
+
+    #[test]
+    fn the_task_clause_is_omitted_entirely_when_absent() {
+        // Not "Coder. Loop guard. ." — the clause disappears.
+        assert_eq!(
+            compose(&cand("Coder", "Loop guard", None)),
+            "Coder. Loop guard."
+        );
+    }
+
+    #[test]
+    fn long_titles_truncate_on_a_word_boundary_with_no_spoken_ellipsis() {
+        let long =
+            "Rewrite the entire authentication subsystem including token rotation and refresh";
+        let said = compose(&cand("Worker", "Task failed", Some(long)));
+        assert!(
+            !said.contains('…') && !said.contains("..."),
+            "no ellipsis is spoken: {said}"
+        );
+        let clause = said
+            .trim_end_matches('.')
+            .rsplit(". ")
+            .next()
+            .unwrap()
+            .to_string();
+        assert_eq!(clause.split_whitespace().count(), VOX_TITLE_WORDS);
+        assert!(
+            long.starts_with(&clause),
+            "truncation must be a prefix: {clause}"
+        );
+    }
+
+    #[test]
+    fn a_title_that_already_ends_in_punctuation_does_not_double_up() {
+        assert_eq!(
+            compose(&cand("Coder", "Task failed", Some("Fix the parser."))),
+            "Coder. Task failed. Fix the parser."
+        );
+    }
+
+    #[test]
+    fn task_ids_are_never_spoken() {
+        // src/util.rs::short_task_id produces base36 randoms like t-a7x9k2 —
+        // unintelligible aloud. Only the title is ever composed.
+        let said = compose(&cand("Coder", "Lease expired", Some("Refactor the parser")));
+        assert!(!said.contains("t-"), "an id leaked into speech: {said}");
     }
 }
