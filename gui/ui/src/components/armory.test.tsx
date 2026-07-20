@@ -5,7 +5,14 @@ import type { Arena } from "../types";
 import { useGui } from "../store";
 import Armory from "../views/Armory";
 
-vi.mock("../api", () => ({ personaImage: vi.fn(async () => null), setSelectedHero: vi.fn(async () => {}) }));
+vi.mock("../api", () => ({
+  personaImage: vi.fn(async () => null),
+  setSelectedHero: vi.fn(async () => {}),
+  loadoutOptions: vi.fn(async () => ({ roles: [], runtimes: ["claude"], models: ["opus","sonnet","haiku"],
+    mcp: [], subagents: [], caps: { claude: { model: true, mcp: true, subagents: true } } })),
+  saveLoadout: vi.fn(async () => {}),
+  herdAction: vi.fn(async () => ({ ok: true, code: 0, stdout: "", stderr: "" })),
+}));
 const arena = arenaFixture as unknown as Arena;
 
 describe("armory", () => {
@@ -25,19 +32,19 @@ describe("armory", () => {
     const levelStat = screen.getByText("Level").closest(".stat")!;
     expect(within(levelStat as HTMLElement).getByText("3")).toBeInTheDocument();
     expect(within(levelStat as HTMLElement).queryByText("3/3")).toBeNull();
-    expect(screen.getByText("APEX")).toBeInTheDocument();
-    expect(screen.getByText(/Strict red/)).toBeInTheDocument();      // passive rune
-    expect(screen.getByText("context7")).toBeInTheDocument();        // MCP gear cell
+    // The live LoadoutEditor also surfaces the tier/perks/gear, so scope these to
+    // their own class-build sections (EquippedBuild / PassiveRunes / McpGear).
+    expect(document.querySelector(".eslot.rare .tt")?.textContent).toBe("APEX"); // model tier
+    expect(within(document.querySelector(".runes") as HTMLElement).getByText(/Strict red/)).toBeInTheDocument();  // passive rune
+    expect(within(document.querySelector(".inv-grid") as HTMLElement).getByText("context7")).toBeInTheDocument(); // MCP gear cell
     expect(screen.getByText("COMMIT")).toBeInTheDocument();          // coder ult verb
   });
 
-  it("renders the engine roster and a ghosted re-arm CTA", () => {
-    render(<Armory />);
-    for (const e of ["claude", "codex", "gemini", "droid", "devin"]) {
-      expect(screen.getByText(e)).toBeInTheDocument();
-    }
-    const rearm = screen.getByRole("button", { name: /re-arm/i });
-    expect(rearm).toHaveAttribute("aria-disabled", "true");
+  it("mounts the live class-scoped LoadoutEditor (no ghosted CTA)", () => {
+    render(<Armory />);                                   // beforeEach selects coder-1
+    expect(screen.getByText(/editing the coder class — affects all coders/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "SAVE" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /re-arm · next respawn/i })).toBeNull(); // ghost gone
   });
 
   it("combat-stats pips scale to real roster maxima, not a hardcoded 12/6", () => {

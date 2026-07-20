@@ -15,6 +15,7 @@ import OrderLedger from "../components/OrderLedger";
 import MissionControlBar from "../components/MissionControlBar";
 import TextEntry from "../components/TextEntry";
 import ConfirmModal from "../components/ConfirmModal";
+import LoadoutEditor from "../components/LoadoutEditor";
 import type { AgentCard, SlotDraft, OptionSources, AgentSpecJs, LoadoutDto, Order } from "../types";
 
 /** A live herd opens in COMMAND; an idle/empty herd opens in COMPOSE (DECK-F01). */
@@ -57,7 +58,10 @@ export default function Deck() {
   // opens the loadout drawer (Task 14 mounts <LoadoutEditor/> off editorTarget).
   const [confirm, setConfirm] = useState<{ action: ActionDef; args: string[]; target?: AgentCard } | null>(null);
   const [text, setText] = useState<{ action: ActionDef; def: string } | null>(null);
-  const [, setEditorTarget] = useState<{ cls: string; agentId?: string } | null>(null);
+  // The shared loadout drawer target: a command-card RE-ARM sets { cls, agentId }
+  // (agent scope), the compose slot's EDIT LOADOUT sets { cls } (class scope). Both
+  // open the SAME <LoadoutEditor/> off this state (Task 14).
+  const [editorTarget, setEditorTarget] = useState<{ cls: string; agentId?: string } | null>(null);
   // The squad name THIS deck launched (Task 12 fires the setter on DEPLOY); until
   // then no deck-launched team is known, so FRESH RESTART names "the running herd"
   // (R7/N03). The Compose branch records the launched squad here via onDeployed.
@@ -165,6 +169,23 @@ export default function Deck() {
             onDeployed={setDeployedTeam}
           />
         </div>
+      )}
+
+      {/* The shared loadout drawer (deck.html .scrim-dim + .drawer), rendered off
+          the Deck-owned editorTarget for BOTH modes. Agent scope when the target
+          carries an agentId (a command-card RE-ARM), else class scope (a compose
+          slot's EDIT LOADOUT). Opening it is reversible navigation — no confirm (F03). */}
+      {editorTarget && (
+        <>
+          <div className="scrim-dim on" onClick={() => setEditorTarget(null)} aria-hidden="true" />
+          <aside className="drawer on" aria-label="Loadout editor drawer">
+            <LoadoutEditor
+              class={editorTarget.cls}
+              scope={editorTarget.agentId ? "agent" : "class"}
+              agentId={editorTarget.agentId}
+              onClose={() => setEditorTarget(null)} />
+          </aside>
+        </>
       )}
     </div>
   );

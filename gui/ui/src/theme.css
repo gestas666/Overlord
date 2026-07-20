@@ -1160,6 +1160,16 @@ button.es:hover{color:var(--amber)}
  * under `.loadout-editor` — the shared RE-ARM surface (DECK-F08). The fixed
  * `.drawer`/`.scrim-dim` wrapper for the Deck-card variant is added in Task 14;
  * this block styles the inline (Armory) editor and everything inside the drawer. */
+/* Deck-card variant: the fixed slide-in drawer + scrim (deck.html §LOADOUT DRAWER
+ * lines 372-378). The <LoadoutEditor/> mounts inside .drawer and fills it. */
+.scrim-dim{position:fixed;inset:0;z-index:40;background:rgba(3,6,12,.55);opacity:0;pointer-events:none;transition:opacity .25s ease}
+.scrim-dim.on{opacity:1;pointer-events:auto}
+.drawer{position:fixed;top:0;right:0;bottom:0;z-index:45;width:440px;max-width:94vw;--accent:var(--magenta);
+  background:linear-gradient(180deg,rgba(10,14,24,.98),rgba(8,12,20,.98));border-left:1px solid color-mix(in srgb,var(--accent) 45%,transparent);
+  box-shadow:-30px 0 80px -30px rgba(3,6,12,.9),inset 0 0 60px color-mix(in srgb,var(--accent) 8%,transparent);
+  transform:translateX(100%);transition:transform .32s var(--ease);display:flex;flex-direction:column}
+.drawer.on{transform:none}
+.drawer>.loadout-editor{flex:1;min-height:0}
 .loadout-editor{--accent:var(--magenta);display:flex;flex-direction:column;min-height:0}
 .loadout-editor .db{flex:1;overflow-y:auto;padding:16px 18px 18px}
 .loadout-editor .db::-webkit-scrollbar{width:7px}

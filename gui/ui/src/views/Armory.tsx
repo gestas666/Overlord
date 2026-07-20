@@ -1,7 +1,8 @@
 // The ARMORY (ASCENSION character-sheet) view body: the desaturated
 // <ArmorySplash> hero splash over a scrolling `.sheet` that stacks the class
 // loadout — <LevelPlate> → <EquippedBuild> → <PassiveRunes> → <McpGear> →
-// <Summons> → <CombatStats> → <EngineRoster> → the ghosted <ReArmCTA>. Renders
+// <Summons> → <CombatStats> → <EngineRoster> → the live class-scoped
+// <LoadoutEditor> (the shared RE-ARM surface, DECK-F08). Renders
 // the SELECTED hero's CLASS: `agent = roster.find(selected)`, `loadout =
 // loadouts.find(class === agent.class)`, read from the shared store so ARENA and
 // ARMORY track the same selection. Ports arena-blend.html's `#armory` section +
@@ -16,7 +17,7 @@ import McpGear from "../components/McpGear";
 import Summons from "../components/Summons";
 import CombatStats from "../components/CombatStats";
 import EngineRoster from "../components/EngineRoster";
-import ReArmCTA from "../components/ReArmCTA";
+import LoadoutEditor from "../components/LoadoutEditor";
 
 export default function Armory() {
   const arena = useGui((s) => s.arena);
@@ -46,7 +47,7 @@ export default function Armory() {
           reactionMs={arena.objective.reaction_ms}
         />
         <EngineRoster engines={arena.engines} loadout={loadout} />
-        <ReArmCTA />
+        <LoadoutEditor class={agent.class} scope="class" />
       </div>
     </>
   );
