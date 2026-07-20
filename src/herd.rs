@@ -638,6 +638,64 @@ pub fn nudge_now(
     Ok(())
 }
 
+/// Restart one agent with its current loadout: looks up the agent's (canonical)
+/// role from the store, builds an observer `Herder`, and reuses the supervisor's
+/// respawn path (archive registration + spawn a fresh pane + re-inject the join).
+/// Errs if the agent is unknown or no pane host is available.
+pub fn respawn_agent(workspace: &Path, agent_id: &str) -> Result<bool> {
+    let store = crate::open_store(workspace)?;
+    let role = store
+        .get_agent(agent_id)?
+        .map(|a| crate::roles::canonical_role(&a.role).to_string())
+        .with_context(|| format!("no such agent: {agent_id}"))?;
+    let host = observer_host(workspace)
+        .with_context(|| format!("no pane host available to respawn {agent_id}"))?;
+    let herder = Herder::new(workspace, Some(host));
+    herder.respawn(&store, agent_id, &role)
+}
+
+/// Restart every LIVE agent whose canonical role matches `class`, reusing one
+/// observer `Herder`. Returns `(agent_id, ok)` per agent; a per-agent failure is
+/// logged and surfaced as `ok=false` rather than aborting the batch. Returns an
+/// empty vec (no host needed) when no live agent matches; errs only if a match
+/// exists but no pane host is available.
+pub fn respawn_class(workspace: &Path, class: &str) -> Result<Vec<(String, bool)>> {
+    let store = crate::open_store(workspace)?;
+    let ids = live_agents_of_class(&store, class)?;
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let want = crate::roles::canonical_role(class).to_string();
+    let host = observer_host(workspace)
+        .with_context(|| format!("no pane host available to respawn class {class}"))?;
+    let herder = Herder::new(workspace, Some(host));
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        match herder.respawn(&store, &id, &want) {
+            Ok(ok) => out.push((id, ok)),
+            Err(e) => {
+                let _ = store.log_event("respawn_failed", Some(&id), None, Some(&e.to_string()));
+                eprintln!("%DROVER-3-RESPAWN: {id} respawn failed: {e}");
+                out.push((id, false));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// IDs of active (non-archived, non-supervisor) agents whose canonical role
+/// equals `class`'s canonical role.
+fn live_agents_of_class(store: &Store, class: &str) -> Result<Vec<String>> {
+    let want = crate::roles::canonical_role(class);
+    Ok(store
+        .list_agents(false)?
+        .into_iter()
+        .filter(|a| a.id != SUPERVISOR_ID)
+        .filter(|a| crate::roles::canonical_role(&a.role) == want)
+        .map(|a| a.id)
+        .collect())
+}
+
 /// The roster `drover up` actually launched (with --workers applied), falling
 /// back to the dev team for pre-up workspaces.
 fn effective_team(store: &Store, workspace: &Path) -> TeamConfig {
@@ -1138,5 +1196,58 @@ mod herder_tests {
             .filter(|e| e.kind == "goal_set")
             .count();
         assert_eq!(goal_set_count, 1, "goal_set must be logged exactly once");
+    }
+
+    fn tmp_workspace() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".drover")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn respawn_agent_errors_on_unknown_target() {
+        let ws = tmp_workspace();
+        // No host is even needed: the agent lookup fails first.
+        let err = respawn_agent(ws.path(), "ghost").unwrap_err();
+        assert!(err.to_string().contains("ghost"), "got {err}");
+    }
+
+    #[test]
+    fn respawn_class_is_empty_with_no_live_match() {
+        let ws = tmp_workspace();
+        let store = crate::open_store(ws.path()).unwrap();
+        store
+            .register_agent_unique("worker-1", Some("worker"), None, None)
+            .unwrap();
+        drop(store);
+        // No reviewers live → returns empty WITHOUT needing a pane host.
+        let results = respawn_class(ws.path(), "reviewer").unwrap();
+        assert!(results.is_empty());
+    }
+
+    #[test]
+    fn live_agents_of_class_filters_by_canonical_role() {
+        let ws = tmp_workspace();
+        let store = crate::open_store(ws.path()).unwrap();
+        store
+            .register_agent_unique("orchestrator", Some("orchestrator"), None, None)
+            .unwrap();
+        store
+            .register_agent_unique("reviewer-1", Some("reviewer"), None, None)
+            .unwrap();
+        store
+            .register_agent_unique("reviewer-2", Some("inspector"), None, None)
+            .unwrap(); // legacy → reviewer
+        store
+            .register_agent_unique("worker-1", Some("worker"), None, None)
+            .unwrap();
+        let mut got = live_agents_of_class(&store, "reviewer").unwrap();
+        got.sort();
+        assert_eq!(
+            got,
+            vec!["reviewer-1".to_string(), "reviewer-2".to_string()]
+        );
+        // A legacy CLASS argument resolves the same way.
+        assert_eq!(live_agents_of_class(&store, "inspector").unwrap().len(), 2);
     }
 }
