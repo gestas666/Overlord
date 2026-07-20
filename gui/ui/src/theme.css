@@ -752,6 +752,31 @@ button.es:hover{color:var(--amber)}
 .toast .cc{font-family:var(--mono);font-size:10px;color:var(--cyan)}
 @keyframes toastIn{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
 
+/* ---- LAUNCH SEQUENCE (DEPLOY signature moment · Task 12 · DECK-F07) —
+ * ported from gui/design/deck.html. The optional full-screen flourish is
+ * motion-guarded (reduced-motion hides it); the DEPLOY chain runs regardless. */
+.launch{position:fixed;inset:0;z-index:95;display:none;place-items:center;background:radial-gradient(circle at 50% 60%,rgba(74,222,128,.12),rgba(3,6,12,.94) 60%)}
+.launch.on{display:grid}
+.launch .ring{position:absolute;width:180px;height:180px;border:2px solid var(--ok);border-radius:50%;opacity:0;animation:lring 1.1s ease-out forwards}
+.launch .ring:nth-child(2){animation-delay:.18s}.launch .ring:nth-child(3){animation-delay:.36s}
+@keyframes lring{0%{transform:scale(.4);opacity:.9}100%{transform:scale(3.4);opacity:0}}
+.launch .lt{position:relative;text-align:center}
+.launch .lt .lo{font-size:11px;font-weight:800;letter-spacing:.4em;text-transform:uppercase;color:var(--ok)}
+.launch .lt h1{font-family:var(--disp-cond);font-weight:800;font-size:64px;letter-spacing:.06em;text-transform:uppercase;color:#fff;margin-top:8px;text-shadow:0 0 30px rgba(74,222,128,.6)}
+.launch .lt .lc{font-family:var(--mono);font-size:11px;color:var(--cyan);margin-top:10px}
+.launch .thrusts{position:absolute;left:0;right:0;bottom:0;height:40%;background:linear-gradient(0deg,rgba(74,222,128,.28),transparent);animation:thpush 1.1s ease-out}
+@keyframes thpush{from{opacity:0;transform:translateY(30%)}to{opacity:1;transform:none}}
+/* screen-edge accent flash (Draft Room graft) */
+.edgeflash{position:fixed;inset:0;z-index:96;pointer-events:none;opacity:0;box-shadow:inset 0 0 0 4px var(--ok),inset 0 0 120px rgba(74,222,128,.4)}
+.edgeflash.go{animation:edge 1s ease-out}
+@keyframes edge{0%{opacity:0}12%{opacity:1}100%{opacity:0}}
+/* reduced motion — hide the DEPLOY sweep + launch flourish (DECK-N08) */
+@media (prefers-reduced-motion:reduce){
+  .deploybtn::after{display:none !important}
+  .launch .ring{display:none}
+  .edgeflash{display:none !important}
+}
+
 /* ---- CONFIRM MODAL (War-Table consequence list · Task 9 · DECK-F05/N03) —
  * ported from gui/design/deck.html. The mockup's per-modal `--mac` accent
  * resolves to `--danger` here (irreversible orders only); `--disp-cond` stands

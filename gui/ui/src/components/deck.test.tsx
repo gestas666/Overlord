@@ -6,6 +6,7 @@ import { useGui } from "../store";
 import * as api from "../api";
 import arenaFixture from "../fixtures/arena.json";
 import type { Arena } from "../types";
+import type { Arena as ArenaT } from "../types";
 import { beforeEach, describe, expect, it, test, vi } from "vitest";
 
 const arena = arenaFixture as unknown as Arena;
@@ -175,5 +176,74 @@ describe("Deck compose — launch manifest (DECK-F07 partial, T-13 partial)", ()
     fireEvent.click(plan);
     expect(plan).toHaveAttribute("aria-pressed", "true");
     expect(create).toHaveAttribute("aria-pressed", "false");
+  });
+});
+
+async function fillTwoAndName() {
+  await mountCompose();
+  fireEvent.click(screen.getByRole("button", { name: "4" }));
+  fireEvent.click(within(screen.getAllByRole("menu")[0]).getByText("orchestrator"));
+  fireEvent.click(within(screen.getAllByRole("menu")[0]).getByText("worker"));
+  fireEvent.change(screen.getByLabelText(/objective/i), { target: { value: "ship the deck" } });
+}
+
+describe("Deck compose — DEPLOY orchestration (DECK-F07/N04/N07, T-13/T-16)", () => {
+  // clearAllMocks() clears call history but NOT implementations (vitest.config has no
+  // global mockReset), so re-establish herdAction's default OK resolution each test —
+  // otherwise the "up fails" mockImplementation below would leak into later tests.
+  beforeEach(() => {
+    useGui.getState().reset();
+    vi.clearAllMocks();
+    (api.herdAction as ReturnType<typeof vi.fn>).mockResolvedValue({ ok: true, code: 0, stdout: "", stderr: "" });
+  });
+
+  it("runs save_team → up --team → create, ledgering each step", async () => {
+    await fillTwoAndName();
+    fireEvent.click(screen.getByRole("button", { name: /deploy/i }));
+    await waitFor(() => expect(api.herdAction).toHaveBeenCalledWith("create", ["ship the deck"]));
+    expect(api.saveTeam).toHaveBeenCalledWith("squad", [
+      { id: "orchestrator", role: "orchestrator", runtime: null },
+      { id: "worker", role: "worker", runtime: null },
+    ]);
+    expect(api.herdAction).toHaveBeenCalledWith("up", ["--team", "squad"]);
+    const ledger = useGui.getState().ledger;
+    expect(ledger.length).toBeGreaterThanOrEqual(3);          // save + up + create
+    expect(ledger.every((o) => o.ok)).toBe(true);
+  });
+
+  it("stops at the failed step and names it (up fails → create never runs)", async () => {
+    (api.herdAction as ReturnType<typeof vi.fn>).mockImplementation(
+      async (verb: string) => verb === "up"
+        ? { ok: false, code: 1, stdout: "", stderr: "no host" }
+        : { ok: true, code: 0, stdout: "", stderr: "" });
+    await fillTwoAndName();
+    fireEvent.click(screen.getByRole("button", { name: /deploy/i }));
+    await waitFor(() => expect(useGui.getState().pending).toBeNull()); // cleared on failure
+    expect(api.herdAction).toHaveBeenCalledWith("up", ["--team", "squad"]);
+    expect(api.herdAction).not.toHaveBeenCalledWith("create", expect.anything());
+    const led = useGui.getState().ledger;
+    expect(led.some((o) => /up/i.test(o.label) && !o.ok)).toBe(true);
+  });
+
+  it("confirms before overwriting an existing team file", async () => {
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(false);
+    await mountCompose();
+    fireEvent.click(screen.getByRole("button", { name: "4" }));
+    fireEvent.click(within(screen.getAllByRole("menu")[0]).getByText("worker"));
+    fireEvent.change(screen.getByLabelText(/squad name/i), { target: { value: "dev" } });
+    fireEvent.click(screen.getByRole("button", { name: /deploy/i }));
+    expect(confirmSpy).toHaveBeenCalled();
+    expect(api.saveTeam).not.toHaveBeenCalled();               // declined → no write
+    confirmSpy.mockRestore();
+  });
+
+  it("flips to Command mode when the watcher shows agents (not on child exit)", async () => {
+    await fillTwoAndName();
+    fireEvent.click(screen.getByRole("button", { name: /deploy/i }));
+    await waitFor(() => expect(api.herdAction).toHaveBeenCalledWith("create", ["ship the deck"]));
+    expect(useGui.getState().view === "deck").toBe(true);
+    // still compose until the watcher observes a roster
+    useGui.getState().applySnapshot({ ...arena, roster: arena.roster } as ArenaT); // roster now non-empty
+    await waitFor(() => expect(useGui.getState().deckMode).toBe("command"));
   });
 });

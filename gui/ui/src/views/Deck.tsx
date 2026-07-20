@@ -4,9 +4,9 @@
 // live herd orders) / COMPOSE (build + DEPLOY a squad, Tasks 11/12). The default
 // mode is derived from herd liveness on open (DECK-F01), then user-toggled via
 // the sub-bar buttons or key "C" (handled in App). Ports gui/design/deck.html.
-import { useCallback, useEffect, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { useGui } from "../store";
-import { herdAction, loadoutOptions, listTeams } from "../api";
+import { herdAction, saveTeam, loadoutOptions, listTeams } from "../api";
 import { LONG, commandLabel, consequence, type ActionDef } from "../lib/actions";
 import SquadGrid from "../components/SquadGrid";
 import ComposeSlot from "../components/ComposeSlot";
@@ -15,7 +15,7 @@ import OrderLedger from "../components/OrderLedger";
 import MissionControlBar from "../components/MissionControlBar";
 import TextEntry from "../components/TextEntry";
 import ConfirmModal from "../components/ConfirmModal";
-import type { AgentCard, SlotDraft, OptionSources, AgentSpecJs, LoadoutDto } from "../types";
+import type { AgentCard, SlotDraft, OptionSources, AgentSpecJs, LoadoutDto, Order } from "../types";
 
 /** A live herd opens in COMMAND; an idle/empty herd opens in COMPOSE (DECK-F01). */
 function livenessMode(arena: ReturnType<typeof useGui.getState>["arena"]): "command" | "compose" {
@@ -176,7 +176,7 @@ export default function Deck() {
 // compose draft + manifest fields are local to this branch. onDeployed records the
 // launched squad name in Deck's deployedTeam (R7) — the DEPLOY button that calls it
 // is wired in Task 12.
-function ComposeBranch({ gridSize, onGridSize, onEditLoadout }: {
+function ComposeBranch({ gridSize, onGridSize, onEditLoadout, onDeployed }: {
   gridSize: number;
   onGridSize: (n: number) => void;
   onEditLoadout: (cls: string) => void;
@@ -189,6 +189,11 @@ function ComposeBranch({ gridSize, onGridSize, onEditLoadout }: {
   const [squadName, setSquadName] = useState("");
   const [objective, setObjective] = useState("");
   const [planMode, setPlanMode] = useState<"plan" | "create">("create");
+  const pushOrder = useGui((s) => s.pushOrder);
+  const setPending = useGui((s) => s.setPending);
+  const setDeckMode = useGui((s) => s.setDeckMode);
+  const rosterLen = useGui((s) => s.arena?.roster.length ?? 0);
+  const deployingRef = useRef(false);
 
   // Caps come from the ONE OptionSources.caps map (no separate cli_caps call, N09).
   const NO_CAPS = { model: false, mcp: false, subagents: false };
@@ -204,6 +209,15 @@ function ComposeBranch({ gridSize, onGridSize, onEditLoadout }: {
     return () => { live = false; };
   }, []);
 
+  // Watcher-driven Command-mode flip: when agents appear during a deploy, flip —
+  // decoupled from the `up` child's exit (DECK-N04/T-16).
+  useEffect(() => {
+    if (deployingRef.current && rosterLen > 0) {
+      setDeckMode("command");
+      deployingRef.current = false;
+    }
+  }, [rosterLen, setDeckMode]);
+
   const visible = slots.slice(0, gridSize);
   const filled = visible.filter((s): s is SlotDraft => s !== null);
   const units = filled.length;
@@ -218,6 +232,48 @@ function ComposeBranch({ gridSize, onGridSize, onEditLoadout }: {
   const clear = (i: number) => setSlots((s) => s.map((x, k) => (k === i ? null : x)));
   const setRt = (i: number, rt: string | null) =>
     setSlots((s) => s.map((x, k) => (k === i && x ? { ...x, runtime: rt } : x)));
+
+  const order = (label: string, command: string, ok: boolean): Order =>
+    ({ ts: Date.now(), label, command, ok });
+
+  async function deploy(): Promise<void> {
+    const specs = specsFromSlots(slots.slice(0, gridSize));
+    if (specs.length === 0) return;
+    const name = squadName.trim();
+    const goal = objective.trim();
+    // (1) overwrite guard — window.confirm is the executable fallback; Task 9's
+    //     <ConfirmModal> may later replace it for visual parity (behavior identical).
+    if (teams.includes(name) &&
+        !window.confirm(`Team "${name}" already exists — overwrite its file?`)) return;
+
+    deployingRef.current = true;
+    setPending(`Deploying ${name} …`);
+    try {
+      // (2) write the team file (in-proc crate writer, no DB handle)
+      try {
+        await saveTeam(name, specs);
+        pushOrder(order(`SAVE TEAM ${name}`, `teams::save_team ${name}`, true));
+      } catch (e) {
+        pushOrder(order(`SAVE TEAM ${name}`, String(e), false));
+        throw new Error(`SAVE TEAM: ${e}`);
+      }
+      // (3) launch the herd (long verb — may block for tens of seconds)
+      const up = await herdAction("up", ["--team", name]);
+      pushOrder(order(`UP ${name}`, `drover up --team ${name}`, up.ok));
+      if (!up.ok) throw new Error(`UP: ${up.stderr || `exit ${up.code}`}`);
+      onDeployed(name); // record the launched squad name — Deck names it in the FRESH RESTART consequence (R7/N03)
+      // (4) set the goal in the chosen mode (plan/create)
+      const verb = planMode === "plan" ? "plan" : "create";
+      const brief = await herdAction(verb, [goal]);
+      pushOrder(order(`${verb.toUpperCase()} GOAL`, `drover ${verb} "${goal}"`, brief.ok));
+      if (!brief.ok) throw new Error(`${verb.toUpperCase()}: ${brief.stderr || `exit ${brief.code}`}`);
+    } catch (e) {
+      deployingRef.current = false;
+      console.error(`DEPLOY failed at ${e}`); // Task 9's toast surfaces this too (DECK-N07)
+    } finally {
+      setPending(null); // pending clears when the chain settles; the flip is watcher-driven
+    }
+  }
 
   const SIZES = [2, 4, 6, 8] as const;
 
@@ -293,7 +349,12 @@ function ComposeBranch({ gridSize, onGridSize, onEditLoadout }: {
                 <span className="v" data-testid="mf-team" title={squadName.trim()}>{squadName.trim() || "—"}</span></div>
             </div>
           </div>
-          {/* DEPLOY button + handler wired in Task 12 */}
+          <button className="deploybtn" type="button" disabled={units === 0}
+            aria-label={`DEPLOY ${units} units as ${squadName.trim() || "squad"}`}
+            onClick={() => void deploy()}>
+            DEPLOY SQUAD
+            <span className="cc">teams::save_team · drover up --team {squadName.trim() || "…"} · {planMode}</span>
+          </button>
         </div>
       </aside>
     </div>
