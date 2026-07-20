@@ -88,6 +88,11 @@ img{display:block;max-width:100%}
    roster-rail column so the stage + panel own the whole canvas. */
 .app.hud-full{grid-template-rows:58px 0 1fr 30px}
 .app.hud-full .body{grid-template-columns:1fr}
+/* The Command Deck is full-page too (spec P3c DECK-F01): it renders its own
+   sub-bar (mode toggle) and dock inside the view, so collapse the shell's
+   objective row + roster column exactly as the HUD does. */
+.app.deck-full{grid-template-rows:58px 0 1fr 30px}
+.app.deck-full .body{grid-template-columns:1fr}
 
 /* ---- HEADER (objective header) ------------------------------------ */
 .head{grid-area:head;display:flex;align-items:center;gap:22px;padding:0 22px;
@@ -550,6 +555,22 @@ img{display:block;max-width:100%}
 .foot .spacer{flex:1}
 .foot .integ{color:var(--amber);font-weight:700;letter-spacing:.14em;text-transform:uppercase;display:flex;align-items:center;gap:7px}
 .foot .integ .em{color:var(--amber)}
+
+/* ---- COMMAND DECK (spec P3c · view 4 · full-page like the HUD) ----- *
+ * The deck view fills `.main` and stacks its own sub-bar (mode toggle) over a
+ * body region that Tasks 7/9 (command) + Tasks 11/12 (compose) fill. Ports the
+ * `.modetog` chevron toggle from gui/design/deck.html. */
+.deck-full-inner{position:relative;flex:1;min-width:0;min-height:0;display:flex;flex-direction:column}
+.deckbody{position:relative;flex:1;min-width:0;min-height:0;display:flex;flex-direction:column}
+.modetog{display:flex;border:1px solid var(--line2);background:rgba(8,12,20,.6);flex:none;
+  --n:8px;clip-path:polygon(var(--n) 0,100% 0,100% calc(100% - var(--n)),calc(100% - var(--n)) 100%,0 100%,0 var(--n))}
+.modetog button{display:flex;align-items:center;gap:7px;padding:7px 15px;font-size:10px;font-weight:800;
+  letter-spacing:.18em;text-transform:uppercase;color:var(--faint);transition:.16s var(--ease)}
+.modetog button .g{font-size:12px}
+.modetog button[aria-pressed="true"]{color:#05070d;
+  background:linear-gradient(180deg,color-mix(in srgb,var(--amber) 92%,white),var(--amber));
+  box-shadow:0 0 18px -6px var(--amber)}
+.modetog button:focus-visible{outline:2px solid var(--amber);outline-offset:-2px}
 
 /* narrow degrade */
 @media (max-width:1200px){

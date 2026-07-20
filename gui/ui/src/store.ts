@@ -4,14 +4,14 @@
 // this store stays trivially testable against the golden fixture.
 
 import { create } from "zustand";
-import type { Arena, FeedItem, InitialPayload } from "./types";
+import type { Arena, DeckMode, FeedItem, InitialPayload, Order } from "./types";
 
 /** Chronicle ring-buffer cap (spec GUI-F03). */
 export const FEED_CAP = 500;
 
 /** Connection lifecycle: no workspace → live paint → stale (>3s silent). */
 export type Conn = "gate" | "live" | "stale";
-export type View = "arena" | "armory" | "hud";
+export type View = "arena" | "armory" | "hud" | "deck";
 
 export interface GuiState {
   workspace: string | null;
@@ -22,6 +22,9 @@ export interface GuiState {
   feed: FeedItem[];
   recents: string[];
   personas: Record<string, string>;
+  deckMode: DeckMode;   // deck-local presentation only (spec DECK-F01)
+  ledger: Order[];      // session Order Ledger, newest-first (spec DECK-F09)
+  pending: string | null; // long-verb in-flight command label (spec DECK-N04)
 
   applyInitial: (p: InitialPayload) => void;
   applySnapshot: (a: Arena) => void;
@@ -31,6 +34,9 @@ export interface GuiState {
   selectHero: (id: string) => void;
   setRecents: (r: string[]) => void;
   setPersona: (cls: string, url: string) => void;
+  setDeckMode: (m: DeckMode) => void;
+  pushOrder: (o: Order) => void;
+  setPending: (p: string | null) => void;
   reset: () => void;
 }
 
@@ -43,6 +49,9 @@ interface BaseState {
   feed: FeedItem[];
   recents: string[];
   personas: Record<string, string>;
+  deckMode: DeckMode;
+  ledger: Order[];
+  pending: string | null;
 }
 
 const INITIAL: BaseState = {
@@ -54,6 +63,9 @@ const INITIAL: BaseState = {
   feed: [],
   recents: [],
   personas: {},
+  deckMode: "command",
+  ledger: [],
+  pending: null,
 };
 
 /** Re-anchor the selected hero against a roster: keep it if still present,
@@ -95,6 +107,9 @@ export const useGui = create<GuiState>((set) => ({
   setRecents: (r) => set({ recents: r }),
   setPersona: (cls, url) =>
     set((s) => ({ personas: { ...s.personas, [cls]: url } })),
+  setDeckMode: (m) => set({ deckMode: m }),
+  pushOrder: (o) => set((s) => ({ ledger: [o, ...s.ledger] })),
+  setPending: (p) => set({ pending: p }),
 
   reset: () => set({ ...INITIAL }),
 }));

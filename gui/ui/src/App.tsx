@@ -22,6 +22,7 @@ import RosterRail from "./components/RosterRail";
 import Arena from "./views/Arena";
 import Armory from "./views/Armory";
 import Hud from "./views/Hud";
+import Deck from "./views/Deck";
 
 /** True when a keystroke should be left to the focused element, not hijacked. */
 function isTypingTarget(t: EventTarget | null): boolean {
@@ -77,6 +78,15 @@ export default function App() {
         case "3":
           st.setView("hud");
           break;
+        case "4":
+          st.setView("deck");
+          break;
+        case "c":
+        case "C":
+          if (st.view === "deck") {
+            st.setDeckMode(st.deckMode === "command" ? "compose" : "command");
+          }
+          break;
         case "Enter": {
           // Let native activation win on buttons/tabs/links (the tab guard).
           const role = el?.getAttribute("role");
@@ -127,6 +137,11 @@ export default function App() {
     );
   }
 
+  // The HUD and the Command Deck are both full-page consoles (spec P3b-D1 /
+  // P3c DECK-F01): each owns the whole canvas, so the arena chrome (objective
+  // sub-bar + roster rail) is hidden and the grid collapses those tracks. The
+  // deck renders its own sub-bar (mode toggle) and dock inside its view.
+  const fullPage = view === "hud" || view === "deck";
   return (
     <>
       <AmbientField />
@@ -135,11 +150,11 @@ export default function App() {
           and the grid collapses those tracks — matching gui/design/hud-flow.html
           (header + stage + panel only). The right-rail HerdPulse carries the
           tempo the objective bar would show. */}
-      <div className={view === "hud" ? "app hud-full" : "app"}>
+      <div className={view === "hud" ? "app hud-full" : view === "deck" ? "app deck-full" : "app"}>
         <TopNav />
-        {view !== "hud" && <ObjectiveHeader />}
+        {!fullPage && <ObjectiveHeader />}
         <div className="body">
-          {view !== "hud" && <RosterRail />}
+          {!fullPage && <RosterRail />}
           <div className="main">
             {/* Only the active view's body is mounted — inactive tabpanels stay
                 empty (spec P3b Task 10). Beyond avoiding three views' effects
@@ -174,6 +189,15 @@ export default function App() {
             >
               {view === "hud" ? <Hud /> : null}
             </section>
+            <section
+              className={view === "deck" ? "view on" : "view"}
+              id="deck"
+              role="tabpanel"
+              aria-labelledby="tab-deck"
+              hidden={view !== "deck"}
+            >
+              {view === "deck" ? <Deck /> : null}
+            </section>
           </div>
         </div>
         <footer className="foot">
@@ -185,6 +209,9 @@ export default function App() {
           </span>
           <span className="hint">
             <span className="kbd">1</span>/<span className="kbd">2</span>/<span className="kbd">3</span> Arena · Armory · HUD
+          </span>
+          <span className="hint">
+            <span className="kbd">4</span> Deck <span className="kbd">C</span> Compose
           </span>
           <span className="spacer" />
           <span className="integ">
