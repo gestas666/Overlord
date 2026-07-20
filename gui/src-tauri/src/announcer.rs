@@ -284,6 +284,42 @@ mod tests {
     }
 
     #[test]
+    fn onset_release_is_per_key_not_all_or_nothing() {
+        // Every other onset test clears its whole batch at once, so a bug
+        // that releases the ENTIRE onset set whenever any single key drops
+        // (instead of only the keys actually absent from the new snapshot)
+        // would still pass them all. This snapshot is genuinely mixed: one
+        // alert clears, the other persists, so only the cleared one may
+        // re-fire.
+        let mut a = Announcer::new();
+        let both = vec![
+            alert("coder-1", "lease", "warn"),
+            alert("worker-2", "down", "danger"),
+        ];
+        assert_eq!(a.observe_snapshot(&arena(both)).len(), 2, "both onset");
+
+        // worker-2's alert clears; coder-1's persists in the same snapshot.
+        let mixed = a.observe_snapshot(&arena(vec![alert("coder-1", "lease", "warn")]));
+        assert!(
+            mixed.is_empty(),
+            "the still-present alert must not re-fire just because a sibling cleared"
+        );
+
+        // Both recur: coder-1 never cleared so it must stay silent; worker-2
+        // did clear so it is eligible again.
+        let recur = a.observe_snapshot(&arena(vec![
+            alert("coder-1", "lease", "warn"),
+            alert("worker-2", "down", "danger"),
+        ]));
+        assert_eq!(
+            recur.len(),
+            1,
+            "only the key that actually cleared may re-fire"
+        );
+        assert_eq!(recur[0].agent_id, "worker-2");
+    }
+
+    #[test]
     fn severity_and_verb_are_carried_but_never_invented() {
         // `Candidate` has no `head` field — only `severity` and `verb` are
         // carried from the `AlertDto`, so this asserts exactly those two.
@@ -313,6 +349,29 @@ mod tests {
         assert_ne!(by_agent["coder-1"], "Lease expired");
         assert_eq!(by_agent["worker-2"], "Agent idle");
         assert_ne!(by_agent["worker-2"], "Herd idle");
+    }
+
+    #[test]
+    fn alert_verb_covers_every_kind_alerts_of_can_emit() {
+        // dto.rs::alerts_of owns the kind vocabulary; nothing type-couples it
+        // to this map. If a sixth kind were added there without a matching
+        // arm here, the `_` fallback would silently degrade it to the bare
+        // word "Alert" — this asserts the current five kinds all still have
+        // a dedicated verb, so that regression would be caught here first.
+        for kind in ["down", "bottleneck", "lease", "loop", "idle"] {
+            assert_ne!(
+                alert_verb(kind),
+                "Alert",
+                "kind {kind:?} fell through to the wildcard — alert_verb is out of sync with dto.rs::alerts_of"
+            );
+        }
+    }
+
+    #[test]
+    fn alert_verb_fallback_is_the_deliberate_bare_word() {
+        // Pins the wildcard arm's output so a future edit to it is a
+        // conscious choice, not an untested drive-by.
+        assert_eq!(alert_verb("some-future-kind"), "Alert");
     }
 
     #[test]
@@ -355,6 +414,28 @@ mod tests {
         assert_eq!(Suppress::RateCeiling.reason(), "rate ceiling reached");
         assert_eq!(Suppress::Unavailable.reason(), "agent-voice unavailable");
         assert_eq!(Suppress::Disabled.reason(), "agent-voice disabled");
+
+        // The test's name promises distinctness (VOX-F08: "no generic
+        // 'skipped'") — assert that property directly, not just the six
+        // literals above, so a future copy-paste collision between two
+        // variants (e.g. Coalesced's string reused for RateCeiling) fails on
+        // the stated property rather than by accident of a literal mismatch.
+        let reasons: std::collections::HashSet<&'static str> = [
+            Suppress::Muted,
+            Suppress::OnsetDedupe,
+            Suppress::Coalesced,
+            Suppress::RateCeiling,
+            Suppress::Unavailable,
+            Suppress::Disabled,
+        ]
+        .into_iter()
+        .map(Suppress::reason)
+        .collect();
+        assert_eq!(
+            reasons.len(),
+            6,
+            "every variant must have a distinct reason"
+        );
     }
 
     #[test]
