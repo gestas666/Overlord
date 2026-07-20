@@ -65,7 +65,7 @@ test("in-view [COMMAND|COMPOSE] toggle drives deckMode (DECK-F01)", () => {
   useGui.getState().applyInitial({ workspace: "/ws", arena: live(arena as unknown as Arena, true), feed: [], selected: null });
   render(<App />);
   fireEvent.keyDown(window, { key: "4" });
-  fireEvent.click(screen.getByRole("button", { name: /compose/i }));
+  fireEvent.click(screen.getByRole("button", { name: /^compose$/i }));
   expect(useGui.getState().deckMode).toBe("compose");
   fireEvent.click(screen.getByRole("button", { name: /^command$/i }));
   expect(useGui.getState().deckMode).toBe("command");

@@ -4,8 +4,9 @@
 // live herd orders) / COMPOSE (build + DEPLOY a squad, Tasks 11/12). The default
 // mode is derived from herd liveness on open (DECK-F01), then user-toggled via
 // the sub-bar buttons or key "C" (handled in App). Ports gui/design/deck.html.
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { useGui } from "../store";
+import SquadGrid from "../components/SquadGrid";
 
 /** A live herd opens in COMMAND; an idle/empty herd opens in COMPOSE (DECK-F01). */
 function livenessMode(arena: ReturnType<typeof useGui.getState>["arena"]): "command" | "compose" {
@@ -15,6 +16,8 @@ function livenessMode(arena: ReturnType<typeof useGui.getState>["arena"]): "comm
 export default function Deck() {
   const deckMode = useGui((s) => s.deckMode);
   const setDeckMode = useGui((s) => s.setDeckMode);
+  // Deck-owned grid size (shared with the Compose branch, R6).
+  const [gridSize, setGridSize] = useState(8);
 
   // Derive the default mode from liveness each time the deck is opened. The
   // panel is lazily mounted (App), so this runs on every open — matching the
@@ -47,7 +50,8 @@ export default function Deck() {
 
       {deckMode === "command" ? (
         <div className="deckbody" data-testid="deck-command">
-          {/* Task 7 mounts <SquadGrid/>; Task 9 the <MissionControlBar/> + dock ledger */}
+          <SquadGrid gridSize={gridSize} onGridSize={setGridSize} />
+          {/* Task 9 docks the <MissionControlBar/> + dock ledger */}
         </div>
       ) : (
         <div className="deckbody" data-testid="deck-compose">
