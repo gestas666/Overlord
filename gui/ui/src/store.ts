@@ -12,6 +12,19 @@ export const FEED_CAP = 500;
 /** Voice Log ring-buffer cap (spec VOX-F08). */
 export const VOX_LOG_CAP = 200;
 
+/** A voxLog entry, extended with store-local bookkeeping for when a spoken
+ *  utterance's `agent-voice say` process later failed. Not part of the Rust
+ *  wire contract (`Announce` stays a faithful DTO mirror) — `failed`/
+ *  `failedReason` are set by `announceDone` from the real `announce_done.error`
+ *  string, just recorded a tick after the row was first logged. Without this,
+ *  a row logged with `state: "speaking"` keeps asserting speech that never
+ *  actually happened once agent-voice fails or is centrally disabled
+ *  (VOX-N03). */
+export interface LoggedAnnounce extends Announce {
+  failed?: boolean;
+  failedReason?: string;
+}
+
 /** Connection lifecycle: no workspace → live paint → stale (>3s silent). */
 export type Conn = "gate" | "live" | "stale";
 export type View = "arena" | "armory" | "hud" | "deck";
@@ -31,13 +44,19 @@ export interface GuiState {
 
   voxState: VoxState;
   voxLine: string | null;
-  voxLog: Announce[];      // newest-first (spec VOX-F08)
+  voxLog: LoggedAnnounce[];      // newest-first (spec VOX-F08)
   voxMuted: boolean;
   voxAvailable: boolean;
   voxReason: string | null;
   /** Correlation id of the in-flight spoken announcement, or null (see
    *  `BaseState` doc). Internal — components never read it directly. */
   voxCurrentId: number | null;
+  /** Running totals across the whole session, independent of the 200-entry
+   *  `voxLog` ring (VOX-F08 asks for "running spoken/suppressed counts", not
+   *  counts over whatever the ring still holds). A row later marked `failed`
+   *  is backed out of `voxSpokenCount` — it was never actually heard. */
+  voxSpokenCount: number;
+  voxSuppressedCount: number;
 
   applyInitial: (p: InitialPayload) => void;
   applySnapshot: (a: Arena) => void;
@@ -51,7 +70,7 @@ export interface GuiState {
   pushOrder: (o: Order) => void;
   setPending: (p: string | null) => void;
   applyAnnounce: (a: Announce) => void;
-  announceDone: (id: number) => void;
+  announceDone: (id: number, error?: string | null) => void;
   setVoxMuted: (muted: boolean) => void;
   setVoxAvailability: (available: boolean, reason: string | null) => void;
   reset: () => void;
@@ -71,7 +90,7 @@ interface BaseState {
   pending: string | null;
   voxState: VoxState;
   voxLine: string | null;
-  voxLog: Announce[];
+  voxLog: LoggedAnnounce[];
   voxMuted: boolean;
   voxAvailable: boolean;
   voxReason: string | null;
@@ -82,6 +101,8 @@ interface BaseState {
    *  (VOX-N03: that would misreport speech as silence). Internal to the
    *  store; components never read it directly. */
   voxCurrentId: number | null;
+  voxSpokenCount: number;
+  voxSuppressedCount: number;
 }
 
 const INITIAL: BaseState = {
@@ -103,6 +124,8 @@ const INITIAL: BaseState = {
   voxAvailable: true,
   voxReason: null,
   voxCurrentId: null,
+  voxSpokenCount: 0,
+  voxSuppressedCount: 0,
 };
 
 /** Re-anchor the selected hero against a roster: keep it if still present,
@@ -188,21 +211,49 @@ export const useGui = create<GuiState>((set) => ({
         voxLine: spoke ? a.utterance : s.voxLine,
         voxState: voxRank(s.voxAvailable, s.voxMuted, isSpeaking(currentId)),
         voxCurrentId: currentId,
+        // Running totals, not derived from the ring (VOX-F08: the header
+        // count must not silently shrink as `voxLog` evicts old entries past
+        // VOX_LOG_CAP).
+        voxSpokenCount: s.voxSpokenCount + (spoke ? 1 : 0),
+        voxSuppressedCount: s.voxSuppressedCount + (spoke ? 0 : 1),
       };
     }),
 
-  announceDone: (id) =>
+  announceDone: (id, error) =>
     set((s) => {
       // `announce` (watcher thread) and `announce_done` (blocking-pool
       // thread) have no cross-thread ordering guarantee: a slow utterance's
       // done can arrive after a newer utterance's announce. Ignoring a
       // non-matching id is required, not optional — otherwise a stale done
-      // would drop the strip out of SPEAKING while newer audio still plays.
+      // would drop the strip out of SPEAKING while newer audio still plays,
+      // AND (this is the same guard, not a second one) a stale done's
+      // `error` would flip availability offline for an utterance that
+      // already finished, blaming a currently-playing one for a failure that
+      // was actually superseded (VOX-N03).
       if (id !== s.voxCurrentId) return {};
-      // Clear it: `voxCurrentId` means "id of the in-flight utterance", not
+      const available = error ? false : s.voxAvailable;
+      const reason = error ? error : s.voxReason;
+      // The row was logged with `state: "speaking"` when `applyAnnounce` saw
+      // the verdict, but if agent-voice then failed, nothing was actually
+      // heard — correct the record rather than let the Voice Log assert
+      // speech that did not happen. `voxSpokenCount` is backed out by the
+      // same 1 `applyAnnounce` added for this id.
+      const voxLog = error
+        ? s.voxLog.map((r): LoggedAnnounce =>
+            r.id === id ? { ...r, failed: true, failedReason: error } : r,
+          )
+        : s.voxLog;
+      // Clear voxCurrentId: it means "id of the in-flight utterance", not
       // "id of the last spoken one" — a duplicated/replayed `announce_done`
       // for this same id must be ignored, not honored a second time.
-      return { voxCurrentId: null, voxState: voxRank(s.voxAvailable, s.voxMuted, false) };
+      return {
+        voxCurrentId: null,
+        voxAvailable: available,
+        voxReason: reason,
+        voxState: voxRank(available, s.voxMuted, false),
+        voxLog,
+        voxSpokenCount: error ? s.voxSpokenCount - 1 : s.voxSpokenCount,
+      };
     }),
 
   setVoxMuted: (muted) =>

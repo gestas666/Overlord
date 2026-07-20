@@ -1261,8 +1261,11 @@ button.es:hover{color:var(--amber)}
  * positive free space at wide viewports (736px @1920, 1376px @2560) while
  * starving `.tabs{margin-left:auto;margin-right:auto}` of any room to
  * center — `0 1 368px` keeps 368px as the preferred/default size (matching
- * the mockup and `VoxStrip.test.tsx`'s standalone renders) and never grows
- * past it. `min-width:220px` keeps the face/wave/mute plus a legible sliver
+ * the mockup) and never grows past it. `VoxStrip.test.tsx`'s standalone
+ * renders (outside a flex container) resolve `flex-basis` as `width:auto`,
+ * not 368px — `flex-basis` only sizes a box once it participates in a flex
+ * layout, so that test file pins `flexBasis:"368px"` on the computed style
+ * directly, not a rendered pixel width. `min-width:220px` keeps the face/wave/mute plus a legible sliver
  * of label+line even when squeezed. No separate `width` declaration — in a
  * flex row `flex-basis` (the `368px` in `flex:0 1 368px`) is what actually
  * sizes the box; a same-value `width` alongside it is dead weight that reads
@@ -1295,10 +1298,16 @@ button.es:hover{color:var(--amber)}
    component using class="wave" doesn't silently inherit this sizing/color. */
 .vox .wave{display:flex;align-items:flex-end;gap:2px;height:14px;width:22px;flex:0 0 22px}
 .vox .wave i{flex:1;background:var(--vox);height:2px;opacity:.25;border-radius:1px}
+/* `.wave` is a real <button> (review finding, Task 16 — a keyboard/AT path
+ * to open the Voice Log), so it needs the same focus-visible convention as
+ * every other interactive control (`.tab:focus-visible` etc.); the global
+ * `button{...}` reset (theme.css:48) already strips the browser chrome. */
+.vox .wave:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 
 .vox .mute{width:26px;height:26px;flex:0 0 26px;display:grid;place-items:center;
   color:var(--faint);border:1px solid transparent}
 .vox .mute:hover{color:var(--ink);border-color:var(--line2)}
+.vox .mute:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .vox .mute svg{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:1.7;
   stroke-linecap:round;stroke-linejoin:round}
 .vox .mute .off{display:none}
@@ -1388,7 +1397,15 @@ button.es:hover{color:var(--amber)}
 .voicelog .row[data-sev="ok"]{border-left-color:var(--ok)}
 .voicelog .row[data-sev="ok"] .v{color:var(--ok)}
 .voicelog .row.suppressed{opacity:.42}
-.voicelog .row.suppressed .u{text-decoration:line-through;text-decoration-color:rgba(148,163,184,.5)}
+/* `.failed` (Task 16 review fix, VOX-N03): a row logged as spoken whose
+ * matching `announce_done` later reported an error — agent-voice attempted
+ * playback and it failed, so despite the row's timestamp/verb this was never
+ * actually heard. Same dimmed treatment as `.suppressed`, distinct class:
+ * "the gate chose not to speak" and "it tried and failed" are different
+ * facts and neither should read as the other. */
+.voicelog .row.failed{opacity:.42}
+.voicelog .row.suppressed .u,.voicelog .row.failed .u{text-decoration:line-through;
+  text-decoration-color:rgba(148,163,184,.5)}
 .voicelog .row .why{font-family:var(--mono);font-size:9px;color:var(--ghost);letter-spacing:.04em}
 
 /* empty state — same idiom as `.ledger .empty` (theme.css) so an empty Voice
@@ -1400,6 +1417,7 @@ button.es:hover{color:var(--amber)}
 .voicelog .close{margin-left:8px;font-family:var(--mono);font-size:11px;color:var(--dim);
   padding:4px 8px;border:1px solid var(--line2)}
 .voicelog .close:hover{color:var(--ink);border-color:var(--accent)}
+.voicelog .close:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 
 /* Voice Log popover — anchored under the VOX strip in the header chrome. */
 .voxlog-pop{position:absolute;top:100%;right:22px;z-index:40;width:min(560px,calc(100vw - 44px))}

@@ -24,13 +24,21 @@ const SEV: Record<string, string> = { danger: "danger", warn: "warn", ok: "ok" }
 export default function VoiceLog({ onClose }: { onClose?: () => void }) {
   const log = useGui((s) => s.voxLog);
   const booth = useGui((s) => s.personas[VOX_BOOTH_KEY]);
+  // Running session totals (spec VOX-F08: "running spoken/suppressed
+  // counts"), NOT derived from `log` — `log` is a 200-entry ring
+  // (VOX_LOG_CAP) that evicts old rows, so counting over it would make the
+  // header silently shrink instead of running.
+  const spoken = useGui((s) => s.voxSpokenCount);
+  const suppressed = useGui((s) => s.voxSuppressedCount);
 
   useEffect(() => {
-    void personaImage(VOX_BOOTH_KEY).catch(() => {});
+    // Same cache-guarded pattern as VoxStrip's own persona warm: the popover
+    // toggles this component's mount/unmount, so an unguarded fetch here
+    // re-reads and re-encodes the booth JPEG on every open.
+    if (!useGui.getState().personas[VOX_BOOTH_KEY]) {
+      void personaImage(VOX_BOOTH_KEY).catch(() => {});
+    }
   }, []);
-
-  const spoken = log.filter((r) => r.state === "speaking").length;
-  const suppressed = log.length - spoken;
 
   return (
     <section className="panel voicelog">
@@ -54,14 +62,25 @@ export default function VoiceLog({ onClose }: { onClose?: () => void }) {
             {log.map((r, i) => (
               <div
                 key={`${r.ts}-${i}`}
-                className={r.suppressed_reason ? "row suppressed" : "row"}
+                className={
+                  r.suppressed_reason ? "row suppressed" : r.failed ? "row failed" : "row"
+                }
                 data-sev={SEV[r.severity] ?? "warn"}
               >
                 <span className="t">{stamp(r.ts)}</span>
                 <span className="v">{r.verb}</span>
                 {r.suppressed_reason ? (
                   <span className="why">
-                    {r.utterance} — suppressed: {r.suppressed_reason}
+                    <span className="u">{r.utterance}</span> — suppressed: {r.suppressed_reason}
+                  </span>
+                ) : r.failed ? (
+                  // Logged as spoken the instant the verdict was announced,
+                  // but agent-voice then failed — nothing was actually heard
+                  // (VOX-N03). Struck through and labeled, not silently left
+                  // to read as a successful utterance.
+                  <span className="why">
+                    <span className="u">{r.utterance}</span> — not spoken:{" "}
+                    {r.failedReason ?? "playback failed"}
                   </span>
                 ) : (
                   <span className="u">{r.utterance}</span>

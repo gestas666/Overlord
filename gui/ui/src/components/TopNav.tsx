@@ -3,7 +3,7 @@
 // Ports the mockup header markup + class names verbatim so the ported theme.css
 // styles it identically. A stale chip appears when the watcher goes silent.
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useGui } from "../store";
 import VoxStrip from "./VoxStrip";
 import VoiceLog from "./VoiceLog";
@@ -23,6 +23,18 @@ export default function TopNav() {
   const conn = useGui((s) => s.conn);
   const objective = useGui((s) => s.arena?.objective);
   const [logOpen, setLogOpen] = useState(false);
+
+  // Escape closes the popover, matching every other dismissible panel in the
+  // app (ConfirmModal, LoadoutEditor). Only wired while open, same pattern as
+  // those two, so it never intercepts Escape elsewhere.
+  useEffect(() => {
+    if (!logOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setLogOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [logOpen]);
 
   return (
     <header className="head">

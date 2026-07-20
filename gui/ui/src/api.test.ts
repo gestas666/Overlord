@@ -12,7 +12,12 @@ vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(async (cmd: string, args: unknown) => {
     invoked.push([cmd, args]);
     if (cmd === "announcer_status") return { available: false, reason: "nope", muted: true };
-    if (cmd === "set_announcer_muted") return (args as { muted: boolean }).muted;
+    // Deliberately the OPPOSITE of what was requested — a discriminating
+    // fixture (review finding: a fixture that echoes the request cannot tell
+    // the correct `setVoxMuted(applied)` apart from a bug that mirrors the
+    // request instead, `setVoxMuted(muted)`; both would pass against an
+    // echo-fixture identically).
+    if (cmd === "set_announcer_muted") return !(args as { muted: boolean }).muted;
     return null;
   }),
 }));
@@ -76,6 +81,32 @@ describe("announcer IPC", () => {
     expect(useGui.getState().voxState).toBe("ready");
   });
 
+  it("a stale announce_done's error does not flip availability while a newer utterance is genuinely speaking (VOX-N03)", async () => {
+    // Exercises the real wiring, not just the store action directly: id 1's
+    // `agent-voice say` fails and its done is dispatched late, after id 2 has
+    // already started speaking. Applying `error` unconditionally (the old
+    // api.ts behaviour) would flip the strip offline and blame a superseded
+    // utterance for a failure while newer audio is genuinely still playing.
+    await initListeners();
+    listeners["announce"]({
+      payload: {
+        id: 1, state: "speaking", utterance: "first", verb: "v", agent: "a",
+        severity: "warn", suppressed_reason: null, ts: 1,
+      },
+    });
+    listeners["announce"]({
+      payload: {
+        id: 2, state: "speaking", utterance: "second", verb: "v", agent: "a",
+        severity: "warn", suppressed_reason: null, ts: 2,
+      },
+    });
+    listeners["announce_done"]({ payload: { id: 1, error: "agent-voice say exited 1" } }); // stale
+    expect(useGui.getState().voxState).toBe("speaking");
+    expect(useGui.getState().voxAvailable).toBe(true);
+    listeners["announce_done"]({ payload: { id: 2, error: null } }); // current
+    expect(useGui.getState().voxState).toBe("ready");
+  });
+
   it("announcerStatus mirrors availability and mute into the store", async () => {
     await announcerStatus();
     expect(useGui.getState().voxState).toBe("offline");
@@ -83,9 +114,13 @@ describe("announcer IPC", () => {
     expect(useGui.getState().voxMuted).toBe(true);
   });
 
-  it("setAnnouncerMuted invokes the command and mirrors the applied value", async () => {
+  it("setAnnouncerMuted invokes the command and mirrors the value the backend actually applied, not the requested one", async () => {
     await setAnnouncerMuted(true);
     expect(invoked).toContainEqual(["set_announcer_muted", { muted: true }]);
-    expect(useGui.getState().voxMuted).toBe(true);
+    // The fixture above returns `!muted` — the opposite of the request. Only
+    // `setVoxMuted(applied)` (the correct implementation) follows that
+    // returned value here; a bug that mirrors the request instead would
+    // leave the store at `true`.
+    expect(useGui.getState().voxMuted).toBe(false);
   });
 });

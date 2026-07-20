@@ -90,9 +90,20 @@ export default function VoxStrip({ onOpenLog }: { onOpenLog?: () => void }) {
           {line ?? "— standing by"}
         </div>
       </div>
-      <div className="wave" aria-hidden="true">
+      {/* A real, focusable <button> — not the mockup's aria-hidden div — so
+          the Voice Log has a keyboard/AT path to open (review finding, Task
+          16): the outer .vox is deliberately a role-less div (see the note
+          above), so its onClick was mouse-only. A sibling <button> (not a
+          nested one — .mute is also a button, and buttons cannot nest) adds
+          Tab-reachability without reintroducing the presentational-children
+          prune. stopPropagation keeps a click here from also firing the
+          outer div's onClick and toggling the log twice. */}
+      <button className="wave" aria-label="Open voice log" onClick={(e) => {
+        e.stopPropagation();
+        onOpenLog?.();
+      }}>
         <i /><i /><i /><i /><i />
-      </div>
+      </button>
       <button
         className="mute"
         aria-label={muted ? "Unmute announcer" : "Mute announcer"}

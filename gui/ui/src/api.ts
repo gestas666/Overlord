@@ -58,12 +58,14 @@ export async function initListeners(): Promise<() => void> {
     // Playback finished (payload = { id, error }). `announce` is emitted
     // from the watcher thread and `announce_done` from a blocking-pool
     // thread with no cross-thread ordering guarantee, so the strip leaves
-    // SPEAKING on the matching process exit — the store's `announceDone`
-    // ignores a non-matching id (Phase D reconciliation, VOX-N03) — not a
-    // timer (spec §9).
+    // SPEAKING on the matching process exit — not a timer (spec §9). Both the
+    // state transition AND the availability/failure bookkeeping from `error`
+    // are gated on the SAME id check inside `announceDone` (Phase D
+    // reconciliation, VOX-N03) — applying `error` unconditionally here would
+    // let a stale done from a superseded utterance flip the strip offline
+    // while a newer one is genuinely still speaking.
     await listen<{ id: number; error: string | null }>("announce_done", (e) => {
-      useGui.getState().announceDone(e.payload.id);
-      if (e.payload.error) useGui.getState().setVoxAvailability(false, e.payload.error);
+      useGui.getState().announceDone(e.payload.id, e.payload.error);
     }),
   );
 

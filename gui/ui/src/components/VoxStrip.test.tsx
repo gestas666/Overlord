@@ -146,6 +146,23 @@ describe("VoxStrip", () => {
     expect(onOpenLog).toHaveBeenCalledTimes(1);
   });
 
+  it("the log is reachable via a focusable, keyboard-activatable control, not only a mouse click on the strip", async () => {
+    // Review finding (Task 16): the outer .vox is a role-less, tabindex-less
+    // div by design (see the note above the mute button on why it is not
+    // role="button"), so a keyboard-only or screen-reader operator needs a
+    // real, separately focusable control to reach the Voice Log.
+    const onOpenLog = vi.fn();
+    render(<VoxStrip onOpenLog={onOpenLog} />);
+    const btn = screen.getByRole("button", { name: /open voice log/i });
+    btn.focus();
+    await userEvent.keyboard("{Enter}");
+    // Exactly once: a click on this button also bubbles toward the outer
+    // div's own onClick unless stopPropagation is honored, which would
+    // double-toggle the popover (open, then immediately close) for a single
+    // keypress.
+    expect(onOpenLog).toHaveBeenCalledTimes(1);
+  });
+
   it("re-fetches the announcer face when the workspace lands after mount, instead of caching a permanent empty chip", () => {
     render(<VoxStrip />);
     expect(personaImage).toHaveBeenCalledTimes(1);

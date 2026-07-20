@@ -173,4 +173,39 @@ describe("VOX announcer slice", () => {
     useGui.getState().announceDone(9);
     expect(useGui.getState().voxState).toBe("ready");
   });
+
+  it("announceDone with an error marks the matching log row as failed (never actually spoken) and corrects the running spoken count (VOX-N03)", () => {
+    // A row is logged with state:"speaking" the instant the verdict is
+    // announced — before agent-voice has even run. If the process then fails
+    // (or agent-voice is centrally disabled), nothing was actually heard;
+    // the Voice Log must not keep asserting speech that didn't happen.
+    useGui.getState().applyAnnounce(spoken("Coder. Agent down.", 9));
+    expect(useGui.getState().voxSpokenCount).toBe(1);
+    useGui.getState().announceDone(9, "agent-voice say exited 1: voice_disabled=true");
+    expect(useGui.getState().voxState).toBe("offline");
+    expect(useGui.getState().voxReason).toBe("agent-voice say exited 1: voice_disabled=true");
+    expect(useGui.getState().voxLog[0].failed).toBe(true);
+    expect(useGui.getState().voxLog[0].failedReason).toBe(
+      "agent-voice say exited 1: voice_disabled=true",
+    );
+    // Never actually spoken — must not count toward "N spoken".
+    expect(useGui.getState().voxSpokenCount).toBe(0);
+  });
+
+  it("a stale announce_done's error does not flip availability or mislabel the wrong row, while a newer utterance keeps SPEAKING (VOX-N03)", () => {
+    // Reproduces the review finding exactly: id 1's `agent-voice say` fails
+    // and its done arrives late, after id 2 has already started speaking.
+    // The stale done's `error` must not blame the currently-playing
+    // utterance for a failure that belongs to a superseded one.
+    useGui.getState().applyAnnounce(spoken("first", 1));
+    useGui.getState().applyAnnounce(spoken("second", 2));
+    useGui.getState().announceDone(1, "agent-voice say exited 1"); // stale
+    expect(useGui.getState().voxState).toBe("speaking");
+    expect(useGui.getState().voxAvailable).toBe(true);
+    expect(useGui.getState().voxReason).toBeNull();
+    expect(useGui.getState().voxLog.find((r) => r.id === 1)?.failed).toBeFalsy();
+    useGui.getState().announceDone(2); // current, no error
+    expect(useGui.getState().voxState).toBe("ready");
+    expect(useGui.getState().voxAvailable).toBe(true);
+  });
 });
