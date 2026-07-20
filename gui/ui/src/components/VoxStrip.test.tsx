@@ -209,6 +209,14 @@ describe("VoxStrip CSS regressions against the real theme.css (Task 16 review)",
   let styleEl: HTMLStyleElement;
 
   beforeEach(() => {
+    // Same reset the outer "VoxStrip" describe block does in its own
+    // beforeEach (line 24) — that one is scoped to this file's first block
+    // only, so without repeating it here this block silently depends on
+    // whatever store state the last test above happened to leave behind
+    // (e.g. the first test below locates the `.txt` wrapper via the
+    // "standing by" placeholder, which only renders while `voxLine` is
+    // still null).
+    useGui.getState().reset();
     styleEl = document.createElement("style");
     styleEl.textContent = themeCss;
     document.head.appendChild(styleEl);
@@ -240,22 +248,18 @@ describe("VoxStrip CSS regressions against the real theme.css (Task 16 review)",
     expect(cs.gridTemplateColumns).not.toBe("246px 1fr");
   });
 
-  it("demonstrates the collision this fix prevents: an element named `body` inside `.vox` DOES get pinned to the app-shell's 246px/0px grid track", () => {
-    // Not exercising VoxStrip itself — a direct, isolated demonstration that
-    // the app-shell rule this bug collides with is real and still present
-    // in the shipped theme.css, so this test only stays green as long as
-    // the collision mechanism (and thus the need for the rename) exists.
-    const vox = document.createElement("div");
-    vox.className = "vox";
-    const body = document.createElement("div");
-    body.className = "body";
-    vox.appendChild(body);
-    document.body.appendChild(vox);
-    const cs = getComputedStyle(body);
-    expect(cs.display).toBe("grid");
-    expect(cs.gridTemplateColumns).toBe("246px 1fr");
-    vox.remove();
-  });
+  // A synthetic test that built `<div class="vox"><div class="body">` and
+  // asserted it resolves to the app-shell's `display:grid;grid-template-
+  // columns:246px 1fr` used to live here, to "prove" the collision mechanism
+  // is real. Deliberately removed (review finding, round 2): it exercised no
+  // production code, only the app-shell's unscoped `.body{...}` rule
+  // (theme.css:171) that VoxStrip does not own. The right long-term fix for
+  // that global rule is to scope it (e.g. `.app > .body`) — at which point
+  // this test would fail red even though nothing is broken and VoxStrip is
+  // still correctly named `.txt`. The two assertions in the test above (no
+  // `.body` descendant of `.vox`, and the real `.txt` wrapper resolves as a
+  // normal block box) already cover the regression this fix guards against
+  // without booby-trapping a future, unrelated cleanup of that rule.
 
   it("the strip has no flex-grow, so it cannot swallow the tablist's auto-margin centering space at wide viewports", () => {
     render(<VoxStrip />);

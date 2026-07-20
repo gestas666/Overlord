@@ -1263,10 +1263,13 @@ button.es:hover{color:var(--amber)}
  * center — `0 1 368px` keeps 368px as the preferred/default size (matching
  * the mockup and `VoxStrip.test.tsx`'s standalone renders) and never grows
  * past it. `min-width:220px` keeps the face/wave/mute plus a legible sliver
- * of label+line even when squeezed. */
+ * of label+line even when squeezed. No separate `width` declaration — in a
+ * flex row `flex-basis` (the `368px` in `flex:0 1 368px`) is what actually
+ * sizes the box; a same-value `width` alongside it is dead weight that reads
+ * as authoritative to an editor but has no effect, so it isn't here. */
 .vox{display:flex;align-items:center;gap:9px;padding:4px 4px 4px 5px;
   border:1px solid var(--line);background:rgba(108,200,255,.045);
-  width:368px;flex:0 1 368px;min-width:220px;position:relative;transition:.28s var(--ease)}
+  flex:0 1 368px;min-width:220px;position:relative;transition:.28s var(--ease)}
 .vox:hover{border-color:rgba(108,200,255,.34);background:rgba(108,200,255,.075)}
 
 /* the announcer's face — same hexagon clip as the brand sigil so it reads
@@ -1338,32 +1341,23 @@ button.es:hover{color:var(--amber)}
   .vox[data-state="speaking"] .wave i{height:8px}
 }
 
-/* header narrow degrade (Task 16 review fix, VOX-N10) — once the VOX strip
- * is permanent `.head` chrome, `.brand`+`.tabs`+`.vox`+`.hud`'s combined
- * preferred widths no longer fit the row below ~1375px: measured (headless
- * Chrome, real theme.css, real header markup) `.head.scrollWidth -
- * .head.clientWidth` = 99px @1280, 283px @1120, 379px @1024 — silently
- * clipped by `body{overflow:hidden}` (no scrollbar), taking the Mission
- * Clock cell off-screen entirely at the low end. `.tab`'s hotkey hint is
- * decorative (the label text still carries the binding) so it's the first
- * to go; padding comes down next; the three min-width floors (`.brand`,
- * `.vox`, `.hud`) relax last so every section still has a legible sliver
- * rather than clipping outright (VOX-N10: truncate/ellipsize, never
- * overflow — `.vox .line`'s existing `text-overflow:ellipsis` and `.hud`'s
- * short cell values both degrade cleanly at these floors). Threshold is
- * 1400px, not the app's existing 1200px narrow-degrade breakpoint below,
- * because the deficit already starts around 1375px, well above where that
- * block engages. Placed after the base `.tab`/`.brand`/`.hud`/`.vox` rules
- * (not up near the 1200px block) so equal-specificity cascade order
- * actually lets these overrides win. Verified 0px overflow and a fully
- * on-screen Mission Clock at 1024/1120/1280/1375px with this rule active. */
-@media (max-width:1400px){
-  .tab{padding:9px 14px}
-  .tab .k{display:none}
-  .vox{min-width:150px}
-  .brand{min-width:170px}
-  .hud{min-width:170px}
-}
+/* KNOWN GAP, deliberately not fixed here (Task 16 review-fix round 2):
+ * below ~1375px wide, `.brand`+`.tabs`+`.vox`+`.hud`'s combined preferred
+ * widths no longer fit `.head`'s row and the right edge (the Mission Clock
+ * cell) clips under `body{overflow:hidden}`. A `@media (max-width:1400px)`
+ * degrade was drafted and shipped in the first review-fix pass, but it
+ * restyled app-shell chrome (`.tab`, `.brand`, `.hud`) that VOX does not own
+ * — outside this task's file list — using pixel thresholds measured against
+ * a Playwright harness that had to *additionally* constrain `.app`'s grid
+ * column to the container width to get its numbers to line up (the real
+ * `.app{display:grid}` has no `grid-template-columns` declared at all), so
+ * the harness provably differs from the shipped shell and the thresholds
+ * cannot be trusted. jsdom cannot evaluate `@media` at all (no
+ * `matchMedia`), so nothing in this repo could regression-test it either.
+ * Reverted rather than ship an unverified, untested restyle of chrome VOX
+ * doesn't own. This is exactly the scenario Task 17 Step 5 item 8 (the
+ * 1280px smoke pass, done at a live window) exists to catch and decide —
+ * treat this comment as that finding, carried forward. */
 
 /* ---- THE VOICE LOG panel (new in P3d, Task 15) --------------------
  * Ported verbatim from gui/design/vox-strip.html's `.panel`/`.bg`/`.inner`/

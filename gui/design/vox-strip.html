@@ -85,6 +85,16 @@ img{display:block;max-width:100%}
 .vox .face .eyes{position:absolute;inset:0;opacity:0;transition:opacity .18s;
   background:radial-gradient(ellipse 42% 12% at 50% 44%,rgba(140,220,255,.95),transparent 70%)}
 
+/* NOTE for whoever ports this next (Task 16 review finding, round 2): do
+   NOT port the class name "body" verbatim into ui/src/components/*.tsx.
+   This mockup has no global `.body` rule, so `.vox .body` looks fine here —
+   but the real app's theme.css defines an app-shell rule
+   `.body{grid-area:body;display:grid;grid-template-columns:246px 1fr}`
+   that matches ANY element named "body" on the page. The shipped VoxStrip
+   renders this wrapper as `.txt` instead, specifically to dodge that
+   collision (see VoxStrip.tsx's inline comment at the call site). Keep
+   naming it `.txt` (or another name outside the app-shell's vocabulary) if
+   this mockup is ever re-ported. */
 .vox .body{flex:1;min-width:0}
 .vox .lab{display:flex;align-items:center;gap:6px;font-size:8.5px;letter-spacing:.26em;
   text-transform:uppercase;color:var(--faint);font-weight:700}
