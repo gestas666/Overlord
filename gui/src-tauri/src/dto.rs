@@ -44,6 +44,12 @@ fn verb_of(kind: &str) -> (&'static str, &'static str) {
     }
 }
 
+/// Public accessor for the single chronicle verb map. The announcer speaks the
+/// SAME verbs the chronicle renders — one map, never a second (spec VOX-N03).
+pub fn verb_of_public(kind: &str) -> (&'static str, &'static str) {
+    verb_of(kind)
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AgentCardDto {
     pub id: String,

@@ -12,7 +12,7 @@
 //! `agent-voice` from it.
 #![allow(dead_code)]
 
-use crate::dto::{AlertDto, ArenaDto};
+use crate::dto::{AlertDto, ArenaDto, FeedItemDto};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
@@ -85,6 +85,22 @@ fn alert_verb(kind: &str) -> &'static str {
 
 fn onset_key(a: &AlertDto) -> String {
     format!("{}:{}", a.agent, a.kind)
+}
+
+/// Feed kinds that earn speech (VOX-F02b / D2). Everything else — task_claim,
+/// send, nudge, agent_join, task_review, heartbeat — is visible in the HUD and
+/// deliberately silent.
+pub const SPOKEN_KINDS: &[&str] = &["task_fail", "lease_expired", "loop_break"];
+
+/// `verb_of` yells in caps for the chronicle ("LEASE EXPIRED"); speech wants
+/// sentence case. One map, two presentations (VOX-N03).
+fn sentence_case(verb: &str) -> String {
+    let lower = verb.to_lowercase();
+    let mut c = lower.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+        None => String::new(),
+    }
 }
 
 pub struct Announcer {
@@ -178,16 +194,62 @@ impl Announcer {
                 });
             }
         }
+        // Objective-complete edge (VOX-F02c). Latched: a board that stays
+        // finished must not repeat. `total > 0` guards the empty board, which
+        // is 0-of-0 and emphatically not a completed mission.
+        let complete = arena.objective.total > 0 && arena.objective.done >= arena.objective.total;
+        if complete && !self.objective_complete {
+            let orch = arena
+                .roster
+                .iter()
+                .find(|c| c.class == "orchestrator")
+                .map(|c| (c.id.clone(), c.name.clone()));
+            let (agent_id, agent_name) =
+                orch.unwrap_or_else(|| (String::new(), "Herd".to_string()));
+            out.push(Candidate {
+                agent_id,
+                agent_name,
+                verb: "Mission complete".to_string(),
+                task_title: None,
+                severity: "ok".to_string(),
+            });
+        }
+        self.objective_complete = complete;
+
         // Release cleared conditions so a recurrence speaks again.
         self.onset.retain(|k| present.contains(k));
+
         out
+    }
+
+    /// Allow-listed chronicle events (VOX-F02b). An event with no actor is
+    /// skipped: D7's utterance shape requires a callsign.
+    pub fn observe_events(&mut self, batch: &[FeedItemDto]) -> Vec<Candidate> {
+        batch
+            .iter()
+            .filter(|e| SPOKEN_KINDS.contains(&e.kind.as_str()))
+            .filter_map(|e| {
+                let agent = e.agent.as_deref()?;
+                Some(Candidate {
+                    agent_name: self.name_of(agent),
+                    agent_id: agent.to_string(),
+                    verb: sentence_case(crate::dto::verb_of_public(&e.kind).0),
+                    task_title: self.tasks.get(agent).cloned(),
+                    severity: if e.kind == "task_fail" {
+                        "danger".into()
+                    } else {
+                        "warn".into()
+                    },
+                })
+            })
+            .collect()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dto::{AlertDto, ArenaDto};
+    use crate::dto::{AlertDto, ArenaDto, FeedItemDto};
 
     /// Minimal ArenaDto carrying only what the announcer reads.
     fn arena(alerts: Vec<AlertDto>) -> ArenaDto {
@@ -460,5 +522,81 @@ mod tests {
         // alert is eligible again immediately, per VOX-F03.
         let out = a.observe_snapshot(&snapshot);
         assert_eq!(out.len(), 1);
+    }
+
+    fn feed(kind: &str, agent: Option<&str>) -> FeedItemDto {
+        FeedItemDto {
+            id: 1,
+            ts: 0,
+            ago: String::new(),
+            kind: kind.into(),
+            verb: crate::dto::verb_of_public(kind).0.into(),
+            color_class: String::new(),
+            agent: agent.map(str::to_string),
+            detail: None,
+        }
+    }
+
+    #[test]
+    fn only_allow_listed_feed_kinds_are_eligible() {
+        // VOX-F02b / D2: routine traffic is visible in the HUD, never spoken.
+        let mut a = Announcer::new();
+        for kind in ["task_fail", "lease_expired", "loop_break"] {
+            let out = a.observe_events(&[feed(kind, Some("coder-1"))]);
+            assert_eq!(out.len(), 1, "{kind} should be eligible");
+        }
+        for kind in [
+            "task_claim",
+            "send",
+            "nudge",
+            "agent_join",
+            "task_review",
+            "heartbeat",
+            "goal_set",
+        ] {
+            let out = a.observe_events(&[feed(kind, Some("coder-1"))]);
+            assert!(out.is_empty(), "{kind} must stay silent");
+        }
+    }
+
+    #[test]
+    fn a_feed_event_without_an_agent_is_not_spoken() {
+        // Without an actor there is no callsign, and D7's shape requires one.
+        let mut a = Announcer::new();
+        assert!(a.observe_events(&[feed("task_fail", None)]).is_empty());
+    }
+
+    #[test]
+    fn objective_complete_fires_once_on_the_edge_only() {
+        // VOX-F02c. Latched so a stable completed board does not repeat.
+        let mut a = Announcer::new();
+        let mut done = crate::dto::test_support::empty_arena();
+        done.objective.done = 5;
+        done.objective.total = 5;
+
+        let first = a.observe_snapshot(&done);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].verb, "Mission complete");
+
+        assert!(a.observe_snapshot(&done).is_empty(), "must not repeat");
+
+        // New work arrives → latch releases; completing again speaks again.
+        let mut more = crate::dto::test_support::empty_arena();
+        more.objective.done = 5;
+        more.objective.total = 9;
+        assert!(a.observe_snapshot(&more).is_empty());
+        let mut done2 = crate::dto::test_support::empty_arena();
+        done2.objective.done = 9;
+        done2.objective.total = 9;
+        assert_eq!(a.observe_snapshot(&done2).len(), 1);
+    }
+
+    #[test]
+    fn an_empty_board_is_never_complete() {
+        // done==0 && total==0 must not read as "mission complete".
+        let mut a = Announcer::new();
+        assert!(a
+            .observe_snapshot(&crate::dto::test_support::empty_arena())
+            .is_empty());
     }
 }
