@@ -115,6 +115,57 @@ pub fn load_team(workspace: &Path, name: &str) -> Result<TeamConfig> {
     Ok(config)
 }
 
+/// Build a per-pane `Runtime` for a runtime-override command. Only `claude`
+/// carries drover's default args (`--dangerously-skip-permissions`); every
+/// other CLI gets EMPTY args so a non-claude override never inherits a flag it
+/// does not understand.
+pub fn runtime_for(command: &str) -> Runtime {
+    Runtime {
+        command: command.to_string(),
+        args: if command == "claude" {
+            default_args()
+        } else {
+            Vec::new()
+        },
+    }
+}
+
+/// Persist a composed roster as a named team file at
+/// `.drover/teams/<name>.yaml`. Validates every agent's role by membership in
+/// `roles::list_roles(workspace)` (after `canonical_role` normalization) BEFORE
+/// writing, so an invalid roster leaves no partial file. Returns the path.
+pub fn save_team(workspace: &Path, team: &TeamConfig) -> Result<std::path::PathBuf> {
+    // The name becomes a file stem under `.drover/teams/<name>.yaml`, so guard it
+    // BEFORE any filesystem work: reject blank/whitespace-only names and anything
+    // that could escape the teams dir or create a hidden/empty file — a path
+    // separator, "..", or a leading dot. (A blank name also surfaces as a clear
+    // DEPLOY error instead of silently writing ".yaml".)
+    let name = team.name.trim();
+    if name.is_empty() {
+        anyhow::bail!("team name must not be empty");
+    }
+    if name.contains('/') || name.contains('\\') || name.contains("..") || name.starts_with('.') {
+        anyhow::bail!(
+            "invalid team name {:?}: names cannot contain a path separator, \"..\", or a leading dot",
+            team.name
+        );
+    }
+    let known = crate::roles::list_roles(workspace);
+    for a in &team.agents {
+        let r = crate::roles::canonical_role(&a.role);
+        if !known.iter().any(|x| x == r) {
+            anyhow::bail!("unknown role: {r}");
+        }
+    }
+    let dir = workspace.join(".drover").join("teams");
+    std::fs::create_dir_all(&dir).with_context(|| format!("failed to create {}", dir.display()))?;
+    let path = dir.join(format!("{}.yaml", team.name));
+    let yaml = serde_yaml::to_string(team)?;
+    std::fs::write(&path, yaml)
+        .with_context(|| format!("failed to write team: {}", path.display()))?;
+    Ok(path)
+}
+
 pub fn list_teams(workspace: &Path) -> Vec<String> {
     let mut teams: Vec<String> = BUILTIN_TEAMS.iter().map(|s| s.to_string()).collect();
     let custom_dir = workspace.join(".drover").join("teams");
@@ -161,5 +212,118 @@ mod tests {
         let mut expected = dev_roles.clone();
         expected.push("researcher");
         assert_eq!(full_roles, expected);
+    }
+
+    #[test]
+    fn save_team_round_trips_and_sets_runtime_args() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        std::fs::create_dir_all(ws.join(".drover")).unwrap();
+        let team = TeamConfig {
+            name: "strike".into(),
+            runtime: Runtime::default(),
+            agents: vec![
+                TeamAgent {
+                    id: "orchestrator".into(),
+                    role: "orchestrator".into(),
+                    runtime: None,
+                },
+                // per-pane non-claude override
+                TeamAgent {
+                    id: "worker-1".into(),
+                    role: "worker".into(),
+                    runtime: Some(runtime_for("codex")),
+                },
+                // per-pane claude override
+                TeamAgent {
+                    id: "worker-2".into(),
+                    role: "worker".into(),
+                    runtime: Some(runtime_for("claude")),
+                },
+            ],
+        };
+        let path = save_team(ws, &team).unwrap();
+        assert!(
+            path.ends_with(".drover/teams/strike.yaml"),
+            "wrote {}",
+            path.display()
+        );
+        assert!(path.exists());
+
+        // Round-trips through the canonical loader (roles unchanged for builtins).
+        let loaded = load_team(ws, "strike").unwrap();
+        assert_eq!(loaded.agents.len(), 3);
+        assert_eq!(loaded.agents[1].role, "worker");
+
+        // non-claude override must NOT inherit claude's --dangerously-skip-permissions.
+        let codex = loaded.agents[1].runtime.as_ref().unwrap();
+        assert_eq!(codex.command, "codex");
+        assert!(
+            codex.args.is_empty(),
+            "non-claude args must be empty, got {:?}",
+            codex.args
+        );
+        // claude override DOES carry the default arg.
+        let claude = loaded.agents[2].runtime.as_ref().unwrap();
+        assert_eq!(
+            claude.args,
+            vec!["--dangerously-skip-permissions".to_string()]
+        );
+    }
+
+    #[test]
+    fn save_team_rejects_unknown_role_and_writes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        std::fs::create_dir_all(ws.join(".drover")).unwrap();
+        let team = TeamConfig {
+            name: "bad".into(),
+            runtime: Runtime::default(),
+            agents: vec![TeamAgent {
+                id: "x".into(),
+                role: "wizard".into(),
+                runtime: None,
+            }],
+        };
+        let err = save_team(ws, &team).unwrap_err();
+        assert!(
+            err.to_string().contains("unknown role: wizard"),
+            "got {err}"
+        );
+        // validation runs before any write — no partial file.
+        assert!(!ws.join(".drover/teams/bad.yaml").exists());
+    }
+
+    #[test]
+    fn save_team_rejects_unsafe_names_and_writes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        std::fs::create_dir_all(ws.join(".drover")).unwrap();
+        let mk = |name: &str| TeamConfig {
+            name: name.into(),
+            runtime: Runtime::default(),
+            agents: vec![TeamAgent {
+                id: "orchestrator".into(),
+                role: "orchestrator".into(),
+                runtime: None,
+            }],
+        };
+        // blank/whitespace-only and traversal/hidden names are all rejected before
+        // any filesystem write (guards the DEPLOY write path, DECK-N06/N07).
+        for bad in ["", "   ", "../evil", ".hidden", "a/b", "a\\b", "a..b"] {
+            let err = save_team(ws, &mk(bad)).unwrap_err();
+            assert!(
+                err.to_string().to_lowercase().contains("name"),
+                "expected a name error for {bad:?}, got: {err}"
+            );
+        }
+        // nothing was written (the teams dir is never even created for a bad name).
+        let count = std::fs::read_dir(ws.join(".drover/teams"))
+            .map(|d| d.count())
+            .unwrap_or(0);
+        assert_eq!(
+            count, 0,
+            "no team file should be written for an invalid name"
+        );
     }
 }

@@ -61,6 +61,16 @@ export default function TopNav() {
         >
           <span className="glyph">◎</span>HUD<span className="k">[3]</span>
         </button>
+        <button
+          className="tab"
+          id="tab-deck"
+          role="tab"
+          aria-selected={view === "deck"}
+          aria-controls="deck"
+          onClick={() => setView("deck")}
+        >
+          <span className="glyph">▦</span>Deck<span className="k">[4]</span>
+        </button>
       </nav>
 
       <div className="hud">

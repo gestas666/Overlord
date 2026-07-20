@@ -158,3 +158,36 @@ export interface RecentsDto {
   recents: string[];
   last_valid: string | null;
 }
+
+/** Command-deck local view mode (spec DECK-F01). */
+export type DeckMode = "command" | "compose";
+
+/** One issued order recorded in the session Order Ledger (spec DECK-F09). */
+export interface Order { ts: number; label: string; command: string; ok: boolean; }
+
+/** Mirrors the Rust `ActionOutcome` returned by `herd_action`. */
+export interface ActionOutcome { ok: boolean; code: number; stdout: string; stderr: string; }
+
+/** One composed bay → Rust `AgentSpec` (compose/DEPLOY, Tasks 11/12). */
+export interface AgentSpecJs { id: string; role: string; runtime: string | null; }
+
+/** Loadout editor payload → Rust `LoadoutSpec` (Task 13). */
+export interface LoadoutSpecJs {
+  class: string; runtime: string | null; model: string | null; doctrine: string | null;
+  perks: string[]; gear: string[]; subagents: string[];
+}
+
+/** Mirrors the Rust `OptionSources` from `loadout_options` (Task 5; consumed by Tasks 10/11/13).
+ *  `caps` is the per-runtime cli_caps map — the ONE source the compose slot + loadout
+ *  editor gate on (N09), never a re-encoded table. */
+export interface OptionSources {
+  roles: string[]; runtimes: string[]; models: string[]; mcp: string[]; subagents: string[];
+  caps: Record<string, { model: boolean; mcp: boolean; subagents: boolean }>;
+}
+
+/** A single COMPOSE-mode draft bay. `runtime: null` = inherit the team default
+ *  (claude); a non-null string is a per-pane runtime override (TeamAgent.runtime). */
+export interface SlotDraft {
+  role: string;
+  runtime: string | null;
+}

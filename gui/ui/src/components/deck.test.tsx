@@ -1,0 +1,269 @@
+import { render, fireEvent, screen, within, waitFor } from "@testing-library/react";
+import App from "../App";
+import Deck from "../views/Deck";
+import { proposeName, specsFromSlots } from "../views/Deck";
+import { useGui } from "../store";
+import * as api from "../api";
+import arenaFixture from "../fixtures/arena.json";
+import type { Arena } from "../types";
+import type { Arena as ArenaT } from "../types";
+import { beforeEach, describe, expect, it, test, vi } from "vitest";
+
+const arena = arenaFixture as unknown as Arena;
+
+// Only App/api touch Tauri — stub the whole surface (same pattern as hud.test.tsx),
+// incl. the new deck write wrappers so a jsdom mount never hits a live backend.
+// `loadoutOptions`/`listTeams` return real-shaped data so the compose manifest
+// (Task 11) can mount off the same mock the App-level deck tests use.
+vi.mock("../api", () => ({
+  initListeners: vi.fn(async () => () => {}),
+  listRecents: vi.fn(async () => ({ recents: [], last_valid: null })),
+  openWorkspace: vi.fn(async () => {}),
+  pickFolder: vi.fn(async () => null),
+  personaImage: vi.fn(async () => null),
+  setSelectedHero: vi.fn(),
+  herdAction: vi.fn(async () => ({ ok: true, code: 0, stdout: "", stderr: "" })),
+  saveTeam: vi.fn(async () => "/ws/.drover/teams/squad.yaml"),
+  saveLoadout: vi.fn(async () => {}),
+  loadoutOptions: vi.fn(async () => ({
+    roles: ["orchestrator", "worker", "coder", "reviewer", "researcher"],
+    runtimes: ["claude", "codex", "gemini"], models: ["opus", "sonnet", "haiku"],
+    mcp: ["exa"], subagents: ["code-reviewer"],
+    caps: {
+      claude: { model: true, mcp: true, subagents: true },
+      codex: { model: true, mcp: false, subagents: false },
+      gemini: { model: true, mcp: false, subagents: false },
+    },
+  })),
+  listTeams: vi.fn(async () => ["dev", "duo"]),
+}));
+
+const live = (a: Arena, isLive: boolean): Arena => ({
+  ...a,
+  objective: { ...a.objective, live: isLive },
+});
+
+beforeEach(() => {
+  useGui.getState().reset();
+});
+
+test("key 4 + tab route to the deck (DECK-F01, T-07)", () => {
+  useGui.getState().applyInitial({ workspace: "/ws", arena: live(arena, true), feed: [], selected: null });
+  render(<App />);
+  fireEvent.keyDown(window, { key: "4" });
+  expect(useGui.getState().view).toBe("deck");
+  expect(screen.getByRole("tab", { name: /deck/i })).toHaveAttribute("aria-selected", "true");
+  // returning to another view still works
+  fireEvent.keyDown(window, { key: "1" });
+  expect(useGui.getState().view).toBe("arena");
+});
+
+test("default mode follows herd liveness; key C toggles it (DECK-F01, T-07)", () => {
+  // A LIVE herd opens the deck in COMMAND.
+  useGui.getState().applyInitial({ workspace: "/ws", arena: live(arena, true), feed: [], selected: null });
+  const r1 = render(<App />);
+  fireEvent.keyDown(window, { key: "4" });
+  expect(useGui.getState().deckMode).toBe("command");
+  expect(screen.getByTestId("deck-command")).toBeInTheDocument();
+  // C toggles command <-> compose while the deck is open.
+  fireEvent.keyDown(window, { key: "c" });
+  expect(useGui.getState().deckMode).toBe("compose");
+  expect(screen.getByTestId("deck-compose")).toBeInTheDocument();
+  r1.unmount();
+
+  // An IDLE/empty herd opens the deck in COMPOSE.
+  useGui.getState().reset();
+  useGui.getState().applyInitial({ workspace: "/ws", arena: live(arena, false), feed: [], selected: null });
+  render(<App />);
+  fireEvent.keyDown(window, { key: "4" });
+  expect(useGui.getState().deckMode).toBe("compose");
+});
+
+test("in-view [COMMAND|COMPOSE] toggle drives deckMode (DECK-F01)", () => {
+  useGui.getState().applyInitial({ workspace: "/ws", arena: live(arena, true), feed: [], selected: null });
+  render(<App />);
+  fireEvent.keyDown(window, { key: "4" });
+  fireEvent.click(screen.getByRole("button", { name: /^compose$/i }));
+  expect(useGui.getState().deckMode).toBe("compose");
+  fireEvent.click(screen.getByRole("button", { name: /^command$/i }));
+  expect(useGui.getState().deckMode).toBe("command");
+});
+
+test("issuing a quick order records it in the Order Ledger with its outcome (T-15, N04)", async () => {
+  useGui.getState().applyInitial({ workspace: "/ws", arena: live(arena, true), feed: [], selected: null });
+  (api.herdAction as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ ok: true, code: 0, stdout: "", stderr: "" });
+  render(<App />);
+  fireEvent.keyDown(window, { key: "4" });
+  // capture the roster reference BEFORE firing — fire-then-observe must not mutate it (T-16)
+  const before = useGui.getState().arena!.roster;
+  // RALLY the first bay card (orchestrator in fixture)
+  const rally = screen.getAllByRole("button", { name: /rally/i })[0];
+  fireEvent.click(rally);
+  expect(api.herdAction).toHaveBeenCalledWith("nudge", expect.arrayContaining(["orchestrator"]) );
+  // ledger reflects the outcome (fire-then-observe: no optimistic domain mutation).
+  // Match the Order Ledger's unique "<label> · fired" line, not the ever-present
+  // per-card RALLY buttons (7 of them) — /RALLY/ alone matches multiple elements.
+  await screen.findByText(/RALLY · fired/);
+  expect(useGui.getState().ledger[0].ok).toBe(true);
+  expect(useGui.getState().arena!.roster).toBe(before); // same reference — roster untouched (T-16)
+});
+
+async function mountCompose() {
+  useGui.getState().reset();
+  // idle herd (empty roster) → compose is the default surface
+  useGui.getState().applyInitial({ workspace: "/ws", arena: { ...arena, roster: [] }, feed: [], selected: null });
+  useGui.getState().setView("deck");
+  useGui.getState().setDeckMode("compose");
+  render(<Deck />);
+  await screen.findByLabelText(/objective/i); // options loaded
+}
+
+describe("Deck helpers", () => {
+  it("proposeName returns the first non-colliding squad-N", () => {
+    expect(proposeName([])).toBe("squad");
+    expect(proposeName(["squad"])).toBe("squad-2");
+    expect(proposeName(["squad", "squad-2"])).toBe("squad-3");
+  });
+  it("specsFromSlots numbers duplicate roles and keeps singletons bare (teams.rs convention)", () => {
+    const specs = specsFromSlots([
+      { role: "orchestrator", runtime: null }, { role: "worker", runtime: "codex" },
+      { role: "worker", runtime: null }, null,
+    ]);
+    expect(specs).toEqual([
+      { id: "orchestrator", role: "orchestrator", runtime: null },
+      { id: "worker-1", role: "worker", runtime: "codex" },
+      { id: "worker-2", role: "worker", runtime: null },
+    ]);
+  });
+});
+
+describe("Deck compose — launch manifest (DECK-F07 partial, T-13 partial)", () => {
+  beforeEach(() => useGui.getState().reset());
+
+  it("proposes a non-colliding default name and warns on overwrite", async () => {
+    await mountCompose();
+    const name = screen.getByLabelText(/squad name/i) as HTMLInputElement;
+    expect(name.value).toBe("squad");                       // "dev"/"duo" free → default "squad"
+    expect(screen.queryByTestId("mf-overwrite")).toBeNull();
+    expect(screen.getByTestId("mf-team")).toHaveTextContent("squad");
+    fireEvent.change(name, { target: { value: "dev" } });   // existing team
+    expect(screen.getByTestId("mf-overwrite")).toBeInTheDocument();
+    expect(screen.getByTestId("mf-team")).toHaveTextContent("dev");
+    fireEvent.change(name, { target: { value: "squad" } }); // free again
+    expect(screen.queryByTestId("mf-overwrite")).toBeNull();
+  });
+
+  it("summary counts units/open/overrides live as bays fill", async () => {
+    await mountCompose();
+    fireEvent.click(screen.getByRole("button", { name: "4" })); // deterministic 4 bays (shared gridsel)
+    const ghosts = () => screen.getAllByText("ADD UNIT");
+    expect(screen.getByTestId("mf-units")).toHaveTextContent("0");
+    // fill bay 1 → coder, bay 2 → worker(codex override)
+    fireEvent.click(within(screen.getAllByRole("menu")[0]).getByText("coder"));
+    fireEvent.click(within(screen.getAllByRole("menu")[0]).getByText("worker"));
+    const rt = await screen.findByLabelText(/runtime override for bay 02/i);
+    fireEvent.change(rt, { target: { value: "codex" } });
+    expect(screen.getByTestId("mf-units")).toHaveTextContent("2");
+    expect(screen.getByTestId("mf-open")).toHaveTextContent(String(ghosts().length)); // open == remaining ghosts
+    await waitFor(() => expect(screen.getByTestId("mf-over")).toHaveTextContent("1")); // one non-claude override
+  });
+
+  it("PLAN/CREATE toggle flips and defaults to CREATE", async () => {
+    await mountCompose();
+    const plan = screen.getByRole("button", { name: "PLAN" });
+    const create = screen.getByRole("button", { name: "CREATE" });
+    expect(create).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(plan);
+    expect(plan).toHaveAttribute("aria-pressed", "true");
+    expect(create).toHaveAttribute("aria-pressed", "false");
+  });
+});
+
+async function fillTwoAndName() {
+  await mountCompose();
+  fireEvent.click(screen.getByRole("button", { name: "4" }));
+  fireEvent.click(within(screen.getAllByRole("menu")[0]).getByText("orchestrator"));
+  fireEvent.click(within(screen.getAllByRole("menu")[0]).getByText("worker"));
+  fireEvent.change(screen.getByLabelText(/objective/i), { target: { value: "ship the deck" } });
+}
+
+describe("Deck compose — DEPLOY orchestration (DECK-F07/N04/N07, T-13/T-16)", () => {
+  // clearAllMocks() clears call history but NOT implementations (vitest.config has no
+  // global mockReset), so re-establish herdAction's default OK resolution each test —
+  // otherwise the "up fails" mockImplementation below would leak into later tests.
+  beforeEach(() => {
+    useGui.getState().reset();
+    vi.clearAllMocks();
+    (api.herdAction as ReturnType<typeof vi.fn>).mockResolvedValue({ ok: true, code: 0, stdout: "", stderr: "" });
+  });
+
+  it("runs save_team → up --team → create, ledgering each step", async () => {
+    await fillTwoAndName();
+    fireEvent.click(screen.getByRole("button", { name: /deploy/i }));
+    await waitFor(() => expect(api.herdAction).toHaveBeenCalledWith("create", ["ship the deck"]));
+    expect(api.saveTeam).toHaveBeenCalledWith("squad", [
+      { id: "orchestrator", role: "orchestrator", runtime: null },
+      { id: "worker", role: "worker", runtime: null },
+    ]);
+    expect(api.herdAction).toHaveBeenCalledWith("up", ["--team", "squad"]);
+    const ledger = useGui.getState().ledger;
+    expect(ledger.length).toBeGreaterThanOrEqual(3);          // save + up + create
+    expect(ledger.every((o) => o.ok)).toBe(true);
+  });
+
+  it("stops at the failed step and names it (up fails → create never runs)", async () => {
+    (api.herdAction as ReturnType<typeof vi.fn>).mockImplementation(
+      async (verb: string) => verb === "up"
+        ? { ok: false, code: 1, stdout: "", stderr: "no host" }
+        : { ok: true, code: 0, stdout: "", stderr: "" });
+    await fillTwoAndName();
+    fireEvent.click(screen.getByRole("button", { name: /deploy/i }));
+    await waitFor(() => expect(useGui.getState().pending).toBeNull()); // cleared on failure
+    expect(api.herdAction).toHaveBeenCalledWith("up", ["--team", "squad"]);
+    expect(api.herdAction).not.toHaveBeenCalledWith("create", expect.anything());
+    const led = useGui.getState().ledger;
+    expect(led.some((o) => /up/i.test(o.label) && !o.ok)).toBe(true);
+  });
+
+  it("surfaces a compose-phase UP failure: ledgers ok:false AND shows a toast even when the IPC rejects (N06/N07)", async () => {
+    // Regression: an `up` that fails while still in COMPOSE (before the watcher flips
+    // to Command) must be visible. Worse, an IPC REJECT (resolve_drover_bin throws
+    // "Couldn't find the drover CLI") used to throw BEFORE the UP ledger row was
+    // pushed → no row AND no toast. Reject on `up`; assert the row + the toast.
+    (api.herdAction as ReturnType<typeof vi.fn>).mockImplementation(async (verb: string) => {
+      if (verb === "up") throw new Error("Couldn't find the drover CLI");
+      return { ok: true, code: 0, stdout: "", stderr: "" };
+    });
+    await fillTwoAndName();
+    fireEvent.click(screen.getByRole("button", { name: /deploy/i }));
+    // an UP failure Order lands in the ledger despite the IPC reject (pre-fix: none).
+    await waitFor(() =>
+      expect(useGui.getState().ledger.some((o) => /up/i.test(o.label) && !o.ok)).toBe(true));
+    // and the failure is visible in COMPOSE mode via the toast (pre-fix: command-only).
+    expect(await screen.findByRole("alert")).toHaveTextContent(/failed/i);
+    // the chain stopped at up — the goal verb never ran.
+    expect(api.herdAction).not.toHaveBeenCalledWith("create", expect.anything());
+  });
+
+  it("confirms before overwriting an existing team file", async () => {
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(false);
+    await mountCompose();
+    fireEvent.click(screen.getByRole("button", { name: "4" }));
+    fireEvent.click(within(screen.getAllByRole("menu")[0]).getByText("worker"));
+    fireEvent.change(screen.getByLabelText(/squad name/i), { target: { value: "dev" } });
+    fireEvent.click(screen.getByRole("button", { name: /deploy/i }));
+    expect(confirmSpy).toHaveBeenCalled();
+    expect(api.saveTeam).not.toHaveBeenCalled();               // declined → no write
+    confirmSpy.mockRestore();
+  });
+
+  it("flips to Command mode when the watcher shows agents (not on child exit)", async () => {
+    await fillTwoAndName();
+    fireEvent.click(screen.getByRole("button", { name: /deploy/i }));
+    await waitFor(() => expect(api.herdAction).toHaveBeenCalledWith("create", ["ship the deck"]));
+    expect(useGui.getState().view === "deck").toBe(true);
+    // still compose until the watcher observes a roster
+    useGui.getState().applySnapshot({ ...arena, roster: arena.roster } as ArenaT); // roster now non-empty
+    await waitFor(() => expect(useGui.getState().deckMode).toBe("command"));
+  });
+});

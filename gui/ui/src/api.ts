@@ -8,7 +8,10 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useGui } from "./store";
-import type { Arena, FeedItem, InitialPayload, RecentsDto } from "./types";
+import type {
+  ActionOutcome, AgentSpecJs, Arena, FeedItem, InitialPayload,
+  LoadoutSpecJs, OptionSources, RecentsDto,
+} from "./types";
 
 /** Silence-to-stale threshold (spec GUI-F08): no snapshot in 3s → stale HUD. */
 const STALE_MS = 3000;
@@ -86,4 +89,25 @@ export function setSelectedHero(id: string): void {
 export async function pickFolder(): Promise<string | null> {
   const picked = await open({ directory: true, multiple: false });
   return typeof picked === "string" ? picked : null;
+}
+
+/** Shell an allow-listed supervisor verb via the Rust runner (spec D9/N04). */
+export function herdAction(verb: string, args: string[]): Promise<ActionOutcome> {
+  return invoke<ActionOutcome>("herd_action", { verb, args });
+}
+/** Write a composed team file in-proc (spec D3/F07); returns the file path. */
+export function saveTeam(name: string, agents: AgentSpecJs[]): Promise<string> {
+  return invoke<string>("save_team", { name, agents });
+}
+/** Persist a class loadout in-proc, apply-on-next-spawn (spec D3/F08). */
+export function saveLoadout(spec: LoadoutSpecJs): Promise<void> {
+  return invoke("save_loadout", { spec });
+}
+/** Option sources matching the TUI armory, incl. the per-runtime `caps` map (spec F08/N09). */
+export function loadoutOptions(): Promise<OptionSources> {
+  return invoke<OptionSources>("loadout_options");
+}
+/** Existing team names under `.drover/teams/` — backs the DEPLOY overwrite warning (Task 11). */
+export function listTeams(): Promise<string[]> {
+  return invoke<string[]>("list_teams");
 }
