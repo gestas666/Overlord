@@ -14,6 +14,7 @@
 
 use crate::dto::{AlertDto, ArenaDto, FeedItemDto};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 /// Minimum gap between spoken utterances (VOX-F04).
@@ -208,6 +209,14 @@ pub struct Announcer {
     pub(crate) objective_complete: bool,
     pub muted: bool,
     pub availability: Availability,
+    /// The `agent-voice` binary path paired with `availability` — always
+    /// updated in the SAME place `availability` is (setup, `open_workspace`,
+    /// `announcer_status`), so a "speaking" verdict can never be produced
+    /// without a bin to actually speak it with. Kept here rather than as a
+    /// second, independently-resolved field on `TauriSink` (review finding:
+    /// `TauriSink.voice_bin` and `Announcer.availability` were two
+    /// independent sources of truth for "can we speak?").
+    pub voice_bin: Option<PathBuf>,
 }
 
 impl Default for Announcer {
@@ -231,11 +240,15 @@ impl Announcer {
             objective_complete: false,
             muted: false,
             availability: Availability::Ready,
+            voice_bin: None,
         }
     }
 
     /// Forget all cross-snapshot state. Called on workspace change so no
-    /// utterance survives it (VOX-F03).
+    /// utterance survives it (VOX-F03). Deliberately leaves `muted`,
+    /// `availability` and `voice_bin` untouched — those are configuration/
+    /// probe state, not per-workspace state, and the caller (`open_workspace`)
+    /// re-probes and re-seeds them itself.
     pub fn reset(&mut self) {
         self.onset.clear();
         self.onset_absent_since.clear();

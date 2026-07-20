@@ -51,6 +51,37 @@ fn announce_dto(v: &announcer::Verdict) -> ArenaAnnounce {
     }
 }
 
+/// Gate a candidate batch against the shared announcer and resolve the bin to
+/// speak the survivor with, in one lock — pure aside from the mutex, so it is
+/// testable without an `AppHandle`. Two review findings drove this shape:
+///
+/// - The bin comes from the SAME locked `Announcer` that produced the
+///   verdicts, not a separately-resolved field on the caller. That makes the
+///   old `TauriSink.voice_bin`/`Announcer.availability` split-brain
+///   structurally impossible: a verdict can only be `speaking` (i.e.
+///   `availability == Ready`) when `voice_bin` was set at the same call site
+///   that set `availability`, so a resolved bin always accompanies it.
+/// - `cands` is passed to `gate` UNCONDITIONALLY, including when empty.
+///   `Announcer::gate` deliberately flushes its `pending` backlog on an
+///   empty batch too (its own doc comment: "so a muted/offline/rate-
+///   ceilinged/coalesced stretch never permanently silences a standing
+///   condition"); short-circuiting before calling it — as the previous
+///   `TauriSink::announce` did — meant a backlog built up while muted could
+///   only ever flush on the NEXT new candidate, not promptly once the gate
+///   lifted.
+fn gate_and_resolve(
+    vox: &Mutex<announcer::Announcer>,
+    cands: Vec<announcer::Candidate>,
+) -> (Vec<announcer::Verdict>, Option<PathBuf>) {
+    // Recover from a poisoned lock rather than dropping every future
+    // candidate silently: a panic on some OTHER thread while holding this
+    // lock must not permanently disable the announcer with no operator-
+    // facing signal (review finding: every `vox` lock failure was swallowed).
+    let mut v = vox.lock().unwrap_or_else(|e| e.into_inner());
+    let verdicts = v.gate(cands, std::time::Instant::now());
+    (verdicts, v.voice_bin.clone())
+}
+
 /// The production sink: pushes DTOs to the webview AND drives the announcer.
 ///
 /// The announcer hooks here rather than inside `watcher.rs` because this is the
@@ -60,7 +91,6 @@ fn announce_dto(v: &announcer::Verdict) -> ArenaAnnounce {
 struct TauriSink {
     app: AppHandle,
     vox: Arc<Mutex<announcer::Announcer>>,
-    voice_bin: Option<PathBuf>,
 }
 
 impl TauriSink {
@@ -68,22 +98,22 @@ impl TauriSink {
     /// the one that survived — on the blocking pool, never on this thread
     /// (VOX-N02: the watcher poll must not wait on ElevenLabs).
     fn announce(&self, cands: Vec<announcer::Candidate>) {
-        if cands.is_empty() {
-            return;
-        }
-        let verdicts = {
-            let Ok(mut vox) = self.vox.lock() else {
-                return;
-            };
-            vox.gate(cands, std::time::Instant::now())
-        };
+        let (verdicts, bin) = gate_and_resolve(&self.vox, cands);
         for v in &verdicts {
             let _ = self.app.emit("announce", announce_dto(v));
         }
-        let Some(bin) = self.voice_bin.clone() else {
+        let Some(spoken) = verdicts.into_iter().find(|v| v.suppressed.is_none()) else {
             return;
         };
-        let Some(spoken) = verdicts.into_iter().find(|v| v.suppressed.is_none()) else {
+        let Some(bin) = bin else {
+            // Should not happen — `availability` and `voice_bin` are set
+            // together everywhere — but a `speaking` DTO was just emitted,
+            // so the strip must not be left stuck in SPEAKING forever with
+            // no matching `announce_done` (VOX-N03 data honesty).
+            let _ = self.app.emit(
+                "announce_done",
+                Some("agent-voice binary not resolved".to_string()),
+            );
             return;
         };
         let app = self.app.clone();
@@ -91,9 +121,8 @@ impl TauriSink {
         tauri::async_runtime::spawn_blocking(move || {
             let result = speak_blocking(&bin, &spoken.utterance);
             if let Err(reason) = &result {
-                if let Ok(mut v) = vox.lock() {
-                    v.availability = Availability::Unavailable(reason.clone());
-                }
+                let mut v = vox.lock().unwrap_or_else(|e| e.into_inner());
+                v.availability = Availability::Unavailable(reason.clone());
             }
             // Playback finished (or failed): return the strip to rest. The
             // SPEAKING state is driven by process exit, not a timer, because
@@ -106,17 +135,17 @@ impl TauriSink {
 impl EventSink for TauriSink {
     fn snapshot(&self, dto: &ArenaDto) {
         let _ = self.app.emit("snapshot", dto);
-        let cands = match self.vox.lock() {
-            Ok(mut vox) => vox.observe_snapshot(dto, std::time::Instant::now()),
-            Err(_) => Vec::new(),
+        let cands = {
+            let mut vox = self.vox.lock().unwrap_or_else(|e| e.into_inner());
+            vox.observe_snapshot(dto, std::time::Instant::now())
         };
         self.announce(cands);
     }
     fn events(&self, batch: &[FeedItemDto]) {
         let _ = self.app.emit("events", batch);
-        let cands = match self.vox.lock() {
-            Ok(mut vox) => vox.observe_events(batch),
-            Err(_) => Vec::new(),
+        let cands = {
+            let mut vox = self.vox.lock().unwrap_or_else(|e| e.into_inner());
+            vox.observe_events(batch)
         };
         self.announce(cands);
     }
@@ -209,22 +238,31 @@ fn open_workspace(
     if let Some(old) = slot.take() {
         old.stop();
     }
+    // Re-resolve AND re-probe together (review finding: the bin used to be
+    // resolved fresh here but only `voice_bin` was updated — `availability`
+    // stayed whatever startup had probed, so a binary that appeared/vanished
+    // between launch and this open was misreported until some unrelated
+    // later `announcer_status` call happened to catch up). Both land on the
+    // announcer in the same lock as `reset()`, so no announcer state (VOX-F03)
+    // and no stale availability/bin pairing survives a workspace change.
     let voice_bin = resolve_agent_voice_bin(&gui).ok();
+    let availability = match &voice_bin {
+        Some(bin) => probe_agent_voice(bin),
+        None => Availability::Unavailable(
+            "Couldn't find the agent-voice CLI — set its path in settings or add it to PATH".into(),
+        ),
+    };
     let vox = gui.vox.clone();
-    // No announcer state survives a workspace change (VOX-F03): a standing
-    // alert onset or coalesced backlog from the OLD workspace must not leak
-    // into the new one's first ticks.
-    if let Ok(mut v) = vox.lock() {
+    {
+        let mut v = vox.lock().unwrap_or_else(|e| e.into_inner());
         v.reset();
+        v.availability = availability;
+        v.voice_bin = voice_bin;
     }
     *slot = Some(spawn_watcher(
         workspace.clone(),
         backfill_max,
-        Box::new(TauriSink {
-            app,
-            vox,
-            voice_bin,
-        }),
+        Box::new(TauriSink { app, vox }),
     ));
 
     let mut prefs = load_prefs(&gui.data_dir);
@@ -262,32 +300,23 @@ fn set_announcer_muted(gui: State<'_, Gui>, muted: bool) -> bool {
     let mut prefs = load_prefs(&gui.data_dir);
     prefs.announcer_muted = muted;
     save_prefs(&gui.data_dir, &prefs);
-    if let Ok(mut v) = gui.vox.lock() {
-        v.muted = muted;
-    }
+    let mut v = gui.vox.lock().unwrap_or_else(|e| e.into_inner());
+    v.muted = muted;
     muted
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 struct AnnouncerStatus {
     available: bool,
     reason: Option<String>,
     muted: bool,
 }
 
-/// Re-probe the backend and report it (spec §10). Called on mount and after a
-/// failure — never on a timer (VOX-N05: no retry storm).
-#[tauri::command]
-fn announcer_status(gui: State<'_, Gui>) -> AnnouncerStatus {
-    let availability = match resolve_agent_voice_bin(&gui) {
-        Ok(bin) => probe_agent_voice(&bin),
-        Err(e) => Availability::Unavailable(e),
-    };
-    let muted = load_prefs(&gui.data_dir).announcer_muted;
-    if let Ok(mut v) = gui.vox.lock() {
-        v.availability = availability.clone();
-        v.muted = muted;
-    }
+/// Pure `Availability` -> `AnnouncerStatus` mapping, extracted so a swapped
+/// bool or a mis-mapped arm is caught by a test instead of being invisible
+/// behind the `State<'_, Gui>` parameter on the command (review finding:
+/// `announcer_status` had zero test coverage for this three-arm mapping).
+fn announcer_status_of(availability: Availability, muted: bool) -> AnnouncerStatus {
     match availability {
         Availability::Ready => AnnouncerStatus {
             available: true,
@@ -305,6 +334,25 @@ fn announcer_status(gui: State<'_, Gui>) -> AnnouncerStatus {
             muted,
         },
     }
+}
+
+/// Re-probe the backend and report it (spec §10). Called on mount and after a
+/// failure — never on a timer (VOX-N05: no retry storm).
+#[tauri::command]
+fn announcer_status(gui: State<'_, Gui>) -> AnnouncerStatus {
+    let bin = resolve_agent_voice_bin(&gui);
+    let availability = match &bin {
+        Ok(b) => probe_agent_voice(b),
+        Err(e) => Availability::Unavailable(e.clone()),
+    };
+    let muted = load_prefs(&gui.data_dir).announcer_muted;
+    {
+        let mut v = gui.vox.lock().unwrap_or_else(|e| e.into_inner());
+        v.availability = availability.clone();
+        v.muted = muted;
+        v.voice_bin = bin.ok();
+    }
+    announcer_status_of(availability, muted)
 }
 
 /// Token-free supervisor verbs the GUI may shell out (spec D9). Maps a stable
@@ -400,16 +448,10 @@ fn resolve_bin(
 /// `switch`/`enable`/`disable` would mutate the operator's central voice state
 /// for every tool on the machine; `scanner` is a separate probability-gated
 /// surface (backlog). Speaking is all we need and all we take.
-///
-/// `allow(dead_code)`: not yet wired to a Tauri command (a later VOX task
-/// drives this from the announcer) — matches the phased-construction pattern
-/// used in dto.rs/watcher.rs/announcer.rs/personas.rs elsewhere in this crate.
-#[allow(dead_code)]
 const AGENT_VOICE_ALLOWED: &[&str] = &["say"];
 
 /// Build the argv for an `agent-voice` invocation. The utterance is ONE
 /// discrete element — never interpolated into a shell string (VOX-N07).
-#[allow(dead_code)]
 fn agent_voice_argv(verb: &str, text: &str) -> Result<Vec<String>, String> {
     if !AGENT_VOICE_ALLOWED.contains(&verb) {
         return Err(format!("agent-voice verb not allowed: {verb}"));
@@ -418,7 +460,6 @@ fn agent_voice_argv(verb: &str, text: &str) -> Result<Vec<String>, String> {
 }
 
 /// Locate `agent-voice` (VOX-N06).
-#[allow(dead_code)]
 fn resolve_agent_voice_bin(gui: &Gui) -> Result<PathBuf, String> {
     let prefs = load_prefs(&gui.data_dir);
     resolve_bin(
@@ -438,7 +479,6 @@ fn resolve_agent_voice_bin(gui: &Gui) -> Result<PathBuf, String> {
 /// fails loudly (probe reports `Unavailable`/`Ready` honestly) instead of
 /// silently missing the match and reporting `Ready` for a disabled voice
 /// (review finding: probe_agent_voice enabled=false detection).
-#[allow(dead_code)]
 fn probe_agent_voice(bin: &Path) -> Availability {
     match std::process::Command::new(bin).arg("status").output() {
         Ok(out) if out.status.success() => {
@@ -474,7 +514,6 @@ fn probe_agent_voice(bin: &Path) -> Availability {
 /// return 0`) — that is a silent refusal, not success, so it must not be
 /// mapped to `Ok(())` (review finding: speak_blocking reports success when
 /// agent-voice silently refused to speak).
-#[allow(dead_code)]
 fn speak_blocking(bin: &Path, text: &str) -> Result<(), String> {
     let argv = agent_voice_argv("say", text)?;
     match std::process::Command::new(bin).args(&argv).output() {
@@ -682,9 +721,11 @@ fn main() {
                         .into(),
                 ),
             };
-            if let Ok(mut v) = gui.vox.lock() {
+            {
+                let mut v = gui.vox.lock().unwrap_or_else(|e| e.into_inner());
                 v.muted = load_prefs(&gui.data_dir).announcer_muted;
                 v.availability = availability;
+                v.voice_bin = voice_bin;
             }
             app.manage(gui);
             Ok(())
@@ -1038,6 +1079,13 @@ mod deck_tests {
         assert_eq!(dtos[0].verb, "Lease expiring");
         assert_eq!(dtos[0].agent, "coder-1");
         assert!(dtos[0].suppressed_reason.is_none());
+        // Minor finding: half of announce_dto's mapping (utterance, severity,
+        // ts) previously went unasserted — a dropped composed line, a
+        // wrong-field severity, or a hard-coded ts: 0 would all have stayed
+        // green.
+        assert_eq!(dtos[0].utterance, "coder-1. Lease expiring.");
+        assert_eq!(dtos[0].severity, "warn");
+        assert!(dtos[0].ts > 0, "ts should be a real wall-clock stamp");
 
         // A muted verdict maps to the muted state and carries its reason.
         a.muted = true;
@@ -1058,6 +1106,152 @@ mod deck_tests {
         assert_eq!(
             d2.suppressed_reason.as_deref(),
             Some(Suppress::Muted.reason())
+        );
+    }
+
+    #[test]
+    fn gate_and_resolve_flushes_a_muted_backlog_on_a_later_empty_batch() {
+        // Important finding: TauriSink::announce used to early-return before
+        // ever calling `gate` when the incoming batch was empty — which is
+        // the overwhelming majority of watcher ticks. That defeated
+        // Announcer::gate's documented backlog invariant (VOX-F03): a
+        // standing condition swallowed while muted only flushed once some
+        // UNRELATED new candidate happened to arrive, not promptly once the
+        // gate lifted. `gate_and_resolve` must call `gate` unconditionally,
+        // so a later call with an EMPTY batch (no new candidate at all)
+        // still flushes what was backlogged while muted.
+        let vox: Mutex<announcer::Announcer> = Mutex::new(announcer::Announcer::new());
+        let cand = announcer::Candidate {
+            agent_id: "coder-1".into(),
+            agent_name: "Coder".into(),
+            verb: "Lease expiring".into(),
+            task_title: None,
+            severity: "warn".into(),
+        };
+        {
+            let mut v = vox.lock().unwrap();
+            v.muted = true;
+        }
+        let (first, _) = gate_and_resolve(&vox, vec![cand.clone()]);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].suppressed, Some(announcer::Suppress::Muted));
+
+        {
+            let mut v = vox.lock().unwrap();
+            v.muted = false;
+        }
+        // No new candidate arrives — this mirrors the watcher's ordinary
+        // empty tick.
+        let (second, _) = gate_and_resolve(&vox, Vec::new());
+        assert_eq!(
+            second.len(),
+            1,
+            "the muted backlog must flush on an empty batch once unmuted, not wait for a new candidate"
+        );
+        assert!(second[0].suppressed.is_none());
+        assert_eq!(second[0].candidate.agent_id, "coder-1");
+    }
+
+    #[test]
+    fn gate_and_resolve_only_reports_speaking_when_a_bin_is_resolved() {
+        // Important finding: TauriSink.voice_bin and Announcer.availability
+        // used to be resolved independently, so `gate` could return a
+        // `speaking` verdict (availability caught up via announcer_status)
+        // while the sink's own cached voice_bin was still None from
+        // construction time — announce() would then return before
+        // spawn_blocking, and no announce_done would ever be emitted,
+        // sticking the strip in SPEAKING forever. gate_and_resolve reads the
+        // bin from the SAME locked Announcer it gates against, so the two
+        // can never diverge.
+        let vox: Mutex<announcer::Announcer> = Mutex::new(announcer::Announcer::new());
+        let bin_path = PathBuf::from("/usr/local/bin/agent-voice");
+        {
+            let mut v = vox.lock().unwrap();
+            v.availability = Availability::Ready;
+            v.voice_bin = Some(bin_path.clone());
+        }
+        let cand = announcer::Candidate {
+            agent_id: "coder-1".into(),
+            agent_name: "Coder".into(),
+            verb: "Lease expiring".into(),
+            task_title: None,
+            severity: "warn".into(),
+        };
+        let (verdicts, bin) = gate_and_resolve(&vox, vec![cand]);
+        assert_eq!(verdicts.len(), 1);
+        assert!(
+            verdicts[0].suppressed.is_none(),
+            "availability is Ready, so this verdict is speaking"
+        );
+        assert_eq!(
+            bin,
+            Some(bin_path),
+            "a speaking verdict must be paired with the resolved bin, from the same lock"
+        );
+    }
+
+    #[test]
+    fn gate_and_resolve_reports_unavailable_and_no_bin_when_the_binary_is_unresolved() {
+        // Companion/negative control: when `availability` is Unavailable
+        // (the honest state when resolve_agent_voice_bin fails), gate must
+        // suppress and no bin should be reported either — the two fields
+        // move together.
+        let vox: Mutex<announcer::Announcer> = Mutex::new(announcer::Announcer::new());
+        {
+            let mut v = vox.lock().unwrap();
+            v.availability = Availability::Unavailable("no agent-voice on this machine".into());
+            v.voice_bin = None;
+        }
+        let cand = announcer::Candidate {
+            agent_id: "coder-1".into(),
+            agent_name: "Coder".into(),
+            verb: "Lease expiring".into(),
+            task_title: None,
+            severity: "warn".into(),
+        };
+        let (verdicts, bin) = gate_and_resolve(&vox, vec![cand]);
+        assert_eq!(verdicts.len(), 1);
+        assert_eq!(
+            verdicts[0].suppressed,
+            Some(announcer::Suppress::Unavailable)
+        );
+        assert!(bin.is_none());
+    }
+
+    #[test]
+    fn announcer_status_of_maps_all_three_availability_arms_honestly() {
+        // Minor finding: the three-arm Availability -> AnnouncerStatus
+        // mapping had zero test coverage; a swapped bool or a Disabled arm
+        // reporting available: true would have been invisible.
+        let ready = announcer_status_of(Availability::Ready, false);
+        assert_eq!(
+            ready,
+            AnnouncerStatus {
+                available: true,
+                reason: None,
+                muted: false,
+            }
+        );
+
+        let disabled = announcer_status_of(Availability::Disabled, true);
+        assert_eq!(
+            disabled,
+            AnnouncerStatus {
+                available: false,
+                reason: Some("agent-voice is disabled".into()),
+                muted: true,
+            }
+        );
+
+        let unavailable =
+            announcer_status_of(Availability::Unavailable("no binary found".into()), false);
+        assert_eq!(
+            unavailable,
+            AnnouncerStatus {
+                available: false,
+                reason: Some("no binary found".into()),
+                muted: false,
+            }
         );
     }
 
