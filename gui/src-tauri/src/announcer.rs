@@ -38,6 +38,21 @@ pub const VOX_ONSET_HYSTERESIS_MS: u64 = 45_000;
 /// first (see `Announcer::enqueue_pending`) so a returning operator hears
 /// the freshest standing conditions, not the stalest.
 pub const VOX_PENDING_CAP: usize = 50;
+/// Staleness ceiling on the backlog (operator decision, layered on top of
+/// `VOX_PENDING_CAP`): the cap alone still bounded a long muted/offline/
+/// centrally-disabled stretch to `VOX_PENDING_CAP / VOX_MAX_PER_MIN`
+/// minutes of replay — still enough to narrate events hours stale as paid
+/// ElevenLabs calls the moment the gate lifted. A queued candidate older
+/// than this TTL is discarded rather than spoken (`Announcer::gate`'s
+/// expiry step, applied before a pop and before the `(+N more)` tail is
+/// counted) — silently, exactly like a cap eviction, because it was already
+/// reported once as a `Suppress`-annotated `Verdict` at the call site that
+/// queued it. The backlog still does its real job — surviving a
+/// `VOX_COOLDOWN_MS` coalesce or a brief outage — it just never narrates
+/// the past. Nothing important is lost: a genuinely standing condition
+/// re-arms on its own through onset hysteresis (`VOX_ONSET_HYSTERESIS_MS`)
+/// the next time it's actually observed.
+pub const VOX_PENDING_TTL_MS: u64 = 60_000;
 
 /// Whether the external `agent-voice` backend can actually speak (VOX-N05).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -222,12 +237,19 @@ pub struct Announcer {
     /// `agent` is the reviewer who rejected the work, not the worker whose
     /// task failed; see `observe_events`).
     task_owner: HashMap<String, String>,
-    /// Candidates offered to `gate` but not yet spoken — carried across
-    /// calls so a muted/offline/rate-ceilinged/coalesced stretch never loses
-    /// a standing condition for good (VOX-F03), and so a later utterance's
+    /// Candidates offered to `gate` but not yet spoken, paired with the
+    /// `Instant` each was queued at — carried across calls so a
+    /// muted/offline/rate-ceilinged/coalesced stretch never loses a
+    /// standing condition for good (VOX-F03), and so a later utterance's
     /// `(+N more)` tail reflects everything swallowed since the last one
     /// actually spoken (VOX-F04), not just what arrived in the same call.
-    pending: VecDeque<Candidate>,
+    /// The queue-time is stored here rather than on `Candidate` itself —
+    /// `Candidate` is public and constructed directly by callers/tests, so
+    /// growing its public shape for internal bookkeeping would ripple
+    /// outward for no reason. `Announcer::expire_pending` reads it to drop
+    /// anything older than `VOX_PENDING_TTL_MS` before it can be popped and
+    /// spoken (Operator decision, on top of `VOX_PENDING_CAP`).
+    pending: VecDeque<(Instant, Candidate)>,
     /// Cooldown + rolling-minute bookkeeping (Task 7/8).
     pub(crate) last_spoke: Option<Instant>,
     pub(crate) minute: VecDeque<Instant>,
@@ -567,16 +589,41 @@ impl Announcer {
         self.next_verdict_id
     }
 
-    /// The ONE place `pending` grows. Extends, then evicts from the front
-    /// (oldest first) until back within `VOX_PENDING_CAP` (Critical review
-    /// finding — see the constant's doc comment). This is a silent drop,
-    /// not a suppressed `Verdict`: every discarded candidate was already
-    /// reported once, as a `Suppress`-annotated verdict, at the call site
-    /// that queued it.
-    fn enqueue_pending<I: IntoIterator<Item = Candidate>>(&mut self, cands: I) {
-        self.pending.extend(cands);
+    /// The ONE place `pending` grows. Stamps each candidate with `now` (its
+    /// queue-time, for `expire_pending`), extends, then evicts from the
+    /// front (oldest first) until back within `VOX_PENDING_CAP` (Critical
+    /// review finding — see the constant's doc comment). This is a silent
+    /// drop, not a suppressed `Verdict`: every discarded candidate was
+    /// already reported once, as a `Suppress`-annotated verdict, at the
+    /// call site that queued it.
+    fn enqueue_pending<I: IntoIterator<Item = Candidate>>(&mut self, cands: I, now: Instant) {
+        self.pending.extend(cands.into_iter().map(|c| (now, c)));
         while self.pending.len() > VOX_PENDING_CAP {
             self.pending.pop_front();
+        }
+    }
+
+    /// Drop backlog entries older than `VOX_PENDING_TTL_MS` (Operator
+    /// decision, on top of `VOX_PENDING_CAP` — see that constant's doc
+    /// comment). A silent drop, not a suppressed `Verdict`, for the same
+    /// reason cap eviction is silent: every discarded candidate was already
+    /// reported once, as a `Suppress`-annotated verdict, when it was
+    /// queued. `gate` calls this before anything can be popped and spoken
+    /// and before `pending.len()` is read for the `(+N more)` tail, so
+    /// neither ever sees a stale entry. `pending` is oldest-queued-first —
+    /// `enqueue_pending` only ever appends to the back — so as long as
+    /// `now` is non-decreasing across calls (true for the real, monotonic
+    /// clock; the same assumption `gate`'s own rolling-minute window
+    /// already relies on), the stale run is always a prefix and popping
+    /// from the front is sufficient; no need to scan the whole queue.
+    fn expire_pending(&mut self, now: Instant) {
+        let ttl = Duration::from_millis(VOX_PENDING_TTL_MS);
+        while let Some((queued_at, _)) = self.pending.front() {
+            if now.duration_since(*queued_at) >= ttl {
+                self.pending.pop_front();
+            } else {
+                break;
+            }
         }
     }
 
@@ -592,6 +639,10 @@ impl Announcer {
     /// item always takes priority over this call's new arrivals. `now` is
     /// injected so the rules are testable without sleeping.
     pub fn gate(&mut self, cands: Vec<Candidate>, now: Instant) -> Vec<Verdict> {
+        // Age out anything past VOX_PENDING_TTL_MS before it can affect
+        // this call's decisions — see `expire_pending`'s doc comment.
+        self.expire_pending(now);
+
         if cands.is_empty() && self.pending.is_empty() {
             return Vec::new();
         }
@@ -619,7 +670,7 @@ impl Announcer {
                     suppressed: Some(reason),
                 })
                 .collect();
-            self.enqueue_pending(cands);
+            self.enqueue_pending(cands, now);
             return out;
         }
 
@@ -641,7 +692,7 @@ impl Announcer {
                     suppressed: Some(Suppress::RateCeiling),
                 })
                 .collect();
-            self.enqueue_pending(cands);
+            self.enqueue_pending(cands, now);
             return out;
         }
 
@@ -659,7 +710,7 @@ impl Announcer {
                     suppressed: Some(Suppress::Coalesced),
                 })
                 .collect();
-            self.enqueue_pending(cands);
+            self.enqueue_pending(cands, now);
             return out;
         }
 
@@ -680,7 +731,7 @@ impl Announcer {
                     suppressed: Some(Suppress::Speaking),
                 })
                 .collect();
-            self.enqueue_pending(cands);
+            self.enqueue_pending(cands, now);
             return out;
         }
 
@@ -689,8 +740,8 @@ impl Announcer {
         // this call's new arrivals — oldest wins, across calls, not just
         // within one batch.
         let had_backlog = !self.pending.is_empty();
-        self.enqueue_pending(cands.iter().cloned());
-        let spoken = self
+        self.enqueue_pending(cands.iter().cloned(), now);
+        let (_, spoken) = self
             .pending
             .pop_front()
             .expect("cands or pending was non-empty");
@@ -1344,6 +1395,123 @@ mod tests {
             "pending grew past the cap: {} > {VOX_PENDING_CAP}",
             a.pending.len()
         );
+    }
+
+    #[test]
+    fn a_pending_entry_older_than_the_ttl_is_never_spoken() {
+        // Operator decision, on top of the cap (Critical review finding):
+        // VOX_PENDING_CAP alone still let a long muted/offline/disabled
+        // stretch replay up to VOX_PENDING_CAP / VOX_MAX_PER_MIN minutes of
+        // hours-stale events as paid ElevenLabs calls the moment the gate
+        // lifted. A backlog entry older than VOX_PENDING_TTL_MS must be
+        // discarded — silently, exactly like a cap eviction — never spoken.
+        let mut a = Announcer::new();
+        a.muted = true;
+        let t0 = Instant::now();
+        let queued = a.gate(vec![cand("Coder", "Lease expired", None)], t0);
+        assert_eq!(queued[0].suppressed, Some(Suppress::Muted));
+
+        a.muted = false;
+        let long_after = t0 + Duration::from_millis(VOX_PENDING_TTL_MS + 1);
+        let out = a.gate(Vec::new(), long_after);
+        assert!(
+            out.is_empty(),
+            "a backlog entry older than VOX_PENDING_TTL_MS must be silently \
+             dropped, not spoken: {out:?}"
+        );
+    }
+
+    #[test]
+    fn a_pending_entry_within_the_ttl_is_still_spoken() {
+        // The TTL must not be so eager it defeats the backlog's real
+        // purpose: surviving a cooldown or a short outage.
+        let mut a = Announcer::new();
+        a.muted = true;
+        let t0 = Instant::now();
+        let queued = a.gate(vec![cand("Coder", "Lease expired", None)], t0);
+        assert_eq!(queued[0].suppressed, Some(Suppress::Muted));
+
+        a.muted = false;
+        let just_before_ttl = t0 + Duration::from_millis(VOX_PENDING_TTL_MS - 1);
+        let out = a.gate(Vec::new(), just_before_ttl);
+        assert_eq!(out.len(), 1, "still within the TTL — must speak");
+        assert!(out[0].suppressed.is_none());
+        assert!(out[0].utterance.starts_with("Coder."));
+    }
+
+    #[test]
+    fn the_plus_n_more_tail_excludes_expired_backlog_entries() {
+        // The tail must reflect only what could still be spoken. An expired
+        // entry was already reported once, as a Suppress-annotated verdict,
+        // at the call site that queued it — it must not be counted again
+        // here, or the operator hears a number that overstates what's left.
+        let mut a = Announcer::new();
+        a.muted = true;
+        let t0 = Instant::now();
+
+        a.gate(vec![cand("Ancient", "Agent down", None)], t0);
+        a.gate(
+            vec![cand("Stale", "Agent down", None)],
+            t0 + Duration::from_millis(100),
+        );
+        let warm_at = t0 + Duration::from_millis(VOX_PENDING_TTL_MS - 5_000);
+        a.gate(vec![cand("Warm", "Lease expired", None)], warm_at);
+        let fresh_at = t0 + Duration::from_millis(VOX_PENDING_TTL_MS + 5_000);
+        a.gate(vec![cand("Fresh", "Loop guard", None)], fresh_at);
+
+        a.muted = false;
+        let out = a.gate(Vec::new(), fresh_at);
+        let spoken = out
+            .iter()
+            .find(|v| v.suppressed.is_none())
+            .expect("the still-fresh backlog must speak");
+        assert!(
+            spoken.utterance.starts_with("Warm."),
+            "the two expired entries must be skipped, oldest surviving entry \
+             speaks: {}",
+            spoken.utterance
+        );
+        assert!(
+            spoken.utterance.contains("(+1 more)"),
+            "the tail must count only the still-fresh Fresh entry, not the \
+             two expired ones: {}",
+            spoken.utterance
+        );
+    }
+
+    #[test]
+    fn the_ttl_and_the_cap_compose_so_either_can_shrink_the_backlog() {
+        // The cap bounds worst-case SIZE; the TTL independently bounds
+        // worst-case AGE. Neither subsumes the other, so both must remain
+        // active together: a fresh-but-oversized backlog is trimmed by the
+        // cap alone, and that same already-under-cap backlog must still be
+        // fully cleared once every entry in it ages past the TTL.
+        let mut a = Announcer::new();
+        a.muted = true;
+        let t0 = Instant::now();
+
+        for i in 0..(VOX_PENDING_CAP + 10) {
+            a.gate(
+                vec![cand(&format!("Flood{i}"), "Agent down", None)],
+                t0 + Duration::from_millis(i as u64),
+            );
+        }
+        assert_eq!(
+            a.pending.len(),
+            VOX_PENDING_CAP,
+            "cap alone must trim a fresh-but-oversized backlog"
+        );
+
+        a.muted = false;
+        let long_after =
+            t0 + Duration::from_millis(VOX_PENDING_TTL_MS + VOX_PENDING_CAP as u64 + 1_000);
+        let out = a.gate(Vec::new(), long_after);
+        assert!(
+            out.is_empty(),
+            "a backlog already under the cap must still be cleared by the \
+             TTL, not treated as immortal once under the size limit: {out:?}"
+        );
+        assert!(a.pending.is_empty());
     }
 
     #[test]
