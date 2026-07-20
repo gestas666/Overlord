@@ -146,6 +146,12 @@ pub struct FeedItemDto {
     pub color_class: String,
     pub agent: Option<String>,
     pub detail: Option<String>,
+    /// The task this event concerns, if any (`EventRecord.task_id`). Lets a
+    /// consumer resolve the task's CURRENT assignee independently of
+    /// `agent` — needed because `agent` is the actor who logged the event
+    /// (e.g. `task_fail`'s caller is the reviewer, not the worker whose task
+    /// failed) and is not always the subject a listener would expect.
+    pub task_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -399,6 +405,7 @@ pub fn feed_item(ev: &EventRecord) -> FeedItemDto {
         color_class: color_class.to_string(),
         agent: ev.agent.clone(),
         detail: ev.detail.clone(),
+        task_id: ev.task_id.clone(),
     }
 }
 

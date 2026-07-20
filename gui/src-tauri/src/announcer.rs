@@ -23,6 +23,15 @@ pub const VOX_COOLDOWN_MS: u64 = 2500;
 pub const VOX_MAX_PER_MIN: usize = 12;
 /// Task titles are truncated to this many words for speech (VOX-F05).
 pub const VOX_TITLE_WORDS: usize = 8;
+/// Minimum continuous absence before a cleared alert onset actually releases
+/// (VOX-F03 hysteresis). Must comfortably exceed the agent heartbeat cadence
+/// (`src/watch.rs::HEARTBEAT_INTERVAL` = 30s): a presence-derived alert like
+/// `idle`/`down` (`dto.rs::alerts_of`, keyed off `snapshot::presence`, whose
+/// `stale` window starts at `FRESH_MS` = 15s in `src/snapshot.rs`) crosses
+/// its threshold and back once per heartbeat for a perfectly healthy agent —
+/// releasing on the very first tick it disappears would re-announce it every
+/// ~30s, forever.
+pub const VOX_ONSET_HYSTERESIS_MS: u64 = 45_000;
 
 /// Whether the external `agent-voice` backend can actually speak (VOX-N05).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,28 +164,43 @@ pub struct Verdict {
 pub struct Announcer {
     /// Alert onset keys currently held (VOX-F03).
     onset: HashSet<String>,
+    /// Keys no longer present in the latest snapshot but not yet released —
+    /// holds the instant each one first went missing, so a brief flap (an
+    /// agent oscillating fresh/stale across a heartbeat boundary) doesn't
+    /// immediately re-open the door to a duplicate announcement
+    /// (`VOX_ONSET_HYSTERESIS_MS`).
+    onset_absent_since: HashMap<String, Instant>,
+    /// Whether `observe_snapshot` has run at least once since `new()`/
+    /// `reset()`. The first observation seeds baseline state silently
+    /// instead of announcing it — see `observe_snapshot`.
+    primed: bool,
     /// agent id → display name, refreshed from each snapshot's roster.
     names: HashMap<String, String>,
     /// agent id → active task title, refreshed from each snapshot's roster.
     /// LIMITATION: this is `AgentCardDto.task.title` — the agent's
     /// most-recently-updated claimed/review task — not necessarily the task
-    /// a given alert is about. `lease`/`bottleneck` alerts are raised
-    /// per-task and can name a different task on the same agent (the
-    /// bottleneck alert exists precisely because an agent holds >=2 tasks).
-    /// `AlertDto` carries no task id, so a precise match isn't possible
-    /// without a DTO change. Tracked for a future composer task.
-    ///
-    /// `observe_events` (feed path, below) deliberately does NOT read this
-    /// cache at all: `task_fail` requeues its task (`src/store.rs`) before
-    /// logging the event, and the caller of `drover task fail` — logged as
-    /// `agent` — is the reviewer, not the candidate; `lease_expired` logs
-    /// only after `requeue_task` has already moved the expired task off this
-    /// agent. In both cases the task the event is about is provably absent
-    /// from this cache by the time the event is observed, so a hit here
-    /// would name a different, unrelated task (VOX-N03). Fixing this for
-    /// real requires threading `EventRecord.task_id` through `FeedItemDto`,
-    /// which it does not currently carry.
+    /// a given alert or feed event is about. `AlertDto` carries no task id,
+    /// so `lease`/`bottleneck` alerts can name a different task on the same
+    /// agent, and `down`/`loop`/`idle` alerts have no task dimension at all.
+    /// Feed events have their own reasons (see `observe_events`). Neither
+    /// `observe_snapshot` nor `observe_events` reads this cache for
+    /// `task_title` as a result — kept only in case a future, more precise
+    /// composer needs it. See `task_owner` for the mechanism that DOES
+    /// correctly resolve a task's assignee.
     tasks: HashMap<String, String>,
+    /// task id → current assignee, refreshed from each snapshot's board
+    /// (`TaskNodeDto.assignee`). Unlike `tasks`, this is keyed by task id —
+    /// `FeedItemDto.task_id` — so it can resolve the actual subject of an
+    /// event whose logged `agent` is not the candidate (`task_fail`'s
+    /// `agent` is the reviewer who rejected the work, not the worker whose
+    /// task failed; see `observe_events`).
+    task_owner: HashMap<String, String>,
+    /// Candidates offered to `gate` but not yet spoken — carried across
+    /// calls so a muted/offline/rate-ceilinged/coalesced stretch never loses
+    /// a standing condition for good (VOX-F03), and so a later utterance's
+    /// `(+N more)` tail reflects everything swallowed since the last one
+    /// actually spoken (VOX-F04), not just what arrived in the same call.
+    pending: VecDeque<Candidate>,
     /// Cooldown + rolling-minute bookkeeping (Task 7/8).
     pub(crate) last_spoke: Option<Instant>,
     pub(crate) minute: VecDeque<Instant>,
@@ -196,8 +220,12 @@ impl Announcer {
     pub fn new() -> Self {
         Self {
             onset: HashSet::new(),
+            onset_absent_since: HashMap::new(),
+            primed: false,
             names: HashMap::new(),
             tasks: HashMap::new(),
+            task_owner: HashMap::new(),
+            pending: VecDeque::new(),
             last_spoke: None,
             minute: VecDeque::new(),
             objective_complete: false,
@@ -210,8 +238,12 @@ impl Announcer {
     /// utterance survives it (VOX-F03).
     pub fn reset(&mut self) {
         self.onset.clear();
+        self.onset_absent_since.clear();
+        self.primed = false;
         self.names.clear();
         self.tasks.clear();
+        self.task_owner.clear();
+        self.pending.clear();
         self.minute.clear();
         self.last_spoke = None;
         self.objective_complete = false;
@@ -225,7 +257,7 @@ impl Announcer {
             .unwrap_or_else(|| id.to_string())
     }
 
-    /// Refresh the roster caches the composer reads.
+    /// Refresh the roster + board caches the composer reads.
     fn absorb_roster(&mut self, arena: &ArenaDto) {
         self.names.clear();
         self.tasks.clear();
@@ -235,27 +267,83 @@ impl Announcer {
                 self.tasks.insert(card.id.clone(), t.title.clone());
             }
         }
+        self.task_owner.clear();
+        for lane in &arena.board {
+            for t in &lane.tasks {
+                if let Some(assignee) = &t.assignee {
+                    self.task_owner.insert(t.id.clone(), assignee.clone());
+                }
+            }
+        }
     }
 
     /// Alert-onset detection (VOX-F02a/F03). A key is eligible the snapshot it
-    /// appears and is released the snapshot it is gone.
-    pub fn observe_snapshot(&mut self, arena: &ArenaDto) -> Vec<Candidate> {
+    /// appears and is released once continuously absent for
+    /// `VOX_ONSET_HYSTERESIS_MS`. The very first call since construction/
+    /// `reset()` primes baseline state silently rather than announcing it
+    /// (VOX-F02c sub-case) — see the `primed` field.
+    pub fn observe_snapshot(&mut self, arena: &ArenaDto, now: Instant) -> Vec<Candidate> {
         self.absorb_roster(arena);
 
         let present: HashSet<String> = arena.alerts.iter().map(onset_key).collect();
+
+        if !self.primed {
+            // Opening (or reopening) a workspace: whatever is already
+            // standing — an hour-old outage, an already-finished board — is
+            // baseline state, not a transition just witnessed. Adopt it
+            // silently instead of re-announcing old news the moment the GUI
+            // starts watching.
+            self.onset = present;
+            self.onset_absent_since.clear();
+            self.objective_complete =
+                arena.objective.total > 0 && arena.objective.done >= arena.objective.total;
+            self.primed = true;
+            return Vec::new();
+        }
+
         let mut out = Vec::new();
         for a in &arena.alerts {
             let key = onset_key(a);
+            // Reappeared before its hysteresis window elapsed: this is the
+            // same standing condition blipping, not a new occurrence —
+            // cancel the pending release instead of re-announcing.
+            self.onset_absent_since.remove(&key);
             if self.onset.insert(key) {
                 out.push(Candidate {
                     agent_name: self.name_of(&a.agent),
                     agent_id: a.agent.clone(),
                     verb: alert_verb(&a.kind).to_string(),
-                    task_title: self.tasks.get(&a.agent).cloned(),
+                    // Never the roster's cached task title — see the
+                    // LIMITATION comment on `tasks`. `AlertDto` carries no
+                    // task id, so a `lease`/`bottleneck` alert can name a
+                    // DIFFERENT task on the same agent, and `down`/`loop`/
+                    // `idle` have no task dimension at all (VOX-N03).
+                    task_title: None,
                     severity: a.severity.clone(),
                 });
             }
         }
+
+        // Mark keys that just went missing, then actually release any that
+        // have been continuously absent for the full hysteresis window.
+        let held: Vec<String> = self.onset.iter().cloned().collect();
+        for key in held {
+            if !present.contains(&key) {
+                self.onset_absent_since.entry(key).or_insert(now);
+            }
+        }
+        let hysteresis = Duration::from_millis(VOX_ONSET_HYSTERESIS_MS);
+        let expired: Vec<String> = self
+            .onset_absent_since
+            .iter()
+            .filter(|(_, since)| now.duration_since(**since) >= hysteresis)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in &expired {
+            self.onset.remove(key);
+            self.onset_absent_since.remove(key);
+        }
+
         // Objective-complete edge (VOX-F02c). Latched: a board that stays
         // finished must not repeat. `total > 0` guards the empty board, which
         // is 0-of-0 and emphatically not a completed mission.
@@ -275,8 +363,11 @@ impl Announcer {
                 .iter()
                 .find(|c| c.class == "orchestrator")
                 .map(|c| (c.id.clone(), c.name.clone()));
-            let (agent_id, agent_name) =
-                orch.unwrap_or_else(|| (String::new(), "Herd".to_string()));
+            // No DTO field spells a herd-wide name — inventing one (e.g.
+            // "Herd") would violate VOX-N03. Fall back to the same
+            // empty-string-when-unknown shape `name_of` already uses for an
+            // id absent from the roster.
+            let (agent_id, agent_name) = orch.unwrap_or_default();
             out.push(Candidate {
                 agent_id,
                 agent_name,
@@ -290,10 +381,41 @@ impl Announcer {
         }
         self.objective_complete = complete;
 
-        // Release cleared conditions so a recurrence speaks again.
-        self.onset.retain(|k| present.contains(k));
-
         out
+    }
+
+    /// Verdicts for alerts that are ALREADY held (onset-deduped) as of the
+    /// last `observe_snapshot` call — i.e. a standing condition the operator
+    /// was already told about. Never call this for a new/never-primed
+    /// arena; call it BEFORE `observe_snapshot(arena, now)` for the same
+    /// tick, so it reads the PRIOR tick's held state rather than one this
+    /// tick just committed (which would double-report a fresh onset as both
+    /// a new `Candidate` and an `OnsetDedupe` verdict).
+    ///
+    /// Exists purely for Voice Log auditability (VOX-F08 / spec walkthrough
+    /// #2: "already announced (onset dedupe)") — nothing here should ever be
+    /// spoken; `observe_snapshot` remains the sole source of candidates that
+    /// reach `gate`.
+    pub fn onset_dedupe_verdicts(&self, arena: &ArenaDto) -> Vec<Verdict> {
+        arena
+            .alerts
+            .iter()
+            .filter(|a| self.onset.contains(&onset_key(a)))
+            .map(|a| {
+                let candidate = Candidate {
+                    agent_name: self.name_of(&a.agent),
+                    agent_id: a.agent.clone(),
+                    verb: alert_verb(&a.kind).to_string(),
+                    task_title: None,
+                    severity: a.severity.clone(),
+                };
+                Verdict {
+                    utterance: compose(&candidate),
+                    candidate,
+                    suppressed: Some(Suppress::OnsetDedupe),
+                }
+            })
+            .collect()
     }
 
     /// Allow-listed chronicle events (VOX-F02b). An event with no actor is
@@ -303,18 +425,46 @@ impl Announcer {
             .iter()
             .filter(|e| SPOKEN_KINDS.contains(&e.kind.as_str()))
             .filter_map(|e| {
-                let agent = e.agent.as_deref()?;
+                // `task_fail`'s `agent` is the reviewer who called `drover
+                // task fail` (src/store.rs::fail_task logs the CALLER, not
+                // the worker) — the task is requeued to its assignee before
+                // the event is even logged. Resolve the assignee from the
+                // live board via the event's task id instead; if that can't
+                // be resolved, stay silent rather than misname the reviewer
+                // as the one whose task failed (VOX-N03).
+                let raw_agent: Option<&str> = match e.kind.as_str() {
+                    "task_fail" => e
+                        .task_id
+                        .as_deref()
+                        .and_then(|id| self.task_owner.get(id))
+                        .map(String::as_str),
+                    _ => e.agent.as_deref(),
+                };
+                // An empty-string actor (e.g. `lease_expired` logged via
+                // `src/herd.rs:203`'s `unwrap_or_default()` when a task's
+                // assignee was already cleared) is not a callsign either —
+                // D7's shape requires one, same as a missing actor.
+                let agent = raw_agent.filter(|a| !a.is_empty())?;
+
+                // `loop_break` shares its onset key with the `loop`
+                // `AlertDto` (`dto.rs::alerts_of` raises `loop` for any
+                // recent `loop_break`) so the first path to see a given
+                // agent's trip — whichever of `observe_snapshot` /
+                // `observe_events` runs first in a tick — claims the shared
+                // key; the other sees it already held and stays silent,
+                // instead of both independently speaking "Loop guard" for
+                // the same underlying event.
+                if e.kind == "loop_break" && !self.onset.insert(format!("{agent}:loop")) {
+                    return None;
+                }
+
                 let (verb, color_class) = crate::dto::verb_of_public(&e.kind);
                 Some(Candidate {
                     agent_name: self.name_of(agent),
                     agent_id: agent.to_string(),
                     verb: sentence_case(verb),
                     // Never the roster cache's task title here — see the
-                    // LIMITATION comment on `tasks` above. For every
-                    // SPOKEN_KINDS event the task it is about is provably
-                    // not the roster's cached claimed/review task at
-                    // observation time, so attaching one would speak a
-                    // title unrelated to the event (VOX-N03).
+                    // LIMITATION comment on `tasks`.
                     task_title: None,
                     // Derived from the SAME per-kind map as `verb`
                     // (`verb_of`'s own color_class signal), not a second
@@ -332,17 +482,23 @@ impl Announcer {
     /// Apply the speech gates to a batch of candidates (VOX-F04).
     ///
     /// At most ONE utterance leaves per call, and never inside the cooldown.
-    /// The rest are marked `Coalesced` — logged, not dropped — and the spoken
-    /// line carries a `(+N more)` tail so the count is audible, not silently
-    /// swallowed. `now` is injected so the rules are testable without sleeping.
+    /// Everything else — whether newly arrived this call or already
+    /// backlogged from a prior call — joins `self.pending` rather than being
+    /// dropped, so a muted/offline/rate-ceilinged/coalesced stretch never
+    /// permanently silences a standing condition (VOX-F03), and the spoken
+    /// line's `(+N more)` tail always reflects the true backlog, not just
+    /// this call's batch (VOX-F04). Oldest wins, across calls: a backlog
+    /// item always takes priority over this call's new arrivals. `now` is
+    /// injected so the rules are testable without sleeping.
     pub fn gate(&mut self, cands: Vec<Candidate>, now: Instant) -> Vec<Verdict> {
-        if cands.is_empty() {
+        if cands.is_empty() && self.pending.is_empty() {
             return Vec::new();
         }
 
         // Hard suppressors first. None of these touch the cooldown or the
-        // rolling-minute window: a muted or offline stretch must not leave the
-        // announcer cooling once it comes back.
+        // rolling-minute window: a muted or offline stretch must not leave
+        // the announcer cooling once it comes back. New candidates join the
+        // backlog instead of being discarded.
         let hard = if self.muted {
             Some(Suppress::Muted)
         } else {
@@ -353,14 +509,16 @@ impl Announcer {
             }
         };
         if let Some(reason) = hard {
-            return cands
-                .into_iter()
+            let out = cands
+                .iter()
                 .map(|c| Verdict {
-                    utterance: compose(&c),
-                    candidate: c,
+                    utterance: compose(c),
+                    candidate: c.clone(),
                     suppressed: Some(reason),
                 })
                 .collect();
+            self.pending.extend(cands);
+            return out;
         }
 
         // Rolling-minute ceiling (VOX-N09).
@@ -372,44 +530,88 @@ impl Announcer {
             }
         }
         if self.minute.len() >= VOX_MAX_PER_MIN {
-            return cands
-                .into_iter()
+            let out = cands
+                .iter()
                 .map(|c| Verdict {
-                    utterance: compose(&c),
-                    candidate: c,
+                    utterance: compose(c),
+                    candidate: c.clone(),
                     suppressed: Some(Suppress::RateCeiling),
                 })
                 .collect();
+            self.pending.extend(cands);
+            return out;
         }
 
         let cooling = self
             .last_spoke
             .is_some_and(|t| now.duration_since(t) < Duration::from_millis(VOX_COOLDOWN_MS));
 
-        let mut out: Vec<Verdict> = Vec::with_capacity(cands.len());
-        let speak_idx = if cooling { None } else { Some(0usize) };
-        let extra = cands.len().saturating_sub(1);
-
-        for (i, c) in cands.into_iter().enumerate() {
-            let spoken = speak_idx == Some(i);
-            let mut utterance = compose(&c);
-            if spoken && extra > 0 {
-                utterance.push_str(&format!("  (+{extra} more)"));
-            }
-            out.push(Verdict {
-                utterance,
-                candidate: c,
-                suppressed: if spoken {
-                    None
-                } else {
-                    Some(Suppress::Coalesced)
-                },
-            });
+        if cooling {
+            let out = cands
+                .iter()
+                .map(|c| Verdict {
+                    utterance: compose(c),
+                    candidate: c.clone(),
+                    suppressed: Some(Suppress::Coalesced),
+                })
+                .collect();
+            self.pending.extend(cands);
+            return out;
         }
 
-        if speak_idx.is_some() {
-            self.last_spoke = Some(now);
-            self.minute.push_back(now);
+        // Not suppressed and not cooling: exactly one utterance leaves.
+        // Anything already backlogged takes priority over this call's new
+        // arrivals — oldest wins, across calls, not just within one batch.
+        let had_backlog = !self.pending.is_empty();
+        self.pending.extend(cands.iter().cloned());
+        let spoken = self
+            .pending
+            .pop_front()
+            .expect("cands or pending was non-empty");
+        let tail = self.pending.len();
+        let mut spoken_utterance = compose(&spoken);
+        if tail > 0 {
+            spoken_utterance.push_str(&format!("  (+{tail} more)"));
+        }
+
+        self.last_spoke = Some(now);
+        self.minute.push_back(now);
+
+        let mut out: Vec<Verdict> = Vec::with_capacity(cands.len() + 1);
+        if had_backlog {
+            // The spoken item is an older backlog entry, not part of this
+            // call's `cands` — report it, then queue every new arrival
+            // behind it.
+            out.push(Verdict {
+                utterance: spoken_utterance,
+                candidate: spoken,
+                suppressed: None,
+            });
+            for c in cands {
+                out.push(Verdict {
+                    utterance: compose(&c),
+                    candidate: c,
+                    suppressed: Some(Suppress::Coalesced),
+                });
+            }
+        } else {
+            // No backlog: `spoken` is `cands[0]` (FIFO of a queue that was
+            // empty before this call's extend).
+            for (i, c) in cands.into_iter().enumerate() {
+                if i == 0 {
+                    out.push(Verdict {
+                        utterance: spoken_utterance.clone(),
+                        candidate: c,
+                        suppressed: None,
+                    });
+                } else {
+                    out.push(Verdict {
+                        utterance: compose(&c),
+                        candidate: c,
+                        suppressed: Some(Suppress::Coalesced),
+                    });
+                }
+            }
         }
         out
     }
@@ -470,31 +672,141 @@ mod tests {
         }
     }
 
+    /// Prime a fresh `Announcer` against a baseline (typically empty) arena
+    /// so the test's REAL observation is a genuine transition, not the
+    /// silent first-observation baseline (VOX-F02c sub-case). Every
+    /// pre-existing onset/objective-complete test in this module wants this:
+    /// it exercises the *transition* behaviour, not the priming behaviour
+    /// (which has its own dedicated tests below).
+    fn primed(a: &mut Announcer) {
+        a.observe_snapshot(&crate::dto::test_support::empty_arena(), Instant::now());
+    }
+
+    #[test]
+    fn the_first_observation_after_construction_primes_silently() {
+        // VOX-F02c: opening a workspace that already has hour-old standing
+        // alerts and an already-finished board must not announce them as if
+        // they just happened.
+        let mut a = Announcer::new();
+        let mut snapshot = arena(vec![
+            alert("worker-1", "down", "danger"),
+            alert("worker-2", "down", "danger"),
+        ]);
+        snapshot.objective.done = 5;
+        snapshot.objective.total = 5;
+
+        let first = a.observe_snapshot(&snapshot, Instant::now());
+        assert!(
+            first.is_empty(),
+            "the first observation must not announce pre-existing state"
+        );
+
+        // The state was still adopted as baseline, not ignored: an
+        // unrelated NEW alert on the next call is still eligible...
+        let mut plus_new = snapshot.clone();
+        plus_new.alerts.push(alert("worker-3", "down", "danger"));
+        let second = a.observe_snapshot(&plus_new, Instant::now());
+        assert_eq!(second.len(), 1, "a genuinely new alert still fires");
+        assert_eq!(second[0].agent_id, "worker-3");
+
+        // ...while the two primed-in alerts stay silent forever (never
+        // "transitioned" into existence from this Announcer's perspective).
+        let third = a.observe_snapshot(&plus_new, Instant::now());
+        assert!(third.is_empty());
+    }
+
+    #[test]
+    fn the_first_observation_primes_the_objective_complete_latch_too() {
+        // Sub-case of VOX-F02c: an already-finished board at launch must not
+        // fire "Mission complete" either.
+        let mut a = Announcer::new();
+        let mut done = crate::dto::test_support::empty_arena();
+        done.objective.done = 5;
+        done.objective.total = 5;
+
+        assert!(a.observe_snapshot(&done, Instant::now()).is_empty());
+        assert!(
+            a.observe_snapshot(&done, Instant::now()).is_empty(),
+            "still latched — no repeat"
+        );
+
+        // A genuinely new completion (more work arrives, then finishes)
+        // still fires normally.
+        let mut more = crate::dto::test_support::empty_arena();
+        more.objective.done = 5;
+        more.objective.total = 9;
+        assert!(a.observe_snapshot(&more, Instant::now()).is_empty());
+        let mut done2 = crate::dto::test_support::empty_arena();
+        done2.objective.done = 9;
+        done2.objective.total = 9;
+        assert_eq!(a.observe_snapshot(&done2, Instant::now()).len(), 1);
+    }
+
+    #[test]
+    fn reset_re_arms_priming_so_a_workspace_switch_does_not_leak_the_old_ones_baseline() {
+        let mut a = Announcer::new();
+        primed(&mut a);
+        let out = a.observe_snapshot(
+            &arena(vec![alert("coder-1", "down", "danger")]),
+            Instant::now(),
+        );
+        assert_eq!(
+            out.len(),
+            1,
+            "sanity: primed announcer announces new alerts"
+        );
+
+        a.reset();
+        // Switching to a NEW workspace that already has a standing alert
+        // must prime silently again, exactly like a fresh `Announcer::new()`.
+        let fresh = a.observe_snapshot(
+            &arena(vec![alert("worker-9", "down", "danger")]),
+            Instant::now(),
+        );
+        assert!(fresh.is_empty(), "reset must re-arm priming, not skip it");
+    }
+
     #[test]
     fn a_new_alert_is_eligible_once_and_re_fires_only_after_it_clears() {
         // VOX-F02/F03. AlertDto has no id and is recomputed every snapshot, so
         // without an onset key this would speak at watcher frequency (~40Hz).
         let mut a = Announcer::new();
+        primed(&mut a);
 
-        let first = a.observe_snapshot(&arena(vec![alert("coder-1", "lease", "warn")]));
+        let first = a.observe_snapshot(
+            &arena(vec![alert("coder-1", "lease", "warn")]),
+            Instant::now(),
+        );
         assert_eq!(first.len(), 1, "first appearance is eligible");
         assert_eq!(first[0].agent_id, "coder-1");
         // dto.rs `alerts_of` only raises `lease` while `left > 0` — the lease
-        // has NOT expired (its own `head` is "Lease expiring"). "expired"
+        // has NOT expired yet (its own `head` is "Lease expiring"). "expired"
         // would assert an event that hasn't happened (VOX-N03).
         assert_eq!(first[0].verb, "Lease expiring");
 
         // Same alert still present on the next 40 snapshots → silence.
         for _ in 0..40 {
-            let again = a.observe_snapshot(&arena(vec![alert("coder-1", "lease", "warn")]));
+            let again = a.observe_snapshot(
+                &arena(vec![alert("coder-1", "lease", "warn")]),
+                Instant::now(),
+            );
             assert!(again.is_empty(), "a persisting alert must not re-fire");
         }
 
-        // Condition clears → key dropped.
-        assert!(a.observe_snapshot(&arena(vec![])).is_empty());
+        // Condition clears and stays clear past the hysteresis window → key
+        // dropped.
+        let now = Instant::now();
+        let after_hysteresis = now + Duration::from_millis(VOX_ONSET_HYSTERESIS_MS + 1);
+        assert!(a.observe_snapshot(&arena(vec![]), now).is_empty());
+        assert!(a
+            .observe_snapshot(&arena(vec![]), after_hysteresis)
+            .is_empty());
 
         // Recurs → eligible again.
-        let recur = a.observe_snapshot(&arena(vec![alert("coder-1", "lease", "warn")]));
+        let recur = a.observe_snapshot(
+            &arena(vec![alert("coder-1", "lease", "warn")]),
+            after_hysteresis,
+        );
         assert_eq!(
             recur.len(),
             1,
@@ -505,13 +817,18 @@ mod tests {
     #[test]
     fn onset_keys_are_per_agent_and_per_kind() {
         let mut a = Announcer::new();
+        primed(&mut a);
         let batch = vec![
             alert("coder-1", "lease", "warn"),
             alert("coder-1", "loop", "warn"),
             alert("worker-2", "lease", "warn"),
         ];
-        assert_eq!(a.observe_snapshot(&arena(batch.clone())).len(), 3);
-        assert!(a.observe_snapshot(&arena(batch)).is_empty());
+        assert_eq!(
+            a.observe_snapshot(&arena(batch.clone()), Instant::now())
+                .len(),
+            3
+        );
+        assert!(a.observe_snapshot(&arena(batch), Instant::now()).is_empty());
     }
 
     #[test]
@@ -523,25 +840,43 @@ mod tests {
         // alert clears, the other persists, so only the cleared one may
         // re-fire.
         let mut a = Announcer::new();
+        primed(&mut a);
         let both = vec![
             alert("coder-1", "lease", "warn"),
             alert("worker-2", "down", "danger"),
         ];
-        assert_eq!(a.observe_snapshot(&arena(both)).len(), 2, "both onset");
+        assert_eq!(
+            a.observe_snapshot(&arena(both), Instant::now()).len(),
+            2,
+            "both onset"
+        );
 
         // worker-2's alert clears; coder-1's persists in the same snapshot.
-        let mixed = a.observe_snapshot(&arena(vec![alert("coder-1", "lease", "warn")]));
+        let mixed = a.observe_snapshot(
+            &arena(vec![alert("coder-1", "lease", "warn")]),
+            Instant::now(),
+        );
         assert!(
             mixed.is_empty(),
             "the still-present alert must not re-fire just because a sibling cleared"
         );
 
-        // Both recur: coder-1 never cleared so it must stay silent; worker-2
-        // did clear so it is eligible again.
-        let recur = a.observe_snapshot(&arena(vec![
-            alert("coder-1", "lease", "warn"),
-            alert("worker-2", "down", "danger"),
-        ]));
+        // Both recur, once the hysteresis window has elapsed: coder-1 never
+        // cleared so it must stay silent; worker-2 did clear so it is
+        // eligible again.
+        let later = Instant::now() + Duration::from_millis(VOX_ONSET_HYSTERESIS_MS + 1);
+        // keep worker-2 absent across the whole window
+        a.observe_snapshot(
+            &arena(vec![alert("coder-1", "lease", "warn")]),
+            later - Duration::from_millis(1),
+        );
+        let recur = a.observe_snapshot(
+            &arena(vec![
+                alert("coder-1", "lease", "warn"),
+                alert("worker-2", "down", "danger"),
+            ]),
+            later,
+        );
         assert_eq!(
             recur.len(),
             1,
@@ -551,11 +886,41 @@ mod tests {
     }
 
     #[test]
+    fn a_cleared_alert_does_not_re_fire_before_the_hysteresis_window_elapses() {
+        // VOX-F03 hysteresis / Critical regression: a presence-derived alert
+        // (e.g. `idle`) can legitimately blip absent for a while (a healthy
+        // agent's stale window between heartbeats) without the underlying
+        // condition having meaningfully "cleared and recurred". Releasing
+        // the onset the instant it disappears would re-announce a perfectly
+        // healthy, regularly-heartbeating agent every cycle.
+        let mut a = Announcer::new();
+        primed(&mut a);
+        let t0 = Instant::now();
+        let first = a.observe_snapshot(&arena(vec![alert("coder-1", "idle", "warn")]), t0);
+        assert_eq!(first.len(), 1);
+
+        // Disappears, then reappears well within the hysteresis window
+        // (mirrors a heartbeat-driven presence flap).
+        let gone = t0 + Duration::from_millis(1_000);
+        assert!(a.observe_snapshot(&arena(vec![]), gone).is_empty());
+        let back = gone + Duration::from_millis(1_000);
+        let recur = a.observe_snapshot(&arena(vec![alert("coder-1", "idle", "warn")]), back);
+        assert!(
+            recur.is_empty(),
+            "a brief absence inside the hysteresis window must not re-fire"
+        );
+    }
+
+    #[test]
     fn severity_and_verb_are_carried_but_never_invented() {
         // `Candidate` has no `head` field — only `severity` and `verb` are
         // carried from the `AlertDto`, so this asserts exactly those two.
         let mut a = Announcer::new();
-        let out = a.observe_snapshot(&arena(vec![alert("worker-2", "down", "danger")]));
+        primed(&mut a);
+        let out = a.observe_snapshot(
+            &arena(vec![alert("worker-2", "down", "danger")]),
+            Instant::now(),
+        );
         assert_eq!(out[0].severity, "danger");
         assert_eq!(out[0].verb, "Agent down");
     }
@@ -568,10 +933,14 @@ mod tests {
         // not claim a lease already expired, nor blame the whole herd for
         // one silent agent.
         let mut a = Announcer::new();
-        let out = a.observe_snapshot(&arena(vec![
-            alert("coder-1", "lease", "warn"),
-            alert("worker-2", "idle", "warn"),
-        ]));
+        primed(&mut a);
+        let out = a.observe_snapshot(
+            &arena(vec![
+                alert("coder-1", "lease", "warn"),
+                alert("worker-2", "idle", "warn"),
+            ]),
+            Instant::now(),
+        );
         let by_agent: HashMap<&str, &str> = out
             .iter()
             .map(|c| (c.agent_id.as_str(), c.verb.as_str()))
@@ -606,32 +975,99 @@ mod tests {
     }
 
     #[test]
-    fn roster_derived_fields_are_read_from_the_actual_roster() {
-        // VOX-N03 regression: agent_name/task_title must come from the
-        // roster's `name`/`task.title`, not swapped or discarded. Every prior
-        // test used an empty roster, so `agent_name` was always the id
-        // fallback and `task_title` was always `None` — a names/tasks
+    fn roster_derived_agent_name_is_read_from_the_actual_roster() {
+        // VOX-N03 regression: agent_name must come from the roster's `name`,
+        // not swapped or discarded. Every prior test used an empty roster,
+        // so `agent_name` was always the id fallback — a names/tasks
         // insertion swap in `absorb_roster` would have stayed green.
         let mut a = Announcer::new();
+        primed(&mut a);
         let mut snapshot = arena(vec![alert("coder-1", "down", "danger")]);
         snapshot.roster = vec![card("coder-1", "Coder", Some("Refactor the parser"))];
 
-        let out = a.observe_snapshot(&snapshot);
+        let out = a.observe_snapshot(&snapshot, Instant::now());
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].agent_name, "Coder");
-        assert_eq!(out[0].task_title, Some("Refactor the parser".to_string()));
+    }
+
+    #[test]
+    fn alert_candidates_never_attach_an_unrelated_roster_task_title() {
+        // Important finding: `AlertDto` carries no task id, so the roster
+        // cache (`tasks`, the agent's most-recently-updated claimed/review
+        // task) can name a task the alert is not about at all. Concrete
+        // case: coder-1's active task is "Write the changelog", but every
+        // alert kind below is about something else entirely (or, for
+        // `down`/`loop`/`idle`, has no task dimension whatsoever) — none of
+        // them may borrow that title.
+        let mut a = Announcer::new();
+        primed(&mut a);
+        let mut snapshot = arena(vec![
+            alert("coder-1", "lease", "warn"),
+            alert("coder-1", "bottleneck", "warn"),
+            alert("coder-1", "loop", "warn"),
+            alert("coder-1", "idle", "warn"),
+            alert("coder-1", "down", "danger"),
+        ]);
+        snapshot.roster = vec![card("coder-1", "Coder", Some("Write the changelog"))];
+
+        let out = a.observe_snapshot(&snapshot, Instant::now());
+        assert_eq!(out.len(), 5);
+        for c in &out {
+            assert_eq!(
+                c.task_title, None,
+                "{} alert must not attach the roster's unrelated task title",
+                c.verb
+            );
+        }
     }
 
     #[test]
     fn agent_name_falls_back_to_id_when_agent_is_absent_from_the_roster() {
         let mut a = Announcer::new();
+        primed(&mut a);
         let mut snapshot = arena(vec![alert("worker-9", "down", "danger")]);
         snapshot.roster = vec![card("coder-1", "Coder", Some("Refactor the parser"))];
 
-        let out = a.observe_snapshot(&snapshot);
+        let out = a.observe_snapshot(&snapshot, Instant::now());
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].agent_name, "worker-9");
         assert_eq!(out[0].task_title, None);
+    }
+
+    #[test]
+    fn onset_dedupe_verdicts_surfaces_a_suppressed_row_for_an_already_announced_alert() {
+        // VOX-F08 / spec walkthrough #2: a persisting alert must produce a
+        // suppressed Voice Log row reading "already announced (onset
+        // dedupe)" — not just silently vanish, which is all
+        // `observe_snapshot` alone does (by design, VOX-F03).
+        let mut a = Announcer::new();
+        primed(&mut a);
+        let snap = arena(vec![alert("coder-1", "down", "danger")]);
+
+        // Nothing held yet — first appearance, no dedupe row.
+        assert!(a.onset_dedupe_verdicts(&snap).is_empty());
+        let first = a.observe_snapshot(&snap, Instant::now());
+        assert_eq!(first.len(), 1);
+
+        // Now held: a dedupe check against the SAME still-present alert
+        // (called, per its contract, before the next `observe_snapshot`)
+        // surfaces exactly one OnsetDedupe verdict.
+        let dedupe = a.onset_dedupe_verdicts(&snap);
+        assert_eq!(dedupe.len(), 1);
+        assert_eq!(dedupe[0].suppressed, Some(Suppress::OnsetDedupe));
+        assert_eq!(
+            dedupe[0].suppressed.unwrap().reason(),
+            "already announced (onset dedupe)"
+        );
+        assert_eq!(dedupe[0].candidate.agent_id, "coder-1");
+
+        // `observe_snapshot` itself is untouched by this — still silent.
+        assert!(a.observe_snapshot(&snap, Instant::now()).is_empty());
+
+        // An alert that was never held produces no dedupe row.
+        assert!(a
+            .onset_dedupe_verdicts(&arena(vec![alert("worker-2", "down", "danger")]))
+            .is_empty());
     }
 
     #[test]
@@ -672,9 +1108,10 @@ mod tests {
     #[test]
     fn reset_clears_onset_roster_and_rate_state_so_recurrence_speaks_again() {
         let mut a = Announcer::new();
+        primed(&mut a);
         let mut snapshot = arena(vec![alert("coder-1", "down", "danger")]);
         snapshot.roster = vec![card("coder-1", "Coder", Some("Refactor the parser"))];
-        a.observe_snapshot(&snapshot);
+        a.observe_snapshot(&snapshot, Instant::now());
         assert!(!a.onset.is_empty());
         assert!(!a.names.is_empty());
         assert!(!a.tasks.is_empty());
@@ -687,13 +1124,18 @@ mod tests {
         assert!(a.last_spoke.is_none());
         assert!(!a.objective_complete);
 
-        // State was genuinely forgotten, not just the onset key: the same
-        // alert is eligible again immediately, per VOX-F03.
-        let out = a.observe_snapshot(&snapshot);
+        // State was genuinely forgotten, not just the onset key: after
+        // re-priming, the same alert is eligible again, per VOX-F03.
+        primed(&mut a);
+        let out = a.observe_snapshot(&snapshot, Instant::now());
         assert_eq!(out.len(), 1);
     }
 
     fn feed(kind: &str, agent: Option<&str>) -> FeedItemDto {
+        feed_with_task(kind, agent, None)
+    }
+
+    fn feed_with_task(kind: &str, agent: Option<&str>, task_id: Option<&str>) -> FeedItemDto {
         FeedItemDto {
             id: 1,
             ts: 0,
@@ -703,6 +1145,7 @@ mod tests {
             color_class: String::new(),
             agent: agent.map(str::to_string),
             detail: None,
+            task_id: task_id.map(str::to_string),
         }
     }
 
@@ -710,8 +1153,9 @@ mod tests {
     fn only_allow_listed_feed_kinds_are_eligible() {
         // VOX-F02b / D2: routine traffic is visible in the HUD, never spoken.
         let mut a = Announcer::new();
+        a.task_owner.insert("t-000001".into(), "coder-1".into());
         for kind in ["task_fail", "lease_expired", "loop_break"] {
-            let out = a.observe_events(&[feed(kind, Some("coder-1"))]);
+            let out = a.observe_events(&[feed_with_task(kind, Some("coder-1"), Some("t-000001"))]);
             assert_eq!(out.len(), 1, "{kind} should be eligible");
         }
         for kind in [
@@ -732,7 +1176,23 @@ mod tests {
     fn a_feed_event_without_an_agent_is_not_spoken() {
         // Without an actor there is no callsign, and D7's shape requires one.
         let mut a = Announcer::new();
+        assert!(a.observe_events(&[feed("lease_expired", None)]).is_empty());
+        assert!(a.observe_events(&[feed("loop_break", None)]).is_empty());
+        // `task_fail` with no resolvable task owner is the same "no actor"
+        // case (see `task_fail_stays_silent_when_the_assignee_cannot_be_resolved`).
         assert!(a.observe_events(&[feed("task_fail", None)]).is_empty());
+    }
+
+    #[test]
+    fn a_feed_event_with_an_empty_string_agent_is_not_spoken() {
+        // Minor regression: an empty-string actor (e.g. `lease_expired`
+        // logged via `src/herd.rs:203`'s `unwrap_or_default()` when a task's
+        // assignee was already cleared) must be treated the same as no
+        // actor at all — not passed through as a blank callsign.
+        let mut a = Announcer::new();
+        assert!(a
+            .observe_events(&[feed("lease_expired", Some(""))])
+            .is_empty());
     }
 
     #[test]
@@ -754,13 +1214,14 @@ mod tests {
         // returning an empty verb, or inverting the danger/warn arms would
         // all leave every other announcer test green.
         let mut a = Announcer::new();
+        a.task_owner.insert("t-000001".into(), "coder-1".into());
         let cases = [
             ("task_fail", "Failed", "danger"),
             ("lease_expired", "Lease expired", "warn"),
             ("loop_break", "Loop guard", "warn"),
         ];
         for (kind, expected_verb, expected_severity) in cases {
-            let out = a.observe_events(&[feed(kind, Some("coder-1"))]);
+            let out = a.observe_events(&[feed_with_task(kind, Some("coder-1"), Some("t-000001"))]);
             assert_eq!(out.len(), 1, "{kind} should be eligible");
             assert_eq!(
                 out[0].verb,
@@ -792,30 +1253,115 @@ mod tests {
         // VOX-N03 regression: the roster cache (`tasks`, populated by
         // `absorb_roster` from `AgentCardDto.task`) only ever holds a
         // claimed/review task for the agent — never the task a SPOKEN_KINDS
-        // feed event is actually about (`task_fail` requeues its task, and
-        // logs the reviewer as `agent`, before the event is logged;
-        // `lease_expired` logs only after the expired task is already
-        // requeued off this agent). Attaching the cached title here would
-        // speak a task unrelated to the event. See the LIMITATION comment
-        // on `tasks`.
+        // feed event is actually about. Attaching the cached title here
+        // would speak a task unrelated to the event. See the LIMITATION
+        // comment on `tasks`.
         let mut a = Announcer::new();
         let mut snapshot = crate::dto::test_support::empty_arena();
         snapshot.roster = vec![card("coder-1", "Coder", Some("Refactor the parser"))];
-        a.observe_snapshot(&snapshot);
+        primed(&mut a);
+        a.observe_snapshot(&snapshot, Instant::now());
         assert_eq!(
             a.tasks.get("coder-1").map(String::as_str),
             Some("Refactor the parser"),
             "precondition: the roster cache must actually hold an unrelated task"
         );
+        a.task_owner.insert("t-000001".into(), "coder-1".into());
 
         for kind in ["task_fail", "lease_expired", "loop_break"] {
-            let out = a.observe_events(&[feed(kind, Some("coder-1"))]);
+            let out = a.observe_events(&[feed_with_task(kind, Some("coder-1"), Some("t-000001"))]);
             assert_eq!(out.len(), 1, "{kind} should be eligible");
             assert_eq!(
                 out[0].task_title, None,
                 "{kind} must not attach the roster's unrelated task title"
             );
         }
+    }
+
+    #[test]
+    fn task_fail_speaks_the_assignee_not_the_reviewer_who_failed_the_review() {
+        // Important finding: `Store::fail_task` logs `agent = agent_id` = the
+        // CALLER of `drover task fail` = the reviewer (src/store.rs:1000-
+        // 1046), not the worker whose task was rejected — the task is
+        // requeued to the worker before the event is even logged. The
+        // reviewer must not be spoken as the subject of "Failed".
+        let mut a = Announcer::new();
+        let mut snapshot = crate::dto::test_support::empty_arena();
+        snapshot.board = vec![crate::dto::TaskLaneDto {
+            key: "queued".into(),
+            label: "Queued".into(),
+            color: String::new(),
+            tasks: vec![crate::dto::TaskNodeDto {
+                id: "t-a7x9k2".into(),
+                title: "Refactor the parser".into(),
+                assignee: Some("coder-1".into()),
+            }],
+        }];
+        snapshot.roster = vec![
+            card("coder-1", "Coder", None),
+            card("reviewer-1", "Reviewer", None),
+        ];
+        primed(&mut a);
+        a.observe_snapshot(&snapshot, Instant::now());
+
+        let event = feed_with_task("task_fail", Some("reviewer-1"), Some("t-a7x9k2"));
+        let out = a.observe_events(&[event]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].agent_id, "coder-1",
+            "the worker, not the reviewer, is the subject"
+        );
+        assert_eq!(out[0].agent_name, "Coder");
+        assert_ne!(out[0].agent_id, "reviewer-1");
+    }
+
+    #[test]
+    fn task_fail_stays_silent_when_the_assignee_cannot_be_resolved() {
+        // No board info for the task (e.g. it was never captured, or the
+        // task id is missing) — VOX-N03 forbids falling back to the
+        // reviewer as a guess. Silence, not a misattributed guess.
+        let mut a = Announcer::new();
+        let out = a.observe_events(&[feed_with_task(
+            "task_fail",
+            Some("reviewer-1"),
+            Some("t-unknown"),
+        )]);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn a_loop_break_feed_event_and_its_matching_loop_alert_share_one_onset_key() {
+        // Important finding: a single loop trip must not produce two
+        // candidates — one from `observe_snapshot`'s `loop` alert and one
+        // from `observe_events`'s `loop_break` feed event — for the same
+        // agent in the same tick. Whichever path runs first claims the
+        // shared onset key; the other must see it already held.
+        let mut a = Announcer::new();
+        primed(&mut a);
+
+        // feed path first, then alert path: alert path must stay silent.
+        let feed_out = a.observe_events(&[feed("loop_break", Some("coder-1"))]);
+        assert_eq!(feed_out.len(), 1);
+        let alert_out = a.observe_snapshot(
+            &arena(vec![alert("coder-1", "loop", "warn")]),
+            Instant::now(),
+        );
+        assert!(
+            alert_out.is_empty(),
+            "the alert path must not duplicate a loop_break already reported by the feed path"
+        );
+
+        // Reverse order, different agent: alert path first, then feed path.
+        let alert_out2 = a.observe_snapshot(
+            &arena(vec![alert("worker-2", "loop", "warn")]),
+            Instant::now(),
+        );
+        assert_eq!(alert_out2.len(), 1);
+        let feed_out2 = a.observe_events(&[feed("loop_break", Some("worker-2"))]);
+        assert!(
+            feed_out2.is_empty(),
+            "the feed path must not duplicate a loop alert already reported by the alert path"
+        );
     }
 
     #[test]
@@ -827,53 +1373,60 @@ mod tests {
         // every non-cancelled task is finished. Pins the decision so a
         // future change to what `total` counts is deliberate, not silent.
         let mut a = Announcer::new();
+        primed(&mut a);
         let mut board = crate::dto::test_support::empty_arena();
         board.objective.done = 8;
         board.objective.total = 9; // 8 done + 1 cancelled
-        assert!(a.observe_snapshot(&board).is_empty());
+        assert!(a.observe_snapshot(&board, Instant::now()).is_empty());
     }
 
     #[test]
     fn objective_complete_fires_once_on_the_edge_only() {
         // VOX-F02c. Latched so a stable completed board does not repeat.
         let mut a = Announcer::new();
+        primed(&mut a);
         let mut done = crate::dto::test_support::empty_arena();
         done.objective.done = 5;
         done.objective.total = 5;
 
-        let first = a.observe_snapshot(&done);
+        let first = a.observe_snapshot(&done, Instant::now());
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].verb, "Mission complete");
 
-        assert!(a.observe_snapshot(&done).is_empty(), "must not repeat");
+        assert!(
+            a.observe_snapshot(&done, Instant::now()).is_empty(),
+            "must not repeat"
+        );
 
         // New work arrives → latch releases; completing again speaks again.
         let mut more = crate::dto::test_support::empty_arena();
         more.objective.done = 5;
         more.objective.total = 9;
-        assert!(a.observe_snapshot(&more).is_empty());
+        assert!(a.observe_snapshot(&more, Instant::now()).is_empty());
         let mut done2 = crate::dto::test_support::empty_arena();
         done2.objective.done = 9;
         done2.objective.total = 9;
-        assert_eq!(a.observe_snapshot(&done2).len(), 1);
+        assert_eq!(a.observe_snapshot(&done2, Instant::now()).len(), 1);
     }
 
     #[test]
     fn an_empty_board_is_never_complete() {
         // done==0 && total==0 must not read as "mission complete".
         let mut a = Announcer::new();
+        primed(&mut a);
         assert!(a
-            .observe_snapshot(&crate::dto::test_support::empty_arena())
+            .observe_snapshot(&crate::dto::test_support::empty_arena(), Instant::now())
             .is_empty());
     }
 
     #[test]
     fn objective_complete_is_attributed_to_the_orchestrator_when_present() {
         // Every other objective-complete test uses `empty_arena()`, whose
-        // roster is empty, so only the ("", "Herd") fallback ever ran. This
-        // pins the `class == "orchestrator"` branch: a typo in the predicate,
-        // or switching to a different roster field, must fail here.
+        // roster is empty, so only the fallback ever ran. This pins the
+        // `class == "orchestrator"` branch: a typo in the predicate, or
+        // switching to a different roster field, must fail here.
         let mut a = Announcer::new();
+        primed(&mut a);
         let mut orch = card("orchestrator-1", "Overlord", None);
         orch.class = "orchestrator".into();
 
@@ -882,10 +1435,30 @@ mod tests {
         done.objective.total = 1;
         done.roster = vec![orch];
 
-        let out = a.observe_snapshot(&done);
+        let out = a.observe_snapshot(&done, Instant::now());
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].agent_id, "orchestrator-1");
         assert_eq!(out[0].agent_name, "Overlord");
+    }
+
+    #[test]
+    fn objective_complete_falls_back_to_an_empty_callsign_never_an_invented_one() {
+        // Minor regression: no DTO field spells a herd-wide name. When no
+        // roster card is class=="orchestrator", inventing one (e.g. "Herd")
+        // would violate VOX-N03 — every spoken token must derive from a real
+        // DTO field. Fall back to empty, matching `name_of`'s own
+        // absent-from-roster behaviour, rather than authoring a literal.
+        let mut a = Announcer::new();
+        primed(&mut a);
+        let mut done = crate::dto::test_support::empty_arena();
+        done.objective.done = 1;
+        done.objective.total = 1; // no roster at all — no orchestrator card
+
+        let out = a.observe_snapshot(&done, Instant::now());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].agent_id, "");
+        assert_eq!(out[0].agent_name, "");
+        assert_ne!(out[0].agent_name, "Herd");
     }
 
     fn cand(name: &str, verb: &str, title: Option<&str>) -> Candidate {
@@ -1041,6 +1614,69 @@ mod tests {
     }
 
     #[test]
+    fn muting_does_not_burn_the_rolling_minute_budget() {
+        // VOX-N09 regression (finding: untested that mute skips the minute
+        // window). A long muted stretch must not silently exhaust the
+        // per-minute budget so the first unmuted utterance comes back
+        // RateCeiling instead of actually speaking.
+        let mut a = Announcer::new();
+        a.muted = true;
+        let t0 = Instant::now();
+        for i in 0..(VOX_MAX_PER_MIN + 3) {
+            a.gate(
+                vec![cand("Coder", "Lease expired", None)],
+                t0 + Duration::from_millis(10 * i as u64),
+            );
+        }
+        assert!(
+            a.minute.is_empty(),
+            "muted candidates must not count toward the ceiling"
+        );
+
+        a.muted = false;
+        let out = a.gate(
+            vec![cand("Worker", "Agent down", None)],
+            t0 + Duration::from_millis(10 * (VOX_MAX_PER_MIN as u64 + 3)),
+        );
+        assert!(
+            out.iter().any(|v| v.suppressed.is_none()),
+            "unmuted speech must not be blocked by a ceiling mute never should have burned"
+        );
+    }
+
+    #[test]
+    fn a_fully_coalesced_batch_does_not_extend_the_cooldown_clock() {
+        // VOX-F04 regression (finding: untested that a coalesced-only call
+        // doesn't push `last_spoke` forward). If it did, a continuous stream
+        // of coalesced candidates would push the cooldown clock forward
+        // forever and mute the announcer permanently.
+        let mut a = Announcer::new();
+        let t0 = Instant::now();
+        a.gate(vec![cand("Coder", "Lease expired", None)], t0);
+        let clock_after_speaking = a.last_spoke;
+
+        // Two calls, both inside the cooldown, both fully coalesced.
+        a.gate(
+            vec![cand("Worker", "Agent down", None)],
+            t0 + Duration::from_millis(100),
+        );
+        a.gate(
+            vec![cand("Overlord", "Loop guard", None)],
+            t0 + Duration::from_millis(200),
+        );
+        assert_eq!(
+            a.last_spoke, clock_after_speaking,
+            "coalescing must not move the cooldown clock"
+        );
+
+        // Cooldown measured from the ORIGINAL speak time still elapses on
+        // schedule and releases the backlog.
+        let after = t0 + Duration::from_millis(VOX_COOLDOWN_MS + 1);
+        let out = a.gate(Vec::new(), after);
+        assert!(out.iter().any(|v| v.suppressed.is_none()));
+    }
+
+    #[test]
     fn an_unavailable_backend_suppresses_with_its_reason() {
         let mut a = Announcer::new();
         a.availability = Availability::Unavailable("not found".into());
@@ -1076,5 +1712,77 @@ mod tests {
             + Duration::from_millis((VOX_COOLDOWN_MS + 10) * (VOX_MAX_PER_MIN as u64 + 7));
         let out = a.gate(vec![cand("Coder", "Lease expired", None)], later);
         assert!(out[0].suppressed.is_none(), "the rolling window released");
+    }
+
+    #[test]
+    fn a_muted_alert_is_still_spoken_once_unmuting_lifts_even_much_later() {
+        // Critical finding: onset commit happens at eligibility time inside
+        // `observe_snapshot` (unchanged, still required by
+        // `a_new_alert_is_eligible_once...`), so the ONLY way a permanently
+        // muted standing condition avoids being lost forever is if `gate`
+        // retains it across calls instead of discarding it on suppression.
+        let mut a = Announcer::new();
+        a.muted = true;
+        let t0 = Instant::now();
+        let muted_out = a.gate(vec![cand("Worker", "Agent down", None)], t0);
+        assert_eq!(muted_out[0].suppressed, Some(Suppress::Muted));
+
+        // Muted for a long stretch — no new candidates arrive (the onset key
+        // is already held, so `observe_snapshot` produces nothing new), but
+        // gate() keeps getting called every tick, as the real watcher does.
+        for i in 1..1200u64 {
+            let out = a.gate(Vec::new(), t0 + Duration::from_millis(25 * i));
+            assert!(out.is_empty(), "no repeated reporting while still muted");
+        }
+
+        // Unmuted 30 seconds later: the original alert is finally spoken.
+        a.muted = false;
+        let out = a.gate(Vec::new(), t0 + Duration::from_secs(30));
+        assert_eq!(out.len(), 1, "the backlogged alert is finally announced");
+        assert!(out[0].suppressed.is_none());
+        assert_eq!(out[0].candidate.agent_id, "x"); // cand()'s fixed id
+        assert!(out[0].utterance.starts_with("Worker. Agent down."));
+    }
+
+    #[test]
+    fn the_plus_n_more_tail_counts_everything_coalesced_since_the_last_utterance_not_just_one_batch(
+    ) {
+        // Critical finding: at real watcher cadence (25ms ticks), a burst
+        // arrives as several SEPARATE `gate` calls, not one batch. The tail
+        // on the next spoken utterance must still name the true count.
+        let mut a = Announcer::new();
+        let t0 = Instant::now();
+        let first = a.gate(vec![cand("Coder", "Lease expired", None)], t0);
+        assert!(first[0].suppressed.is_none());
+        assert!(!first[0].utterance.contains("more"));
+
+        // Four more events, each its own call, each inside the cooldown.
+        for (i, name) in ["Worker", "Overlord", "Researcher", "Reviewer"]
+            .iter()
+            .enumerate()
+        {
+            let out = a.gate(
+                vec![cand(name, "Agent down", None)],
+                t0 + Duration::from_millis(25 * (i as u64 + 1)),
+            );
+            assert_eq!(out[0].suppressed, Some(Suppress::Coalesced));
+        }
+
+        // Cooldown elapses: the oldest backlogged item speaks, with a tail
+        // naming ALL FOUR still-queued events — not zero, and not just
+        // whatever arrived in this final call.
+        let after = t0 + Duration::from_millis(VOX_COOLDOWN_MS + 200);
+        let out = a.gate(vec![cand("Latecomer", "Agent down", None)], after);
+        let spoken = out.iter().find(|v| v.suppressed.is_none()).unwrap();
+        assert!(
+            spoken.utterance.contains("(+4 more)"),
+            "expected all 4 backlogged events counted: {}",
+            spoken.utterance
+        );
+        assert!(
+            spoken.utterance.starts_with("Worker."),
+            "oldest backlogged item wins, not the just-arrived one: {}",
+            spoken.utterance
+        );
     }
 }
