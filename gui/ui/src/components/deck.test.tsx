@@ -225,6 +225,26 @@ describe("Deck compose — DEPLOY orchestration (DECK-F07/N04/N07, T-13/T-16)", 
     expect(led.some((o) => /up/i.test(o.label) && !o.ok)).toBe(true);
   });
 
+  it("surfaces a compose-phase UP failure: ledgers ok:false AND shows a toast even when the IPC rejects (N06/N07)", async () => {
+    // Regression: an `up` that fails while still in COMPOSE (before the watcher flips
+    // to Command) must be visible. Worse, an IPC REJECT (resolve_drover_bin throws
+    // "Couldn't find the drover CLI") used to throw BEFORE the UP ledger row was
+    // pushed → no row AND no toast. Reject on `up`; assert the row + the toast.
+    (api.herdAction as ReturnType<typeof vi.fn>).mockImplementation(async (verb: string) => {
+      if (verb === "up") throw new Error("Couldn't find the drover CLI");
+      return { ok: true, code: 0, stdout: "", stderr: "" };
+    });
+    await fillTwoAndName();
+    fireEvent.click(screen.getByRole("button", { name: /deploy/i }));
+    // an UP failure Order lands in the ledger despite the IPC reject (pre-fix: none).
+    await waitFor(() =>
+      expect(useGui.getState().ledger.some((o) => /up/i.test(o.label) && !o.ok)).toBe(true));
+    // and the failure is visible in COMPOSE mode via the toast (pre-fix: command-only).
+    expect(await screen.findByRole("alert")).toHaveTextContent(/failed/i);
+    // the chain stopped at up — the goal verb never ran.
+    expect(api.herdAction).not.toHaveBeenCalledWith("create", expect.anything());
+  });
+
   it("confirms before overwriting an existing team file", async () => {
     const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(false);
     await mountCompose();

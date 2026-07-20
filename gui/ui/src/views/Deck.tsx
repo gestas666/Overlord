@@ -151,14 +151,6 @@ export default function Deck() {
               onClose={() => setConfirm(null)}
             />
           )}
-          {toast && (
-            <div className="toastwrap">
-              <div className="toast" role="alert" onClick={() => setToast(null)}>
-                <span className="ti" aria-hidden="true">✕</span>{toast.label} failed
-                <span className="cc">{toast.command}</span>
-              </div>
-            </div>
-          )}
         </div>
       ) : (
         <div className="deckbody" data-testid="deck-compose">
@@ -167,7 +159,20 @@ export default function Deck() {
             onGridSize={setGridSize}
             onEditLoadout={(cls) => setEditorTarget({ cls })}
             onDeployed={setDeployedTeam}
+            onFail={setToast}
           />
+        </div>
+      )}
+
+      {/* Failure toast (N06/N07): rendered at the Deck level so a write failure is
+          visible in BOTH modes — a DEPLOY that fails during COMPOSE (before the
+          watcher-driven flip to Command) must surface here, not only in Command. */}
+      {toast && (
+        <div className="toastwrap">
+          <div className="toast" role="alert" onClick={() => setToast(null)}>
+            <span className="ti" aria-hidden="true">✕</span>{toast.label} failed
+            <span className="cc">{toast.command}</span>
+          </div>
         </div>
       )}
 
@@ -197,11 +202,12 @@ export default function Deck() {
 // compose draft + manifest fields are local to this branch. onDeployed records the
 // launched squad name in Deck's deployedTeam (R7) — the DEPLOY button that calls it
 // is wired in Task 12.
-function ComposeBranch({ gridSize, onGridSize, onEditLoadout, onDeployed }: {
+function ComposeBranch({ gridSize, onGridSize, onEditLoadout, onDeployed, onFail }: {
   gridSize: number;
   onGridSize: (n: number) => void;
   onEditLoadout: (cls: string) => void;
   onDeployed: (team: string) => void;
+  onFail: (t: { label: string; command: string }) => void;
 }) {
   const arena = useGui((s) => s.arena);
   const [slots, setSlots] = useState<(SlotDraft | null)[]>(() => Array(8).fill(null));
@@ -257,6 +263,24 @@ function ComposeBranch({ gridSize, onGridSize, onEditLoadout, onDeployed }: {
   const order = (label: string, command: string, ok: boolean): Order =>
     ({ ts: Date.now(), label, command, ok });
 
+  // Run one herd verb, ALWAYS ledgering the outcome — even when the IPC itself
+  // REJECTS (e.g. resolve_drover_bin throws "Couldn't find the drover CLI"), so a
+  // failure never slips through without an Order-Ledger row (N06/N07). Throws a
+  // labeled error on any non-ok/reject so the outer catch can surface one toast.
+  async function step(verb: string, args: string[], label: string, command: string): Promise<void> {
+    let ok = false;
+    let detail = "";
+    try {
+      const r = await herdAction(verb, args);
+      ok = r.ok;
+      detail = r.stderr || `exit ${r.code}`;
+    } catch (e) {
+      detail = e instanceof Error ? e.message : String(e);
+    }
+    pushOrder(order(label, command, ok));
+    if (!ok) throw new Error(`${command} — ${detail}`);
+  }
+
   async function deploy(): Promise<void> {
     const specs = specsFromSlots(slots.slice(0, gridSize));
     if (specs.length === 0) return;
@@ -275,22 +299,21 @@ function ComposeBranch({ gridSize, onGridSize, onEditLoadout, onDeployed }: {
         await saveTeam(name, specs);
         pushOrder(order(`SAVE TEAM ${name}`, `teams::save_team ${name}`, true));
       } catch (e) {
-        pushOrder(order(`SAVE TEAM ${name}`, String(e), false));
-        throw new Error(`SAVE TEAM: ${e}`);
+        const detail = e instanceof Error ? e.message : String(e);
+        pushOrder(order(`SAVE TEAM ${name}`, detail, false));
+        throw new Error(`teams::save_team ${name} — ${detail}`);
       }
       // (3) launch the herd (long verb — may block for tens of seconds)
-      const up = await herdAction("up", ["--team", name]);
-      pushOrder(order(`UP ${name}`, `drover up --team ${name}`, up.ok));
-      if (!up.ok) throw new Error(`UP: ${up.stderr || `exit ${up.code}`}`);
+      await step("up", ["--team", name], `UP ${name}`, `drover up --team ${name}`);
       onDeployed(name); // record the launched squad name — Deck names it in the FRESH RESTART consequence (R7/N03)
       // (4) set the goal in the chosen mode (plan/create)
       const verb = planMode === "plan" ? "plan" : "create";
-      const brief = await herdAction(verb, [goal]);
-      pushOrder(order(`${verb.toUpperCase()} GOAL`, `drover ${verb} "${goal}"`, brief.ok));
-      if (!brief.ok) throw new Error(`${verb.toUpperCase()}: ${brief.stderr || `exit ${brief.code}`}`);
+      await step(verb, [goal], `${verb.toUpperCase()} GOAL`, `drover ${verb} "${goal}"`);
     } catch (e) {
       deployingRef.current = false;
-      console.error(`DEPLOY failed at ${e}`); // Task 9's toast surfaces this too (DECK-N07)
+      // (N06/N07) surface the failure as a toast — the per-step Order-Ledger row is
+      // already recorded above. This is the flagship write path: no silent no-op.
+      onFail({ label: `DEPLOY ${name}`, command: e instanceof Error ? e.message : String(e) });
     } finally {
       setPending(null); // pending clears when the chain settles; the flip is watcher-driven
     }
