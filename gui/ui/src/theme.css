@@ -813,9 +813,11 @@ button.es:hover{color:var(--amber)}
 .modal .authorize:focus-visible,.modal .standdown:focus-visible{outline:2px solid var(--danger);outline-offset:2px}
 @media (prefers-reduced-motion:reduce){ .modalscrim.on{animation:none} }
 
-/* reduced motion — bays land already-open, freeze the thrust pulse ------- */
+/* reduced motion — bays + compose slots land already-open, freeze the thrust pulse --
+ * (both .bay and .baygrid .slot enter from opacity:0 via bayIn — without forcing
+ *  them visible the global `*{animation:none}` would leave them stuck hidden) */
 @media (prefers-reduced-motion:reduce){
-  .bay,.bay.empty,.bay.overflow{opacity:1 !important;transform:none !important}
+  .bay,.bay.empty,.bay.overflow,.baygrid .slot{opacity:1 !important;transform:none !important}
   .bay .thrust{animation:none !important;opacity:.5}
   .sp-dep .sd{animation:none !important}
 }
@@ -1087,9 +1089,10 @@ button.es:hover{color:var(--amber)}
 .baygrid .slot.ghost .gc .gt{font-size:10px;letter-spacing:.2em;text-transform:uppercase;color:var(--ghost);margin-top:8px}
 .baygrid .slot.ghost .sbay{position:absolute;top:12px;left:13px}
 .baygrid .slot .srole{display:flex;align-items:center;gap:9px}
+.baygrid .slot .srole>div{min-width:0}/* T-17: let the .rn/.rc column shrink so a long custom role ellipsizes */
 .baygrid .slot .srole .em{width:30px;height:30px;flex:none;display:grid;place-items:center;font-size:15px;font-weight:800;color:#05070d;
   background:var(--nc);border-radius:7px;box-shadow:0 0 12px color-mix(in srgb,var(--nc) 55%,transparent)}
-.baygrid .slot .srole .rn{font-family:var(--cond);font-weight:800;letter-spacing:.05em;text-transform:uppercase;font-size:16px}
+.baygrid .slot .srole .rn{font-family:var(--cond);font-weight:800;letter-spacing:.05em;text-transform:uppercase;font-size:16px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
 .baygrid .slot .srole .rc{font-size:9px;letter-spacing:.12em;text-transform:uppercase;color:var(--dim)}
 .baygrid .slot .sfield{display:flex;flex-direction:column;gap:4px}
 .baygrid .slot .sfield .fl{font-size:9px;letter-spacing:.16em;text-transform:uppercase;color:var(--faint)}
@@ -1097,7 +1100,7 @@ button.es:hover{color:var(--amber)}
   border:1px solid var(--line2);appearance:none;cursor:pointer;clip-path:polygon(6px 0,100% 0,calc(100% - 6px) 100%,0 100%)}
 .baygrid .slot select:focus-visible{outline:2px solid var(--amber);outline-offset:1px}
 .baygrid .slot .lsum{margin-top:2px;padding-top:8px;border-top:1px solid var(--line);font-size:10px;color:var(--dim);display:flex;flex-wrap:wrap;gap:5px}
-.baygrid .slot .lsum .lc{font-family:var(--mono);color:var(--ink2)}
+.baygrid .slot .lsum .lc{font-family:var(--mono);color:var(--ink2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;max-width:100%}
 .baygrid .slot .lsum .lc.warn{color:var(--warn)}
 .baygrid .slot .srm{position:absolute;top:10px;right:11px;font-family:var(--mono);font-size:11px;color:var(--faint);width:20px;height:20px;
   display:grid;place-items:center;border:1px solid var(--line2);z-index:2}
@@ -1135,9 +1138,9 @@ button.es:hover{color:var(--amber)}
 .planmode button.create[aria-pressed="true"]{background:var(--ok);box-shadow:0 0 16px -6px var(--ok)}
 .planmode button:focus-visible{outline:2px solid var(--amber);outline-offset:-2px}
 .squadsum{padding:11px 13px;border:1px solid var(--line);background:rgba(8,12,20,.5);display:flex;flex-direction:column;gap:5px}
-.squadsum .row{display:flex;justify-content:space-between;font-size:11px}
-.squadsum .row .k{color:var(--faint)}
-.squadsum .row .v{font-family:var(--mono);font-weight:700;color:var(--ink)}
+.squadsum .row{display:flex;justify-content:space-between;gap:10px;font-size:11px}
+.squadsum .row .k{color:var(--faint);flex:none}
+.squadsum .row .v{font-family:var(--mono);font-weight:700;color:var(--ink);text-align:right;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
 .deploybtn{position:relative;margin:6px 16px 8px;padding:16px;font-family:var(--cond);font-size:20px;font-weight:800;letter-spacing:.14em;text-transform:uppercase;
   text-align:center;color:#05070d;border:1px solid var(--ok);overflow:hidden;
   background:linear-gradient(180deg,color-mix(in srgb,var(--ok) 92%,white),var(--ok));

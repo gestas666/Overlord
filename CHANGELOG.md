@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.7.0] — 2026-07-19 — P3c Command Deck (compose · command · re-arm)
+
+- drover-gui: new **Command Deck** view (key `4`) — the GUI now *acts*. Two modes:
+  **Compose** (build a 2/4/6/8 squad, name it, set an objective + PLAN/CREATE, and DEPLOY a
+  real herd) and **Command** (a live agent-card grid with per-unit action rails + a
+  herd-wide mission-control bar). Every gamified label maps 1:1 to a real `drover` verb and
+  surfaces it; a session **Order Ledger** records each issued order + outcome.
+- **Write pathway** (spec D3): reads stay in-proc (25ms watcher, unchanged); herd/DB writes
+  **shell out** to an allow-listed supervisor-verb runner (`herd_action`, argv array, no
+  shell); config authoring (`teams::save_team`, `loadout::save`) uses the crate's own
+  writers in-proc — no writable DB handle is ever opened in the observer (N01).
+- **Loadout editor** (RE-ARM): the six real fields (runtime · model · doctrine · perks ·
+  gear · subagents) with live `cli_caps` gating — gear/subagents greyed off-claude, the
+  model control disabled for runtimes with no `--model` flag (e.g. droid) — an atomic
+  in-proc save (apply-on-next-spawn) and a guarded **RE-ARM NOW**. Reachable from the Armory
+  (class scope, replaces the old ghosted CTA) and a Deck card (agent scope).
+- **drover CLI (additive):** new `drover respawn <agent>` / `drover respawn --class <class>`
+  (public wrapper over `Herder::respawn`); **behavior change** — `drover up --fresh` now
+  prefers `META_TEAM` (the roster that actually launched) over `config.team` when no
+  `--team` is given, so a fresh restart restarts the *running* herd.
+- Absolute data honesty preserved: consequence readouts are arithmetically correct
+  (live = DEPLOYED+HOLDING, down = DOWN, in-flight = queued+claimed+review); FRESH RESTART
+  names the team the deck deployed when known, else "the running herd" — never a fabricated
+  name. All text truncates/ellipsizes (N05); reduced-motion + a11y honored.
+
 ## [0.6.0] — 2026-07-19 — P3b GUI HUD (live flow-graph)
 
 - drover-gui: new **HUD** view (key `3`) — a live flow-graph over the same read-only

@@ -46,6 +46,15 @@ export default function SquadGrid({ renderRail, control, cards, gridSize, onGrid
     for (const c of classes) if (!useGui.getState().personas[c]) void personaImage(c);
   }, [classes]);
 
+  // Esc closes the off-deck overflow panel (a11y/T-18) — the panel surfaces an
+  // "esc ✕" affordance, so honor the key too (matches ConfirmModal's handler).
+  useEffect(() => {
+    if (!overflowOpen) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setOverflowOpen(false); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [overflowOpen]);
+
   if (roster.length === 0) {
     return (
       <div className="deck" data-testid="deck-empty">

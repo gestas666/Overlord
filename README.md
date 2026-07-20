@@ -182,6 +182,12 @@ Every few seconds the drover checks the herd:
 
 All of it lands in the event log as `%DROVER-…` lines. Pause it any time with `p`.
 
+Beyond the automatic loop you can respawn on demand: **`drover respawn <agent>`**
+re-arms one pane (or **`drover respawn --class <class>`** every live agent of a
+class) with the current loadout. And **`drover up --fresh`** now restarts the
+roster that actually launched (`META_TEAM`) rather than `config.team` when no
+`--team` is given — a fresh restart restarts the *running* herd.
+
 ## Agent-facing commands
 
 Agents need nothing installed beyond the `drover` binary — every command is a
@@ -293,8 +299,9 @@ alerts and dashboards — off by default. Full docs: **[docs/observability/READM
 
 ## GUI (P3a — the arena)
 
-drover-gui is a Tauri v2 desktop app that observes any drover workspace as a
-cinematic, **read-only** spectator view over `.drover/herd.db` — two screens:
+drover-gui is a Tauri v2 desktop app over any drover workspace: a cinematic view
+that **reads** `.drover/herd.db` read-only and — with the P3c Command Deck —
+**acts** on the herd through an allow-listed set of supervisor verbs. Four views:
 
 - **ARENA** — a hero-select roster grouped into squads, a splash + lower-third
   for the selected agent, the objective header with match progress + OPS TEMPO,
@@ -313,15 +320,32 @@ cinematic, **read-only** spectator view over `.drover/herd.db` — two screens:
   (the tracks still draw), and an empty workspace shows an honest empty state.
   The visual source of truth is the approved mockup `gui/design/hud-flow.html`;
   every value on screen is DTO-derived (no fabricated topology).
+- **Command Deck** (P3c — the write-capable console, key `4`) — the GUI now
+  *acts*. **Compose** builds a 2/4/6/8 squad (pick roles, name it, set an
+  objective + PLAN/CREATE) and DEPLOYs a real herd; **Command** is a live
+  agent-card grid with per-unit action rails (RALLY / RE-ARM / REQUEUE / ABORT /
+  RECALL) and a herd-wide mission-control bar. Every gamified label maps 1:1 to a
+  real `drover` verb and surfaces it; an irreversible order routes through a
+  confirm modal that names the exact consequence + command, and a session **Order
+  Ledger** records each order + outcome. The **loadout editor** (RE-ARM) edits the
+  six real fields with live `cli_caps` gating (gear/subagents claude-only; model
+  off for runtimes with no `--model` flag), an atomic apply-on-next-spawn save,
+  and a guarded RE-ARM NOW. Source of truth: `gui/design/deck.html`.
 
 **Honest gamification.** Every number is derived lib-side from the real herd:
 level/XP from missions completed (a quadratic curve), model → rarity tier
 (APEX/ELITE/SCOUT), presence → state from heartbeat thresholds. Nothing on
 screen is hand-authored — the mockup's illustrative values are not reproduced.
 
-**Read-only guarantee.** The GUI opens the database read-only (`query_only=ON`)
-and exposes no write command — it observes any workspace safely and never
-writes, even with a herd running.
+**Write pathway (P3c).** Reads stay in-proc and read-only (`query_only=ON`, the
+unchanged 25 ms watcher) — the observer never opens a writable/schema-migrating
+DB handle. Deck actions that affect the herd or DB **shell out** to an
+allow-listed set of token-free supervisor verbs (`goal set`/`goal done`, `plan`,
+`create`, `prompt`, `nudge`, `respawn`, `task requeue`/`task cancel`, `leave`,
+`up [--fresh]`) — never `send`/`receive` or `task claim`/`done`/`pass`/`fail` —
+while team + loadout files are authored through the crate's own in-proc writers
+(`teams::save_team`, `loadout::save`). Worktree isolation and the
+orchestrator-sole-integrator invariant stay intact.
 
 Prerequisites: **Node ≥ 20** and `cargo install tauri-cli --version "^2"`.
 
