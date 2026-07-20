@@ -1272,9 +1272,11 @@ button.es:hover{color:var(--amber)}
 .vox .line{font-family:var(--mono);font-size:11px;color:var(--ink2);
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:1px}
 
-/* live waveform — 5 bars, animate only while speaking */
-.wave{display:flex;align-items:flex-end;gap:2px;height:14px;width:22px;flex:0 0 22px}
-.wave i{flex:1;background:var(--vox);height:2px;opacity:.25;border-radius:1px}
+/* live waveform — 5 bars, animate only while speaking. Scoped under .vox
+   (unlike the mockup, where the whole document is the strip) so a future
+   component using class="wave" doesn't silently inherit this sizing/color. */
+.vox .wave{display:flex;align-items:flex-end;gap:2px;height:14px;width:22px;flex:0 0 22px}
+.vox .wave i{flex:1;background:var(--vox);height:2px;opacity:.25;border-radius:1px}
 
 .vox .mute{width:26px;height:26px;flex:0 0 26px;display:grid;place-items:center;
   color:var(--faint);border:1px solid transparent}
