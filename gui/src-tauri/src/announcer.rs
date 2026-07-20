@@ -24,6 +24,17 @@ pub const VOX_MAX_PER_MIN: usize = 12;
 /// Task titles are truncated to this many words for speech (VOX-F05).
 pub const VOX_TITLE_WORDS: usize = 8;
 
+/// Whether the external `agent-voice` backend can actually speak (VOX-N05).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Availability {
+    Ready,
+    /// Binary missing or failed to run — the string is the operator-facing reason.
+    Unavailable(String),
+    /// `agent-voice status` reports `enabled=false`. drover respects it and
+    /// never flips it back — the central voice state is not ours to mutate.
+    Disabled,
+}
+
 /// One thing that *could* be said, with every field DTO-derived.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Candidate {
@@ -172,6 +183,7 @@ pub struct Announcer {
     /// Objective-complete edge latch (Task 5).
     pub(crate) objective_complete: bool,
     pub muted: bool,
+    pub availability: Availability,
 }
 
 impl Default for Announcer {
@@ -190,6 +202,7 @@ impl Announcer {
             minute: VecDeque::new(),
             objective_complete: false,
             muted: false,
+            availability: Availability::Ready,
         }
     }
 
@@ -327,6 +340,48 @@ impl Announcer {
             return Vec::new();
         }
 
+        // Hard suppressors first. None of these touch the cooldown or the
+        // rolling-minute window: a muted or offline stretch must not leave the
+        // announcer cooling once it comes back.
+        let hard = if self.muted {
+            Some(Suppress::Muted)
+        } else {
+            match &self.availability {
+                Availability::Unavailable(_) => Some(Suppress::Unavailable),
+                Availability::Disabled => Some(Suppress::Disabled),
+                Availability::Ready => None,
+            }
+        };
+        if let Some(reason) = hard {
+            return cands
+                .into_iter()
+                .map(|c| Verdict {
+                    utterance: compose(&c),
+                    candidate: c,
+                    suppressed: Some(reason),
+                })
+                .collect();
+        }
+
+        // Rolling-minute ceiling (VOX-N09).
+        while let Some(front) = self.minute.front() {
+            if now.duration_since(*front) >= Duration::from_secs(60) {
+                self.minute.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.minute.len() >= VOX_MAX_PER_MIN {
+            return cands
+                .into_iter()
+                .map(|c| Verdict {
+                    utterance: compose(&c),
+                    candidate: c,
+                    suppressed: Some(Suppress::RateCeiling),
+                })
+                .collect();
+        }
+
         let cooling = self
             .last_spoke
             .is_some_and(|t| now.duration_since(t) < Duration::from_millis(VOX_COOLDOWN_MS));
@@ -354,6 +409,7 @@ impl Announcer {
 
         if speak_idx.is_some() {
             self.last_spoke = Some(now);
+            self.minute.push_back(now);
         }
         out
     }
@@ -959,5 +1015,66 @@ mod tests {
         let mut a = Announcer::new();
         let out = a.gate(vec![cand("Coder", "Lease expired", None)], Instant::now());
         assert!(!out[0].utterance.contains("more"), "{}", out[0].utterance);
+    }
+
+    #[test]
+    fn muting_suppresses_with_a_reason_and_speaks_nothing() {
+        // VOX-F07: muted events are still logged — silence must be auditable.
+        let mut a = Announcer::new();
+        a.muted = true;
+        let out = a.gate(vec![cand("Coder", "Lease expired", None)], Instant::now());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].suppressed, Some(Suppress::Muted));
+        assert_eq!(out[0].suppressed.unwrap().reason(), "muted");
+    }
+
+    #[test]
+    fn muting_does_not_burn_the_cooldown() {
+        // A muted stretch must not leave the announcer cooling when unmuted.
+        let mut a = Announcer::new();
+        a.muted = true;
+        let t0 = Instant::now();
+        a.gate(vec![cand("Coder", "Lease expired", None)], t0);
+        a.muted = false;
+        let out = a.gate(vec![cand("Worker", "Agent down", None)], t0);
+        assert!(out[0].suppressed.is_none(), "unmuting speaks immediately");
+    }
+
+    #[test]
+    fn an_unavailable_backend_suppresses_with_its_reason() {
+        let mut a = Announcer::new();
+        a.availability = Availability::Unavailable("not found".into());
+        let out = a.gate(vec![cand("Coder", "Lease expired", None)], Instant::now());
+        assert_eq!(out[0].suppressed, Some(Suppress::Unavailable));
+
+        a.availability = Availability::Disabled;
+        let out = a.gate(vec![cand("Coder", "Loop guard", None)], Instant::now());
+        assert_eq!(out[0].suppressed, Some(Suppress::Disabled));
+    }
+
+    #[test]
+    fn the_rolling_minute_ceiling_stops_a_runaway_bill() {
+        // VOX-N09: every say is a paid ElevenLabs call. A flapping alert on an
+        // unattended overnight herd must not spend without bound.
+        let mut a = Announcer::new();
+        let t0 = Instant::now();
+        let mut spoken = 0;
+        for i in 0..(VOX_MAX_PER_MIN + 6) {
+            // step past the cooldown each time so only the ceiling can bite
+            let t = t0 + Duration::from_millis((VOX_COOLDOWN_MS + 10) * (i as u64 + 1));
+            let out = a.gate(vec![cand("Coder", "Lease expired", None)], t);
+            match out[0].suppressed {
+                None => spoken += 1,
+                Some(s) => assert_eq!(s, Suppress::RateCeiling),
+            }
+        }
+        assert_eq!(spoken, VOX_MAX_PER_MIN);
+
+        // The window rolls: a minute later speech resumes.
+        let later = t0
+            + Duration::from_secs(60)
+            + Duration::from_millis((VOX_COOLDOWN_MS + 10) * (VOX_MAX_PER_MIN as u64 + 7));
+        let out = a.gate(vec![cand("Coder", "Lease expired", None)], later);
+        assert!(out[0].suppressed.is_none(), "the rolling window released");
     }
 }
