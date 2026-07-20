@@ -1,6 +1,7 @@
 import { render, fireEvent, screen } from "@testing-library/react";
 import App from "../App";
 import { useGui } from "../store";
+import * as api from "../api";
 import arena from "../fixtures/arena.json";
 import type { Arena } from "../types";
 import { beforeEach, expect, test, vi } from "vitest";
@@ -69,4 +70,23 @@ test("in-view [COMMAND|COMPOSE] toggle drives deckMode (DECK-F01)", () => {
   expect(useGui.getState().deckMode).toBe("compose");
   fireEvent.click(screen.getByRole("button", { name: /^command$/i }));
   expect(useGui.getState().deckMode).toBe("command");
+});
+
+test("issuing a quick order records it in the Order Ledger with its outcome (T-15, N04)", async () => {
+  useGui.getState().applyInitial({ workspace: "/ws", arena: live(arena as unknown as Arena, true), feed: [], selected: null });
+  (api.herdAction as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ ok: true, code: 0, stdout: "", stderr: "" });
+  render(<App />);
+  fireEvent.keyDown(window, { key: "4" });
+  // capture the roster reference BEFORE firing — fire-then-observe must not mutate it (T-16)
+  const before = useGui.getState().arena!.roster;
+  // RALLY the first bay card (orchestrator in fixture)
+  const rally = screen.getAllByRole("button", { name: /rally/i })[0];
+  fireEvent.click(rally);
+  expect(api.herdAction).toHaveBeenCalledWith("nudge", expect.arrayContaining(["orchestrator"]) );
+  // ledger reflects the outcome (fire-then-observe: no optimistic domain mutation).
+  // Match the Order Ledger's unique "<label> · fired" line, not the ever-present
+  // per-card RALLY buttons (7 of them) — /RALLY/ alone matches multiple elements.
+  await screen.findByText(/RALLY · fired/);
+  expect(useGui.getState().ledger[0].ok).toBe(true);
+  expect(useGui.getState().arena!.roster).toBe(before); // same reference — roster untouched (T-16)
 });

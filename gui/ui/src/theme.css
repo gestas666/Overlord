@@ -679,6 +679,56 @@ button.es:hover{color:var(--amber)}
   font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .overflow-unit .stpill{flex:none;font-size:9px;font-weight:800;letter-spacing:.08em;text-transform:uppercase}
 
+/* ---- ACTION RAIL (per-card orders · Task 8 · DECK-F03) — ported from
+ * gui/design/deck.html (revealed on hover / focus). The mockup's bare `.rail`
+ * selector is scoped to `.bay .rail` here so it never collides with the
+ * RosterRail's own `.rail` (arena/armory sidebar); the action rail always lives
+ * inside a `.bay`, so scoping is exact. */
+.bay .rail{position:absolute;left:0;right:0;bottom:0;z-index:5;padding:9px 9px 8px;border-radius:0 0 14px 14px;
+  background:linear-gradient(180deg,rgba(5,7,13,.2),rgba(5,7,13,.94) 40%);
+  transform:translateY(101%);opacity:0;transition:transform .22s var(--ease),opacity .18s var(--ease);pointer-events:none}
+.bay:hover .rail,.bay:focus-within .rail,.bay.railopen .rail{transform:translateY(0);opacity:1;pointer-events:auto}
+.bay .rail .rrow{display:flex;gap:5px;flex-wrap:wrap}
+.ab{flex:1 1 auto;min-width:52px;position:relative;display:flex;flex-direction:column;align-items:center;gap:2px;padding:6px 4px;
+  font-size:9px;font-weight:800;letter-spacing:.06em;text-transform:uppercase;color:var(--ink2);
+  border:1px solid var(--line2);background:rgba(14,21,36,.7);transition:.14s var(--ease)}
+.ab .gi{font-size:12px;line-height:1}
+.ab:hover{transform:translateY(-1px);border-color:var(--nc);color:#fff}
+.ab:focus-visible{outline:2px solid var(--nc);outline-offset:2px}
+.ab .lk{position:absolute;top:2px;right:3px;font-size:7px;color:var(--danger)}
+.ab.rally{color:var(--cyan);border-color:rgba(34,211,238,.4)}
+.ab.rearm{color:var(--amber);border-color:rgba(245,158,11,.4)}
+.ab.requeue{color:var(--blue);border-color:rgba(96,165,250,.4)}
+.ab.abort,.ab.recall{color:var(--danger);border-color:rgba(248,113,113,.4)}
+.ab.abort:hover,.ab.recall:hover{border-color:var(--danger);color:#fecaca}
+.ab[disabled]{opacity:.32;cursor:not-allowed;filter:grayscale(.6)}
+.bay .rail .cmdline{margin-top:6px;font-family:var(--mono);font-size:9px;color:var(--faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bay .rail .cmdline b{color:var(--cyan)}
+.bay .rail .cmdline.dng b{color:var(--danger)}
+
+/* ---- ORDER LEDGER (session log · Task 8 · DECK-F09) — ported from deck.html.
+ * Reuses the existing `logIn` keyframe (see .logrow): the slide-in from-state is
+ * baked onto `.lentry` so no duplicate `@keyframes logIn` is introduced. */
+.ledgersec{border-top:1px solid var(--line);padding:12px 16px 12px}
+.ledgersec h4{font-size:10px;letter-spacing:.22em;text-transform:uppercase;color:var(--dim);font-weight:700;display:flex;gap:8px;margin-bottom:9px}
+.ledgersec h4 .r{margin-left:auto;font-family:var(--mono);font-size:10px;color:var(--ghost)}
+.ledger{display:flex;flex-direction:column;gap:6px;max-height:132px;overflow-y:auto}
+.ledger::-webkit-scrollbar{width:6px}.ledger::-webkit-scrollbar-thumb{background:rgba(148,163,184,.2)}
+.lentry{display:flex;flex-direction:column;gap:2px;padding:7px 10px;border-left:2px solid var(--lc,var(--accent));background:rgba(8,12,20,.5);
+  opacity:0;transform:translateX(10px);animation:logIn .35s var(--ease) forwards}
+.lentry .lt{font-size:9px;font-weight:800;letter-spacing:.1em;text-transform:uppercase;color:var(--lc,var(--accent))}
+.lentry .lc{font-family:var(--mono);font-size:9.5px;color:var(--ink2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ledger .empty{font-size:11px;color:var(--faint);font-style:italic;padding:4px 2px}
+
+/* ---- TOAST (order outcome banner · Task 8 · DECK-N07) — ported from deck.html. */
+.toastwrap{position:fixed;left:50%;bottom:48px;z-index:90;transform:translateX(-50%);display:flex;flex-direction:column;gap:8px;align-items:center;pointer-events:none}
+.toast{display:flex;align-items:center;gap:10px;padding:10px 16px;font-size:12px;font-weight:700;letter-spacing:.06em;color:var(--ink);
+  background:rgba(10,14,24,.96);border:1px solid var(--line2);box-shadow:0 14px 40px -12px rgba(3,6,12,.9);
+  clip-path:polygon(8px 0,100% 0,100% calc(100% - 8px),calc(100% - 8px) 100%,0 100%,0 8px);animation:toastIn .3s var(--ease)}
+.toast .ti{color:var(--ok);font-size:14px}
+.toast .cc{font-family:var(--mono);font-size:10px;color:var(--cyan)}
+@keyframes toastIn{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
+
 /* reduced motion — bays land already-open, freeze the thrust pulse ------- */
 @media (prefers-reduced-motion:reduce){
   .bay,.bay.empty,.bay.overflow{opacity:1 !important;transform:none !important}
