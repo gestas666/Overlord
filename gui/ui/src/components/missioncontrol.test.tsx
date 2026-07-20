@@ -18,6 +18,7 @@ vi.mock("../api", () => ({
   saveTeam: vi.fn(async () => ""),
   saveLoadout: vi.fn(async () => {}),
   loadoutOptions: vi.fn(async () => ({ roles: [], runtimes: [], models: [], mcp: [], subagents: [], caps: {} })),
+  listTeams: vi.fn(async () => []),
 }));
 
 const live = (a: Arena, isLive: boolean): Arena => ({ ...a, objective: { ...a.objective, live: isLive } });

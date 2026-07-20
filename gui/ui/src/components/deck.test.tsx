@@ -1,13 +1,19 @@
-import { render, fireEvent, screen } from "@testing-library/react";
+import { render, fireEvent, screen, within, waitFor } from "@testing-library/react";
 import App from "../App";
+import Deck from "../views/Deck";
+import { proposeName, specsFromSlots } from "../views/Deck";
 import { useGui } from "../store";
 import * as api from "../api";
-import arena from "../fixtures/arena.json";
+import arenaFixture from "../fixtures/arena.json";
 import type { Arena } from "../types";
-import { beforeEach, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, it, test, vi } from "vitest";
+
+const arena = arenaFixture as unknown as Arena;
 
 // Only App/api touch Tauri — stub the whole surface (same pattern as hud.test.tsx),
 // incl. the new deck write wrappers so a jsdom mount never hits a live backend.
+// `loadoutOptions`/`listTeams` return real-shaped data so the compose manifest
+// (Task 11) can mount off the same mock the App-level deck tests use.
 vi.mock("../api", () => ({
   initListeners: vi.fn(async () => () => {}),
   listRecents: vi.fn(async () => ({ recents: [], last_valid: null })),
@@ -16,9 +22,19 @@ vi.mock("../api", () => ({
   personaImage: vi.fn(async () => null),
   setSelectedHero: vi.fn(),
   herdAction: vi.fn(async () => ({ ok: true, code: 0, stdout: "", stderr: "" })),
-  saveTeam: vi.fn(async () => "/ws/.drover/teams/x.yaml"),
+  saveTeam: vi.fn(async () => "/ws/.drover/teams/squad.yaml"),
   saveLoadout: vi.fn(async () => {}),
-  loadoutOptions: vi.fn(async () => ({ roles: [], runtimes: [], models: [], mcp: [], subagents: [], caps: {} })),
+  loadoutOptions: vi.fn(async () => ({
+    roles: ["orchestrator", "worker", "coder", "reviewer", "researcher"],
+    runtimes: ["claude", "codex", "gemini"], models: ["opus", "sonnet", "haiku"],
+    mcp: ["exa"], subagents: ["code-reviewer"],
+    caps: {
+      claude: { model: true, mcp: true, subagents: true },
+      codex: { model: true, mcp: false, subagents: false },
+      gemini: { model: true, mcp: false, subagents: false },
+    },
+  })),
+  listTeams: vi.fn(async () => ["dev", "duo"]),
 }));
 
 const live = (a: Arena, isLive: boolean): Arena => ({
@@ -31,7 +47,7 @@ beforeEach(() => {
 });
 
 test("key 4 + tab route to the deck (DECK-F01, T-07)", () => {
-  useGui.getState().applyInitial({ workspace: "/ws", arena: live(arena as unknown as Arena, true), feed: [], selected: null });
+  useGui.getState().applyInitial({ workspace: "/ws", arena: live(arena, true), feed: [], selected: null });
   render(<App />);
   fireEvent.keyDown(window, { key: "4" });
   expect(useGui.getState().view).toBe("deck");
@@ -43,7 +59,7 @@ test("key 4 + tab route to the deck (DECK-F01, T-07)", () => {
 
 test("default mode follows herd liveness; key C toggles it (DECK-F01, T-07)", () => {
   // A LIVE herd opens the deck in COMMAND.
-  useGui.getState().applyInitial({ workspace: "/ws", arena: live(arena as unknown as Arena, true), feed: [], selected: null });
+  useGui.getState().applyInitial({ workspace: "/ws", arena: live(arena, true), feed: [], selected: null });
   const r1 = render(<App />);
   fireEvent.keyDown(window, { key: "4" });
   expect(useGui.getState().deckMode).toBe("command");
@@ -56,14 +72,14 @@ test("default mode follows herd liveness; key C toggles it (DECK-F01, T-07)", ()
 
   // An IDLE/empty herd opens the deck in COMPOSE.
   useGui.getState().reset();
-  useGui.getState().applyInitial({ workspace: "/ws", arena: live(arena as unknown as Arena, false), feed: [], selected: null });
+  useGui.getState().applyInitial({ workspace: "/ws", arena: live(arena, false), feed: [], selected: null });
   render(<App />);
   fireEvent.keyDown(window, { key: "4" });
   expect(useGui.getState().deckMode).toBe("compose");
 });
 
 test("in-view [COMMAND|COMPOSE] toggle drives deckMode (DECK-F01)", () => {
-  useGui.getState().applyInitial({ workspace: "/ws", arena: live(arena as unknown as Arena, true), feed: [], selected: null });
+  useGui.getState().applyInitial({ workspace: "/ws", arena: live(arena, true), feed: [], selected: null });
   render(<App />);
   fireEvent.keyDown(window, { key: "4" });
   fireEvent.click(screen.getByRole("button", { name: /^compose$/i }));
@@ -73,7 +89,7 @@ test("in-view [COMMAND|COMPOSE] toggle drives deckMode (DECK-F01)", () => {
 });
 
 test("issuing a quick order records it in the Order Ledger with its outcome (T-15, N04)", async () => {
-  useGui.getState().applyInitial({ workspace: "/ws", arena: live(arena as unknown as Arena, true), feed: [], selected: null });
+  useGui.getState().applyInitial({ workspace: "/ws", arena: live(arena, true), feed: [], selected: null });
   (api.herdAction as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ ok: true, code: 0, stdout: "", stderr: "" });
   render(<App />);
   fireEvent.keyDown(window, { key: "4" });
@@ -89,4 +105,75 @@ test("issuing a quick order records it in the Order Ledger with its outcome (T-1
   await screen.findByText(/RALLY · fired/);
   expect(useGui.getState().ledger[0].ok).toBe(true);
   expect(useGui.getState().arena!.roster).toBe(before); // same reference — roster untouched (T-16)
+});
+
+async function mountCompose() {
+  useGui.getState().reset();
+  // idle herd (empty roster) → compose is the default surface
+  useGui.getState().applyInitial({ workspace: "/ws", arena: { ...arena, roster: [] }, feed: [], selected: null });
+  useGui.getState().setView("deck");
+  useGui.getState().setDeckMode("compose");
+  render(<Deck />);
+  await screen.findByLabelText(/objective/i); // options loaded
+}
+
+describe("Deck helpers", () => {
+  it("proposeName returns the first non-colliding squad-N", () => {
+    expect(proposeName([])).toBe("squad");
+    expect(proposeName(["squad"])).toBe("squad-2");
+    expect(proposeName(["squad", "squad-2"])).toBe("squad-3");
+  });
+  it("specsFromSlots numbers duplicate roles and keeps singletons bare (teams.rs convention)", () => {
+    const specs = specsFromSlots([
+      { role: "orchestrator", runtime: null }, { role: "worker", runtime: "codex" },
+      { role: "worker", runtime: null }, null,
+    ]);
+    expect(specs).toEqual([
+      { id: "orchestrator", role: "orchestrator", runtime: null },
+      { id: "worker-1", role: "worker", runtime: "codex" },
+      { id: "worker-2", role: "worker", runtime: null },
+    ]);
+  });
+});
+
+describe("Deck compose — launch manifest (DECK-F07 partial, T-13 partial)", () => {
+  beforeEach(() => useGui.getState().reset());
+
+  it("proposes a non-colliding default name and warns on overwrite", async () => {
+    await mountCompose();
+    const name = screen.getByLabelText(/squad name/i) as HTMLInputElement;
+    expect(name.value).toBe("squad");                       // "dev"/"duo" free → default "squad"
+    expect(screen.queryByTestId("mf-overwrite")).toBeNull();
+    expect(screen.getByTestId("mf-team")).toHaveTextContent("squad");
+    fireEvent.change(name, { target: { value: "dev" } });   // existing team
+    expect(screen.getByTestId("mf-overwrite")).toBeInTheDocument();
+    expect(screen.getByTestId("mf-team")).toHaveTextContent("dev");
+    fireEvent.change(name, { target: { value: "squad" } }); // free again
+    expect(screen.queryByTestId("mf-overwrite")).toBeNull();
+  });
+
+  it("summary counts units/open/overrides live as bays fill", async () => {
+    await mountCompose();
+    fireEvent.click(screen.getByRole("button", { name: "4" })); // deterministic 4 bays (shared gridsel)
+    const ghosts = () => screen.getAllByText("ADD UNIT");
+    expect(screen.getByTestId("mf-units")).toHaveTextContent("0");
+    // fill bay 1 → coder, bay 2 → worker(codex override)
+    fireEvent.click(within(screen.getAllByRole("menu")[0]).getByText("coder"));
+    fireEvent.click(within(screen.getAllByRole("menu")[0]).getByText("worker"));
+    const rt = await screen.findByLabelText(/runtime override for bay 02/i);
+    fireEvent.change(rt, { target: { value: "codex" } });
+    expect(screen.getByTestId("mf-units")).toHaveTextContent("2");
+    expect(screen.getByTestId("mf-open")).toHaveTextContent(String(ghosts().length)); // open == remaining ghosts
+    await waitFor(() => expect(screen.getByTestId("mf-over")).toHaveTextContent("1")); // one non-claude override
+  });
+
+  it("PLAN/CREATE toggle flips and defaults to CREATE", async () => {
+    await mountCompose();
+    const plan = screen.getByRole("button", { name: "PLAN" });
+    const create = screen.getByRole("button", { name: "CREATE" });
+    expect(create).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(plan);
+    expect(plan).toHaveAttribute("aria-pressed", "true");
+    expect(create).toHaveAttribute("aria-pressed", "false");
+  });
 });

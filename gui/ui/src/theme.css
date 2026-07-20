@@ -1095,3 +1095,37 @@ button.es:hover{color:var(--amber)}
 .baygrid .rolemenu button .rd{margin-left:auto;font-family:var(--mono);font-size:9px;color:var(--faint)}
 .baygrid .rolemenu button:hover{border-color:var(--rc);background:color-mix(in srgb,var(--rc) 14%,transparent);transform:translateX(2px)}
 .baygrid .rolemenu button[disabled]{opacity:.4;cursor:not-allowed}
+
+/* ---- LAUNCH MANIFEST (compose dock) ----------------------------- */
+.manifest{display:none;flex-direction:column;min-height:0;overflow-y:auto}
+.manifest .mfield{padding:0 16px 14px}
+.manifest label.fl{display:block;font-size:9px;letter-spacing:.18em;text-transform:uppercase;color:var(--faint);margin-bottom:6px}
+.manifest textarea{width:100%;min-height:64px;resize:vertical;padding:10px 11px;font-size:13px;line-height:1.4;color:var(--ink);
+  background:rgba(8,12,20,.7);border:1px solid var(--line2);clip-path:polygon(8px 0,100% 0,calc(100% - 8px) 100%,0 100%)}
+.manifest textarea:focus-visible{outline:2px solid var(--amber);outline-offset:1px}
+.planmode{display:flex;border:1px solid var(--line2)}
+.planmode button{flex:1;padding:9px;font-size:10px;font-weight:800;letter-spacing:.16em;text-transform:uppercase;color:var(--faint)}
+.planmode button[aria-pressed="true"]{color:#05070d}
+.planmode button.plan[aria-pressed="true"]{background:var(--warn);box-shadow:0 0 16px -6px var(--warn)}
+.planmode button.create[aria-pressed="true"]{background:var(--ok);box-shadow:0 0 16px -6px var(--ok)}
+.planmode button:focus-visible{outline:2px solid var(--amber);outline-offset:-2px}
+.squadsum{padding:11px 13px;border:1px solid var(--line);background:rgba(8,12,20,.5);display:flex;flex-direction:column;gap:5px}
+.squadsum .row{display:flex;justify-content:space-between;font-size:11px}
+.squadsum .row .k{color:var(--faint)}
+.squadsum .row .v{font-family:var(--mono);font-weight:700;color:var(--ink)}
+.deploybtn{position:relative;margin:6px 16px 8px;padding:16px;font-family:var(--cond);font-size:20px;font-weight:800;letter-spacing:.14em;text-transform:uppercase;
+  text-align:center;color:#05070d;border:1px solid var(--ok);overflow:hidden;
+  background:linear-gradient(180deg,color-mix(in srgb,var(--ok) 92%,white),var(--ok));
+  box-shadow:0 0 30px -6px var(--ok),inset 0 0 14px rgba(255,255,255,.3);transition:.16s var(--ease);
+  clip-path:polygon(12px 0,100% 0,100% calc(100% - 12px),calc(100% - 12px) 100%,0 100%,0 12px)}
+.deploybtn:hover{filter:brightness(1.1);transform:translateY(-2px)}
+.deploybtn:active{transform:translateY(1px)}
+.deploybtn:focus-visible{outline:2px solid #fff;outline-offset:2px}
+.deploybtn .cc{display:block;font-family:var(--mono);font-size:8.5px;font-weight:700;letter-spacing:.04em;text-transform:none;opacity:.72;margin-top:4px}
+.deploybtn::after{content:"";position:absolute;inset:0;transform:translateX(-120%);
+  background:linear-gradient(105deg,transparent 44%,rgba(255,255,255,.45) 50%,transparent 56%);animation:sweepcta 3.4s ease-out infinite}
+@keyframes sweepcta{to{transform:translateX(120%)}}
+.readback{margin:4px 16px 12px;font-family:var(--mono);font-size:10px;color:var(--faint);line-height:1.5;word-break:break-all}
+.readback b{color:var(--ink2)}
+.app[data-mode="compose"] .dockstatus{display:none}
+.app[data-mode="compose"] .manifest{display:flex}

@@ -4,21 +4,43 @@
 // live herd orders) / COMPOSE (build + DEPLOY a squad, Tasks 11/12). The default
 // mode is derived from herd liveness on open (DECK-F01), then user-toggled via
 // the sub-bar buttons or key "C" (handled in App). Ports gui/design/deck.html.
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type CSSProperties } from "react";
 import { useGui } from "../store";
-import { herdAction } from "../api";
+import { herdAction, loadoutOptions, listTeams } from "../api";
 import { LONG, commandLabel, consequence, type ActionDef } from "../lib/actions";
 import SquadGrid from "../components/SquadGrid";
+import ComposeSlot from "../components/ComposeSlot";
 import ActionRail from "../components/ActionRail";
 import OrderLedger from "../components/OrderLedger";
 import MissionControlBar from "../components/MissionControlBar";
 import TextEntry from "../components/TextEntry";
 import ConfirmModal from "../components/ConfirmModal";
-import type { AgentCard } from "../types";
+import type { AgentCard, SlotDraft, OptionSources, AgentSpecJs, LoadoutDto } from "../types";
 
 /** A live herd opens in COMMAND; an idle/empty herd opens in COMPOSE (DECK-F01). */
 function livenessMode(arena: ReturnType<typeof useGui.getState>["arena"]): "command" | "compose" {
   return arena && arena.roster.length > 0 && arena.objective.live ? "command" : "compose";
+}
+
+/** First "squad" / "squad-N" not already taken (avoids an accidental overwrite). */
+export function proposeName(existing: string[]): string {
+  if (!existing.includes("squad")) return "squad";
+  for (let i = 2; i < 1000; i++) if (!existing.includes(`squad-${i}`)) return `squad-${i}`;
+  return `squad-${Date.now()}`;
+}
+
+/** Compose draft → AgentSpecJs list. Singleton roles stay bare ("orchestrator"),
+ *  duplicates are numbered ("worker-1","worker-2") — matches teams.rs ids. */
+export function specsFromSlots(slots: (SlotDraft | null)[]): AgentSpecJs[] {
+  const filled = slots.filter((s): s is SlotDraft => s !== null);
+  const total: Record<string, number> = {};
+  for (const s of filled) total[s.role] = (total[s.role] ?? 0) + 1;
+  const seen: Record<string, number> = {};
+  return filled.map((s) => {
+    let id = s.role;
+    if (total[s.role] > 1) { seen[s.role] = (seen[s.role] ?? 0) + 1; id = `${s.role}-${seen[s.role]}`; }
+    return { id, role: s.role, runtime: s.runtime };
+  });
 }
 
 export default function Deck() {
@@ -36,9 +58,10 @@ export default function Deck() {
   const [confirm, setConfirm] = useState<{ action: ActionDef; args: string[]; target?: AgentCard } | null>(null);
   const [text, setText] = useState<{ action: ActionDef; def: string } | null>(null);
   const [, setEditorTarget] = useState<{ cls: string; agentId?: string } | null>(null);
-  // The squad name THIS deck launched (Task 12 wires the setter); until then no
-  // deck-launched team is known, so FRESH RESTART names "the running herd" (R7/N03).
-  const [deployedTeam] = useState<string | null>(null);
+  // The squad name THIS deck launched (Task 12 fires the setter on DEPLOY); until
+  // then no deck-launched team is known, so FRESH RESTART names "the running herd"
+  // (R7/N03). The Compose branch records the launched squad here via onDeployed.
+  const [deployedTeam, setDeployedTeam] = useState<string | null>(null);
   // Transient failure banner (N07): a shell-out/writer non-ok surfaces here.
   const [toast, setToast] = useState<{ label: string; command: string } | null>(null);
 
@@ -135,9 +158,144 @@ export default function Deck() {
         </div>
       ) : (
         <div className="deckbody" data-testid="deck-compose">
-          {/* Tasks 11/12 mount the Squad Builder + launch manifest */}
+          <ComposeBranch
+            gridSize={gridSize}
+            onGridSize={setGridSize}
+            onEditLoadout={(cls) => setEditorTarget({ cls })}
+            onDeployed={setDeployedTeam}
+          />
         </div>
       )}
+    </div>
+  );
+}
+
+// gridSize + onGridSize are the SAME Deck-owned state the command grid uses (R6),
+// passed down so the compose .gridsel shares it. onEditLoadout opens the Deck's
+// loadout drawer in CLASS scope (Deck wires it to setEditorTarget({ cls })). The
+// compose draft + manifest fields are local to this branch. onDeployed records the
+// launched squad name in Deck's deployedTeam (R7) — the DEPLOY button that calls it
+// is wired in Task 12.
+function ComposeBranch({ gridSize, onGridSize, onEditLoadout }: {
+  gridSize: number;
+  onGridSize: (n: number) => void;
+  onEditLoadout: (cls: string) => void;
+  onDeployed: (team: string) => void;
+}) {
+  const arena = useGui((s) => s.arena);
+  const [slots, setSlots] = useState<(SlotDraft | null)[]>(() => Array(8).fill(null));
+  const [opts, setOpts] = useState<OptionSources | null>(null);
+  const [teams, setTeams] = useState<string[]>([]);
+  const [squadName, setSquadName] = useState("");
+  const [objective, setObjective] = useState("");
+  const [planMode, setPlanMode] = useState<"plan" | "create">("create");
+
+  // Caps come from the ONE OptionSources.caps map (no separate cli_caps call, N09).
+  const NO_CAPS = { model: false, mcp: false, subagents: false };
+
+  useEffect(() => {
+    let live = true;
+    void (async () => {
+      const [o, t] = await Promise.all([loadoutOptions(), listTeams()]);
+      if (!live) return;
+      setOpts(o); setTeams(t);
+      setSquadName((n) => n || proposeName(t));
+    })();
+    return () => { live = false; };
+  }, []);
+
+  const visible = slots.slice(0, gridSize);
+  const filled = visible.filter((s): s is SlotDraft => s !== null);
+  const units = filled.length;
+  const openBays = gridSize - units;
+  const overrides = filled.filter((s) => s.runtime !== null && s.runtime !== "claude").length;
+  const nameExists = teams.includes(squadName.trim());
+  const loadoutFor = (role: string): LoadoutDto | undefined =>
+    arena?.loadouts.find((l) => l.class === role);
+
+  const pick = (i: number, role: string) =>
+    setSlots((s) => s.map((x, k) => (k === i ? { role, runtime: null } : x)));
+  const clear = (i: number) => setSlots((s) => s.map((x, k) => (k === i ? null : x)));
+  const setRt = (i: number, rt: string | null) =>
+    setSlots((s) => s.map((x, k) => (k === i && x ? { ...x, runtime: rt } : x)));
+
+  const SIZES = [2, 4, 6, 8] as const;
+
+  return (
+    <div className="body">
+      <div className="hangar">
+        {/* The compose .control reuses the Deck-owned gridSize/onGridSize (R6) —
+            the SAME 2/4/6/8 .gridsel the command grid uses. */}
+        <div className="control">
+          <div className="ctitle"><span className="em" aria-hidden="true">＋</span><b>SQUAD BUILDER</b></div>
+          <div className="gridsel">
+            <span className="gl">BAYS</span>
+            <div className="opts" role="group" aria-label="Grid size">
+              {SIZES.map((s) => (
+                <button key={s} type="button" aria-pressed={gridSize === s} onClick={() => onGridSize(s)}>{s}</button>
+              ))}
+            </div>
+          </div>
+        </div>
+        <div className="deck"><div className="baygrid"
+          style={{ gridTemplateColumns: `repeat(${({ 2: 2, 4: 2, 6: 3, 8: 4 } as Record<number, number>)[gridSize] ?? 4},1fr)` }}>
+          {visible.map((s, i) => (
+            <ComposeSlot key={i} bay={i + 1} slot={s}
+              roles={opts?.roles ?? []} runtimes={opts?.runtimes ?? []}
+              loadout={s ? loadoutFor(s.role) : undefined}
+              caps={opts?.caps[s?.runtime ?? "claude"] ?? NO_CAPS}
+              onPick={(r) => pick(i, r)} onClear={() => clear(i)}
+              onRuntime={(rt) => setRt(i, rt)}
+              onEditLoadout={(role) => onEditLoadout(role)} />
+          ))}
+        </div></div>
+      </div>
+
+      <aside className="dock">
+        <div className="manifest" style={{ display: "flex" } as CSSProperties}>
+          <div className="dockhead"><span className="h">LAUNCH MANIFEST</span>
+            <span className="line" /><span className="idx">{units} QUEUED</span></div>
+          <div className="mfield">
+            <label className="fl" htmlFor="mfName">Squad name</label>
+            <input id="mfName" aria-label="Squad name" className="rtsel" value={squadName}
+              onChange={(e) => setSquadName(e.target.value)} style={{ width: "100%" } as CSSProperties} />
+            {nameExists && (
+              <div data-testid="mf-overwrite" className="applybanner" role="alert">
+                <span className="b">⚠ OVERWRITE</span> — a team named
+                “{squadName.trim()}” exists; DEPLOY will replace its file.
+              </div>
+            )}
+          </div>
+          <div className="mfield">
+            <label className="fl" htmlFor="mfObj">Objective</label>
+            <textarea id="mfObj" aria-label="Objective" value={objective}
+              onChange={(e) => setObjective(e.target.value)} />
+          </div>
+          <div className="mfield">
+            <label className="fl">Launch mode</label>
+            <div className="planmode" role="group" aria-label="Launch mode">
+              <button type="button" className="plan" aria-pressed={planMode === "plan"}
+                onClick={() => setPlanMode("plan")}>PLAN</button>
+              <button type="button" className="create" aria-pressed={planMode === "create"}
+                onClick={() => setPlanMode("create")}>CREATE</button>
+            </div>
+          </div>
+          <div className="mfield">
+            <label className="fl">Squad</label>
+            <div className="squadsum">
+              <div className="row"><span className="k">Units queued</span>
+                <span className="v" data-testid="mf-units">{units}</span></div>
+              <div className="row"><span className="k">Open bays</span>
+                <span className="v" data-testid="mf-open">{openBays}</span></div>
+              <div className="row"><span className="k">Runtime overrides</span>
+                <span className="v" data-testid="mf-over">{overrides}</span></div>
+              <div className="row"><span className="k">Target team</span>
+                <span className="v" data-testid="mf-team" title={squadName.trim()}>{squadName.trim() || "—"}</span></div>
+            </div>
+          </div>
+          {/* DEPLOY button + handler wired in Task 12 */}
+        </div>
+      </aside>
     </div>
   );
 }
