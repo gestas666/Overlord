@@ -708,6 +708,26 @@ fn effective_team(store: &Store, workspace: &Path) -> TeamConfig {
         .unwrap_or_else(|_| crate::teams::default_team("dev").expect("builtin team"))
 }
 
+/// The roster `drover up` launches. A fresh restart with NO explicit `--team`
+/// restarts the RUNNING herd, so it prefers `META_TEAM` (the roster that
+/// actually launched) over `config.team`. Every other path — an explicit
+/// `--team`, a non-fresh `up`, or a first fresh launch with no `META_TEAM` yet —
+/// uses the requested/configured team.
+fn select_up_team(
+    store: &Store,
+    workspace: &Path,
+    opts_team: &Option<String>,
+    fresh: bool,
+) -> Result<TeamConfig> {
+    if fresh && opts_team.is_none() && store.get_meta(META_TEAM)?.is_some() {
+        return Ok(effective_team(store, workspace));
+    }
+    let name = opts_team
+        .clone()
+        .unwrap_or_else(|| crate::config::load(workspace).team.clone());
+    crate::teams::load_team(workspace, &name)
+}
+
 fn wait_ready(host: &dyn PaneHost, pane: &str, timeout_ms: u64) {
     let deadline = Instant::now() + std::time::Duration::from_millis(timeout_ms);
     while Instant::now() < deadline {
@@ -765,8 +785,8 @@ pub fn up(workspace: &Path, opts: UpOptions) -> Result<()> {
     // 2. Team + store
     let s = Instant::now();
     let config = crate::config::load(workspace);
-    let team_name = opts.team.clone().unwrap_or_else(|| config.team.clone());
-    let mut team = crate::teams::load_team(workspace, &team_name)?;
+    let store = crate::open_store(workspace)?;
+    let mut team = select_up_team(&store, workspace, &opts.team, opts.fresh)?;
     if let Some(n) = opts.workers {
         let mut agents: Vec<_> = team
             .agents
@@ -783,7 +803,6 @@ pub fn up(workspace: &Path, opts: UpOptions) -> Result<()> {
         }
         team.agents = agents;
     }
-    let store = crate::open_store(workspace)?;
     ensure_supervisor_registered(&store)?;
     // Persist the roster that ACTUALLY launched — respawns read this.
     store.set_meta(META_TEAM, &serde_yaml::to_string(&team)?)?;
@@ -1249,5 +1268,45 @@ mod herder_tests {
         );
         // A legacy CLASS argument resolves the same way.
         assert_eq!(live_agents_of_class(&store, "inspector").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn fresh_restart_prefers_meta_team_over_config_team() {
+        let ws = tmp_workspace();
+        // config.team says "dev"; the running herd (META_TEAM) is a custom "strike".
+        let store = crate::open_store(ws.path()).unwrap();
+        let running = TeamConfig {
+            name: "strike".into(),
+            runtime: crate::teams::Runtime::default(),
+            agents: vec![crate::teams::TeamAgent {
+                id: "solo".into(),
+                role: "worker".into(),
+                runtime: None,
+            }],
+        };
+        store
+            .set_meta(META_TEAM, &serde_yaml::to_string(&running).unwrap())
+            .unwrap();
+
+        // fresh + no --team → the RUNNING roster.
+        let picked = select_up_team(&store, ws.path(), &None, true).unwrap();
+        assert_eq!(picked.name, "strike");
+        assert_eq!(picked.agents.len(), 1);
+
+        // NOT fresh → falls back to config.team ("dev" builtin), ignoring META_TEAM.
+        let default = select_up_team(&store, ws.path(), &None, false).unwrap();
+        assert_eq!(default.name, "dev");
+
+        // An explicit --team always wins, even on fresh.
+        let explicit = select_up_team(&store, ws.path(), &Some("duo".into()), true).unwrap();
+        assert_eq!(explicit.name, "duo");
+    }
+
+    #[test]
+    fn fresh_restart_without_meta_team_uses_config_default() {
+        let ws = tmp_workspace();
+        let store = crate::open_store(ws.path()).unwrap(); // no META_TEAM set
+        let picked = select_up_team(&store, ws.path(), &None, true).unwrap();
+        assert_eq!(picked.name, "dev"); // first fresh launch → config.team default
     }
 }
