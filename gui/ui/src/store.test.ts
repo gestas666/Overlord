@@ -1,11 +1,11 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import arenaFixture from "./fixtures/arena.json";
-import type { Arena, FeedItem } from "./types";
-import { FEED_CAP, useGui } from "./store";
+import type { Announce, Arena, FeedItem } from "./types";
+import { FEED_CAP, VOX_LOG_CAP, useGui } from "./store";
 
 const arena = arenaFixture as unknown as Arena;
 const feed: FeedItem[] = arena.roster.length
-  ? [{ id: 1, ts: arena.now - 3000, ago: "3s", kind: "task_done", verb: "MISSION COMPLETE", color_class: "v-green", agent: "worker-1", detail: "wire the watcher → done" }]
+  ? [{ id: 1, ts: arena.now - 3000, ago: "3s", kind: "task_done", verb: "MISSION COMPLETE", color_class: "v-green", agent: "worker-1", detail: "wire the watcher → done", task_id: null }]
   : [];
 
 describe("gui store", () => {
@@ -56,5 +56,73 @@ describe("gui store", () => {
     expect(useGui.getState().selected).toBe("coder-1");
     useGui.getState().applySnapshot({ ...arena, roster: arena.roster.filter((a) => a.id !== "coder-1") });
     expect(useGui.getState().selected).toBe(arena.roster[0].id);
+  });
+});
+
+describe("VOX announcer slice", () => {
+  beforeEach(() => useGui.getState().reset());
+
+  // `id` is the monotonic correlation id `AnnounceDto` carries (Phase D
+  // reconciliation) — defaulted here so callers that don't care about
+  // correlation (most of these tests) stay terse.
+  const spoken = (utterance: string, id = 1): Announce => ({
+    id, state: "speaking", utterance, verb: "Lease expired", agent: "coder-1",
+    severity: "warn", suppressed_reason: null, ts: 1,
+  });
+  const muted = (utterance: string): Announce => ({
+    ...spoken(utterance), state: "suppressed", suppressed_reason: "muted",
+  });
+
+  it("a spoken announcement sets SPEAKING and the live line", () => {
+    useGui.getState().applyAnnounce(spoken("Coder. Lease expired."));
+    expect(useGui.getState().voxState).toBe("speaking");
+    expect(useGui.getState().voxLine).toBe("Coder. Lease expired.");
+  });
+
+  it("a suppressed announcement logs but never becomes the live line", () => {
+    useGui.getState().applyAnnounce(muted("Coder. Lease expired."));
+    expect(useGui.getState().voxState).not.toBe("speaking");
+    expect(useGui.getState().voxLine).toBeNull();
+    expect(useGui.getState().voxLog[0].suppressed_reason).toBe("muted");
+  });
+
+  it("announceDone(id) for the current utterance returns to READY without clearing the last line", () => {
+    useGui.getState().applyAnnounce(spoken("Coder. Lease expired.", 7));
+    useGui.getState().announceDone(7);
+    expect(useGui.getState().voxState).toBe("ready");
+    expect(useGui.getState().voxLine).toBe("Coder. Lease expired.");
+  });
+
+  it("a stale announce_done id is ignored, leaving a newer utterance SPEAKING (VOX-N03, Phase D reconciliation)", () => {
+    // `announce` is emitted from the watcher thread and `announce_done` from a
+    // blocking-pool thread with no cross-thread ordering guarantee, so a slow
+    // utterance's done can arrive after a newer utterance's announce. Honoring
+    // a stale id would drop the strip out of SPEAKING while newer audio is
+    // still playing — a data-honesty violation.
+    useGui.getState().applyAnnounce(spoken("first", 1));
+    useGui.getState().applyAnnounce(spoken("second", 2));
+    useGui.getState().announceDone(1); // stale — belongs to the superseded utterance
+    expect(useGui.getState().voxState).toBe("speaking");
+    expect(useGui.getState().voxLine).toBe("second");
+    useGui.getState().announceDone(2); // current — allowed to clear
+    expect(useGui.getState().voxState).toBe("ready");
+    expect(useGui.getState().voxLine).toBe("second");
+  });
+
+  it("the log is newest-first and ring-capped", () => {
+    for (let i = 0; i < VOX_LOG_CAP + 10; i++) {
+      useGui.getState().applyAnnounce(spoken(`line ${i}`));
+    }
+    const log = useGui.getState().voxLog;
+    expect(log).toHaveLength(VOX_LOG_CAP);
+    expect(log[0].utterance).toBe(`line ${VOX_LOG_CAP + 9}`);
+  });
+
+  it("muted and offline outrank speaking in the rendered state", () => {
+    useGui.getState().setVoxMuted(true);
+    expect(useGui.getState().voxState).toBe("muted");
+    useGui.getState().setVoxAvailability(false, "agent-voice is disabled");
+    expect(useGui.getState().voxState).toBe("offline");
+    expect(useGui.getState().voxReason).toBe("agent-voice is disabled");
   });
 });
