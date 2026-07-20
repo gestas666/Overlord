@@ -1322,3 +1322,45 @@ button.es:hover{color:var(--amber)}
   .vox[data-state="speaking"] .face .eyes{animation:none}
   .vox[data-state="speaking"] .wave i{height:8px}
 }
+
+/* ---- THE VOICE LOG panel (new in P3d, Task 15) --------------------
+ * Ported verbatim from gui/design/vox-strip.html's `.panel`/`.bg`/`.inner`/
+ * `.ph`/`.log`/`.row`, namespaced under `.voicelog` — `.panel` is already used
+ * by the HUD's overview/inspector rail (`.hudview .panel`), so an unscoped
+ * port here would silently retarget that chrome instead of adding new chrome. */
+.voicelog.panel{border:1px solid var(--line);background:var(--panel);position:relative;overflow:hidden}
+.voicelog .bg{position:absolute;inset:0;background-size:cover;background-position:center 38%;
+  opacity:.3;filter:saturate(.75)}
+.voicelog .bg::after{content:"";position:absolute;inset:0;
+  background:linear-gradient(180deg,rgba(5,7,13,.42),rgba(5,7,13,.9))}
+.voicelog .inner{position:relative;padding:16px 18px}
+.voicelog .ph{display:flex;align-items:center;gap:10px;margin-bottom:12px}
+.voicelog .ph h2{font-size:11px;letter-spacing:.28em;text-transform:uppercase;color:var(--ink);font-weight:800}
+.voicelog .ph .cnt{font-family:var(--mono);font-size:10px;color:var(--faint);margin-left:auto}
+
+.voicelog .log{display:flex;flex-direction:column;gap:1px;max-height:330px;overflow:auto}
+.voicelog .row{display:grid;grid-template-columns:56px 108px 1fr;gap:10px;align-items:baseline;
+  padding:6px 8px;border-left:2px solid transparent;font-size:12px}
+.voicelog .row:hover{background:rgba(148,163,184,.05)}
+.voicelog .row .t{font-family:var(--mono);font-size:10px;color:var(--ghost)}
+.voicelog .row .v{font-size:9px;font-weight:800;letter-spacing:.14em;text-transform:uppercase}
+.voicelog .row .u{font-family:var(--mono);color:var(--ink2)}
+.voicelog .row[data-sev="danger"]{border-left-color:var(--danger)}
+.voicelog .row[data-sev="danger"] .v{color:var(--danger)}
+.voicelog .row[data-sev="warn"]{border-left-color:var(--warn)}
+.voicelog .row[data-sev="warn"] .v{color:var(--warn)}
+.voicelog .row[data-sev="ok"]{border-left-color:var(--ok)}
+.voicelog .row[data-sev="ok"] .v{color:var(--ok)}
+.voicelog .row.suppressed{opacity:.42}
+.voicelog .row.suppressed .u{text-decoration:line-through;text-decoration-color:rgba(148,163,184,.5)}
+.voicelog .row .why{font-family:var(--mono);font-size:9px;color:var(--ghost);letter-spacing:.04em}
+
+/* empty state — same idiom as `.ledger .empty` (theme.css) so an empty Voice
+   Log reads as chrome, not a layout bug. */
+.voicelog .empty{font-size:11px;color:var(--faint);font-style:italic;padding:4px 2px}
+
+/* close affordance — same idiom as `.hudview .iclose` / `.loadout-editor .dh
+   .close` so every dismissible panel in the app closes the same way. */
+.voicelog .close{margin-left:8px;font-family:var(--mono);font-size:11px;color:var(--dim);
+  padding:4px 8px;border:1px solid var(--line2)}
+.voicelog .close:hover{color:var(--ink);border-color:var(--accent)}
