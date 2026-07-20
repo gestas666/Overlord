@@ -193,19 +193,29 @@ fn workspace_path(gui: &Gui) -> Result<PathBuf, String> {
 }
 
 /// Locate the `drover` CLI (N06): configured prefs path → PATH scan → typed
-/// error. The bundled-sidecar tier from the spec is DEFERRED to backlog for
-/// v0.7.0 (a packaging follow-up) — see "Deviations from the spec" at the end
-/// of this plan.
+/// error. The bundled-sidecar tier from the spec is DEFERRED to backlog.
 fn resolve_drover_bin(gui: &Gui) -> Result<PathBuf, String> {
     let prefs = load_prefs(&gui.data_dir);
     resolve_bin(
+        "drover",
         prefs.drover_path.as_deref(),
         std::env::var_os("PATH").as_deref(),
+        std::env::var_os("HOME").as_deref(),
     )
 }
 
-/// Pure resolver used by `resolve_drover_bin` (testable without Tauri State).
-fn resolve_bin(configured: Option<&str>, path_var: Option<&OsStr>) -> Result<PathBuf, String> {
+/// Pure resolver used by the binary-specific wrappers (testable without Tauri
+/// State). Tiers: configured path → `PATH` scan → `$HOME/.local/bin`.
+///
+/// The home tier exists because a Finder-launched `.app` inherits a minimal
+/// `PATH` (`/usr/bin:/bin:/usr/sbin:/sbin`) that excludes `~/.local/bin` — the
+/// conventional install location for `agent-voice` (spec VOX-N06).
+fn resolve_bin(
+    name: &str,
+    configured: Option<&str>,
+    path_var: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Result<PathBuf, String> {
     if let Some(p) = configured {
         let pb = PathBuf::from(p);
         if pb.exists() {
@@ -214,13 +224,21 @@ fn resolve_bin(configured: Option<&str>, path_var: Option<&OsStr>) -> Result<Pat
     }
     if let Some(paths) = path_var {
         for dir in std::env::split_paths(paths) {
-            let cand = dir.join("drover");
+            let cand = dir.join(name);
             if cand.is_file() {
                 return Ok(cand);
             }
         }
     }
-    Err("Couldn't find the drover CLI — set its path in settings or add it to PATH".into())
+    if let Some(h) = home {
+        let cand = PathBuf::from(h).join(".local").join("bin").join(name);
+        if cand.is_file() {
+            return Ok(cand);
+        }
+    }
+    Err(format!(
+        "Couldn't find the {name} CLI — set its path in settings or add it to PATH"
+    ))
 }
 
 /// Spawn `drover` with an argv array (NO shell interpolation). `cwd` is the
@@ -454,16 +472,60 @@ mod deck_tests {
         let bin_str = bin.to_string_lossy().to_string();
 
         // configured path that exists wins
-        assert_eq!(resolve_bin(Some(&bin_str), None).unwrap(), bin);
+        assert_eq!(
+            resolve_bin("drover", Some(&bin_str), None, None).unwrap(),
+            bin
+        );
         // PATH scan finds it when unconfigured
         assert_eq!(
-            resolve_bin(None, Some(tmp.path().as_os_str())).unwrap(),
+            resolve_bin("drover", None, Some(tmp.path().as_os_str()), None).unwrap(),
             bin
         );
         // missing everywhere → typed, actionable error
         let empty = tempfile::tempdir().unwrap();
-        let err = resolve_bin(None, Some(empty.path().as_os_str())).unwrap_err();
+        let err = resolve_bin("drover", None, Some(empty.path().as_os_str()), None).unwrap_err();
         assert!(err.contains("Couldn't find the drover CLI"), "got {err}");
+    }
+
+    #[test]
+    fn resolve_bin_is_name_parameterized_and_probes_home_local_bin() {
+        // VOX-N06. A Finder-launched .app gets a minimal PATH that excludes
+        // ~/.local/bin, where agent-voice conventionally lives.
+        let home = std::env::temp_dir().join(format!("vox-home-{}", uuid::Uuid::new_v4()));
+        let local = home.join(".local").join("bin");
+        std::fs::create_dir_all(&local).unwrap();
+        let bin = local.join("agent-voice");
+        std::fs::write(&bin, b"#!/bin/sh\n").unwrap();
+
+        // Empty PATH: only the home tier can find it.
+        let found = resolve_bin(
+            "agent-voice",
+            None,
+            Some(OsStr::new("")),
+            Some(home.as_os_str()),
+        )
+        .expect("home tier should resolve agent-voice");
+        assert_eq!(found, bin);
+
+        // A different name is not found in the same dir.
+        assert!(resolve_bin("drover", None, Some(OsStr::new("")), Some(home.as_os_str())).is_err());
+
+        // The configured tier still wins outright.
+        let cfg = resolve_bin(
+            "agent-voice",
+            Some(bin.to_str().unwrap()),
+            Some(OsStr::new("")),
+            None,
+        )
+        .unwrap();
+        assert_eq!(cfg, bin);
+
+        // Nothing anywhere → typed error naming the binary.
+        let err = resolve_bin("agent-voice", None, Some(OsStr::new("")), None).unwrap_err();
+        assert!(
+            err.contains("agent-voice"),
+            "error should name the binary: {err}"
+        );
     }
 
     #[test]
