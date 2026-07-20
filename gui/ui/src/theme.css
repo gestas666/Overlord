@@ -1350,23 +1350,36 @@ button.es:hover{color:var(--amber)}
   .vox[data-state="speaking"] .wave i{height:8px}
 }
 
-/* KNOWN GAP, deliberately not fixed here (Task 16 review-fix round 2):
- * below ~1375px wide, `.brand`+`.tabs`+`.vox`+`.hud`'s combined preferred
- * widths no longer fit `.head`'s row and the right edge (the Mission Clock
- * cell) clips under `body{overflow:hidden}`. A `@media (max-width:1400px)`
- * degrade was drafted and shipped in the first review-fix pass, but it
- * restyled app-shell chrome (`.tab`, `.brand`, `.hud`) that VOX does not own
- * — outside this task's file list — using pixel thresholds measured against
- * a Playwright harness that had to *additionally* constrain `.app`'s grid
- * column to the container width to get its numbers to line up (the real
- * `.app{display:grid}` has no `grid-template-columns` declared at all), so
- * the harness provably differs from the shipped shell and the thresholds
- * cannot be trusted. jsdom cannot evaluate `@media` at all (no
- * `matchMedia`), so nothing in this repo could regression-test it either.
- * Reverted rather than ship an unverified, untested restyle of chrome VOX
- * doesn't own. This is exactly the scenario Task 17 Step 5 item 8 (the
- * 1280px smoke pass, done at a live window) exists to catch and decide —
- * treat this comment as that finding, carried forward. */
+/* ---- narrow-window collapse (VOX-N10) -----------------------------
+ * MEASURED live in Chrome at Task 17's smoke, not inferred from a harness:
+ * `.head` is a flex row whose hard floor is
+ *   brand 220 + tabs 627 + vox 220 + hud 220 + 3x22 gap + 44 padding = 1397px.
+ * Above that everything fits (1440 leaves 43px of slack). Below it the row
+ * cannot shrink any further, so the surplus is clipped by `body{overflow:
+ * hidden}` and the right edge — the Mission Clock in `.hud` — is cut off.
+ * Since the pre-VOX floor was 1155px, the strip is what pushed the shell
+ * past 1280.
+ *
+ * STILL OPEN — the numbers above are measured and trustworthy; a fix is not
+ * yet verified. Two attempts have now been made and neither could be proven
+ * in this environment:
+ *   1. A `@media (max-width:1400px)` degrade of `.tab`/`.brand`/`.hud`
+ *      (reverted in 4e2f83b) — restyled app-shell chrome VOX does not own,
+ *      using thresholds from a Playwright harness that provably diverged
+ *      from the real shell.
+ *   2. A `.vox`-only collapse (drop `.txt`/`.wave`, `min-width:0`) — the
+ *      right SCOPE, but unverifiable here: Chrome's page zoom made
+ *      `innerWidth` 1725 for a 1372px window, so no viewport media query
+ *      could be exercised, and forced overrides did not reduce the rendered
+ *      strip below 220px, so the 117px saving the arithmetic predicts was
+ *      never actually observed.
+ * Arithmetic for whoever picks this up: fitting 1280 needs the strip at
+ * <=103px, and its irreducible chrome (face 34 + mute 26 + 2x9 gap + 9
+ * padding) is 87px — so the text block has to go entirely. Hiding only the
+ * utterance `.line` frees nothing: `.txt`'s own floor (the "VOX <state>"
+ * label) is what pins the strip at 220px.
+ * Validate any fix in the NATIVE Tauri window at 1440 and 1280, where the
+ * viewport is real and page zoom is not in play. */
 
 /* ---- THE VOICE LOG panel (new in P3d, Task 15) --------------------
  * Ported verbatim from gui/design/vox-strip.html's `.panel`/`.bg`/`.inner`/
