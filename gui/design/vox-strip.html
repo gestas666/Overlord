@@ -257,7 +257,7 @@ h1.pg{font-size:11px;letter-spacing:.3em;text-transform:uppercase;color:var(--fa
     <div class="utt">
       <span class="tok">Coder</span>.
       <span class="tok b">Lease expired</span>.
-      <span class="tok c">Task seventeen</span>.
+      <span class="tok c">Refactor the parser</span>.
     </div>
 
     <dl class="src">
@@ -265,8 +265,8 @@ h1.pg{font-size:11px;letter-spacing:.3em;text-transform:uppercase;color:var(--fa
       <dd>roster[].name — AgentCardDto</dd>
       <dt class="b">Lease expired</dt>
       <dd>verb_of(kind) — dto.rs, the same map the chronicle renders</dd>
-      <dt class="c">Task seventeen</dt>
-      <dd>task.id — AgentTaskDto, spoken as words</dd>
+      <dt class="c">Refactor the parser</dt>
+      <dd>task.title — AgentTaskDto, truncated on a word boundary.<br>The id (t-a7x9k2) is never spoken.</dd>
     </dl>
 
     <p class="note" style="margin:14px 0 0">
@@ -306,11 +306,11 @@ const COOLDOWN = 2500;         // D2: global cooldown between utterances
 const queue = [];
 
 const EVENTS = {
-  lease: {agent:'Coder',     verb:'LEASE EXPIRED',   say:'Coder. Lease expired. Task seventeen.', sev:'warn',   key:'coder:lease'},
+  lease: {agent:'Coder',     verb:'LEASE EXPIRED',   say:'Coder. Lease expired. Refactor the parser.', sev:'warn',   key:'coder:lease'},
   down:  {agent:'Worker',    verb:'AGENT DOWN',      say:'Worker. Agent down. Nine minutes silent.', sev:'danger', key:'worker:down'},
   loop:  {agent:'Overlord',  verb:'LOOP GUARD',      say:'Overlord. Loop guard tripped.', sev:'warn',   key:'overlord:loop'},
-  done:  {agent:'Reviewer',  verb:'MISSION COMPLETE',say:'Reviewer. Mission complete. Task twelve.', sev:'ok',  key:null},
-  fail:  {agent:'Researcher',verb:'FAILED',          say:'Researcher. Task failed. Task twenty-one.', sev:'danger', key:null},
+  done:  {agent:'Reviewer',  verb:'MISSION COMPLETE',say:'Reviewer. Mission complete. Audit the auth flow.', sev:'ok',  key:null},
+  fail:  {agent:'Researcher',verb:'FAILED',          say:'Researcher. Task failed. Survey the rate limits.', sev:'danger', key:null},
 };
 
 function stamp(){

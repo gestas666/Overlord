@@ -74,7 +74,7 @@ data-URL IPC; P3d extends the same mechanism to the announcer's own art and reti
 | **D4** | **UI surface = a global chrome strip** in `.head`, present in all four views: hexagon face · `VOX` + state · last utterance · animated level meter · mute button. Clicking it opens the **Voice Log**. | Mute must be reachable the instant something speaks that the operator did not want spoken. A HUD- or Deck-owned panel cannot be muted from the view they are actually watching. |
 | **D5** | **Persona polish = speaking state + dead-field cleanup.** The VOX face lights on speaking (eye-bloom + rim glow + meter, pure CSS over one asset). **`Persona::voice` is deleted** — D1 makes it permanently unreachable. **`Persona::alt_image` is retained but documented**, and the orphaned `security` entry is resolved (§8). | The announcer gives the roster a voice, so audio and art ship as one coherent feature. `voice` has been declared-and-unread since P3a and D1 forecloses any consumer; carrying it invites a future slice to trip over it. The CSS speaking treatment removes the need for a paired "speaking" art variant entirely. |
 | **D6** | **The announcer's face is a square crop of Albert's booth art**, not a roster persona. Assets: `assets/announcer/vox-source.png` (source), `vox-avatar.png` (330² crop, the strip), `vox-booth.jpg` (full 3:2, the Voice Log backdrop). Served over the existing `persona_image` data-URL mechanism, extended with an announcer key. The strip uses the **brand sigil's hexagon clip**, never the roster's card shape. | The art is literally a broadcast booth full of waveform monitors — the announcer archetype. The hexagon reads as chrome furniture: the operator must never mistake the narrator for a squad member. Reusing `persona_image` closes context-map Q8 with no new asset pathway. |
-| **D7** | **Utterance shape = terse callsign + fact.** `"<Agent name>. <Verb>. <Task ref>."` — e.g. `"Coder. Lease expired. Task seventeen."` Every token maps to one DTO field. **No connective prose, no editorial clause.** | ~2s of speech: cheapest per ElevenLabs call, lowest latency, trivially auditable. Flavour text ("operator attention required") asserts something no field says — precisely what the honesty doctrine forbids. |
+| **D7** | **Utterance shape = terse callsign + fact.** `"<Agent name>. <Verb>. <Task title>."` — e.g. `"Coder. Lease expired. Refactor the parser."` Every token maps to one DTO field. **No connective prose, no editorial clause.** The task reference is the **title**, not the id: ids are base36 randoms (`t-a7x9k2`, `util.rs::short_task_id`) and are unintelligible aloud. Titles are truncated for speech (§7). | ~2s of speech: cheapest per ElevenLabs call, lowest latency, trivially auditable. Flavour text ("operator attention required") asserts something no field says — precisely what the honesty doctrine forbids. Speaking an id would be honest but useless; the title is both. |
 | **D8** | **Version → v0.8.0.** Requirement prefix → **`VOX-`** (F## functional / N## non-functional). | P3a v0.5.0 → P3b v0.6.0 → P3c v0.7.0 → P3d v0.8.0; per-slice prefix like `HUD-`/`DECK-`. |
 | **D9** | **Default unmuted**, with mute persisted GUI-locally in `prefs.json` alongside the hero selection — never in `herd.db`. | An announcer muted by default is an announcer nobody discovers. `prefs.json` is the established GUI-local pathway (`GUI-N03`). |
 | **D10** | **All text always fits its box** — graceful truncation/ellipsis, zero overflow — at 1440×900 and narrower. | Carried from `DECK-D11`; Albert's standing approval condition. |
@@ -102,9 +102,11 @@ Each is testable and traced to a `T-##` in §11.
   oldest is spoken and the remainder collapse into a single spoken tail naming the count. Coalescing
   **shall not** silently drop events — every collapsed event still appears in the Voice Log.
 - **VOX-F05** — The backend **shall** compose the utterance per **D7** from DTO fields only:
-  `<AgentCardDto.name>. <verb_of(kind) in sentence case>. <task reference>.` The task reference **shall** be
-  omitted when the event carries no task. Numeric task ids **shall** be spoken as words. The composed string
-  **shall** be carried on the emitted DTO — never assembled in TypeScript.
+  `<AgentCardDto.name>. <verb_of(kind) in sentence case>. <AgentTaskDto.title, truncated>.` The task clause
+  **shall** be omitted entirely when the event carries no task. Titles **shall** be truncated to at most
+  `VOX_TITLE_WORDS` (default 8) words on a word boundary, with no ellipsis character spoken. Task **ids
+  shall never be spoken** (they are base36 randoms). The composed string **shall** be carried on the emitted
+  DTO — never assembled in TypeScript.
 - **VOX-F06** — The backend **shall** speak by invoking the resolved `agent-voice` binary as
   `agent-voice say <text>` with an **argv array**, on a blocking-pool task, and **shall** transition the
   strip SPEAKING → READY when the child exits. A non-zero exit or spawn failure **shall** mark the announcer
@@ -156,7 +158,7 @@ Each is testable and traced to a `T-##` in §11.
 ## 5. Use cases (black-box)
 
 1. **A lease expires while the operator is reading the Deck.** The watcher observes the alert; its
-   `coder-1+lease` key is new; the backend composes `"Coder. Lease expired. Task seventeen."`, spawns
+   `coder-1+lease` key is new; the backend composes `"Coder. Lease expired. Refactor the parser."`, spawns
    `agent-voice say`, and emits `announce`. The strip — visible on the Deck — lights SPEAKING, shows the
    line, then settles to READY. The Voice Log records it.
 2. **The same alert persists.** Every subsequent snapshot still contains `coder-1+lease`. The onset key is
@@ -219,7 +221,7 @@ outbound spawn — it introduces no new read path and no DB write.
 |---|---|
 | Callsign (`"Coder"`) | `AgentCardDto.name` — the same name the roster renders |
 | Verb (`"Lease expired"`) | `verb_of(kind)` in `dto.rs` — the **same map** the chronicle renders, lower-cased to sentence case for speech |
-| Task reference (`"Task seventeen"`) | `AgentTaskDto.id` (feed events) / `AlertDto.agent`'s active task; omitted when absent |
+| Task clause (`"Refactor the parser"`) | `AgentTaskDto.title` of the actor's active task, truncated to `VOX_TITLE_WORDS` on a word boundary; omitted when there is no task. The **id is never spoken** (base36 random, unintelligible aloud) though the Voice Log may display it |
 | Alert utterance | `AlertDto.severity` selects the log's severity stripe only — it is **not** spoken as a word |
 | Objective-complete utterance | `ObjectiveDto.done == total && total > 0` edge; agent = the orchestrator from the roster |
 | Onset key | `AlertDto.agent + ":" + AlertDto.kind` — synthetic, because `AlertDto` has no id (F03) |
@@ -294,7 +296,7 @@ gate = `./gate.sh` (cargo test + clippy `-D warnings` + fmt + Vitest + `vite bui
 | T-03 objective-complete fires once on the `done==total` edge (and not when `total==0`, nor repeatedly) | unit (rust) | VOX-F02 |
 | T-04 cooldown + coalescing: N events inside the window produce **one** utterance with a `(+N-1)` tail and **N** log rows, none dropped | unit (rust) | VOX-F04, F08 |
 | T-05 per-minute ceiling suppresses beyond `VOX_MAX_PER_MIN` and logs the reason | unit (rust) | VOX-N09 |
-| T-06 utterance composition matches D7 exactly for each allow-listed kind; task ref omitted when absent; numeric ids spoken as words; **verb comes from `verb_of`, not a second map** | unit (rust) | VOX-F05, N03, D7 |
+| T-06 utterance composition matches D7 exactly for each allow-listed kind; task clause omitted when absent; long titles truncate on a word boundary at `VOX_TITLE_WORDS`; **the task id is never spoken**; **verb comes from `verb_of`, not a second map** | unit (rust) | VOX-F05, N03, D7 |
 | T-07 `resolve_bin` generalized by name: configured → PATH → `$HOME/.local/bin` → typed error; `drover` resolution unchanged (regression) | unit (rust) | VOX-N06 |
 | T-08 the runner spawns an argv array and its allow-list accepts `say` only — rejects `scanner`/`switch`/`enable`/`disable`; no argument carries a credential | unit (rust) | VOX-N04, N07, §8 |
 | T-09 spawn failure / non-zero exit → OFFLINE + reason, suppressed log row, **no retry loop** | unit (rust) | VOX-F06, N05 |
