@@ -184,3 +184,10 @@ export interface OptionSources {
   roles: string[]; runtimes: string[]; models: string[]; mcp: string[]; subagents: string[];
   caps: Record<string, { model: boolean; mcp: boolean; subagents: boolean }>;
 }
+
+/** A single COMPOSE-mode draft bay. `runtime: null` = inherit the team default
+ *  (claude); a non-null string is a per-pane runtime override (TeamAgent.runtime). */
+export interface SlotDraft {
+  role: string;
+  runtime: string | null;
+}
