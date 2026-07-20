@@ -109,7 +109,16 @@ impl TauriSink {
             // Should not happen — `availability` and `voice_bin` are set
             // together everywhere — but a `speaking` DTO was just emitted,
             // so the strip must not be left stuck in SPEAKING forever with
-            // no matching `announce_done` (VOX-N03 data honesty).
+            // no matching `announce_done` (VOX-N03 data honesty). No child
+            // process was ever spawned for this verdict, so the in-flight
+            // flag `gate` set for it (Important review finding) must be
+            // cleared here too, or `gate` would refuse to pop `pending`
+            // forever waiting for a `speech_finished()` that would never
+            // come.
+            {
+                let mut v = self.vox.lock().unwrap_or_else(|e| e.into_inner());
+                v.speech_finished();
+            }
             let _ = self.app.emit(
                 "announce_done",
                 Some("agent-voice binary not resolved".to_string()),
@@ -120,9 +129,18 @@ impl TauriSink {
         let vox = self.vox.clone();
         tauri::async_runtime::spawn_blocking(move || {
             let result = speak_blocking(&bin, &spoken.utterance);
-            if let Err(reason) = &result {
+            {
                 let mut v = vox.lock().unwrap_or_else(|e| e.into_inner());
-                v.availability = Availability::Unavailable(reason.clone());
+                if let Err(reason) = &result {
+                    v.availability = Availability::Unavailable(reason.clone());
+                }
+                // The child process has now actually exited (success or
+                // failure) — only now may `gate` pop another item off
+                // `pending` (Important review finding: no in-flight guard
+                // let a second `agent-voice say` start once the fixed
+                // VOX_COOLDOWN_MS cooldown timer alone ran out, while this
+                // one was still audibly playing).
+                v.speech_finished();
             }
             // Playback finished (or failed): return the strip to rest. The
             // SPEAKING state is driven by process exit, not a timer, because
@@ -245,19 +263,11 @@ fn open_workspace(
     // later `announcer_status` call happened to catch up). Both land on the
     // announcer in the same lock as `reset()`, so no announcer state (VOX-F03)
     // and no stale availability/bin pairing survives a workspace change.
-    let voice_bin = resolve_agent_voice_bin(&gui).ok();
-    let availability = match &voice_bin {
-        Some(bin) => probe_agent_voice(bin),
-        None => Availability::Unavailable(
-            "Couldn't find the agent-voice CLI — set its path in settings or add it to PATH".into(),
-        ),
-    };
     let vox = gui.vox.clone();
     {
         let mut v = vox.lock().unwrap_or_else(|e| e.into_inner());
         v.reset();
-        v.availability = availability;
-        v.voice_bin = voice_bin;
+        probe_and_seed_voice(&gui, &mut v);
     }
     *slot = Some(spawn_watcher(
         workspace.clone(),
@@ -340,18 +350,13 @@ fn announcer_status_of(availability: Availability, muted: bool) -> AnnouncerStat
 /// failure — never on a timer (VOX-N05: no retry storm).
 #[tauri::command]
 fn announcer_status(gui: State<'_, Gui>) -> AnnouncerStatus {
-    let bin = resolve_agent_voice_bin(&gui);
-    let availability = match &bin {
-        Ok(b) => probe_agent_voice(b),
-        Err(e) => Availability::Unavailable(e.clone()),
-    };
     let muted = load_prefs(&gui.data_dir).announcer_muted;
-    {
+    let availability = {
         let mut v = gui.vox.lock().unwrap_or_else(|e| e.into_inner());
-        v.availability = availability.clone();
+        probe_and_seed_voice(&gui, &mut v);
         v.muted = muted;
-        v.voice_bin = bin.ok();
-    }
+        v.availability.clone()
+    };
     announcer_status_of(availability, muted)
 }
 
@@ -502,6 +507,26 @@ fn probe_agent_voice(bin: &Path) -> Availability {
         )),
         Err(e) => Availability::Unavailable(format!("agent-voice unavailable: {e}")),
     }
+}
+
+/// Resolve `agent-voice` and probe it, writing `availability` and `voice_bin`
+/// into the SAME `Announcer` lock TOGETHER, from the one place that ever does
+/// so. `main()`'s `.setup()`, `open_workspace`, and `announcer_status` all
+/// call this rather than each independently resolving+probing+assigning —
+/// review finding: with three separate call sites doing the same two
+/// assignments, the pairing `gate_and_resolve` depends on ("a `speaking`
+/// verdict always has a bin") was only a convention, unpinned by any test at
+/// the sites themselves; dropping one field's write at any ONE of the three
+/// would have silently reopened the split-brain. Centralizing makes that
+/// structurally impossible instead.
+fn probe_and_seed_voice(gui: &Gui, v: &mut announcer::Announcer) {
+    let bin = resolve_agent_voice_bin(gui);
+    let availability = match &bin {
+        Ok(b) => probe_agent_voice(b),
+        Err(e) => Availability::Unavailable(e.clone()),
+    };
+    v.availability = availability;
+    v.voice_bin = bin.ok();
 }
 
 /// Speak one utterance, blocking until playback finishes. The caller runs this
@@ -713,19 +738,10 @@ fn main() {
             // startup — never a startup DEPENDENCY (VOX-N05): a missing or
             // broken binary degrades to an honest Unavailable, not a failure
             // to launch. `announcer_status` re-probes later, on mount.
-            let voice_bin = resolve_agent_voice_bin(&gui).ok();
-            let availability = match &voice_bin {
-                Some(bin) => probe_agent_voice(bin),
-                None => Availability::Unavailable(
-                    "Couldn't find the agent-voice CLI — set its path in settings or add it to PATH"
-                        .into(),
-                ),
-            };
             {
                 let mut v = gui.vox.lock().unwrap_or_else(|e| e.into_inner());
                 v.muted = load_prefs(&gui.data_dir).announcer_muted;
-                v.availability = availability;
-                v.voice_bin = voice_bin;
+                probe_and_seed_voice(&gui, &mut v);
             }
             app.manage(gui);
             Ok(())
@@ -1283,5 +1299,44 @@ mod deck_tests {
             vox: Arc::new(Mutex::new(announcer::Announcer::new())),
         };
         assert_eq!(resolve_agent_voice_bin(&gui).unwrap(), bin);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn probe_and_seed_voice_writes_availability_and_voice_bin_together() {
+        // Minor finding: `availability`/`voice_bin` were previously set
+        // together by convention at THREE independent call sites (main()'s
+        // `.setup()`, `open_workspace`, `announcer_status`) with no test
+        // pinning the pairing at any of them — dropping one field's write at
+        // any single site would have silently reopened the split-brain
+        // `gate_and_resolve` exists to make impossible. All three now go
+        // through this ONE function, so pinning it here covers all three.
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let bin = write_fake_agent_voice(
+            tmp.path(),
+            "#!/bin/sh\necho active=default\necho enabled=true\nexit 0\n",
+        );
+        save_prefs(
+            &data_dir,
+            &AppPrefs {
+                agent_voice_path: Some(bin.to_string_lossy().to_string()),
+                ..Default::default()
+            },
+        );
+        let gui = Gui {
+            watcher: Mutex::new(None),
+            data_dir,
+            vox: Arc::new(Mutex::new(announcer::Announcer::new())),
+        };
+
+        let mut v = announcer::Announcer::new();
+        probe_and_seed_voice(&gui, &mut v);
+        assert_eq!(
+            v.voice_bin,
+            Some(bin),
+            "a resolvable, working bin must be recorded"
+        );
+        assert_eq!(v.availability, Availability::Ready);
     }
 }

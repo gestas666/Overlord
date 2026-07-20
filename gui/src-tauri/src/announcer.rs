@@ -6,11 +6,6 @@
 //!
 //! Data honesty (VOX-N03): every field of a `Candidate` is copied from a DTO.
 //! Nothing here invents urgency, counts, or severity language.
-//!
-//! Not yet wired into `main`, so the bin target sees every item here as
-//! unused — the module-level allow keeps clippy honest until Task 9 spawns
-//! `agent-voice` from it.
-#![allow(dead_code)]
 
 use crate::dto::{AlertDto, ArenaDto, FeedItemDto};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -65,6 +60,16 @@ pub enum Suppress {
     RateCeiling,
     Unavailable,
     Disabled,
+    /// A previous verdict is still speaking — the `agent-voice say` child
+    /// process it was handed to has not exited yet (see `Announcer::speaking`
+    /// / `speech_finished`). Distinct from `Coalesced`: `Coalesced` means
+    /// "inside the fixed `VOX_COOLDOWN_MS` window"; `Speaking` means "the
+    /// cooldown clock has already elapsed but the actual child process has
+    /// not" — ElevenLabs synthesis + `afplay` routinely outlasts the 2.5s
+    /// cooldown, so the two are NOT interchangeable (Important review
+    /// finding: no in-flight guard let overlapping `agent-voice say`
+    /// processes start once the cooldown timer alone ran out).
+    Speaking,
 }
 
 impl Suppress {
@@ -76,6 +81,7 @@ impl Suppress {
             Suppress::RateCeiling => "rate ceiling reached",
             Suppress::Unavailable => "agent-voice unavailable",
             Suppress::Disabled => "agent-voice disabled",
+            Suppress::Speaking => "previous utterance still playing",
         }
     }
 }
@@ -207,6 +213,18 @@ pub struct Announcer {
     pub(crate) minute: VecDeque<Instant>,
     /// Objective-complete edge latch (Task 5).
     pub(crate) objective_complete: bool,
+    /// Whether a previously-gated verdict's `agent-voice say` child process
+    /// is still running. Set the instant `gate` hands out a `speaking`
+    /// verdict; cleared only by `speech_finished()`, which the caller invokes
+    /// when that process actually exits (success OR failure) — never by a
+    /// timer. `VOX_COOLDOWN_MS` alone is NOT a proxy for "the process
+    /// exited": ElevenLabs synthesis + `afplay` routinely take longer than
+    /// the 2.5s cooldown, so without this flag `gate` could hand out a
+    /// second `speaking` verdict — and `main.rs` would spawn a second
+    /// overlapping `agent-voice say` — the moment the cooldown clock alone
+    /// ran out, while the first was still audibly playing (Important review
+    /// finding: no in-flight guard).
+    speaking: bool,
     pub muted: bool,
     pub availability: Availability,
     /// The `agent-voice` binary path paired with `availability` — always
@@ -238,6 +256,7 @@ impl Announcer {
             last_spoke: None,
             minute: VecDeque::new(),
             objective_complete: false,
+            speaking: false,
             muted: false,
             availability: Availability::Ready,
             voice_bin: None,
@@ -246,9 +265,14 @@ impl Announcer {
 
     /// Forget all cross-snapshot state. Called on workspace change so no
     /// utterance survives it (VOX-F03). Deliberately leaves `muted`,
-    /// `availability` and `voice_bin` untouched — those are configuration/
-    /// probe state, not per-workspace state, and the caller (`open_workspace`)
-    /// re-probes and re-seeds them itself.
+    /// `availability`, `voice_bin`, and `speaking` untouched — those are
+    /// configuration/probe/process state, not per-workspace state, and the
+    /// caller (`open_workspace`) re-probes and re-seeds the first three
+    /// itself. `speaking` in particular MUST survive a workspace swap: if a
+    /// child `agent-voice say` process from the OLD workspace is still
+    /// actually running, swapping workspaces does not make its audio stop —
+    /// a fresh `speaking` verdict for the NEW workspace would still overlap
+    /// it (Important review finding: no in-flight guard).
     pub fn reset(&mut self) {
         self.onset.clear();
         self.onset_absent_since.clear();
@@ -409,6 +433,15 @@ impl Announcer {
     /// #2: "already announced (onset dedupe)") — nothing here should ever be
     /// spoken; `observe_snapshot` remains the sole source of candidates that
     /// reach `gate`.
+    ///
+    /// Genuinely unreached from `main` as of Task 10: the Voice Log UI that
+    /// would call this to render its dedupe rows has not been wired yet (a
+    /// later task). Scoped `allow` rather than the module-level blanket one
+    /// this replaced (review finding: the old module-level allow's "not yet
+    /// wired into main" justification went stale the moment Task 9/10 wired
+    /// the REST of this module in, silently hiding this one genuinely dead
+    /// item behind it).
+    #[allow(dead_code)]
     pub fn onset_dedupe_verdicts(&self, arena: &ArenaDto) -> Vec<Verdict> {
         arena
             .alerts
@@ -572,9 +605,30 @@ impl Announcer {
             return out;
         }
 
-        // Not suppressed and not cooling: exactly one utterance leaves.
-        // Anything already backlogged takes priority over this call's new
-        // arrivals — oldest wins, across calls, not just within one batch.
+        // In-flight guard (Important review finding): the cooldown clock
+        // above has elapsed, but the child process from the LAST spoken
+        // verdict has not actually exited yet. Do not pop `pending` — that
+        // would hand the caller a second `speaking` verdict, and `main.rs`
+        // would spawn a second, overlapping `agent-voice say` on top of the
+        // one still audibly playing. Stay queued until `speech_finished()`
+        // confirms the process exited.
+        if self.speaking {
+            let out = cands
+                .iter()
+                .map(|c| Verdict {
+                    utterance: compose(c),
+                    candidate: c.clone(),
+                    suppressed: Some(Suppress::Speaking),
+                })
+                .collect();
+            self.pending.extend(cands);
+            return out;
+        }
+
+        // Not suppressed, not cooling, not still speaking: exactly one
+        // utterance leaves. Anything already backlogged takes priority over
+        // this call's new arrivals — oldest wins, across calls, not just
+        // within one batch.
         let had_backlog = !self.pending.is_empty();
         self.pending.extend(cands.iter().cloned());
         let spoken = self
@@ -589,6 +643,7 @@ impl Announcer {
 
         self.last_spoke = Some(now);
         self.minute.push_back(now);
+        self.speaking = true;
 
         let mut out: Vec<Verdict> = Vec::with_capacity(cands.len() + 1);
         if had_backlog {
@@ -627,6 +682,19 @@ impl Announcer {
             }
         }
         out
+    }
+
+    /// The child process spawned for the last `speaking` verdict has exited
+    /// — successfully or not (VOX-N02/Important review finding). The caller
+    /// (`main.rs`) MUST call this exactly once per `speaking` verdict, from
+    /// the `spawn_blocking` closure's tail, regardless of `speak_blocking`'s
+    /// `Result`, or `gate` will never pop `pending` again. A timer is
+    /// deliberately not used instead: ElevenLabs synthesis + `afplay`
+    /// latency varies and routinely exceeds `VOX_COOLDOWN_MS`, which is what
+    /// let two `agent-voice say` processes overlap before this guard
+    /// existed.
+    pub fn speech_finished(&mut self) {
+        self.speaking = false;
     }
 }
 
@@ -1094,9 +1162,13 @@ mod tests {
         assert_eq!(Suppress::RateCeiling.reason(), "rate ceiling reached");
         assert_eq!(Suppress::Unavailable.reason(), "agent-voice unavailable");
         assert_eq!(Suppress::Disabled.reason(), "agent-voice disabled");
+        assert_eq!(
+            Suppress::Speaking.reason(),
+            "previous utterance still playing"
+        );
 
         // The test's name promises distinctness (VOX-F08: "no generic
-        // 'skipped'") — assert that property directly, not just the six
+        // 'skipped'") — assert that property directly, not just the seven
         // literals above, so a future copy-paste collision between two
         // variants (e.g. Coalesced's string reused for RateCeiling) fails on
         // the stated property rather than by accident of a literal mismatch.
@@ -1107,13 +1179,14 @@ mod tests {
             Suppress::RateCeiling,
             Suppress::Unavailable,
             Suppress::Disabled,
+            Suppress::Speaking,
         ]
         .into_iter()
         .map(Suppress::reason)
         .collect();
         assert_eq!(
             reasons.len(),
-            6,
+            7,
             "every variant must have a distinct reason"
         );
     }
@@ -1591,9 +1664,61 @@ mod tests {
         let mut a = Announcer::new();
         let t0 = Instant::now();
         a.gate(vec![cand("Coder", "Lease expired", None)], t0);
+        // The child process for that utterance has exited by the time the
+        // next candidate arrives — without this, the in-flight guard (not
+        // the cooldown timer) would be what's under test below.
+        a.speech_finished();
         let after = t0 + Duration::from_millis(VOX_COOLDOWN_MS + 1);
         let out = a.gate(vec![cand("Worker", "Agent down", None)], after);
         assert!(out[0].suppressed.is_none(), "cooldown elapsed → speaks");
+    }
+
+    #[test]
+    fn gate_does_not_pop_pending_while_a_child_process_is_still_speaking() {
+        // Important review finding: `gate`'s cooldown was measured purely
+        // from `last_spoke`, stamped at GATE time — not at child-process
+        // exit. `agent-voice say` (ElevenLabs synthesis + `afplay`)
+        // routinely runs longer than `VOX_COOLDOWN_MS` (2.5s). Concretely:
+        // mute for a long stretch while alerts pile up in `pending`, then
+        // unmute — the watcher's ~1s failsafe tick now calls `gate`
+        // unconditionally even on an empty batch (the fix directly above
+        // this one), so every ~1s a NEW backlog item could be popped and
+        // handed to `spawn_blocking` while the previous one was still
+        // actually playing: two overlapping, both-paid ElevenLabs calls.
+        // This test proves `gate` will not report a second `speaking`
+        // verdict — i.e. will not pop `pending` — no matter how much
+        // wall-clock time has passed, until `speech_finished()` confirms the
+        // child process has actually exited.
+        let mut a = Announcer::new();
+        let t0 = Instant::now();
+        let first = a.gate(vec![cand("Coder", "Lease expired", None)], t0);
+        assert_eq!(first.len(), 1);
+        assert!(first[0].suppressed.is_none(), "first candidate speaks");
+
+        // Long past the cooldown window — but the child process has not
+        // exited (`speech_finished()` not yet called).
+        let well_past_cooldown = t0 + Duration::from_millis(VOX_COOLDOWN_MS * 10);
+        let second = a.gate(vec![cand("Worker", "Agent down", None)], well_past_cooldown);
+        assert_eq!(second.len(), 1);
+        assert_eq!(
+            second[0].suppressed,
+            Some(Suppress::Speaking),
+            "must not start a second, overlapping speech while the first is \
+             still in flight, even though the fixed cooldown window has long \
+             since elapsed"
+        );
+
+        // The real child process exits.
+        a.speech_finished();
+
+        // No NEW candidate arrives — mirrors the watcher's ordinary empty
+        // tick (VOX-F03: a backlog built up while gated must flush promptly
+        // once the gate lifts, not wait for an unrelated new candidate).
+        let third = a.gate(Vec::new(), well_past_cooldown + Duration::from_millis(1));
+        assert_eq!(third.len(), 1);
+        assert!(third[0].suppressed.is_none());
+        assert_eq!(third[0].candidate.agent_id, "x"); // cand()'s fixed id
+        assert!(third[0].utterance.starts_with("Worker. Agent down."));
     }
 
     #[test]
@@ -1682,6 +1807,9 @@ mod tests {
             "coalescing must not move the cooldown clock"
         );
 
+        // The original utterance's child process has since exited.
+        a.speech_finished();
+
         // Cooldown measured from the ORIGINAL speak time still elapses on
         // schedule and releases the backlog.
         let after = t0 + Duration::from_millis(VOX_COOLDOWN_MS + 1);
@@ -1713,7 +1841,13 @@ mod tests {
             let t = t0 + Duration::from_millis((VOX_COOLDOWN_MS + 10) * (i as u64 + 1));
             let out = a.gate(vec![cand("Coder", "Lease expired", None)], t);
             match out[0].suppressed {
-                None => spoken += 1,
+                None => {
+                    spoken += 1;
+                    // Simulate the child process exiting promptly — this
+                    // test isolates the rate ceiling, not the in-flight
+                    // guard (which has its own dedicated test).
+                    a.speech_finished();
+                }
                 Some(s) => assert_eq!(s, Suppress::RateCeiling),
             }
         }
@@ -1780,6 +1914,9 @@ mod tests {
             );
             assert_eq!(out[0].suppressed, Some(Suppress::Coalesced));
         }
+
+        // The FIRST utterance's child process has since exited.
+        a.speech_finished();
 
         // Cooldown elapses: the oldest backlogged item speaks, with a tail
         // naming ALL FOUR still-queued events — not zero, and not just
