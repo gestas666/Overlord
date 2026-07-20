@@ -18,6 +18,8 @@ vi.mock("../api", () => ({
   pickFolder: vi.fn(async () => null),
   personaImage: vi.fn(async () => null),
   setSelectedHero: vi.fn(),
+  announcerStatus: vi.fn(async () => ({ available: true, reason: null, muted: false })),
+  setAnnouncerMuted: vi.fn(async () => {}),
 }));
 
 beforeEach(() => {

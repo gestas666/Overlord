@@ -3,7 +3,10 @@
 // Ports the mockup header markup + class names verbatim so the ported theme.css
 // styles it identically. A stale chip appears when the watcher goes silent.
 
+import { useState } from "react";
 import { useGui } from "../store";
+import VoxStrip from "./VoxStrip";
+import VoiceLog from "./VoiceLog";
 
 /** Format a millisecond mission clock as `hh:mm:ss` (spec GUI-F09). */
 function formatClock(ms: number): string {
@@ -19,6 +22,7 @@ export default function TopNav() {
   const setView = useGui((s) => s.setView);
   const conn = useGui((s) => s.conn);
   const objective = useGui((s) => s.arena?.objective);
+  const [logOpen, setLogOpen] = useState(false);
 
   return (
     <header className="head">
@@ -72,6 +76,13 @@ export default function TopNav() {
           <span className="glyph">▦</span>Deck<span className="k">[4]</span>
         </button>
       </nav>
+
+      <VoxStrip onOpenLog={() => setLogOpen((v) => !v)} />
+      {logOpen ? (
+        <div className="voxlog-pop">
+          <VoiceLog onClose={() => setLogOpen(false)} />
+        </div>
+      ) : null}
 
       <div className="hud">
         <div className="cell">

@@ -1249,9 +1249,17 @@ button.es:hover{color:var(--amber)}
 .loadout-editor .df .ghost:hover{color:var(--ink);border-color:var(--accent)}
 
 /* ---- THE VOX STRIP (new in P3d) ----------------------------------- */
+/* `flex:1 1 368px` (not `0 0`, Task 16 fix): once mounted as permanent
+ * `.head` chrome (D4) the strip competes for row space with `.brand`/`.tabs`/
+ * `.hud` — measured overflow of ~80px at 1440px wide with a non-shrinking
+ * 368px box, silently clipped by `body{overflow:hidden}` (VOX-N10 violation).
+ * `.body{flex:1;min-width:0}` and `.line`'s `text-overflow:ellipsis` below
+ * were already built to degrade gracefully; only this outer rule was pinning
+ * the box rigid. `min-width:220px` keeps the face/wave/mute plus a legible
+ * sliver of label+line even when squeezed. */
 .vox{display:flex;align-items:center;gap:9px;padding:4px 4px 4px 5px;
   border:1px solid var(--line);background:rgba(108,200,255,.045);
-  width:368px;flex:0 0 368px;position:relative;transition:.28s var(--ease)}
+  width:368px;flex:1 1 368px;min-width:220px;position:relative;transition:.28s var(--ease)}
 .vox:hover{border-color:rgba(108,200,255,.34);background:rgba(108,200,255,.075)}
 
 /* the announcer's face — same hexagon clip as the brand sigil so it reads
@@ -1364,3 +1372,6 @@ button.es:hover{color:var(--amber)}
 .voicelog .close{margin-left:8px;font-family:var(--mono);font-size:11px;color:var(--dim);
   padding:4px 8px;border:1px solid var(--line2)}
 .voicelog .close:hover{color:var(--ink);border-color:var(--accent)}
+
+/* Voice Log popover — anchored under the VOX strip in the header chrome. */
+.voxlog-pop{position:absolute;top:100%;right:22px;z-index:40;width:min(560px,calc(100vw - 44px))}

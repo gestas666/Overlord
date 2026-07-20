@@ -36,6 +36,8 @@ vi.mock("../api", () => ({
     },
   })),
   listTeams: vi.fn(async () => ["dev", "duo"]),
+  announcerStatus: vi.fn(async () => ({ available: true, reason: null, muted: false })),
+  setAnnouncerMuted: vi.fn(async () => {}),
 }));
 
 const live = (a: Arena, isLive: boolean): Arena => ({
