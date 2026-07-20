@@ -71,7 +71,17 @@ export default function VoxStrip({ onOpenLog }: { onOpenLog?: () => void }) {
         {face ? <img src={face} alt="" /> : null}
         <div className="eyes" />
       </div>
-      <div className="body">
+      {/* Named "txt", not the mockup's bare "body" (gui/design/vox-strip.html
+          has no global `.body` rule so it looked fine there): theme.css's
+          app-shell rule `.body{grid-area:body;display:grid;grid-template-
+          columns:246px 1fr}` (theme.css:171) matches ANY element with class
+          "body" on the page, not just the shell's own body column. With this
+          div named "body" it silently became a 2-column grid — the .lab
+          column pinned to 246px (overflowing its parent) and the .line
+          column collapsed to 0px, i.e. invisible — at every width narrower
+          than ~1600px. Renaming sidesteps the collision entirely rather than
+          trying to out-specificity a rule this component doesn't own. */}
+      <div className="txt">
         <div className="lab">
           VOX <span className="state">{STATE_LABEL[state]}</span>
         </div>

@@ -1,4 +1,6 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import VoxStrip from "./VoxStrip";
@@ -190,5 +192,83 @@ describe("VoxStrip", () => {
     const btn = screen.getByRole("button", { name: /mute announcer/i });
     await userEvent.click(btn);
     await waitFor(() => expect(announcerStatus).toHaveBeenCalledTimes(1));
+  });
+});
+
+// Review findings (Task 16, Critical + Important): jsdom has no layout
+// engine, so it can't reproduce the pixel-overflow the reviewer measured in
+// a real browser — but jsdom's `getComputedStyle` DOES run the real CSS
+// cascade (via nwsapi/cssstyle) against an actual `<style>` tag, which is
+// exactly what these two bugs are: cascade/specificity defects, not layout
+// defects. Loading the real, shipped theme.css (not a hand-copied excerpt,
+// so a future edit to either file can't silently drift the other out of
+// sync) and reading `getComputedStyle` off the real rendered component
+// catches both without a browser.
+describe("VoxStrip CSS regressions against the real theme.css (Task 16 review)", () => {
+  const themeCss = readFileSync(path.resolve(__dirname, "../theme.css"), "utf8");
+  let styleEl: HTMLStyleElement;
+
+  beforeEach(() => {
+    styleEl = document.createElement("style");
+    styleEl.textContent = themeCss;
+    document.head.appendChild(styleEl);
+  });
+
+  afterEach(() => {
+    styleEl.remove();
+  });
+
+  it("the strip's text column is not named `body`, so it can never collide with the app-shell's global `.body{display:grid}` rule", () => {
+    render(<VoxStrip />);
+    // The literal regression: theme.css:171 defines an app-shell rule
+    // `.body{grid-area:body;display:grid;grid-template-columns:246px 1fr}`
+    // that matches ANY element with class "body" on the page, not just the
+    // shell's own body column. VoxStrip used to render its text wrapper as
+    // `<div className="body">`, which the app-shell rule silently turned
+    // into a 2-column grid: the `.lab` row pinned to a rigid 246px track
+    // (overflowing its parent) and `.line` — the announcer's utterance —
+    // collapsed to the 0px track, i.e. invisible, below ~1600px viewport
+    // width. Guard the exact fix (the rename) directly.
+    expect(strip().querySelector(".body")).toBeNull();
+
+    // And confirm the fix actually neutralises the collision mechanism, not
+    // just the class name: the real text-wrapper element must resolve as a
+    // normal block box, not the app-shell's grid.
+    const txt = screen.getByText(/standing by/i).parentElement as HTMLElement;
+    const cs = getComputedStyle(txt);
+    expect(cs.display).not.toBe("grid");
+    expect(cs.gridTemplateColumns).not.toBe("246px 1fr");
+  });
+
+  it("demonstrates the collision this fix prevents: an element named `body` inside `.vox` DOES get pinned to the app-shell's 246px/0px grid track", () => {
+    // Not exercising VoxStrip itself — a direct, isolated demonstration that
+    // the app-shell rule this bug collides with is real and still present
+    // in the shipped theme.css, so this test only stays green as long as
+    // the collision mechanism (and thus the need for the rename) exists.
+    const vox = document.createElement("div");
+    vox.className = "vox";
+    const body = document.createElement("div");
+    body.className = "body";
+    vox.appendChild(body);
+    document.body.appendChild(vox);
+    const cs = getComputedStyle(body);
+    expect(cs.display).toBe("grid");
+    expect(cs.gridTemplateColumns).toBe("246px 1fr");
+    vox.remove();
+  });
+
+  it("the strip has no flex-grow, so it cannot swallow the tablist's auto-margin centering space at wide viewports", () => {
+    render(<VoxStrip />);
+    const cs = getComputedStyle(strip());
+    // flex-grow is resolved before auto-margin distribution: a non-zero
+    // grow here lets .vox eat 100% of the header row's free space at wide
+    // viewports (measured 736px @1920, 1376px @2560 with `flex:1 1 368px`),
+    // starving `.tabs{margin-left:auto;margin-right:auto}` of any space to
+    // center in. 368px is the design width (gui/design/vox-strip.html); the
+    // strip may still shrink (flex-shrink:1) to cure the ~80px overflow
+    // measured at 1440px, it must just never grow past its preferred size.
+    expect(cs.flexGrow).toBe("0");
+    expect(cs.flexShrink).toBe("1");
+    expect(cs.flexBasis).toBe("368px");
   });
 });

@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import App from "./App";
 import { useGui } from "./store";
 import type { Arena } from "./types";
@@ -52,6 +52,17 @@ describe("App shell", () => {
         document.querySelector(".vox"),
         `VOX strip missing in the ${view} view`,
       ).toBeTruthy();
+      // Review finding (Task 16): the prior assertion was view-independent
+      // (TopNav renders unconditionally), so a silently-failed setView would
+      // still pass every iteration. Assert the view actually switched too.
+      // Scoped to the "Views" tablist specifically — Arena's own Feed
+      // subtabs (Chronicle/Objective Board) also use role="tab", so an
+      // unscoped query matches more than one selected tab while on Arena.
+      const viewTabs = within(screen.getByRole("tablist", { name: /views/i }));
+      expect(
+        viewTabs.getByRole("tab", { selected: true }),
+        `tablist did not select the ${view} tab`,
+      ).toHaveAttribute("id", `tab-${view}`);
     }
   });
 });

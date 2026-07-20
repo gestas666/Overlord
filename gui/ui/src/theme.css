@@ -1249,17 +1249,24 @@ button.es:hover{color:var(--amber)}
 .loadout-editor .df .ghost:hover{color:var(--ink);border-color:var(--accent)}
 
 /* ---- THE VOX STRIP (new in P3d) ----------------------------------- */
-/* `flex:1 1 368px` (not `0 0`, Task 16 fix): once mounted as permanent
+/* `flex:0 1 368px` (shrink only, Task 16 fix): once mounted as permanent
  * `.head` chrome (D4) the strip competes for row space with `.brand`/`.tabs`/
  * `.hud` — measured overflow of ~80px at 1440px wide with a non-shrinking
  * 368px box, silently clipped by `body{overflow:hidden}` (VOX-N10 violation).
- * `.body{flex:1;min-width:0}` and `.line`'s `text-overflow:ellipsis` below
- * were already built to degrade gracefully; only this outer rule was pinning
- * the box rigid. `min-width:220px` keeps the face/wave/mute plus a legible
- * sliver of label+line even when squeezed. */
+ * `.txt{flex:1;min-width:0}` and `.line`'s `text-overflow:ellipsis` below
+ * degrade gracefully once the class-collision bug above them is fixed (see
+ * `.vox .txt`); only this outer rule was pinning the box rigid. Deliberately
+ * NO flex-grow: grow is resolved before `.tabs`'s auto-margin centering, so
+ * `flex:1 1 368px` (an earlier version of this fix) let `.vox` swallow all
+ * positive free space at wide viewports (736px @1920, 1376px @2560) while
+ * starving `.tabs{margin-left:auto;margin-right:auto}` of any room to
+ * center — `0 1 368px` keeps 368px as the preferred/default size (matching
+ * the mockup and `VoxStrip.test.tsx`'s standalone renders) and never grows
+ * past it. `min-width:220px` keeps the face/wave/mute plus a legible sliver
+ * of label+line even when squeezed. */
 .vox{display:flex;align-items:center;gap:9px;padding:4px 4px 4px 5px;
   border:1px solid var(--line);background:rgba(108,200,255,.045);
-  width:368px;flex:1 1 368px;min-width:220px;position:relative;transition:.28s var(--ease)}
+  width:368px;flex:0 1 368px;min-width:220px;position:relative;transition:.28s var(--ease)}
 .vox:hover{border-color:rgba(108,200,255,.34);background:rgba(108,200,255,.075)}
 
 /* the announcer's face — same hexagon clip as the brand sigil so it reads
@@ -1273,7 +1280,7 @@ button.es:hover{color:var(--amber)}
 .vox .face .eyes{position:absolute;inset:0;opacity:0;transition:opacity .18s;
   background:radial-gradient(ellipse 42% 12% at 50% 44%,rgba(140,220,255,.95),transparent 70%)}
 
-.vox .body{flex:1;min-width:0}
+.vox .txt{flex:1;min-width:0}
 .vox .lab{display:flex;align-items:center;gap:6px;font-size:8.5px;letter-spacing:.26em;
   text-transform:uppercase;color:var(--faint);font-weight:700}
 .vox .lab .state{color:var(--vox)}
@@ -1329,6 +1336,33 @@ button.es:hover{color:var(--amber)}
   .vox[data-state="speaking"] .wave i,
   .vox[data-state="speaking"] .face .eyes{animation:none}
   .vox[data-state="speaking"] .wave i{height:8px}
+}
+
+/* header narrow degrade (Task 16 review fix, VOX-N10) — once the VOX strip
+ * is permanent `.head` chrome, `.brand`+`.tabs`+`.vox`+`.hud`'s combined
+ * preferred widths no longer fit the row below ~1375px: measured (headless
+ * Chrome, real theme.css, real header markup) `.head.scrollWidth -
+ * .head.clientWidth` = 99px @1280, 283px @1120, 379px @1024 — silently
+ * clipped by `body{overflow:hidden}` (no scrollbar), taking the Mission
+ * Clock cell off-screen entirely at the low end. `.tab`'s hotkey hint is
+ * decorative (the label text still carries the binding) so it's the first
+ * to go; padding comes down next; the three min-width floors (`.brand`,
+ * `.vox`, `.hud`) relax last so every section still has a legible sliver
+ * rather than clipping outright (VOX-N10: truncate/ellipsize, never
+ * overflow — `.vox .line`'s existing `text-overflow:ellipsis` and `.hud`'s
+ * short cell values both degrade cleanly at these floors). Threshold is
+ * 1400px, not the app's existing 1200px narrow-degrade breakpoint below,
+ * because the deficit already starts around 1375px, well above where that
+ * block engages. Placed after the base `.tab`/`.brand`/`.hud`/`.vox` rules
+ * (not up near the 1200px block) so equal-specificity cascade order
+ * actually lets these overrides win. Verified 0px overflow and a fully
+ * on-screen Mission Clock at 1024/1120/1280/1375px with this rule active. */
+@media (max-width:1400px){
+  .tab{padding:9px 14px}
+  .tab .k{display:none}
+  .vox{min-width:150px}
+  .brand{min-width:170px}
+  .hud{min-width:170px}
 }
 
 /* ---- THE VOICE LOG panel (new in P3d, Task 15) --------------------
