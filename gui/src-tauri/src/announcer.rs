@@ -209,7 +209,10 @@ impl Announcer {
             out.push(Candidate {
                 agent_id,
                 agent_name,
-                verb: "Mission complete".to_string(),
+                // Derived from the same chronicle map speech uses everywhere
+                // else (VOX-N03), rather than an independently authored
+                // literal that could silently drift from `verb_of`.
+                verb: sentence_case(crate::dto::verb_of_public("task_done").0),
                 task_title: None,
                 severity: "ok".to_string(),
             });
@@ -567,6 +570,46 @@ mod tests {
     }
 
     #[test]
+    fn sentence_case_capitalizes_only_the_first_letter() {
+        // Direct pin on the helper: `verb_of` yells in caps for the chronicle,
+        // speech wants sentence case, and there was no test tying the two.
+        assert_eq!(sentence_case("LEASE EXPIRED"), "Lease expired");
+        assert_eq!(sentence_case("FAILED"), "Failed");
+        assert_eq!(sentence_case("LOOP GUARD"), "Loop guard");
+        assert_eq!(sentence_case(""), "");
+    }
+
+    #[test]
+    fn observe_events_verb_comes_from_verb_of_not_a_second_map() {
+        // T-06/VOX-N03: the spoken verb must be derived from dto::verb_of via
+        // sentence_case — not an independently authored string — and severity
+        // must distinguish task_fail (danger) from the two warn-level kinds.
+        // Without this, mutating sentence_case to the identity function,
+        // returning an empty verb, or inverting the danger/warn arms would
+        // all leave every other announcer test green.
+        let mut a = Announcer::new();
+        let cases = [
+            ("task_fail", "Failed", "danger"),
+            ("lease_expired", "Lease expired", "warn"),
+            ("loop_break", "Loop guard", "warn"),
+        ];
+        for (kind, expected_verb, expected_severity) in cases {
+            let out = a.observe_events(&[feed(kind, Some("coder-1"))]);
+            assert_eq!(out.len(), 1, "{kind} should be eligible");
+            assert_eq!(
+                out[0].verb,
+                sentence_case(crate::dto::verb_of_public(kind).0),
+                "{kind} verb must equal sentence_case(verb_of(kind)), not a second map"
+            );
+            assert_eq!(out[0].verb, expected_verb, "{kind} verb literal drifted");
+            assert_eq!(
+                out[0].severity, expected_severity,
+                "{kind} severity mismatched"
+            );
+        }
+    }
+
+    #[test]
     fn objective_complete_fires_once_on_the_edge_only() {
         // VOX-F02c. Latched so a stable completed board does not repeat.
         let mut a = Announcer::new();
@@ -598,5 +641,26 @@ mod tests {
         assert!(a
             .observe_snapshot(&crate::dto::test_support::empty_arena())
             .is_empty());
+    }
+
+    #[test]
+    fn objective_complete_is_attributed_to_the_orchestrator_when_present() {
+        // Every other objective-complete test uses `empty_arena()`, whose
+        // roster is empty, so only the ("", "Herd") fallback ever ran. This
+        // pins the `class == "orchestrator"` branch: a typo in the predicate,
+        // or switching to a different roster field, must fail here.
+        let mut a = Announcer::new();
+        let mut orch = card("orchestrator-1", "Overlord", None);
+        orch.class = "orchestrator".into();
+
+        let mut done = crate::dto::test_support::empty_arena();
+        done.objective.done = 1;
+        done.objective.total = 1;
+        done.roster = vec![orch];
+
+        let out = a.observe_snapshot(&done);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].agent_id, "orchestrator-1");
+        assert_eq!(out[0].agent_name, "Overlord");
     }
 }
