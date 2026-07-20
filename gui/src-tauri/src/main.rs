@@ -12,30 +12,116 @@ mod watcher;
 use announcer::Availability;
 use appstate::{load_prefs, push_recent, save_prefs, AppPrefs};
 use drover::util::fmt_ago;
-use dto::{build_arena_dto, feed_item, ArenaDto, FeedItemDto, BACKFILL_CAP};
+use dto::{
+    build_arena_dto, feed_item, AnnounceDto as ArenaAnnounce, ArenaDto, FeedItemDto, BACKFILL_CAP,
+};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 use watcher::{spawn_watcher, EventSink, WatcherHandle};
 
 struct Gui {
     watcher: Mutex<Option<WatcherHandle>>,
     data_dir: PathBuf,
+    pub vox: Arc<Mutex<announcer::Announcer>>,
 }
 
-struct TauriSink(AppHandle);
+/// Map an announcer verdict to the wire DTO. `ts` is wall-clock millis so the
+/// Voice Log can stamp rows without deriving anything itself.
+fn announce_dto(v: &announcer::Verdict) -> ArenaAnnounce {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    ArenaAnnounce {
+        state: if v.suppressed.is_none() {
+            "speaking"
+        } else {
+            "suppressed"
+        }
+        .into(),
+        utterance: v.utterance.clone(),
+        verb: v.candidate.verb.clone(),
+        agent: v.candidate.agent_id.clone(),
+        severity: v.candidate.severity.clone(),
+        suppressed_reason: v.suppressed.map(|s| s.reason().to_string()),
+        ts: now,
+    }
+}
+
+/// The production sink: pushes DTOs to the webview AND drives the announcer.
+///
+/// The announcer hooks here rather than inside `watcher.rs` because this is the
+/// one place that already receives both halves of a tick (the ArenaDto and the
+/// FeedItemDto batch) and holds the AppHandle needed to emit. `watcher.rs` stays
+/// untouched.
+struct TauriSink {
+    app: AppHandle,
+    vox: Arc<Mutex<announcer::Announcer>>,
+    voice_bin: Option<PathBuf>,
+}
+
+impl TauriSink {
+    /// Gate a batch of candidates, emit one `announce` per verdict, and speak
+    /// the one that survived — on the blocking pool, never on this thread
+    /// (VOX-N02: the watcher poll must not wait on ElevenLabs).
+    fn announce(&self, cands: Vec<announcer::Candidate>) {
+        if cands.is_empty() {
+            return;
+        }
+        let verdicts = {
+            let Ok(mut vox) = self.vox.lock() else {
+                return;
+            };
+            vox.gate(cands, std::time::Instant::now())
+        };
+        for v in &verdicts {
+            let _ = self.app.emit("announce", announce_dto(v));
+        }
+        let Some(bin) = self.voice_bin.clone() else {
+            return;
+        };
+        let Some(spoken) = verdicts.into_iter().find(|v| v.suppressed.is_none()) else {
+            return;
+        };
+        let app = self.app.clone();
+        let vox = self.vox.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let result = speak_blocking(&bin, &spoken.utterance);
+            if let Err(reason) = &result {
+                if let Ok(mut v) = vox.lock() {
+                    v.availability = Availability::Unavailable(reason.clone());
+                }
+            }
+            // Playback finished (or failed): return the strip to rest. The
+            // SPEAKING state is driven by process exit, not a timer, because
+            // synthesis latency varies (§9).
+            let _ = app.emit("announce_done", result.err());
+        });
+    }
+}
 
 impl EventSink for TauriSink {
     fn snapshot(&self, dto: &ArenaDto) {
-        let _ = self.0.emit("snapshot", dto);
+        let _ = self.app.emit("snapshot", dto);
+        let cands = match self.vox.lock() {
+            Ok(mut vox) => vox.observe_snapshot(dto, std::time::Instant::now()),
+            Err(_) => Vec::new(),
+        };
+        self.announce(cands);
     }
     fn events(&self, batch: &[FeedItemDto]) {
-        let _ = self.0.emit("events", batch);
+        let _ = self.app.emit("events", batch);
+        let cands = match self.vox.lock() {
+            Ok(mut vox) => vox.observe_events(batch),
+            Err(_) => Vec::new(),
+        };
+        self.announce(cands);
     }
     fn error(&self, message: &str) {
-        let _ = self.0.emit("watcher_error", message);
+        let _ = self.app.emit("watcher_error", message);
     }
 }
 
@@ -123,10 +209,22 @@ fn open_workspace(
     if let Some(old) = slot.take() {
         old.stop();
     }
+    let voice_bin = resolve_agent_voice_bin(&gui).ok();
+    let vox = gui.vox.clone();
+    // No announcer state survives a workspace change (VOX-F03): a standing
+    // alert onset or coalesced backlog from the OLD workspace must not leak
+    // into the new one's first ticks.
+    if let Ok(mut v) = vox.lock() {
+        v.reset();
+    }
     *slot = Some(spawn_watcher(
         workspace.clone(),
         backfill_max,
-        Box::new(TauriSink(app)),
+        Box::new(TauriSink {
+            app,
+            vox,
+            voice_bin,
+        }),
     ));
 
     let mut prefs = load_prefs(&gui.data_dir);
@@ -164,7 +262,49 @@ fn set_announcer_muted(gui: State<'_, Gui>, muted: bool) -> bool {
     let mut prefs = load_prefs(&gui.data_dir);
     prefs.announcer_muted = muted;
     save_prefs(&gui.data_dir, &prefs);
+    if let Ok(mut v) = gui.vox.lock() {
+        v.muted = muted;
+    }
     muted
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct AnnouncerStatus {
+    available: bool,
+    reason: Option<String>,
+    muted: bool,
+}
+
+/// Re-probe the backend and report it (spec §10). Called on mount and after a
+/// failure — never on a timer (VOX-N05: no retry storm).
+#[tauri::command]
+fn announcer_status(gui: State<'_, Gui>) -> AnnouncerStatus {
+    let availability = match resolve_agent_voice_bin(&gui) {
+        Ok(bin) => probe_agent_voice(&bin),
+        Err(e) => Availability::Unavailable(e),
+    };
+    let muted = load_prefs(&gui.data_dir).announcer_muted;
+    if let Ok(mut v) = gui.vox.lock() {
+        v.availability = availability.clone();
+        v.muted = muted;
+    }
+    match availability {
+        Availability::Ready => AnnouncerStatus {
+            available: true,
+            reason: None,
+            muted,
+        },
+        Availability::Disabled => AnnouncerStatus {
+            available: false,
+            reason: Some("agent-voice is disabled".into()),
+            muted,
+        },
+        Availability::Unavailable(r) => AnnouncerStatus {
+            available: false,
+            reason: Some(r),
+            muted,
+        },
+    }
 }
 
 /// Token-free supervisor verbs the GUI may shell out (spec D9). Maps a stable
@@ -525,10 +665,28 @@ fn main() {
                 .path()
                 .app_data_dir()
                 .expect("no app-data dir on this platform");
-            app.manage(Gui {
+            let gui = Gui {
                 watcher: Mutex::new(None),
                 data_dir,
-            });
+                vox: Arc::new(Mutex::new(announcer::Announcer::new())),
+            };
+            // Seed the announcer's mute flag and probe agent-voice once at
+            // startup — never a startup DEPENDENCY (VOX-N05): a missing or
+            // broken binary degrades to an honest Unavailable, not a failure
+            // to launch. `announcer_status` re-probes later, on mount.
+            let voice_bin = resolve_agent_voice_bin(&gui).ok();
+            let availability = match &voice_bin {
+                Some(bin) => probe_agent_voice(bin),
+                None => Availability::Unavailable(
+                    "Couldn't find the agent-voice CLI — set its path in settings or add it to PATH"
+                        .into(),
+                ),
+            };
+            if let Ok(mut v) = gui.vox.lock() {
+                v.muted = load_prefs(&gui.data_dir).announcer_muted;
+                v.availability = availability;
+            }
+            app.manage(gui);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -537,6 +695,7 @@ fn main() {
             persona_image,
             set_selected_hero,
             set_announcer_muted,
+            announcer_status,
             herd_action,
             save_team,
             save_loadout,
@@ -847,6 +1006,62 @@ mod deck_tests {
     }
 
     #[test]
+    fn verdicts_map_to_announce_dtos_with_honest_states() {
+        use announcer::{Announcer, Suppress};
+        let mut a = Announcer::new();
+        // Prime the announcer on an alert-free baseline first (VOX-F02c): the
+        // very first `observe_snapshot` call always adopts whatever it sees
+        // as silent baseline state rather than announcing it (see
+        // `announcer::tests::the_first_observation_after_construction_primes_silently`),
+        // so the lease alert below must arrive on the SECOND observation to
+        // be a genuine transition and actually produce a candidate.
+        a.observe_snapshot(
+            &crate::dto::test_support::empty_arena(),
+            std::time::Instant::now(),
+        );
+
+        let mut arena = crate::dto::test_support::empty_arena();
+        arena.alerts = vec![crate::dto::AlertDto {
+            severity: "warn".into(),
+            agent: "coder-1".into(),
+            kind: "lease".into(),
+            head: "coder-1 lease".into(),
+            body: String::new(),
+        }];
+
+        let cands = a.observe_snapshot(&arena, std::time::Instant::now());
+        let verdicts = a.gate(cands, std::time::Instant::now());
+        let dtos: Vec<_> = verdicts.iter().map(announce_dto).collect();
+
+        assert_eq!(dtos.len(), 1);
+        assert_eq!(dtos[0].state, "speaking");
+        assert_eq!(dtos[0].verb, "Lease expiring");
+        assert_eq!(dtos[0].agent, "coder-1");
+        assert!(dtos[0].suppressed_reason.is_none());
+
+        // A muted verdict maps to the muted state and carries its reason.
+        a.muted = true;
+        let cands2 = a.observe_events(&[crate::dto::FeedItemDto {
+            id: 2,
+            ts: 0,
+            ago: String::new(),
+            kind: "lease_expired".into(),
+            verb: "LEASE EXPIRED".into(),
+            color_class: String::new(),
+            agent: Some("coder-1".into()),
+            detail: None,
+            task_id: None,
+        }]);
+        let v2 = a.gate(cands2, std::time::Instant::now());
+        let d2 = announce_dto(&v2[0]);
+        assert_eq!(d2.state, "suppressed");
+        assert_eq!(
+            d2.suppressed_reason.as_deref(),
+            Some(Suppress::Muted.reason())
+        );
+    }
+
+    #[test]
     fn resolve_agent_voice_bin_reads_the_agent_voice_prefs_field_not_drover_path() {
         // resolve_agent_voice_bin's body is a copy of resolve_drover_bin
         // differing only by name/prefs-field; neither had a test, so a
@@ -871,6 +1086,7 @@ mod deck_tests {
         let gui = Gui {
             watcher: Mutex::new(None),
             data_dir,
+            vox: Arc::new(Mutex::new(announcer::Announcer::new())),
         };
         assert_eq!(resolve_agent_voice_bin(&gui).unwrap(), bin);
     }

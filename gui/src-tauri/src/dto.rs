@@ -553,6 +553,20 @@ pub fn build_arena_dto(snap: &Snapshot, workspace: &Path) -> ArenaDto {
     }
 }
 
+/// One announcer decision, pushed to the webview on the `announce` channel.
+/// The webview renders this — it composes nothing (spec D3 / VOX-N03).
+#[derive(Debug, Clone, Serialize)]
+pub struct AnnounceDto {
+    /// "speaking" | "suppressed"
+    pub state: String,
+    pub utterance: String,
+    pub verb: String,
+    pub agent: String,
+    pub severity: String,
+    pub suppressed_reason: Option<String>,
+    pub ts: i64,
+}
+
 /// Test-only DTO builders shared across modules (announcer tests build minimal
 /// arenas rather than standing up a real workspace).
 #[cfg(test)]
