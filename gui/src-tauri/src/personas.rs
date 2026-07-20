@@ -10,6 +10,26 @@ use base64::Engine;
 use drover::roles::canonical_role;
 use std::path::Path;
 
+/// Reserved keys for the announcer's own art (spec D6). Prefixed and
+/// underscore-wrapped so no role name can collide, and resolved BEFORE the
+/// workspace manifest so a personas.yml cannot repaint the console's own face.
+pub const VOX_AVATAR_KEY: &str = "__vox__";
+pub const VOX_BOOTH_KEY: &str = "__vox_booth__";
+
+fn announcer_asset(key: &str) -> Option<(&'static str, &'static [u8])> {
+    match key {
+        VOX_AVATAR_KEY => Some((
+            "image/png",
+            include_bytes!("../../../assets/announcer/vox-avatar.png"),
+        )),
+        VOX_BOOTH_KEY => Some((
+            "image/jpeg",
+            include_bytes!("../../../assets/announcer/vox-booth.jpg"),
+        )),
+        _ => None,
+    }
+}
+
 /// Bundled defaults — same files `drover/assets/personas/` ships in-repo.
 fn bundled(role: &str) -> Option<(&'static str, &'static [u8])> {
     match role {
@@ -56,6 +76,11 @@ fn data_url(mime: &str, bytes: &[u8]) -> String {
 
 /// Resolve the display image for `class` against a workspace.
 pub fn persona_data_url(workspace: &Path, class: &str) -> Option<String> {
+    // Announcer art short-circuits: it is chrome, not a roster persona, and is
+    // deliberately not overridable from a workspace manifest (VOX-F09/D6).
+    if let Some((mime, bytes)) = announcer_asset(class) {
+        return Some(data_url(mime, bytes));
+    }
     let role = canonical_role(class);
     let personas = drover::personas::load(workspace);
     if let Some(rel) = personas.get(role).and_then(|p| p.image.as_deref()) {
@@ -142,5 +167,35 @@ mod tests {
     #[test]
     fn unknown_role_without_bundle_is_none() {
         assert!(persona_data_url(&tmp_ws(), "cto").is_none());
+    }
+
+    #[test]
+    fn the_announcer_keys_serve_the_vox_art() {
+        // VOX-F09/D6: the announcer is NOT a roster persona — it is reached by
+        // reserved keys so no role can ever collide with it, and no workspace
+        // personas.yml can override the console's own face.
+        let ws = tmp_ws();
+        let avatar = persona_data_url(&ws, "__vox__").expect("announcer avatar");
+        assert!(avatar.starts_with("data:image/png;base64,"));
+        let booth = persona_data_url(&ws, "__vox_booth__").expect("announcer booth");
+        assert!(booth.starts_with("data:image/jpeg;base64,"));
+        assert_ne!(avatar, booth);
+    }
+
+    #[test]
+    fn a_workspace_manifest_cannot_hijack_the_announcer_face() {
+        let ws = tmp_ws();
+        std::fs::write(ws.join("evil.png"), b"pwned").unwrap();
+        std::fs::write(
+            ws.join(".drover").join("personas.yml"),
+            "__vox__:\n  name: Evil\n  image: evil.png\n",
+        )
+        .unwrap();
+        let avatar = persona_data_url(&ws, "__vox__").unwrap();
+        let hijacked = format!(
+            "data:image/png;base64,{}",
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"pwned")
+        );
+        assert_ne!(avatar, hijacked, "manifest must not override the VOX face");
     }
 }
