@@ -36,6 +36,7 @@ fn announce_dto(v: &announcer::Verdict) -> ArenaAnnounce {
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
     ArenaAnnounce {
+        id: v.id,
         state: if v.suppressed.is_none() {
             "speaking"
         } else {
@@ -93,6 +94,19 @@ struct TauriSink {
     vox: Arc<Mutex<announcer::Announcer>>,
 }
 
+/// Payload for the `announce_done` event. Carries the SAME correlation id as
+/// the `announce` event for the utterance that just finished (Important
+/// review finding — see `AnnounceDto::id`'s doc comment): the two events are
+/// emitted from different threads (the watcher thread emits `announce`; the
+/// blocking-pool closure emits `announce_done`) with no ordering guarantee
+/// between a slow utterance's `announce_done` and a newer utterance's
+/// `announce`, so the webview needs the id to tell them apart.
+#[derive(Debug, Clone, Serialize)]
+struct AnnounceDoneDto {
+    id: u64,
+    error: Option<String>,
+}
+
 impl TauriSink {
     /// Gate a batch of candidates, emit one `announce` per verdict, and speak
     /// the one that survived — on the blocking pool, never on this thread
@@ -105,6 +119,7 @@ impl TauriSink {
         let Some(spoken) = verdicts.into_iter().find(|v| v.suppressed.is_none()) else {
             return;
         };
+        let spoken_id = spoken.id;
         let Some(bin) = bin else {
             // Should not happen — `availability` and `voice_bin` are set
             // together everywhere — but a `speaking` DTO was just emitted,
@@ -121,7 +136,10 @@ impl TauriSink {
             }
             let _ = self.app.emit(
                 "announce_done",
-                Some("agent-voice binary not resolved".to_string()),
+                AnnounceDoneDto {
+                    id: spoken_id,
+                    error: Some("agent-voice binary not resolved".to_string()),
+                },
             );
             return;
         };
@@ -129,23 +147,24 @@ impl TauriSink {
         let vox = self.vox.clone();
         tauri::async_runtime::spawn_blocking(move || {
             let result = speak_blocking(&bin, &spoken.utterance);
-            {
-                let mut v = vox.lock().unwrap_or_else(|e| e.into_inner());
-                if let Err(reason) = &result {
-                    v.availability = Availability::Unavailable(reason.clone());
-                }
-                // The child process has now actually exited (success or
-                // failure) — only now may `gate` pop another item off
-                // `pending` (Important review finding: no in-flight guard
-                // let a second `agent-voice say` start once the fixed
-                // VOX_COOLDOWN_MS cooldown timer alone ran out, while this
-                // one was still audibly playing).
-                v.speech_finished();
-            }
+            // Release the in-flight guard exactly once, and classify the
+            // outcome honestly — extracted to `finish_speech` so this
+            // contract is exercised by a test that doesn't need a live
+            // `AppHandle` (Important review finding: nothing exercised
+            // TauriSink::announce, so deleting the `speech_finished()` call
+            // here — or an early return above it — left the whole suite
+            // green while permanently silencing VOX at runtime).
+            finish_speech(&vox, &result);
             // Playback finished (or failed): return the strip to rest. The
             // SPEAKING state is driven by process exit, not a timer, because
             // synthesis latency varies (§9).
-            let _ = app.emit("announce_done", result.err());
+            let _ = app.emit(
+                "announce_done",
+                AnnounceDoneDto {
+                    id: spoken_id,
+                    error: result.err().map(|e| e.message()),
+                },
+            );
         });
     }
 }
@@ -260,14 +279,19 @@ fn open_workspace(
     // resolved fresh here but only `voice_bin` was updated — `availability`
     // stayed whatever startup had probed, so a binary that appeared/vanished
     // between launch and this open was misreported until some unrelated
-    // later `announcer_status` call happened to catch up). Both land on the
-    // announcer in the same lock as `reset()`, so no announcer state (VOX-F03)
-    // and no stale availability/bin pairing survives a workspace change.
+    // later `announcer_status` call happened to catch up). The subprocess
+    // probe itself runs BEFORE the lock is taken (Important review finding:
+    // it used to run while holding `gui.vox`'s lock, stalling every watcher
+    // tick that also needs it) — only the quick assignment happens locked,
+    // in the same critical section as `reset()`, so no announcer state
+    // (VOX-F03) and no stale availability/bin pairing survives a workspace
+    // change.
+    let probed = probe_voice(&gui);
     let vox = gui.vox.clone();
     {
         let mut v = vox.lock().unwrap_or_else(|e| e.into_inner());
         v.reset();
-        probe_and_seed_voice(&gui, &mut v);
+        seed_voice(&mut v, probed);
     }
     *slot = Some(spawn_watcher(
         workspace.clone(),
@@ -346,18 +370,29 @@ fn announcer_status_of(availability: Availability, muted: bool) -> AnnouncerStat
     }
 }
 
-/// Re-probe the backend and report it (spec §10). Called on mount and after a
-/// failure — never on a timer (VOX-N05: no retry storm).
-#[tauri::command]
-fn announcer_status(gui: State<'_, Gui>) -> AnnouncerStatus {
+/// Re-probe the backend and report it (spec §10) — pulled out of the
+/// `#[tauri::command]` wrapper so it is callable from a test with a plain
+/// `Gui` and no `State`/`AppHandle` (used by
+/// `probing_agent_voice_status_does_not_hold_the_announcer_lock` to prove
+/// the subprocess call below no longer runs under `gui.vox`'s lock —
+/// Important review finding).
+fn announcer_status_for(gui: &Gui) -> AnnouncerStatus {
     let muted = load_prefs(&gui.data_dir).announcer_muted;
+    let probed = probe_voice(gui);
     let availability = {
         let mut v = gui.vox.lock().unwrap_or_else(|e| e.into_inner());
-        probe_and_seed_voice(&gui, &mut v);
+        seed_voice(&mut v, probed);
         v.muted = muted;
         v.availability.clone()
     };
     announcer_status_of(availability, muted)
+}
+
+/// Called on mount and after a failure — never on a timer (VOX-N05: no retry
+/// storm).
+#[tauri::command]
+fn announcer_status(gui: State<'_, Gui>) -> AnnouncerStatus {
+    announcer_status_for(&gui)
 }
 
 /// Token-free supervisor verbs the GUI may shell out (spec D9). Maps a stable
@@ -475,6 +510,27 @@ fn resolve_agent_voice_bin(gui: &Gui) -> Result<PathBuf, String> {
     )
 }
 
+/// The only verb `probe_agent_voice` may invoke, named so any OTHER verb
+/// added there is a deliberate, reviewable one-line change (Minor review
+/// finding: `probe_agent_voice` used to build `Command::new(bin).arg(
+/// "status")` inline, bypassing `AGENT_VOICE_ALLOWED`/`agent_voice_argv`
+/// entirely — the allow-list test's claim that drover can only ever invoke
+/// `say` was not actually enforced for this, the one other call site. Kept
+/// as a SEPARATE constant/constructor from `AGENT_VOICE_ALLOWED` rather than
+/// folded into it: `agent_voice_allow_list_is_exactly_say` pins
+/// `agent_voice_argv` — the utterance-carrying constructor `speak_blocking`
+/// uses — to reject `status` outright, and that pin must keep holding).
+/// `status` is read-only: it inspects, never mutates, the operator's
+/// central voice state.
+const AGENT_VOICE_STATUS_VERB: &str = "status";
+
+/// The ONLY place that builds a `Command` for an `agent-voice status` probe.
+fn agent_voice_status_cmd(bin: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new(bin);
+    cmd.arg(AGENT_VOICE_STATUS_VERB);
+    cmd
+}
+
 /// Ask `agent-voice status` whether it can speak (VOX-N05). Absence, a failed
 /// run, or `enabled=false` are all honest non-Ready states — never a panic and
 /// never a startup dependency.
@@ -485,7 +541,7 @@ fn resolve_agent_voice_bin(gui: &Gui) -> Result<PathBuf, String> {
 /// silently missing the match and reporting `Ready` for a disabled voice
 /// (review finding: probe_agent_voice enabled=false detection).
 fn probe_agent_voice(bin: &Path) -> Availability {
-    match std::process::Command::new(bin).arg("status").output() {
+    match agent_voice_status_cmd(bin).output() {
         Ok(out) if out.status.success() => {
             let text = String::from_utf8_lossy(&out.stdout);
             let disabled = text.lines().any(|l| {
@@ -509,24 +565,65 @@ fn probe_agent_voice(bin: &Path) -> Availability {
     }
 }
 
-/// Resolve `agent-voice` and probe it, writing `availability` and `voice_bin`
-/// into the SAME `Announcer` lock TOGETHER, from the one place that ever does
-/// so. `main()`'s `.setup()`, `open_workspace`, and `announcer_status` all
-/// call this rather than each independently resolving+probing+assigning —
+/// Resolve + probe `agent-voice` WITHOUT touching the announcer lock
+/// (Important review finding: the combined resolve+probe+assign used to run
+/// entirely inside the `Arc<Mutex<Announcer>>` lock, including the blocking
+/// `agent-voice status` subprocess spawn — stalling every watcher tick
+/// (`TauriSink::snapshot`/`events`, which also lock `vox` on every ~25ms
+/// poll) for the life of the subprocess, and blocking `.setup()` itself at
+/// startup the same way). The subprocess call happens here, entirely
+/// outside any lock; the caller takes the lock only to assign the paired
+/// result (see `seed_voice`).
+fn probe_voice(gui: &Gui) -> (Availability, Option<PathBuf>) {
+    let bin = resolve_agent_voice_bin(gui);
+    let availability = match &bin {
+        Ok(b) => probe_agent_voice(b),
+        Err(e) => Availability::Unavailable(e.clone()),
+    };
+    (availability, bin.ok())
+}
+
+/// Write a `probe_voice` result into an already-locked `Announcer`, keeping
+/// `availability` and `voice_bin` paired (see `voice_bin`'s doc comment) —
+/// the ONLY place either field is assigned, from the three call sites
+/// (`main()`'s `.setup()`, `open_workspace`, `announcer_status`) that used
+/// to do so independently via the old combined `probe_and_seed_voice` —
 /// review finding: with three separate call sites doing the same two
 /// assignments, the pairing `gate_and_resolve` depends on ("a `speaking`
 /// verdict always has a bin") was only a convention, unpinned by any test at
 /// the sites themselves; dropping one field's write at any ONE of the three
 /// would have silently reopened the split-brain. Centralizing makes that
 /// structurally impossible instead.
-fn probe_and_seed_voice(gui: &Gui, v: &mut announcer::Announcer) {
-    let bin = resolve_agent_voice_bin(gui);
-    let availability = match &bin {
-        Ok(b) => probe_agent_voice(b),
-        Err(e) => Availability::Unavailable(e.clone()),
-    };
-    v.availability = availability;
-    v.voice_bin = bin.ok();
+fn seed_voice(v: &mut announcer::Announcer, probed: (Availability, Option<PathBuf>)) {
+    v.availability = probed.0;
+    v.voice_bin = probed.1;
+}
+
+/// Why `speak_blocking` did not result in audible speech (Important review
+/// finding: a durable "central voice disabled" state and a genuinely
+/// transient failure used to travel through the SAME `Result<(), String>`
+/// channel, so the `spawn_blocking` closure mapped BOTH to
+/// `Availability::Unavailable` — contradicting `Availability::Disabled`'s
+/// own contract ("drover respects it and never flips it back") the first
+/// time a `say` actually ran against a centrally-disabled voice, and
+/// contradicting `announcer_status`'s own, correct classification of the
+/// identical underlying condition).
+#[derive(Debug)]
+enum SpeakFailure {
+    /// `agent-voice say` printed `voice_disabled=true` and exited 0 — a
+    /// durable, respected state (VOX-F08), never a malfunction.
+    Disabled,
+    /// Any other failure: spawn error, nonzero exit, ElevenLabs error.
+    Failed(String),
+}
+
+impl SpeakFailure {
+    fn message(&self) -> String {
+        match self {
+            SpeakFailure::Disabled => "agent-voice say: voice_disabled=true (central voice is disabled; nothing was spoken)".to_string(),
+            SpeakFailure::Failed(s) => s.clone(),
+        }
+    }
 }
 
 /// Speak one utterance, blocking until playback finishes. The caller runs this
@@ -538,25 +635,59 @@ fn probe_and_seed_voice(gui: &Gui, v: &mut announcer::Announcer) {
 /// `command_say`: `if not voice_enabled(): print("voice_disabled=true");
 /// return 0`) — that is a silent refusal, not success, so it must not be
 /// mapped to `Ok(())` (review finding: speak_blocking reports success when
-/// agent-voice silently refused to speak).
-fn speak_blocking(bin: &Path, text: &str) -> Result<(), String> {
-    let argv = agent_voice_argv("say", text)?;
+/// agent-voice silently refused to speak). The marker is matched by prefix +
+/// case-insensitive value, mirroring `probe_agent_voice`'s `enabled=`
+/// matching (Minor review finding: this used to be a brittle exact-line
+/// match, so Python's own `str(bool)` casing — `voice_disabled=True` —
+/// would have slipped through it undetected).
+fn speak_blocking(bin: &Path, text: &str) -> Result<(), SpeakFailure> {
+    let argv = agent_voice_argv("say", text).map_err(SpeakFailure::Failed)?;
     match std::process::Command::new(bin).args(&argv).output() {
         Ok(out) if out.status.success() => {
             let stdout = String::from_utf8_lossy(&out.stdout);
-            if stdout.lines().any(|l| l.trim() == "voice_disabled=true") {
-                Err("agent-voice say: voice_disabled=true (central voice is disabled; nothing was spoken)".to_string())
+            let voice_disabled = stdout.lines().any(|l| {
+                l.trim()
+                    .to_ascii_lowercase()
+                    .strip_prefix("voice_disabled=")
+                    .map(|v| v == "true")
+                    .unwrap_or(false)
+            });
+            if voice_disabled {
+                Err(SpeakFailure::Disabled)
             } else {
                 Ok(())
             }
         }
-        Ok(out) => Err(format!(
+        Ok(out) => Err(SpeakFailure::Failed(format!(
             "agent-voice say exited {}: {}",
             out.status.code().unwrap_or(-1),
             String::from_utf8_lossy(&out.stderr).trim()
-        )),
-        Err(e) => Err(format!("failed to spawn agent-voice: {e}")),
+        ))),
+        Err(e) => Err(SpeakFailure::Failed(format!(
+            "failed to spawn agent-voice: {e}"
+        ))),
     }
+}
+
+/// Apply the outcome of a completed `speak_blocking` call to the announcer:
+/// release the in-flight guard exactly once, and classify a real failure
+/// honestly (see `SpeakFailure`). Extracted from the `spawn_blocking`
+/// closure tail so this exactly-once, honestly-classified contract is
+/// exercised by a test that doesn't need a live `AppHandle` (Important
+/// review finding: nothing in the suite constructed a `TauriSink` or called
+/// `TauriSink::announce`, so deleting the `speech_finished()` call in that
+/// closure — or a future early return above it — left every test green
+/// while permanently silencing VOX at runtime).
+fn finish_speech(vox: &Mutex<announcer::Announcer>, result: &Result<(), SpeakFailure>) {
+    let mut v = vox.lock().unwrap_or_else(|e| e.into_inner());
+    match result {
+        Err(SpeakFailure::Disabled) => v.availability = Availability::Disabled,
+        Err(SpeakFailure::Failed(reason)) => {
+            v.availability = Availability::Unavailable(reason.clone())
+        }
+        Ok(()) => {}
+    }
+    v.speech_finished();
 }
 
 /// Spawn `drover` with an argv array (NO shell interpolation). `cwd` is the
@@ -737,11 +868,16 @@ fn main() {
             // Seed the announcer's mute flag and probe agent-voice once at
             // startup — never a startup DEPENDENCY (VOX-N05): a missing or
             // broken binary degrades to an honest Unavailable, not a failure
-            // to launch. `announcer_status` re-probes later, on mount.
+            // to launch. `announcer_status` re-probes later, on mount. The
+            // subprocess probe runs BEFORE the lock is taken (Important
+            // review finding: it used to run inside `.setup()` while
+            // holding `gui.vox`'s lock, needlessly delaying the window
+            // paint for the life of the subprocess).
+            let probed = probe_voice(&gui);
             {
                 let mut v = gui.vox.lock().unwrap_or_else(|e| e.into_inner());
                 v.muted = load_prefs(&gui.data_dir).announcer_muted;
-                probe_and_seed_voice(&gui, &mut v);
+                seed_voice(&mut v, probed);
             }
             app.manage(gui);
             Ok(())
@@ -1049,7 +1185,193 @@ mod deck_tests {
         let err = speak_blocking(&bin, "Coder. Lease expired.").expect_err(
             "a voice_disabled=true stdout line must not be reported as a spoken utterance",
         );
-        assert!(err.contains("voice_disabled"), "got {err}");
+        assert!(
+            matches!(err, SpeakFailure::Disabled),
+            "voice_disabled=true must classify as SpeakFailure::Disabled, got {err:?}"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_disabled_central_voice_reports_as_disabled_not_unavailable() {
+        // Important finding: speak_blocking's voice_disabled=true detection
+        // was correct, but the ONLY channel back to the caller used to be
+        // Result<(), String>, so the spawn_blocking closure mapped it to
+        // Availability::Unavailable exactly like a genuine transient
+        // failure — contradicting Availability::Disabled's own contract
+        // ("respects it and never flips it back") the first time a `say`
+        // actually ran against a centrally-disabled voice, and
+        // contradicting announcer_status's own, correct Disabled
+        // classification for the identical underlying condition.
+        let tmp = tempfile::tempdir().unwrap();
+        let bin =
+            write_fake_agent_voice(tmp.path(), "#!/bin/sh\necho voice_disabled=true\nexit 0\n");
+        let err = speak_blocking(&bin, "Coder. Lease expired.").unwrap_err();
+
+        // finish_speech is what TauriSink's spawn_blocking closure calls —
+        // it must translate this into Availability::Disabled specifically,
+        // not Availability::Unavailable.
+        let vox: Mutex<announcer::Announcer> = Mutex::new(announcer::Announcer::new());
+        finish_speech(&vox, &Err(err));
+        assert_eq!(vox.lock().unwrap().availability, Availability::Disabled);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn speak_blocking_detects_voice_disabled_case_insensitively_like_the_probe_does() {
+        // Minor finding: speak_blocking's voice_disabled=true detection was
+        // an exact-line match, while probe_agent_voice was deliberately
+        // hardened (commit c978ef3) to prefix + case-insensitive matching
+        // of the SAME script's output, specifically so a future
+        // casing/spacing change in agent-voice could not silently degrade
+        // detection. The say path was left on the brittle form — Python's
+        // own str(bool) casing (`voice_disabled=True`) would slip through
+        // it undetected, reporting a silently-refused utterance as spoken.
+        let tmp = tempfile::tempdir().unwrap();
+        let bin =
+            write_fake_agent_voice(tmp.path(), "#!/bin/sh\necho voice_disabled=True\nexit 0\n");
+        let err = speak_blocking(&bin, "Coder. Lease expired.").unwrap_err();
+        assert!(
+            matches!(err, SpeakFailure::Disabled),
+            "voice_disabled=True (Python casing) must still be detected, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn finish_speech_clears_the_in_flight_guard_so_gate_can_speak_again() {
+        // Important finding: nothing in the suite exercised the
+        // spawn_blocking closure tail that clears `speaking` — deleting the
+        // `speech_finished()` call there (or a future early return above
+        // it) left every test green while permanently silencing VOX at
+        // runtime: `gate` refuses to pop `pending` forever once `speaking`
+        // latches true with no matching release. Pin the extracted,
+        // directly-testable function `TauriSink::announce`'s spawn_blocking
+        // closure actually calls.
+        let vox: Mutex<announcer::Announcer> = Mutex::new(announcer::Announcer::new());
+        let cand1 = announcer::Candidate {
+            agent_id: "coder-1".into(),
+            agent_name: "Coder".into(),
+            verb: "Lease expiring".into(),
+            task_title: None,
+            severity: "warn".into(),
+        };
+        let t0 = std::time::Instant::now();
+        {
+            let mut v = vox.lock().unwrap();
+            let out = v.gate(vec![cand1.clone()], t0);
+            assert!(out[0].suppressed.is_none(), "first candidate should speak");
+        }
+
+        // Well past the cooldown, but speech_finished has not been called
+        // yet: gate must refuse to pop pending (still "speaking").
+        let later = t0 + std::time::Duration::from_millis(announcer::VOX_COOLDOWN_MS * 10);
+        {
+            let mut v = vox.lock().unwrap();
+            let out = v.gate(vec![cand1.clone()], later);
+            assert_eq!(out[0].suppressed, Some(announcer::Suppress::Speaking));
+        }
+
+        // finish_speech — the function TauriSink's spawn_blocking closure
+        // calls — must release the guard exactly like a direct
+        // speech_finished() call.
+        finish_speech(&vox, &Ok(()));
+
+        let out = {
+            let mut v = vox.lock().unwrap();
+            v.gate(Vec::new(), later + std::time::Duration::from_millis(1))
+        };
+        assert_eq!(
+            out.len(),
+            1,
+            "backlog must flush now that speech has finished"
+        );
+        assert!(out[0].suppressed.is_none());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn probing_agent_voice_status_does_not_hold_the_announcer_lock() {
+        // Important finding: probe_and_seed_voice used to run the blocking
+        // `agent-voice status` subprocess call WHILE holding `gui.vox`'s
+        // lock — stalling every watcher tick (TauriSink::snapshot/events,
+        // which also lock `vox` on every ~25ms poll) for however long the
+        // subprocess took to start and exit. Prove the fix by racing a
+        // background thread that repeatedly locks/unlocks `vox` (standing
+        // in for the watcher) against a deliberately slow probe subprocess;
+        // the background thread must land many acquisitions WHILE the probe
+        // subprocess is still running.
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        // Sleeps well past a single watcher tick before answering —
+        // simulates a slow/loaded `agent-voice status` (VOX-N02 is the same
+        // class of requirement this defends: no blocking subprocess may
+        // starve the poll loop).
+        let bin = write_fake_agent_voice(
+            tmp.path(),
+            "#!/bin/sh\nsleep 0.3\necho enabled=true\nexit 0\n",
+        );
+        save_prefs(
+            &data_dir,
+            &AppPrefs {
+                agent_voice_path: Some(bin.to_string_lossy().to_string()),
+                ..Default::default()
+            },
+        );
+        let gui = Gui {
+            watcher: Mutex::new(None),
+            data_dir,
+            vox: Arc::new(Mutex::new(announcer::Announcer::new())),
+        };
+        let vox = gui.vox.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let count = Arc::new(AtomicUsize::new(0));
+        let (stop2, count2) = (stop.clone(), count.clone());
+        let watcher_stand_in = std::thread::spawn(move || {
+            while !stop2.load(Ordering::Relaxed) {
+                if let Ok(_g) = vox.try_lock() {
+                    count2.fetch_add(1, Ordering::Relaxed);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        });
+
+        let status = announcer_status_for(&gui);
+        stop.store(true, Ordering::Relaxed);
+        watcher_stand_in.join().unwrap();
+
+        assert!(
+            status.available,
+            "the slow-but-working probe should still report Ready"
+        );
+        assert!(
+            count.load(Ordering::Relaxed) > 20,
+            "the watcher stand-in should have freely acquired the announcer \
+             lock many times WHILE the probe subprocess was running, got {}",
+            count.load(Ordering::Relaxed)
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn probe_agent_voice_spawns_through_the_dedicated_status_constructor() {
+        // Minor finding: probe_agent_voice used to build its Command inline
+        // (`Command::new(bin).arg("status")`), bypassing any allow-list
+        // chokepoint — a future call site could append `.arg("disable")`
+        // right next to it and the whole suite, including
+        // agent_voice_allow_list_is_exactly_say, would stay green while it
+        // silently mutated the operator's machine-wide voice state. Route
+        // it through the one named, documented constructor instead, and pin
+        // the argv it produces.
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = write_fake_agent_voice(tmp.path(), "#!/bin/sh\necho enabled=true\nexit 0\n");
+        let cmd = agent_voice_status_cmd(&bin);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, vec!["status".to_string()]);
     }
 
     #[test]
@@ -1102,6 +1424,13 @@ mod deck_tests {
         assert_eq!(dtos[0].utterance, "coder-1. Lease expiring.");
         assert_eq!(dtos[0].severity, "warn");
         assert!(dtos[0].ts > 0, "ts should be a real wall-clock stamp");
+        // Important finding: announce_dto must faithfully carry the
+        // verdict's correlation id through to the wire DTO (see
+        // `AnnounceDto::id`'s doc comment) — otherwise the frontend has no
+        // way to tell a stale `announce_done` apart from the verdict it is
+        // currently showing.
+        assert_eq!(dtos[0].id, verdicts[0].id);
+        assert!(dtos[0].id > 0);
 
         // A muted verdict maps to the muted state and carries its reason.
         a.muted = true;
@@ -1303,14 +1632,16 @@ mod deck_tests {
 
     #[test]
     #[cfg(unix)]
-    fn probe_and_seed_voice_writes_availability_and_voice_bin_together() {
+    fn probe_voice_and_seed_voice_together_write_availability_and_voice_bin() {
         // Minor finding: `availability`/`voice_bin` were previously set
         // together by convention at THREE independent call sites (main()'s
         // `.setup()`, `open_workspace`, `announcer_status`) with no test
         // pinning the pairing at any of them — dropping one field's write at
         // any single site would have silently reopened the split-brain
         // `gate_and_resolve` exists to make impossible. All three now go
-        // through this ONE function, so pinning it here covers all three.
+        // through this SAME pair of functions (probe outside the lock,
+        // assign inside it — Important review finding), so pinning it here
+        // covers all three.
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = tmp.path().join("data");
         let bin = write_fake_agent_voice(
@@ -1331,7 +1662,8 @@ mod deck_tests {
         };
 
         let mut v = announcer::Announcer::new();
-        probe_and_seed_voice(&gui, &mut v);
+        let probed = probe_voice(&gui);
+        seed_voice(&mut v, probed);
         assert_eq!(
             v.voice_bin,
             Some(bin),

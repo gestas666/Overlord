@@ -28,6 +28,16 @@ pub const VOX_TITLE_WORDS: usize = 8;
 /// releasing on the very first tick it disappears would re-announce it every
 /// ~30s, forever.
 pub const VOX_ONSET_HYSTERESIS_MS: u64 = 45_000;
+/// Hard ceiling on the backlog (Critical review finding): `pending` used to
+/// grow without bound across an arbitrarily long muted/offline/disabled
+/// stretch — unbounded process memory, and once the gate lifted, the WHOLE
+/// backlog replayed at up to `VOX_MAX_PER_MIN` paid ElevenLabs calls per
+/// minute, narrating events that could be hours stale. Bounding it caps
+/// both: the worst-case replay is now at most `VOX_PENDING_CAP /
+/// VOX_MAX_PER_MIN` minutes, not unbounded. Oldest entries are evicted
+/// first (see `Announcer::enqueue_pending`) so a returning operator hears
+/// the freshest standing conditions, not the stalest.
+pub const VOX_PENDING_CAP: usize = 50;
 
 /// Whether the external `agent-voice` backend can actually speak (VOX-N05).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,6 +173,16 @@ pub fn compose(c: &Candidate) -> String {
 /// One decided event: what would be said, and whether it actually was.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Verdict {
+    /// Distinct, strictly increasing per `Announcer` (VOX correlation id —
+    /// Important review finding: `announce_done` used to carry no id at
+    /// all, so a stale `announce_done` from a slow utterance — emitted
+    /// after the announcer lock is released, on a separate blocking-pool
+    /// thread — could arrive at the webview AFTER a NEWER verdict's
+    /// `announce`, with nothing to tell them apart. Never reset by
+    /// `reset()`: `speaking` itself deliberately survives a workspace-swap
+    /// reset, so an id still in flight from the OLD workspace must not be
+    /// recycled by the NEW one.
+    pub id: u64,
     pub utterance: String,
     pub candidate: Candidate,
     pub suppressed: Option<Suppress>,
@@ -225,6 +245,9 @@ pub struct Announcer {
     /// ran out, while the first was still audibly playing (Important review
     /// finding: no in-flight guard).
     speaking: bool,
+    /// Counter behind `Verdict::id` (see its doc comment). Never reset by
+    /// `reset()` — same reasoning as `speaking` surviving a workspace swap.
+    next_verdict_id: u64,
     pub muted: bool,
     pub availability: Availability,
     /// The `agent-voice` binary path paired with `availability` — always
@@ -257,6 +280,7 @@ impl Announcer {
             minute: VecDeque::new(),
             objective_complete: false,
             speaking: false,
+            next_verdict_id: 0,
             muted: false,
             availability: Availability::Ready,
             voice_bin: None,
@@ -265,14 +289,22 @@ impl Announcer {
 
     /// Forget all cross-snapshot state. Called on workspace change so no
     /// utterance survives it (VOX-F03). Deliberately leaves `muted`,
-    /// `availability`, `voice_bin`, and `speaking` untouched — those are
-    /// configuration/probe/process state, not per-workspace state, and the
-    /// caller (`open_workspace`) re-probes and re-seeds the first three
+    /// `availability`, `voice_bin`, `speaking`, `next_verdict_id`, `minute`
+    /// and `last_spoke` untouched — those are configuration/probe/process/
+    /// spend-control state, not per-workspace state, and the caller
+    /// (`open_workspace`) re-probes and re-seeds `availability`/`voice_bin`
     /// itself. `speaking` in particular MUST survive a workspace swap: if a
     /// child `agent-voice say` process from the OLD workspace is still
     /// actually running, swapping workspaces does not make its audio stop —
     /// a fresh `speaking` verdict for the NEW workspace would still overlap
-    /// it (Important review finding: no in-flight guard).
+    /// it (Important review finding: no in-flight guard). `minute` and
+    /// `last_spoke` must survive it for the same class of reason (Minor
+    /// review finding): they are the VOX-N09 rolling-minute spend ceiling,
+    /// not per-workspace bookkeeping — clearing them on every
+    /// `open_workspace` let an operator who reopened a workspace right
+    /// after hitting the ceiling reset it and let an unbounded number of
+    /// additional paid `say` calls through inside the same wall-clock
+    /// minute.
     pub fn reset(&mut self) {
         self.onset.clear();
         self.onset_absent_since.clear();
@@ -281,8 +313,6 @@ impl Announcer {
         self.tasks.clear();
         self.task_owner.clear();
         self.pending.clear();
-        self.minute.clear();
-        self.last_spoke = None;
         self.objective_complete = false;
     }
 
@@ -456,6 +486,12 @@ impl Announcer {
                     severity: a.severity.clone(),
                 };
                 Verdict {
+                    // Genuinely dead code (see the `#[allow(dead_code)]`
+                    // above): never enters the `announce_done` correlation
+                    // flow `Verdict::id` exists for, so a sentinel is
+                    // honest here rather than threading `&mut self` into an
+                    // otherwise read-only query method.
+                    id: 0,
                     utterance: compose(&candidate),
                     candidate,
                     suppressed: Some(Suppress::OnsetDedupe),
@@ -525,6 +561,25 @@ impl Announcer {
             .collect()
     }
 
+    /// Stamp and hand out the next `Verdict::id` (see its doc comment).
+    fn next_id(&mut self) -> u64 {
+        self.next_verdict_id += 1;
+        self.next_verdict_id
+    }
+
+    /// The ONE place `pending` grows. Extends, then evicts from the front
+    /// (oldest first) until back within `VOX_PENDING_CAP` (Critical review
+    /// finding — see the constant's doc comment). This is a silent drop,
+    /// not a suppressed `Verdict`: every discarded candidate was already
+    /// reported once, as a `Suppress`-annotated verdict, at the call site
+    /// that queued it.
+    fn enqueue_pending<I: IntoIterator<Item = Candidate>>(&mut self, cands: I) {
+        self.pending.extend(cands);
+        while self.pending.len() > VOX_PENDING_CAP {
+            self.pending.pop_front();
+        }
+    }
+
     /// Apply the speech gates to a batch of candidates (VOX-F04).
     ///
     /// At most ONE utterance leaves per call, and never inside the cooldown.
@@ -558,12 +613,13 @@ impl Announcer {
             let out = cands
                 .iter()
                 .map(|c| Verdict {
+                    id: self.next_id(),
                     utterance: compose(c),
                     candidate: c.clone(),
                     suppressed: Some(reason),
                 })
                 .collect();
-            self.pending.extend(cands);
+            self.enqueue_pending(cands);
             return out;
         }
 
@@ -579,12 +635,13 @@ impl Announcer {
             let out = cands
                 .iter()
                 .map(|c| Verdict {
+                    id: self.next_id(),
                     utterance: compose(c),
                     candidate: c.clone(),
                     suppressed: Some(Suppress::RateCeiling),
                 })
                 .collect();
-            self.pending.extend(cands);
+            self.enqueue_pending(cands);
             return out;
         }
 
@@ -596,12 +653,13 @@ impl Announcer {
             let out = cands
                 .iter()
                 .map(|c| Verdict {
+                    id: self.next_id(),
                     utterance: compose(c),
                     candidate: c.clone(),
                     suppressed: Some(Suppress::Coalesced),
                 })
                 .collect();
-            self.pending.extend(cands);
+            self.enqueue_pending(cands);
             return out;
         }
 
@@ -616,12 +674,13 @@ impl Announcer {
             let out = cands
                 .iter()
                 .map(|c| Verdict {
+                    id: self.next_id(),
                     utterance: compose(c),
                     candidate: c.clone(),
                     suppressed: Some(Suppress::Speaking),
                 })
                 .collect();
-            self.pending.extend(cands);
+            self.enqueue_pending(cands);
             return out;
         }
 
@@ -630,7 +689,7 @@ impl Announcer {
         // this call's new arrivals — oldest wins, across calls, not just
         // within one batch.
         let had_backlog = !self.pending.is_empty();
-        self.pending.extend(cands.iter().cloned());
+        self.enqueue_pending(cands.iter().cloned());
         let spoken = self
             .pending
             .pop_front()
@@ -651,12 +710,14 @@ impl Announcer {
             // call's `cands` — report it, then queue every new arrival
             // behind it.
             out.push(Verdict {
+                id: self.next_id(),
                 utterance: spoken_utterance,
                 candidate: spoken,
                 suppressed: None,
             });
             for c in cands {
                 out.push(Verdict {
+                    id: self.next_id(),
                     utterance: compose(&c),
                     candidate: c,
                     suppressed: Some(Suppress::Coalesced),
@@ -668,12 +729,14 @@ impl Announcer {
             for (i, c) in cands.into_iter().enumerate() {
                 if i == 0 {
                     out.push(Verdict {
+                        id: self.next_id(),
                         utterance: spoken_utterance.clone(),
                         candidate: c,
                         suppressed: None,
                     });
                 } else {
                     out.push(Verdict {
+                        id: self.next_id(),
                         utterance: compose(&c),
                         candidate: c,
                         suppressed: Some(Suppress::Coalesced),
@@ -1192,7 +1255,11 @@ mod tests {
     }
 
     #[test]
-    fn reset_clears_onset_roster_and_rate_state_so_recurrence_speaks_again() {
+    fn reset_clears_onset_roster_and_objective_state_so_recurrence_speaks_again() {
+        // NOTE: `minute`/`last_spoke` are deliberately NOT among the state
+        // reset() clears — see `reset_preserves_the_rolling_minute_ceiling_
+        // so_reopening_a_workspace_cannot_reset_it` below for that
+        // (Minor review finding) and `reset`'s own doc comment for why.
         let mut a = Announcer::new();
         primed(&mut a);
         let mut snapshot = arena(vec![alert("coder-1", "down", "danger")]);
@@ -1206,8 +1273,6 @@ mod tests {
         assert!(a.onset.is_empty());
         assert!(a.names.is_empty());
         assert!(a.tasks.is_empty());
-        assert!(a.minute.is_empty());
-        assert!(a.last_spoke.is_none());
         assert!(!a.objective_complete);
 
         // State was genuinely forgotten, not just the onset key: after
@@ -1215,6 +1280,102 @@ mod tests {
         primed(&mut a);
         let out = a.observe_snapshot(&snapshot, Instant::now());
         assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn reset_preserves_the_rolling_minute_ceiling_so_reopening_a_workspace_cannot_reset_it() {
+        // Minor finding: `reset()` used to clear `minute`/`last_spoke` —
+        // spend-control state, not per-workspace state — so an operator who
+        // reopened a workspace (main.rs::open_workspace calls `reset()` on
+        // every open) right after hitting VOX_MAX_PER_MIN could reset the
+        // ceiling and let an unbounded number of additional paid `say`
+        // calls through inside the same wall-clock minute.
+        let mut a = Announcer::new();
+        let t0 = Instant::now();
+        for i in 0..VOX_MAX_PER_MIN {
+            let t = t0 + Duration::from_millis((VOX_COOLDOWN_MS + 10) * (i as u64 + 1));
+            let out = a.gate(vec![cand("Coder", "Lease expired", None)], t);
+            assert!(
+                out[0].suppressed.is_none(),
+                "should speak until the ceiling"
+            );
+            a.speech_finished();
+        }
+        let ceilinged_at =
+            t0 + Duration::from_millis((VOX_COOLDOWN_MS + 10) * (VOX_MAX_PER_MIN as u64 + 1));
+        let hit_ceiling = a.gate(vec![cand("Worker", "Agent down", None)], ceilinged_at);
+        assert_eq!(hit_ceiling[0].suppressed, Some(Suppress::RateCeiling));
+
+        a.reset();
+
+        // Immediately after reset — same minute, same wall clock — the
+        // ceiling must still hold.
+        let still_ceilinged = a.gate(
+            vec![cand("Overlord", "Loop guard", None)],
+            ceilinged_at + Duration::from_millis(1),
+        );
+        assert_eq!(
+            still_ceilinged[0].suppressed,
+            Some(Suppress::RateCeiling),
+            "reset() must not reopen the per-minute spend ceiling"
+        );
+    }
+
+    #[test]
+    fn pending_backlog_is_capped_so_a_long_outage_cannot_queue_unbounded_spend() {
+        // Critical finding: `pending` was uncapped and untimestamped. A
+        // long muted/offline/disabled stretch queued without bound —
+        // unbounded process memory — and the ENTIRE backlog then replayed
+        // at up to VOX_MAX_PER_MIN paid ElevenLabs calls per minute the
+        // moment the gate lifted, narrating events that could be hours
+        // stale.
+        let mut a = Announcer::new();
+        a.muted = true;
+        let t0 = Instant::now();
+        for i in 0..(VOX_PENDING_CAP + 25) {
+            let out = a.gate(
+                vec![cand(&format!("Agent{i}"), "Agent down", None)],
+                t0 + Duration::from_millis(i as u64),
+            );
+            assert_eq!(out[0].suppressed, Some(Suppress::Muted));
+        }
+        assert!(
+            a.pending.len() <= VOX_PENDING_CAP,
+            "pending grew past the cap: {} > {VOX_PENDING_CAP}",
+            a.pending.len()
+        );
+    }
+
+    #[test]
+    fn verdicts_carry_monotonic_ids_that_survive_a_reset_so_a_stale_announce_done_cannot_be_mistaken_for_the_current_one(
+    ) {
+        // Important finding: announce_done carried no correlation id, so a
+        // slow utterance A's announce_done (emitted after the announcer
+        // lock is released, on a blocking-pool thread) could arrive at the
+        // webview AFTER utterance B's announce for a NEWER verdict, and
+        // with nothing to tell them apart the frontend would drop the strip
+        // out of SPEAKING while B was still audibly playing. Every verdict
+        // now carries a distinct, strictly increasing id — and, because
+        // `speaking` itself deliberately survives a workspace-swap
+        // `reset()` (an old in-flight child process doesn't stop just
+        // because the workspace changed), the id sequence must survive it
+        // too, or a recycled id could collide with one still in flight from
+        // the OLD workspace.
+        let mut a = Announcer::new();
+        let t0 = Instant::now();
+        let first = a.gate(vec![cand("Coder", "Lease expired", None)], t0);
+        a.speech_finished();
+        let after = t0 + Duration::from_millis(VOX_COOLDOWN_MS + 1);
+        let second = a.gate(vec![cand("Worker", "Agent down", None)], after);
+        assert_ne!(first[0].id, second[0].id);
+        assert!(second[0].id > first[0].id);
+
+        a.reset();
+        let third = a.gate(vec![cand("Overlord", "Loop guard", None)], after);
+        assert!(
+            third[0].id > second[0].id,
+            "the id sequence must not restart after reset()"
+        );
     }
 
     fn feed(kind: &str, agent: Option<&str>) -> FeedItemDto {

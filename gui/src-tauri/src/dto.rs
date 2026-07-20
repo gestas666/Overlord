@@ -557,6 +557,12 @@ pub fn build_arena_dto(snap: &Snapshot, workspace: &Path) -> ArenaDto {
 /// The webview renders this — it composes nothing (spec D3 / VOX-N03).
 #[derive(Debug, Clone, Serialize)]
 pub struct AnnounceDto {
+    /// Correlation id copied from `announcer::Verdict::id` (Important review
+    /// finding) — lets the webview tell a stale `announce_done` (emitted
+    /// from a slower, earlier utterance, on a separate blocking-pool
+    /// thread, with no cross-thread ordering guarantee against a NEWER
+    /// `announce`) apart from the one it is currently showing.
+    pub id: u64,
     /// "speaking" | "suppressed"
     pub state: String,
     pub utterance: String,
