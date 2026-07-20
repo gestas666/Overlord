@@ -9,6 +9,7 @@ mod dto;
 mod personas;
 mod watcher;
 
+use announcer::Availability;
 use appstate::{load_prefs, push_recent, save_prefs, AppPrefs};
 use drover::util::fmt_ago;
 use dto::{build_arena_dto, feed_item, ArenaDto, FeedItemDto, BACKFILL_CAP};
@@ -252,6 +253,79 @@ fn resolve_bin(
     Err(format!(
         "Couldn't find the {name} CLI — set its path in settings or add it to PATH"
     ))
+}
+
+/// The ONLY `agent-voice` verb drover may invoke (spec §8 / VOX-N04).
+///
+/// `switch`/`enable`/`disable` would mutate the operator's central voice state
+/// for every tool on the machine; `scanner` is a separate probability-gated
+/// surface (backlog). Speaking is all we need and all we take.
+///
+/// `allow(dead_code)`: not yet wired to a Tauri command (a later VOX task
+/// drives this from the announcer) — matches the phased-construction pattern
+/// used in dto.rs/watcher.rs/announcer.rs/personas.rs elsewhere in this crate.
+#[allow(dead_code)]
+const AGENT_VOICE_ALLOWED: &[&str] = &["say"];
+
+/// Build the argv for an `agent-voice` invocation. The utterance is ONE
+/// discrete element — never interpolated into a shell string (VOX-N07).
+#[allow(dead_code)]
+fn agent_voice_argv(verb: &str, text: &str) -> Result<Vec<String>, String> {
+    if !AGENT_VOICE_ALLOWED.contains(&verb) {
+        return Err(format!("agent-voice verb not allowed: {verb}"));
+    }
+    Ok(vec![verb.to_string(), text.to_string()])
+}
+
+/// Locate `agent-voice` (VOX-N06).
+#[allow(dead_code)]
+fn resolve_agent_voice_bin(gui: &Gui) -> Result<PathBuf, String> {
+    let prefs = load_prefs(&gui.data_dir);
+    resolve_bin(
+        "agent-voice",
+        prefs.agent_voice_path.as_deref(),
+        std::env::var_os("PATH").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+/// Ask `agent-voice status` whether it can speak (VOX-N05). Absence, a failed
+/// run, or `enabled=false` are all honest non-Ready states — never a panic and
+/// never a startup dependency.
+#[allow(dead_code)]
+fn probe_agent_voice(bin: &Path) -> Availability {
+    match std::process::Command::new(bin).arg("status").output() {
+        Ok(out) if out.status.success() => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if text.lines().any(|l| l.trim() == "enabled=false") {
+                Availability::Disabled
+            } else {
+                Availability::Ready
+            }
+        }
+        Ok(out) => Availability::Unavailable(format!(
+            "agent-voice status exited {}",
+            out.status.code().unwrap_or(-1)
+        )),
+        Err(e) => Availability::Unavailable(format!("agent-voice unavailable: {e}")),
+    }
+}
+
+/// Speak one utterance, blocking until playback finishes. The caller runs this
+/// on the blocking pool (VOX-N02) — the SPEAKING state is driven by this
+/// process exiting, not by a timer, because ElevenLabs latency varies (§9).
+#[allow(dead_code)]
+fn speak_blocking(bin: &Path, text: &str) -> Result<(), String> {
+    let argv = agent_voice_argv("say", text)?;
+    match std::process::Command::new(bin).args(&argv).output() {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => Err(format!(
+            "agent-voice say exited {}: {}",
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+        Err(e) => Err(format!("failed to spawn agent-voice: {e}")),
+    }
 }
 
 /// Spawn `drover` with an argv array (NO shell interpolation). `cwd` is the
@@ -630,5 +704,59 @@ mod deck_tests {
             .map_err(|e| format!("{e:#}"));
         let msg = out.unwrap_err();
         assert!(msg.contains("unknown role"), "got {msg}");
+    }
+
+    #[test]
+    fn agent_voice_allow_list_is_exactly_say() {
+        // VOX-N04 / §8: the operator's central voice state is not drover's to
+        // mutate. `switch`/`enable`/`disable` would change it globally for
+        // every tool on the machine; `scanner` is a separate gated surface.
+        assert!(agent_voice_argv("say", "Coder. Lease expired.").is_ok());
+        for verb in ["scanner", "switch", "enable", "disable", "status"] {
+            assert!(
+                agent_voice_argv(verb, "x").is_err(),
+                "{verb} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn the_utterance_is_one_discrete_argv_element() {
+        // VOX-N07: no shell string. A task title containing shell metacharacters
+        // must travel as data, never as syntax.
+        let argv = agent_voice_argv("say", "Coder. Fix $(rm -rf /) && echo pwned.").unwrap();
+        assert_eq!(argv.len(), 2);
+        assert_eq!(argv[0], "say");
+        assert_eq!(argv[1], "Coder. Fix $(rm -rf /) && echo pwned.");
+    }
+
+    #[test]
+    fn no_argv_element_ever_carries_a_credential() {
+        // VOX-N04: keys live in ~/.config/agent-voice/.env and are agent-voice's
+        // business alone. drover must never pass one.
+        let argv = agent_voice_argv("say", "Coder. Lease expired.").unwrap();
+        for a in &argv {
+            let lower = a.to_lowercase();
+            for needle in [
+                "api_key",
+                "apikey",
+                "elevenlabs",
+                "voice_id",
+                "token",
+                "secret",
+            ] {
+                assert!(!lower.contains(needle), "credential-ish argv element: {a}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_missing_binary_probes_as_unavailable_not_ready() {
+        // VOX-N05: absence is a first-class state, never a startup failure.
+        let ghost = std::env::temp_dir().join("definitely-not-agent-voice");
+        match probe_agent_voice(&ghost) {
+            Availability::Unavailable(reason) => assert!(!reason.is_empty()),
+            other => panic!("expected Unavailable, got {other:?}"),
+        }
     }
 }
