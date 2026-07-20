@@ -124,6 +124,14 @@ enum Command {
     Prompt { text: Vec<String> },
     /// Nudge an agent right now (message + pane injection)
     Nudge { agent: String, message: Vec<String> },
+    /// Restart an agent (or a whole class) with its current loadout
+    Respawn {
+        /// The agent id to respawn (mutually exclusive with --class)
+        agent: Option<String>,
+        /// Respawn every LIVE agent of this class instead
+        #[arg(long)]
+        class: Option<String>,
+    },
     /// Stream the event log
     Tail {
         #[arg(long)]
@@ -416,6 +424,7 @@ fn main() -> Result<()> {
             println!("Nudged {agent}.");
             Ok(())
         }
+        Command::Respawn { agent, class } => cmd_respawn(agent, class),
         Command::Tail { follow, limit } => cmd_tail(follow, limit),
         Command::Loadout(loadout) => cmd_loadout(loadout),
         Command::Config => {
@@ -759,6 +768,45 @@ fn cmd_loadout(cmd: LoadoutCommand) -> Result<()> {
                 for name in available {
                     println!("  {name}");
                 }
+            }
+            Ok(())
+        }
+    }
+}
+
+enum RespawnTarget {
+    Agent(String),
+    Class(String),
+}
+
+fn parse_respawn(agent: Option<String>, class: Option<String>) -> Result<RespawnTarget> {
+    match (agent, class) {
+        (Some(a), None) => Ok(RespawnTarget::Agent(a)),
+        (None, Some(c)) => Ok(RespawnTarget::Class(c)),
+        (Some(_), Some(_)) => bail!("pass either an agent id or --class, not both"),
+        (None, None) => bail!("pass an agent id or --class <class>"),
+    }
+}
+
+fn cmd_respawn(agent: Option<String>, class: Option<String>) -> Result<()> {
+    let workspace = drover::find_workspace()?;
+    match parse_respawn(agent, class)? {
+        RespawnTarget::Agent(id) => {
+            let ok = drover::herd::respawn_agent(&workspace, &id)?;
+            if ok {
+                println!("Respawned {id}.");
+            } else {
+                println!("Could not respawn {id} (no pane host).");
+            }
+            Ok(())
+        }
+        RespawnTarget::Class(class) => {
+            let results = drover::herd::respawn_class(&workspace, &class)?;
+            if results.is_empty() {
+                println!("No live agents of class '{class}' to respawn.");
+            }
+            for (id, ok) in results {
+                println!("{} {id}", if ok { "✓ respawned" } else { "✗ failed" });
             }
             Ok(())
         }
@@ -1725,4 +1773,25 @@ fn read_send_content(path: &str) -> Result<String> {
         bail!("message content is empty");
     }
     Ok(content)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn respawn_requires_exactly_one_target() {
+        assert!(matches!(
+            parse_respawn(Some("coder-1".into()), None).unwrap(),
+            RespawnTarget::Agent(ref a) if a == "coder-1"
+        ));
+        assert!(matches!(
+            parse_respawn(None, Some("reviewer".into())).unwrap(),
+            RespawnTarget::Class(ref c) if c == "reviewer"
+        ));
+        // both → rejected
+        assert!(parse_respawn(Some("a".into()), Some("b".into())).is_err());
+        // neither → rejected
+        assert!(parse_respawn(None, None).is_err());
+    }
 }
