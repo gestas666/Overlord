@@ -11,7 +11,8 @@ mod watcher;
 use appstate::{load_prefs, push_recent, save_prefs, AppPrefs};
 use drover::util::fmt_ago;
 use dto::{build_arena_dto, feed_item, ArenaDto, FeedItemDto, BACKFILL_CAP};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -72,6 +73,7 @@ fn list_recents(gui: State<'_, Gui>) -> RecentsDto {
             recents: recents.clone(),
             last: last_valid.clone(),
             selected: prefs.selected,
+            drover_path: prefs.drover_path,
         },
     );
     RecentsDto {
@@ -151,6 +153,237 @@ fn set_selected_hero(gui: State<'_, Gui>, id: String) {
     save_prefs(&gui.data_dir, &prefs);
 }
 
+/// Token-free supervisor verbs the GUI may shell out (spec D9). Maps a stable
+/// action KEY to its `drover` argv prefix. Deliberately EXCLUDES every
+/// session-token-gated agent-identity/integration verb (send/receive/claim/
+/// done/pass/fail) — N02.
+const ALLOWED: &[(&str, &[&str])] = &[
+    ("goal_set", &["goal", "set"]),
+    ("goal_done", &["goal", "done"]),
+    ("plan", &["plan"]),
+    ("create", &["create"]),
+    ("prompt", &["prompt"]),
+    ("nudge", &["nudge"]),
+    ("respawn", &["respawn"]),
+    ("task_requeue", &["task", "requeue"]),
+    ("task_cancel", &["task", "cancel"]),
+    ("leave", &["leave"]),
+    ("up", &["up"]),
+    ("up_fresh", &["up", "--fresh"]),
+];
+
+fn lookup_allowed(verb: &str) -> Option<&'static [&'static str]> {
+    ALLOWED.iter().find(|(k, _)| *k == verb).map(|(_, p)| *p)
+}
+
+#[derive(Serialize)]
+struct ActionOutcome {
+    ok: bool,
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+/// The open workspace (from GUI prefs). Err when none is open.
+fn workspace_path(gui: &Gui) -> Result<PathBuf, String> {
+    load_prefs(&gui.data_dir)
+        .last
+        .map(PathBuf::from)
+        .ok_or_else(|| "no workspace open".to_string())
+}
+
+/// Locate the `drover` CLI (N06): configured prefs path → PATH scan → typed
+/// error. The bundled-sidecar tier from the spec is DEFERRED to backlog for
+/// v0.7.0 (a packaging follow-up) — see "Deviations from the spec" at the end
+/// of this plan.
+fn resolve_drover_bin(gui: &Gui) -> Result<PathBuf, String> {
+    let prefs = load_prefs(&gui.data_dir);
+    resolve_bin(
+        prefs.drover_path.as_deref(),
+        std::env::var_os("PATH").as_deref(),
+    )
+}
+
+/// Pure resolver used by `resolve_drover_bin` (testable without Tauri State).
+fn resolve_bin(configured: Option<&str>, path_var: Option<&OsStr>) -> Result<PathBuf, String> {
+    if let Some(p) = configured {
+        let pb = PathBuf::from(p);
+        if pb.exists() {
+            return Ok(pb);
+        }
+    }
+    if let Some(paths) = path_var {
+        for dir in std::env::split_paths(paths) {
+            let cand = dir.join("drover");
+            if cand.is_file() {
+                return Ok(cand);
+            }
+        }
+    }
+    Err("Couldn't find the drover CLI — set its path in settings or add it to PATH".into())
+}
+
+/// Spawn `drover` with an argv array (NO shell interpolation). `cwd` is the
+/// workspace so the child's `find_workspace()` resolves. A spawn failure is
+/// itself an honest failed outcome (N07), never a silent no-op.
+fn run_drover(bin: &Path, cwd: Option<&Path>, prefix: &[&str], args: &[String]) -> ActionOutcome {
+    let mut cmd = std::process::Command::new(bin);
+    if let Some(d) = cwd {
+        cmd.current_dir(d);
+    }
+    cmd.args(prefix).args(args);
+    match cmd.output() {
+        Ok(out) => ActionOutcome {
+            ok: out.status.success(),
+            code: out.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        },
+        Err(e) => ActionOutcome {
+            ok: false,
+            code: -1,
+            stdout: String::new(),
+            stderr: format!("failed to spawn drover: {e}"),
+        },
+    }
+}
+
+/// Allow-listed supervisor-verb runner (spec D3/D9). async so long verbs
+/// (up/respawn) don't block the webview; the blocking spawn runs on the
+/// Tauri blocking pool.
+#[tauri::command]
+async fn herd_action(
+    gui: State<'_, Gui>,
+    verb: String,
+    args: Vec<String>,
+) -> Result<ActionOutcome, String> {
+    let prefix = lookup_allowed(&verb).ok_or_else(|| format!("action not allowed: {verb}"))?;
+    let bin = resolve_drover_bin(&gui)?;
+    let ws = workspace_path(&gui)?;
+    tauri::async_runtime::spawn_blocking(move || run_drover(&bin, Some(&ws), prefix, &args))
+        .await
+        .map_err(|e| format!("action task failed: {e}"))
+}
+
+#[derive(Deserialize)]
+struct AgentSpec {
+    id: String,
+    role: String,
+    runtime: Option<String>,
+}
+
+/// Write a composed squad to `.drover/teams/<name>.yaml` in-proc (D3 — no DB
+/// handle). Returns the written path.
+#[tauri::command]
+fn save_team(gui: State<'_, Gui>, name: String, agents: Vec<AgentSpec>) -> Result<String, String> {
+    let ws = workspace_path(&gui)?;
+    let team = drover::teams::TeamConfig {
+        name,
+        runtime: drover::teams::Runtime::default(),
+        agents: agents
+            .into_iter()
+            .map(|a| drover::teams::TeamAgent {
+                id: a.id,
+                role: a.role,
+                runtime: a.runtime.map(|c| drover::teams::runtime_for(&c)),
+            })
+            .collect(),
+    };
+    drover::teams::save_team(&ws, &team)
+        .map(|p| p.display().to_string())
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[derive(Deserialize)]
+struct LoadoutSpec {
+    class: String,
+    runtime: Option<String>,
+    model: Option<String>,
+    doctrine: Option<String>,
+    perks: Vec<String>,
+    gear: Vec<String>,
+    subagents: Vec<String>,
+}
+
+/// Persist a whole class loadout atomically via `loadout::save` (D3 — no DB).
+#[tauri::command]
+fn save_loadout(gui: State<'_, Gui>, spec: LoadoutSpec) -> Result<(), String> {
+    let ws = workspace_path(&gui)?;
+    let lo = drover::loadout::Loadout {
+        class: spec.class.clone(),
+        emblem: drover::loadout::default_emblem(&spec.class).to_string(),
+        runtime: spec.runtime.map(|c| drover::teams::runtime_for(&c)),
+        model: spec.model,
+        doctrine: spec.doctrine,
+        perks: spec.perks,
+        gear: spec.gear,
+        subagents: spec.subagents,
+    };
+    drover::loadout::save(&ws, &lo).map_err(|e| format!("{e:#}"))
+}
+
+/// Per-runtime capability flags derived from `loadout::cli_caps` (N09) — the ONE
+/// source the compose slot + loadout editor gate on (never a re-encoded table).
+/// `model` is true iff the CLI exposes a `--model` flag (droid ⇒ false).
+#[derive(Serialize)]
+struct Caps {
+    model: bool,
+    mcp: bool,
+    subagents: bool,
+}
+
+#[derive(Serialize)]
+struct OptionSources {
+    roles: Vec<String>,
+    runtimes: Vec<String>,
+    models: Vec<String>,
+    mcp: Vec<String>,
+    subagents: Vec<String>,
+    caps: std::collections::BTreeMap<String, Caps>,
+}
+
+/// Option sources for the compose slot + loadout editor — the SAME pub crate
+/// reads the TUI armory uses (N09), never a re-encoded copy. `caps` carries the
+/// per-runtime cli_caps flags so the webview gates model/gear/subagents honestly.
+#[tauri::command]
+fn loadout_options(gui: State<'_, Gui>) -> Result<OptionSources, String> {
+    let ws = workspace_path(&gui)?;
+    let runtimes = drover::loadout::installed_runtimes();
+    let caps = runtimes
+        .iter()
+        .map(|rt| {
+            let c = drover::loadout::cli_caps(rt);
+            (
+                rt.clone(),
+                Caps {
+                    model: c.model_flag.is_some(),
+                    mcp: c.mcp,
+                    subagents: c.subagents,
+                },
+            )
+        })
+        .collect();
+    Ok(OptionSources {
+        roles: drover::roles::list_roles(&ws),
+        runtimes,
+        models: drover::loadout::MODEL_PRESETS
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+        mcp: drover::loadout::available_mcp_servers(),
+        subagents: drover::loadout::available_subagents(&ws),
+        caps,
+    })
+}
+
+/// The named team files under `.drover/teams/` — backs the DEPLOY overwrite
+/// warning (Task 11). Wraps the EXISTING crate fn `drover::teams::list_teams`.
+#[tauri::command]
+fn list_teams(gui: State<'_, Gui>) -> Result<Vec<String>, String> {
+    let ws = workspace_path(&gui)?;
+    Ok(drover::teams::list_teams(&ws))
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -170,8 +403,156 @@ fn main() {
             list_recents,
             open_workspace,
             persona_image,
-            set_selected_hero
+            set_selected_hero,
+            herd_action,
+            save_team,
+            save_loadout,
+            loadout_options,
+            list_teams
         ])
         .run(tauri::generate_context!())
         .expect("error while running drover-gui");
+}
+
+#[cfg(test)]
+mod deck_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn allow_list_includes_goal_done_and_rejects_agent_verbs() {
+        // supervisor verbs present
+        assert_eq!(lookup_allowed("goal_done"), Some(&["goal", "done"][..]));
+        assert_eq!(lookup_allowed("respawn"), Some(&["respawn"][..]));
+        assert_eq!(lookup_allowed("up_fresh"), Some(&["up", "--fresh"][..]));
+        // session-token-gated agent-identity/integration verbs are NOT keys (N02/D9)
+        for banned in [
+            "send",
+            "receive",
+            "claim",
+            "done",
+            "pass",
+            "fail",
+            "task_claim",
+            "task_done",
+            "task_pass",
+            "task_fail",
+        ] {
+            assert!(
+                lookup_allowed(banned).is_none(),
+                "{banned} must not be allow-listed"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_bin_prefers_configured_then_path_then_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        // a fake `drover` executable file
+        let bin = tmp.path().join("drover");
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+        let bin_str = bin.to_string_lossy().to_string();
+
+        // configured path that exists wins
+        assert_eq!(resolve_bin(Some(&bin_str), None).unwrap(), bin);
+        // PATH scan finds it when unconfigured
+        assert_eq!(
+            resolve_bin(None, Some(tmp.path().as_os_str())).unwrap(),
+            bin
+        );
+        // missing everywhere → typed, actionable error
+        let empty = tempfile::tempdir().unwrap();
+        let err = resolve_bin(None, Some(empty.path().as_os_str())).unwrap_err();
+        assert!(err.contains("Couldn't find the drover CLI"), "got {err}");
+    }
+
+    #[test]
+    fn run_drover_surfaces_nonzero_exit_and_stderr() {
+        // drive `sh` as a stand-in child: prefix ++ args form the argv (no shell string).
+        let boom = run_drover(
+            Path::new("sh"),
+            None,
+            &["-c"],
+            &["echo boom >&2; exit 2".to_string()],
+        );
+        assert!(!boom.ok);
+        assert_eq!(boom.code, 2);
+        assert!(boom.stderr.contains("boom"));
+        // positive control
+        let ok = run_drover(Path::new("sh"), None, &["-c"], &["echo hi".to_string()]);
+        assert!(ok.ok);
+        assert_eq!(ok.code, 0);
+        assert!(ok.stdout.contains("hi"));
+    }
+
+    #[test]
+    fn caps_map_reflects_cli_caps_per_runtime() {
+        // The caps map `loadout_options` builds mirrors `loadout::cli_caps`
+        // exactly (N09) — claude is fully capable; droid exposes no --model flag
+        // and no gear/subagents. Drives the SAME derivation the command uses.
+        let claude = drover::loadout::cli_caps("claude");
+        let c = Caps {
+            model: claude.model_flag.is_some(),
+            mcp: claude.mcp,
+            subagents: claude.subagents,
+        };
+        assert!(
+            c.model && c.mcp && c.subagents,
+            "claude caps should be {{true,true,true}}"
+        );
+
+        let droid = drover::loadout::cli_caps("droid");
+        let d = Caps {
+            model: droid.model_flag.is_some(),
+            mcp: droid.mcp,
+            subagents: droid.subagents,
+        };
+        assert!(!d.model, "droid exposes no --model flag");
+        assert!(!d.mcp && !d.subagents, "droid has no gear/subagents");
+    }
+
+    #[test]
+    fn list_teams_returns_saved_team_names() {
+        // `list_teams` wraps the EXISTING crate fn; a team written by save_team
+        // (Task 1) shows up in the listing.
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        std::fs::create_dir_all(ws.join(".drover")).unwrap();
+        let team = drover::teams::TeamConfig {
+            name: "strike".into(),
+            runtime: drover::teams::Runtime::default(),
+            agents: vec![drover::teams::TeamAgent {
+                id: "orchestrator".into(),
+                role: "orchestrator".into(),
+                runtime: None,
+            }],
+        };
+        drover::teams::save_team(ws, &team).unwrap();
+        let names = drover::teams::list_teams(ws);
+        assert!(names.iter().any(|n| n == "strike"), "got {names:?}");
+    }
+
+    #[test]
+    fn save_team_command_maps_writer_error_to_err_string() {
+        // The save_team command maps any in-proc-writer error to Err(String)
+        // (T-06 / N07 — no silent no-op). Drive the writer's failure path with
+        // the SAME formatting the command uses and confirm a message surfaces.
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        std::fs::create_dir_all(ws.join(".drover")).unwrap();
+        let bad = drover::teams::TeamConfig {
+            name: "bad".into(),
+            runtime: drover::teams::Runtime::default(),
+            agents: vec![drover::teams::TeamAgent {
+                id: "x".into(),
+                role: "wizard".into(),
+                runtime: None,
+            }],
+        };
+        let out: Result<String, String> = drover::teams::save_team(ws, &bad)
+            .map(|p| p.display().to_string())
+            .map_err(|e| format!("{e:#}"));
+        let msg = out.unwrap_err();
+        assert!(msg.contains("unknown role"), "got {msg}");
+    }
 }

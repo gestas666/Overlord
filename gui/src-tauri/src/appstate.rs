@@ -15,6 +15,9 @@ pub struct AppPrefs {
     /// GUI-local hero selection (spec GUI-N03) — never lands in herd.db.
     #[serde(default)]
     pub selected: Option<String>,
+    /// Configured path to the `drover` CLI (N06 binary resolver). None = scan PATH.
+    #[serde(default)]
+    pub drover_path: Option<String>,
 }
 
 fn prefs_path(dir: &Path) -> std::path::PathBuf {
