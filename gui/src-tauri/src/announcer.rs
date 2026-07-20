@@ -115,7 +115,18 @@ pub struct Announcer {
     /// per-task and can name a different task on the same agent (the
     /// bottleneck alert exists precisely because an agent holds >=2 tasks).
     /// `AlertDto` carries no task id, so a precise match isn't possible
-    /// without a DTO change. Tracked for Task 5's composer.
+    /// without a DTO change. Tracked for a future composer task.
+    ///
+    /// `observe_events` (feed path, below) deliberately does NOT read this
+    /// cache at all: `task_fail` requeues its task (`src/store.rs`) before
+    /// logging the event, and the caller of `drover task fail` — logged as
+    /// `agent` — is the reviewer, not the candidate; `lease_expired` logs
+    /// only after `requeue_task` has already moved the expired task off this
+    /// agent. In both cases the task the event is about is provably absent
+    /// from this cache by the time the event is observed, so a hit here
+    /// would name a different, unrelated task (VOX-N03). Fixing this for
+    /// real requires threading `EventRecord.task_id` through `FeedItemDto`,
+    /// which it does not currently carry.
     tasks: HashMap<String, String>,
     /// Cooldown + rolling-minute bookkeeping (Task 7/8).
     pub(crate) last_spoke: Option<Instant>,
@@ -197,6 +208,15 @@ impl Announcer {
         // Objective-complete edge (VOX-F02c). Latched: a board that stays
         // finished must not repeat. `total > 0` guards the empty board, which
         // is 0-of-0 and emphatically not a completed mission.
+        //
+        // `total` is `ArenaDto.objective.total`, which mirrors
+        // `Store::task_counts().total` and sums EVERY status group,
+        // including `cancelled`. A board with any cancelled task can
+        // therefore never reach `done >= total` and stays silent even after
+        // every non-cancelled task is done. This matches what the HUD's own
+        // objective bar renders (same source field), so it is the
+        // deliberate reading, not an oversight — pinned by
+        // `objective_total_includes_cancelled_tasks_so_a_cancelled_task_blocks_mission_complete`.
         let complete = arena.objective.total > 0 && arena.objective.done >= arena.objective.total;
         if complete && !self.objective_complete {
             let orch = arena
@@ -233,12 +253,22 @@ impl Announcer {
             .filter(|e| SPOKEN_KINDS.contains(&e.kind.as_str()))
             .filter_map(|e| {
                 let agent = e.agent.as_deref()?;
+                let (verb, color_class) = crate::dto::verb_of_public(&e.kind);
                 Some(Candidate {
                     agent_name: self.name_of(agent),
                     agent_id: agent.to_string(),
-                    verb: sentence_case(crate::dto::verb_of_public(&e.kind).0),
-                    task_title: self.tasks.get(agent).cloned(),
-                    severity: if e.kind == "task_fail" {
+                    verb: sentence_case(verb),
+                    // Never the roster cache's task title here — see the
+                    // LIMITATION comment on `tasks` above. For every
+                    // SPOKEN_KINDS event the task it is about is provably
+                    // not the roster's cached claimed/review task at
+                    // observation time, so attaching one would speak a
+                    // title unrelated to the event (VOX-N03).
+                    task_title: None,
+                    // Derived from the SAME per-kind map as `verb`
+                    // (`verb_of`'s own color_class signal), not a second
+                    // map keyed on `kind` (VOX-N03).
+                    severity: if color_class == "v-red" {
                         "danger".into()
                     } else {
                         "warn".into()
@@ -606,7 +636,65 @@ mod tests {
                 out[0].severity, expected_severity,
                 "{kind} severity mismatched"
             );
+            // Severity must derive from verb_of's own color_class (the SAME
+            // per-kind map `verb` was just derived from), not an
+            // independent kind-keyed map that could drift out of sync.
+            let want_severity = if crate::dto::verb_of_public(kind).1 == "v-red" {
+                "danger"
+            } else {
+                "warn"
+            };
+            assert_eq!(
+                out[0].severity, want_severity,
+                "{kind} severity must derive from verb_of's color_class"
+            );
         }
+    }
+
+    #[test]
+    fn observe_events_never_attaches_a_roster_task_title_to_the_event() {
+        // VOX-N03 regression: the roster cache (`tasks`, populated by
+        // `absorb_roster` from `AgentCardDto.task`) only ever holds a
+        // claimed/review task for the agent — never the task a SPOKEN_KINDS
+        // feed event is actually about (`task_fail` requeues its task, and
+        // logs the reviewer as `agent`, before the event is logged;
+        // `lease_expired` logs only after the expired task is already
+        // requeued off this agent). Attaching the cached title here would
+        // speak a task unrelated to the event. See the LIMITATION comment
+        // on `tasks`.
+        let mut a = Announcer::new();
+        let mut snapshot = crate::dto::test_support::empty_arena();
+        snapshot.roster = vec![card("coder-1", "Coder", Some("Refactor the parser"))];
+        a.observe_snapshot(&snapshot);
+        assert_eq!(
+            a.tasks.get("coder-1").map(String::as_str),
+            Some("Refactor the parser"),
+            "precondition: the roster cache must actually hold an unrelated task"
+        );
+
+        for kind in ["task_fail", "lease_expired", "loop_break"] {
+            let out = a.observe_events(&[feed(kind, Some("coder-1"))]);
+            assert_eq!(out.len(), 1, "{kind} should be eligible");
+            assert_eq!(
+                out[0].task_title, None,
+                "{kind} must not attach the roster's unrelated task title"
+            );
+        }
+    }
+
+    #[test]
+    fn objective_total_includes_cancelled_tasks_so_a_cancelled_task_blocks_mission_complete() {
+        // `total` is `ArenaDto.objective.total`, which mirrors
+        // `Store::task_counts().total` and sums EVERY status group,
+        // including `cancelled`. A board with 8 done + 1 cancelled is
+        // done=8/total=9, so mission-complete must NOT fire even though
+        // every non-cancelled task is finished. Pins the decision so a
+        // future change to what `total` counts is deliberate, not silent.
+        let mut a = Announcer::new();
+        let mut board = crate::dto::test_support::empty_arena();
+        board.objective.done = 8;
+        board.objective.total = 9; // 8 done + 1 cancelled
+        assert!(a.observe_snapshot(&board).is_empty());
     }
 
     #[test]
