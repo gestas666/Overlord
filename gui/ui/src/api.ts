@@ -9,7 +9,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useGui } from "./store";
 import type {
-  ActionOutcome, AgentSpecJs, Arena, FeedItem, InitialPayload,
+  ActionOutcome, AgentSpecJs, Announce, AnnouncerStatus, Arena, FeedItem, InitialPayload,
   LoadoutSpecJs, OptionSources, RecentsDto,
 } from "./types";
 
@@ -47,6 +47,23 @@ export async function initListeners(): Promise<() => void> {
   unlisten.push(
     await listen<string>("watcher_error", () => {
       useGui.getState().setConn("stale");
+    }),
+  );
+  unlisten.push(
+    await listen<Announce>("announce", (e) => {
+      useGui.getState().applyAnnounce(e.payload);
+    }),
+  );
+  unlisten.push(
+    // Playback finished (payload = { id, error }). `announce` is emitted
+    // from the watcher thread and `announce_done` from a blocking-pool
+    // thread with no cross-thread ordering guarantee, so the strip leaves
+    // SPEAKING on the matching process exit — the store's `announceDone`
+    // ignores a non-matching id (Phase D reconciliation, VOX-N03) — not a
+    // timer (spec §9).
+    await listen<{ id: number; error: string | null }>("announce_done", (e) => {
+      useGui.getState().announceDone(e.payload.id);
+      if (e.payload.error) useGui.getState().setVoxAvailability(false, e.payload.error);
     }),
   );
 
@@ -110,4 +127,20 @@ export function loadoutOptions(): Promise<OptionSources> {
 /** Existing team names under `.drover/teams/` — backs the DEPLOY overwrite warning (Task 11). */
 export function listTeams(): Promise<string[]> {
   return invoke<string[]>("list_teams");
+}
+
+/** Persist + apply the VOX mute flag (spec VOX-F07). */
+export async function setAnnouncerMuted(muted: boolean): Promise<void> {
+  const applied = await invoke<boolean>("set_announcer_muted", { muted });
+  useGui.getState().setVoxMuted(applied);
+}
+
+/** Re-probe `agent-voice` and mirror the result (spec VOX-N05). Called on
+ *  mount and after a failure — never on a timer, so a missing binary cannot
+ *  become a retry storm. */
+export async function announcerStatus(): Promise<AnnouncerStatus> {
+  const s = await invoke<AnnouncerStatus>("announcer_status");
+  useGui.getState().setVoxAvailability(s.available, s.reason);
+  useGui.getState().setVoxMuted(s.muted);
+  return s;
 }
