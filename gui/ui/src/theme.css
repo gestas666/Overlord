@@ -1092,7 +1092,7 @@ button.es:hover{color:var(--amber)}
 .baygrid .slot .srole>div{min-width:0}/* T-17: let the .rn/.rc column shrink so a long custom role ellipsizes */
 .baygrid .slot .srole .em{width:30px;height:30px;flex:none;display:grid;place-items:center;font-size:15px;font-weight:800;color:#05070d;
   background:var(--nc);border-radius:7px;box-shadow:0 0 12px color-mix(in srgb,var(--nc) 55%,transparent)}
-.baygrid .slot .srole .rn{font-family:var(--cond);font-weight:800;letter-spacing:.05em;text-transform:uppercase;font-size:16px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.baygrid .slot .srole .rn{font-family:var(--disp-cond);font-weight:800;letter-spacing:.05em;text-transform:uppercase;font-size:16px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
 .baygrid .slot .srole .rc{font-size:9px;letter-spacing:.12em;text-transform:uppercase;color:var(--dim)}
 .baygrid .slot .sfield{display:flex;flex-direction:column;gap:4px}
 .baygrid .slot .sfield .fl{font-size:9px;letter-spacing:.16em;text-transform:uppercase;color:var(--faint)}
@@ -1119,7 +1119,7 @@ button.es:hover{color:var(--amber)}
 .baygrid .rolemenu .rmh{font-size:9px;letter-spacing:.22em;text-transform:uppercase;color:var(--faint);margin-bottom:2px}
 .baygrid .rolemenu button{display:flex;align-items:center;gap:9px;padding:7px 9px;border:1px solid var(--line);background:rgba(148,163,184,.04);color:var(--ink);text-align:left;transition:.14s var(--ease)}
 .baygrid .rolemenu button .re{width:20px;text-align:center;font-weight:800;color:var(--rc)}
-.baygrid .rolemenu button .rn{font-family:var(--cond);font-weight:700;letter-spacing:.04em;text-transform:uppercase;font-size:13px}
+.baygrid .rolemenu button .rn{font-family:var(--disp-cond);font-weight:700;letter-spacing:.04em;text-transform:uppercase;font-size:13px}
 .baygrid .rolemenu button .rd{margin-left:auto;font-family:var(--mono);font-size:9px;color:var(--faint)}
 .baygrid .rolemenu button:hover{border-color:var(--rc);background:color-mix(in srgb,var(--rc) 14%,transparent);transform:translateX(2px)}
 .baygrid .rolemenu button[disabled]{opacity:.4;cursor:not-allowed}
@@ -1141,7 +1141,7 @@ button.es:hover{color:var(--amber)}
 .squadsum .row{display:flex;justify-content:space-between;gap:10px;font-size:11px}
 .squadsum .row .k{color:var(--faint);flex:none}
 .squadsum .row .v{font-family:var(--mono);font-weight:700;color:var(--ink);text-align:right;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
-.deploybtn{position:relative;margin:6px 16px 8px;padding:16px;font-family:var(--cond);font-size:20px;font-weight:800;letter-spacing:.14em;text-transform:uppercase;
+.deploybtn{position:relative;margin:6px 16px 8px;padding:16px;font-family:var(--disp-cond);font-size:20px;font-weight:800;letter-spacing:.14em;text-transform:uppercase;
   text-align:center;color:#05070d;border:1px solid var(--ok);overflow:hidden;
   background:linear-gradient(180deg,color-mix(in srgb,var(--ok) 92%,white),var(--ok));
   box-shadow:0 0 30px -6px var(--ok),inset 0 0 14px rgba(255,255,255,.3);transition:.16s var(--ease);
@@ -1179,7 +1179,7 @@ button.es:hover{color:var(--amber)}
 .loadout-editor .db::-webkit-scrollbar-thumb{background:rgba(148,163,184,.22)}
 .loadout-editor .dh{position:relative;display:flex;gap:13px;align-items:center;padding:18px 18px 15px;border-bottom:1px solid var(--line)}
 .loadout-editor .dh .who .eyebrow{font-size:9px;font-weight:800;letter-spacing:.22em;text-transform:uppercase;color:var(--accent)}
-.loadout-editor .dh .who .n{font-family:var(--cond);font-weight:800;letter-spacing:.04em;text-transform:uppercase;font-size:24px;line-height:1;margin-top:3px}
+.loadout-editor .dh .who .n{font-family:var(--disp-cond);font-weight:800;letter-spacing:.04em;text-transform:uppercase;font-size:24px;line-height:1;margin-top:3px}
 .loadout-editor .dh .who .cls{font-size:10px;letter-spacing:.12em;text-transform:uppercase;color:var(--dim);margin-top:4px}
 .loadout-editor .dh .close{position:absolute;top:14px;right:14px;font-family:var(--mono);font-size:11px;color:var(--dim);padding:4px 8px;border:1px solid var(--line2)}
 .loadout-editor .dh .close:hover{color:var(--ink);border-color:var(--accent)}
@@ -1194,12 +1194,12 @@ button.es:hover{color:var(--amber)}
 .loadout-editor .cycler .arw{font-family:var(--mono);font-size:16px;color:var(--accent);width:26px;height:26px;display:grid;place-items:center;border:1px solid var(--line2)}
 .loadout-editor .cycler .arw:hover{border-color:var(--accent)}
 .loadout-editor .cycler .cur{text-align:center}
-.loadout-editor .cycler .cur .rt{font-family:var(--cond);font-weight:800;font-size:20px;letter-spacing:.06em;text-transform:uppercase;color:var(--ink)}
+.loadout-editor .cycler .cur .rt{font-family:var(--disp-cond);font-weight:800;font-size:20px;letter-spacing:.06em;text-transform:uppercase;color:var(--ink)}
 .loadout-editor .cycler .cur .cap{font-family:var(--mono);font-size:9px;color:var(--dim);margin-top:2px}
 .loadout-editor .tiergauge{display:flex;gap:8px}
 .loadout-editor .tierbtn{flex:1;position:relative;padding:9px 8px 10px;text-align:center;border:1px solid var(--line2);background:rgba(8,12,20,.55);transition:.15s var(--ease);
   clip-path:polygon(8px 0,100% 0,100% calc(100% - 8px),calc(100% - 8px) 100%,0 100%,0 8px)}
-.loadout-editor .tierbtn .tn{font-family:var(--cond);font-weight:800;font-size:15px;letter-spacing:.06em;color:var(--faint)}
+.loadout-editor .tierbtn .tn{font-family:var(--disp-cond);font-weight:800;font-size:15px;letter-spacing:.06em;color:var(--faint)}
 .loadout-editor .tierbtn .tm{font-family:var(--mono);font-size:9px;color:var(--ghost);margin-top:1px}
 .loadout-editor .tierbtn .tpips{display:flex;gap:3px;margin-top:7px}
 .loadout-editor .tierbtn .tpips i{flex:1;height:5px;background:rgba(148,163,184,.16);clip-path:polygon(3px 0,100% 0,calc(100% - 3px) 100%,0 100%)}

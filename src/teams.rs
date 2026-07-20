@@ -135,6 +135,21 @@ pub fn runtime_for(command: &str) -> Runtime {
 /// `roles::list_roles(workspace)` (after `canonical_role` normalization) BEFORE
 /// writing, so an invalid roster leaves no partial file. Returns the path.
 pub fn save_team(workspace: &Path, team: &TeamConfig) -> Result<std::path::PathBuf> {
+    // The name becomes a file stem under `.drover/teams/<name>.yaml`, so guard it
+    // BEFORE any filesystem work: reject blank/whitespace-only names and anything
+    // that could escape the teams dir or create a hidden/empty file — a path
+    // separator, "..", or a leading dot. (A blank name also surfaces as a clear
+    // DEPLOY error instead of silently writing ".yaml".)
+    let name = team.name.trim();
+    if name.is_empty() {
+        anyhow::bail!("team name must not be empty");
+    }
+    if name.contains('/') || name.contains('\\') || name.contains("..") || name.starts_with('.') {
+        anyhow::bail!(
+            "invalid team name {:?}: names cannot contain a path separator, \"..\", or a leading dot",
+            team.name
+        );
+    }
     let known = crate::roles::list_roles(workspace);
     for a in &team.agents {
         let r = crate::roles::canonical_role(&a.role);
@@ -277,5 +292,38 @@ mod tests {
         );
         // validation runs before any write — no partial file.
         assert!(!ws.join(".drover/teams/bad.yaml").exists());
+    }
+
+    #[test]
+    fn save_team_rejects_unsafe_names_and_writes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        std::fs::create_dir_all(ws.join(".drover")).unwrap();
+        let mk = |name: &str| TeamConfig {
+            name: name.into(),
+            runtime: Runtime::default(),
+            agents: vec![TeamAgent {
+                id: "orchestrator".into(),
+                role: "orchestrator".into(),
+                runtime: None,
+            }],
+        };
+        // blank/whitespace-only and traversal/hidden names are all rejected before
+        // any filesystem write (guards the DEPLOY write path, DECK-N06/N07).
+        for bad in ["", "   ", "../evil", ".hidden", "a/b", "a\\b", "a..b"] {
+            let err = save_team(ws, &mk(bad)).unwrap_err();
+            assert!(
+                err.to_string().to_lowercase().contains("name"),
+                "expected a name error for {bad:?}, got: {err}"
+            );
+        }
+        // nothing was written (the teams dir is never even created for a bad name).
+        let count = std::fs::read_dir(ws.join(".drover/teams"))
+            .map(|d| d.count())
+            .unwrap_or(0);
+        assert_eq!(
+            count, 0,
+            "no team file should be written for an invalid name"
+        );
     }
 }

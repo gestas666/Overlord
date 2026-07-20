@@ -45,6 +45,18 @@ export default function LoadoutEditor({ class: cls, scope, agentId, onClose }: L
   const [confirming, setConfirming] = useState(false);
 
   useEffect(() => { void loadoutOptions().then(setOpts); }, []);
+
+  // Escape closes the drawer (the "esc ✕" affordance). Only wired when onClose is
+  // present (the Deck drawer — the inline Armory editor has none) and skipped while
+  // the RE-ARM confirm is open so ConfirmModal's own Escape stands that down first
+  // (no double-bind).
+  useEffect(() => {
+    if (!onClose || confirming) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose, confirming]);
+
   const dirty = () => setSaved(false);
 
   const runtimes = opts?.runtimes.length ? opts.runtimes : [runtime];

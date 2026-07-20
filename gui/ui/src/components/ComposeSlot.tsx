@@ -55,7 +55,11 @@ export default function ComposeSlot(props: ComposeSlotProps) {
   const sumN = loadout?.subagents.length ?? 0;
   const gearTxt = caps.mcp ? `${gearN} gear` : `gear off (${effectiveRt})`;
   const sumTxt = caps.subagents ? `${sumN} summon${sumN === 1 ? "" : "s"}` : "no summons";
-  const tier = loadout?.model_tier ?? "—";
+  // A model-less override (e.g. droid: cli_caps model_flag None) spawns the CLI's
+  // OWN default model — so the slot must not advertise the class's opus/APEX tier.
+  const modelOff = override && !caps.model;
+  const tier = modelOff ? "—" : (loadout?.model_tier ?? "—");
+  const modelTxt = modelOff ? `model off (${effectiveRt})` : (loadout?.model ?? "—");
   const rtOptions = runtimes.includes("claude") ? runtimes : ["claude", ...runtimes];
 
   return (
@@ -86,7 +90,7 @@ export default function ComposeSlot(props: ComposeSlotProps) {
       </div>
       <div className="lsum">
         <span className={`tier tier-${tier}`}>{tier}</span>
-        <span className="lc" title={loadout?.model ?? "—"}>◆ {loadout?.model ?? "—"}</span>
+        <span className={"lc" + (modelOff ? " warn" : "")} title={loadout?.model ?? "—"}>◆ {modelTxt}</span>
         <span className={"lc" + (override && !caps.mcp ? " warn" : "")}>⚙ {gearTxt}</span>
         <span className={"lc" + (override && !caps.subagents ? " warn" : "")}>✦ {sumTxt}</span>
       </div>

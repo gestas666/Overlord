@@ -69,6 +69,9 @@ describe("ComposeSlot", () => {
       onPick={noop} onClear={noop} onRuntime={noop} onEditLoadout={noop} />);
     expect(screen.getByText(/gear off \(codex\)/)).toBeInTheDocument();
     expect(screen.getByText(/no summons/)).toBeInTheDocument();
+    // model_flag None (caps.model=false) → the slot must not advertise opus/APEX.
+    expect(screen.getByText(/model off \(codex\)/)).toBeInTheDocument();
+    expect(screen.queryByText("opus")).toBeNull();
   });
 
   it("clear + edit-loadout wire to their callbacks", () => {
