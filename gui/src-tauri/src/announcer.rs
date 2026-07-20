@@ -14,7 +14,7 @@
 
 use crate::dto::{AlertDto, ArenaDto, FeedItemDto};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Minimum gap between spoken utterances (VOX-F04).
 pub const VOX_COOLDOWN_MS: u64 = 2500;
@@ -131,6 +131,14 @@ pub fn compose(c: &Candidate) -> String {
         }
     }
     s
+}
+
+/// One decided event: what would be said, and whether it actually was.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Verdict {
+    pub utterance: String,
+    pub candidate: Candidate,
+    pub suppressed: Option<Suppress>,
 }
 
 pub struct Announcer {
@@ -306,6 +314,48 @@ impl Announcer {
                 })
             })
             .collect()
+    }
+
+    /// Apply the speech gates to a batch of candidates (VOX-F04).
+    ///
+    /// At most ONE utterance leaves per call, and never inside the cooldown.
+    /// The rest are marked `Coalesced` — logged, not dropped — and the spoken
+    /// line carries a `(+N more)` tail so the count is audible, not silently
+    /// swallowed. `now` is injected so the rules are testable without sleeping.
+    pub fn gate(&mut self, cands: Vec<Candidate>, now: Instant) -> Vec<Verdict> {
+        if cands.is_empty() {
+            return Vec::new();
+        }
+
+        let cooling = self
+            .last_spoke
+            .is_some_and(|t| now.duration_since(t) < Duration::from_millis(VOX_COOLDOWN_MS));
+
+        let mut out: Vec<Verdict> = Vec::with_capacity(cands.len());
+        let speak_idx = if cooling { None } else { Some(0usize) };
+        let extra = cands.len().saturating_sub(1);
+
+        for (i, c) in cands.into_iter().enumerate() {
+            let spoken = speak_idx == Some(i);
+            let mut utterance = compose(&c);
+            if spoken && extra > 0 {
+                utterance.push_str(&format!("  (+{extra} more)"));
+            }
+            out.push(Verdict {
+                utterance,
+                candidate: c,
+                suppressed: if spoken {
+                    None
+                } else {
+                    Some(Suppress::Coalesced)
+                },
+            });
+        }
+
+        if speak_idx.is_some() {
+            self.last_spoke = Some(now);
+        }
+        out
     }
 }
 
@@ -845,5 +895,69 @@ mod tests {
         // unintelligible aloud. Only the title is ever composed.
         let said = compose(&cand("Coder", "Lease expired", Some("Refactor the parser")));
         assert!(!said.contains("t-"), "an id leaked into speech: {said}");
+    }
+
+    #[test]
+    fn a_burst_speaks_once_and_logs_every_event() {
+        // VOX-F04: coalescing must never silently drop — the Voice Log is the
+        // audit trail, so all four events appear, three marked coalesced.
+        let mut a = Announcer::new();
+        let now = Instant::now();
+        let cands = vec![
+            cand("Coder", "Lease expired", None),
+            cand("Worker", "Agent down", None),
+            cand("Overlord", "Loop guard", None),
+            cand("Researcher", "Task failed", None),
+        ];
+        let out = a.gate(cands, now);
+
+        assert_eq!(out.len(), 4, "every event is logged");
+        assert_eq!(
+            out.iter().filter(|v| v.suppressed.is_none()).count(),
+            1,
+            "exactly one is spoken"
+        );
+        assert_eq!(
+            out.iter()
+                .filter(|v| v.suppressed == Some(Suppress::Coalesced))
+                .count(),
+            3
+        );
+        let spoken = out.iter().find(|v| v.suppressed.is_none()).unwrap();
+        assert!(
+            spoken.utterance.contains("(+3 more)"),
+            "the tail names the collapsed count: {}",
+            spoken.utterance
+        );
+        assert!(spoken.utterance.starts_with("Coder."), "oldest wins");
+    }
+
+    #[test]
+    fn a_second_utterance_inside_the_cooldown_is_coalesced() {
+        let mut a = Announcer::new();
+        let t0 = Instant::now();
+        let first = a.gate(vec![cand("Coder", "Lease expired", None)], t0);
+        assert!(first[0].suppressed.is_none());
+
+        let inside = t0 + Duration::from_millis(VOX_COOLDOWN_MS - 500);
+        let second = a.gate(vec![cand("Worker", "Agent down", None)], inside);
+        assert_eq!(second[0].suppressed, Some(Suppress::Coalesced));
+    }
+
+    #[test]
+    fn after_the_cooldown_elapses_speech_resumes() {
+        let mut a = Announcer::new();
+        let t0 = Instant::now();
+        a.gate(vec![cand("Coder", "Lease expired", None)], t0);
+        let after = t0 + Duration::from_millis(VOX_COOLDOWN_MS + 1);
+        let out = a.gate(vec![cand("Worker", "Agent down", None)], after);
+        assert!(out[0].suppressed.is_none(), "cooldown elapsed → speaks");
+    }
+
+    #[test]
+    fn a_single_event_gets_no_more_tail() {
+        let mut a = Announcer::new();
+        let out = a.gate(vec![cand("Coder", "Lease expired", None)], Instant::now());
+        assert!(!out[0].utterance.contains("more"), "{}", out[0].utterance);
     }
 }
