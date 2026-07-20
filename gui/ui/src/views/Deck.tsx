@@ -7,10 +7,13 @@
 import { useCallback, useEffect, useState } from "react";
 import { useGui } from "../store";
 import { herdAction } from "../api";
-import { LONG, commandLabel, type ActionDef } from "../lib/actions";
+import { LONG, commandLabel, consequence, type ActionDef } from "../lib/actions";
 import SquadGrid from "../components/SquadGrid";
 import ActionRail from "../components/ActionRail";
 import OrderLedger from "../components/OrderLedger";
+import MissionControlBar from "../components/MissionControlBar";
+import TextEntry from "../components/TextEntry";
+import ConfirmModal from "../components/ConfirmModal";
 import type { AgentCard } from "../types";
 
 /** A live herd opens in COMMAND; an idle/empty herd opens in COMPOSE (DECK-F01). */
@@ -23,14 +26,21 @@ export default function Deck() {
   const setDeckMode = useGui((s) => s.setDeckMode);
   const pushOrder = useGui((s) => s.pushOrder);
   const setPending = useGui((s) => s.setPending);
+  const arena = useGui((s) => s.arena);
   // Deck-owned grid size (shared with the Compose branch, R6).
   const [gridSize, setGridSize] = useState(8);
-  // Irreversible orders (ABORT/RECALL) route to a confirm seam that Task 9's
-  // <ConfirmModal/> reads; here we only need the setter (fire-then-observe never
-  // mutates domain state, N04). RE-ARM opens the loadout drawer (Task 14 mounts
-  // <LoadoutEditor/> off editorTarget) — here we only need the setter.
-  const [, setConfirm] = useState<{ action: ActionDef; args: string[]; target?: AgentCard } | null>(null);
+  // Irreversible orders (COMPLETE/FRESH/ABORT/RECALL) route to a confirm seam that
+  // <ConfirmModal/> reads; text-taking herd orders (REDIRECT/PROMPT/PLAN/CREATE)
+  // open <TextEntry/>. Fire-then-observe never mutates domain state (N04). RE-ARM
+  // opens the loadout drawer (Task 14 mounts <LoadoutEditor/> off editorTarget).
+  const [confirm, setConfirm] = useState<{ action: ActionDef; args: string[]; target?: AgentCard } | null>(null);
+  const [text, setText] = useState<{ action: ActionDef; def: string } | null>(null);
   const [, setEditorTarget] = useState<{ cls: string; agentId?: string } | null>(null);
+  // The squad name THIS deck launched (Task 12 wires the setter); until then no
+  // deck-launched team is known, so FRESH RESTART names "the running herd" (R7/N03).
+  const [deployedTeam] = useState<string | null>(null);
+  // Transient failure banner (N07): a shell-out/writer non-ok surfaces here.
+  const [toast, setToast] = useState<{ label: string; command: string } | null>(null);
 
   // Derive the default mode from liveness each time the deck is opened. The
   // panel is lazily mounted (App), so this runs on every open — matching the
@@ -50,15 +60,19 @@ export default function Deck() {
     catch { ok = false; }
     finally { if (long) setPending(null); }
     pushOrder({ ts: Date.now(), label: action.label, command, ok });
-    // (N07) a false ok also drives a toast — see Task 9's toast wiring.
+    // (N07) a failed order surfaces a toast alongside its Order-Ledger entry.
+    if (!ok) setToast({ label: action.label, command });
   }, [pushOrder, setPending]);
 
   // Per-card orders: reversible+no-text → fire; irreversible → confirm. Per-card
-  // actions never need text — that path is mission-control-only (Task 9's onText).
+  // actions never need text — that path is mission-control-only (onText below).
   const onOrder = useCallback((action: ActionDef, args: string[], target?: AgentCard) => {
     if (action.irreversible) setConfirm({ action, args, target });
     else void fire(action, args);
   }, [fire]);
+
+  // Text-taking herd orders (REDIRECT/PROMPT/PLAN/CREATE) open the inline entry.
+  const onText = useCallback((action: ActionDef, def = "") => setText({ action, def }), []);
 
   return (
     <div className="deck-full-inner">
@@ -83,12 +97,41 @@ export default function Deck() {
 
       {deckMode === "command" ? (
         <div className="deckbody" data-testid="deck-command">
-          <SquadGrid gridSize={gridSize} onGridSize={setGridSize} renderRail={(c) => (
-            <ActionRail card={c}
-              onOrder={(a, args) => onOrder(a, args, c)}
-              onReArm={(card) => setEditorTarget({ cls: card.class, agentId: card.id })} />
-          )} />
+          <SquadGrid gridSize={gridSize} onGridSize={setGridSize}
+            control={<MissionControlBar onText={onText} onOrder={(a, args) => onOrder(a, args)} />}
+            renderRail={(c) => (
+              <ActionRail card={c}
+                onOrder={(a, args) => onOrder(a, args, c)}
+                onReArm={(card) => setEditorTarget({ cls: card.class, agentId: card.id })} />
+            )} />
           <aside className="dock"><OrderLedger /></aside>
+
+          {text && (
+            <TextEntry
+              label={text.action.label}
+              placeholder={`${text.action.label.toLowerCase()}…`}
+              defaultValue={text.def}
+              onSubmit={(v) => { setText(null); void fire(text.action, [v]); }}
+              onCancel={() => setText(null)}
+            />
+          )}
+          {confirm && arena && (
+            <ConfirmModal
+              action={confirm.action}
+              consequence={consequence(confirm.action, arena, confirm.target, deployedTeam)}
+              command={commandLabel(confirm.action, confirm.args)}
+              onAuthorize={() => { const c = confirm; setConfirm(null); void fire(c.action, c.args); }}
+              onClose={() => setConfirm(null)}
+            />
+          )}
+          {toast && (
+            <div className="toastwrap">
+              <div className="toast" role="alert" onClick={() => setToast(null)}>
+                <span className="ti" aria-hidden="true">✕</span>{toast.label} failed
+                <span className="cc">{toast.command}</span>
+              </div>
+            </div>
+          )}
         </div>
       ) : (
         <div className="deckbody" data-testid="deck-compose">
