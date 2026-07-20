@@ -1125,6 +1125,13 @@ button.es:hover{color:var(--amber)}
 .baygrid .rolemenu button[disabled]{opacity:.4;cursor:not-allowed}
 
 /* ---- LAUNCH MANIFEST (compose dock) ----------------------------- */
+/* dockhead: the compose manifest's title row (ported from deck.html 301-304).
+   `.line{flex:1}` is the divider that pushes the "N QUEUED" count to the right —
+   without it the count jams against the title ("MANIFEST0 QUEUED"). */
+.dockhead{display:flex;align-items:center;gap:10px;padding:14px 16px 10px}
+.dockhead .h{font-size:11px;font-weight:800;letter-spacing:.22em;text-transform:uppercase;color:var(--ink2)}
+.dockhead .line{flex:1;height:1px;background:var(--line)}
+.dockhead .idx{font-family:var(--mono);font-size:10px;color:var(--faint)}
 .manifest{display:none;flex-direction:column;min-height:0;overflow-y:auto}
 .manifest .mfield{padding:0 16px 14px}
 .manifest label.fl{display:block;font-size:9px;letter-spacing:.18em;text-transform:uppercase;color:var(--faint);margin-bottom:6px}
