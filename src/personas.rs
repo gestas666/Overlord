@@ -1,6 +1,6 @@
-//! Personas: display identities per role — name, image, (future) voice.
+//! Personas: display identities per role — name and image.
 //! `.drover/personas.yml` overrides the builtin defaults; consumed by the
-//! join banner and TUI today, by the GUI + announcer in P3.
+//! join banner, the TUI, and the GUI.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -13,10 +13,11 @@ pub struct Persona {
     pub name: String,
     #[serde(default)]
     pub image: Option<String>,
+    /// Declared for a future roster "speaking"/alternate portrait. **No consumer
+    /// today** — P3d's announcer speaking-state is CSS over a single asset
+    /// (spec D5), so nothing reads this. Kept as a coherent future affordance.
     #[serde(default)]
     pub alt_image: Option<String>,
-    #[serde(default)]
-    pub voice: Option<String>,
 }
 
 pub fn defaults() -> BTreeMap<String, Persona> {
@@ -24,7 +25,6 @@ pub fn defaults() -> BTreeMap<String, Persona> {
         name: name.to_string(),
         image: image.map(str::to_string),
         alt_image: alt.map(str::to_string),
-        voice: None,
     };
     BTreeMap::from([
         (
@@ -135,5 +135,36 @@ mod tests {
         let _ = std::fs::create_dir_all(&tmp);
         assert_eq!(persona_name(&tmp, "manager"), "Overlord"); // alias → orchestrator
         assert_eq!(persona_name(&tmp, "cto"), "Cto"); // unknown role → capitalized
+    }
+
+    #[test]
+    fn manifest_with_a_legacy_voice_key_still_loads() {
+        // VOX-F10: `voice:` was removed from Persona. Pre-existing manifests
+        // carrying it must keep loading — serde ignores unknown fields, and
+        // this test pins that we never add deny_unknown_fields.
+        let tmp =
+            std::env::temp_dir().join(format!("drover-personas-voice-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(manifest_path(&tmp).parent().unwrap()).unwrap();
+        std::fs::write(
+            manifest_path(&tmp),
+            "worker:\n  name: Legacy\n  image: w.png\n  voice: some-voice-id\n",
+        )
+        .unwrap();
+        let map = load(&tmp);
+        assert_eq!(map["worker"].name, "Legacy");
+        assert_eq!(map["worker"].image.as_deref(), Some("w.png"));
+    }
+
+    #[test]
+    fn every_persona_key_is_a_real_role_except_the_security_placeholder() {
+        // VOX-§8: `security` ships art but is deliberately NOT in BUILTIN_ROLES.
+        // Pin that it is the ONLY such key, so a future stray key is caught.
+        use crate::roles::BUILTIN_ROLES;
+        let stray: Vec<String> = defaults()
+            .keys()
+            .filter(|k| !BUILTIN_ROLES.contains(&k.as_str()))
+            .cloned()
+            .collect();
+        assert_eq!(stray, vec!["security".to_string()]);
     }
 }
