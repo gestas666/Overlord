@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { render, screen, within } from "@testing-library/react";
+import { act, render, screen, within } from "@testing-library/react";
 import arenaFixture from "../fixtures/arena.json";
 import type { Arena } from "../types";
 import { useGui } from "../store";
@@ -45,6 +45,19 @@ describe("armory", () => {
     expect(screen.getByText(/editing the coder class — affects all coders/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "SAVE" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /re-arm · next respawn/i })).toBeNull(); // ghost gone
+  });
+
+  it("re-seeds the loadout editor when ↑/↓ switches to a DIFFERENT-class hero (key remount)", () => {
+    // Regression: App's global ↑/↓ change the selected hero while the Armory stays
+    // mounted. The editor seeds its six fields via useState INITIALIZERS (mount-only),
+    // so without key={agent.class} it keeps showing/saving the PREVIOUS class's build
+    // → SAVE writes {class: NEW, ...fields: OLD}, silently corrupting the new class.
+    render(<Armory />);                                        // beforeEach selects coder-1 (coder class)
+    const doctrine = () => screen.getByLabelText("Doctrine") as HTMLTextAreaElement;
+    expect(doctrine().value).toMatch(/Code-only specialist/);  // coder's real doctrine
+    // switch to a worker-class hero (as ↑/↓ do) — the editor must now reflect worker.
+    act(() => { useGui.getState().selectHero("worker-1"); });
+    expect(doctrine().value).toMatch(/Generalist executor/);   // worker's doctrine — only true if it re-seeded
   });
 
   it("combat-stats pips scale to real roster maxima, not a hardcoded 12/6", () => {

@@ -47,7 +47,11 @@ export default function Armory() {
           reactionMs={arena.objective.reaction_ms}
         />
         <EngineRoster engines={arena.engines} loadout={loadout} />
-        <LoadoutEditor class={agent.class} scope="class" />
+        {/* key={agent.class} forces a remount (and re-seed of the six useState
+            initializers) when App's ↑/↓ switches the selected hero to a DIFFERENT
+            class while the Armory stays mounted — without it SAVE would persist the
+            previous class's build under the new class (silent loadout corruption). */}
+        <LoadoutEditor key={agent.class} class={agent.class} scope="class" />
       </div>
     </>
   );
