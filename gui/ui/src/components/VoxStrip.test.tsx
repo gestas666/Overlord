@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { act, render, screen } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import VoxStrip from "./VoxStrip";
 import { useGui } from "../store";
@@ -100,31 +100,40 @@ describe("VoxStrip", () => {
     expect(announcerStatus).toHaveBeenCalledTimes(1);
   });
 
-  it("the strip is a keyboard-reachable button that opens the log on Enter/Space", async () => {
-    const onOpenLog = vi.fn();
-    render(<VoxStrip onOpenLog={onOpenLog} />);
+  it("the strip root carries no button role, so the mute control and aria-live line are not pruned as a role=button's presentational children", () => {
+    render(<VoxStrip />);
     const el = strip();
-    expect(el).toHaveAttribute("role", "button");
-    expect(el).toHaveAttribute("tabindex", "0");
-    expect(el).toHaveAccessibleName();
-
-    el.focus();
-    expect(el).toHaveFocus();
-
-    await userEvent.keyboard("{Enter}");
-    expect(onOpenLog).toHaveBeenCalledTimes(1);
-
-    await userEvent.keyboard(" ");
-    expect(onOpenLog).toHaveBeenCalledTimes(2);
+    // WAI-ARIA specifies role="button" as "Children Presentational: True" —
+    // an ancestor with that role prunes its descendants (the mute button's
+    // role/name/aria-pressed, and the aria-live .line region) out of the
+    // accessibility tree. Testing Library's getByRole reads an element's own
+    // role and does not model that pruning, so this must check the DOM
+    // structure directly rather than rely on getByRole alone.
+    expect(el).not.toHaveAttribute("role");
+    expect(el).not.toHaveAttribute("tabindex");
+    const btn = screen.getByRole("button", { name: /mute announcer/i });
+    expect(btn.closest('[role="button"]')).toBeNull();
+    const line = document.querySelector(".vox .line") as HTMLElement;
+    expect(line.closest('[role="button"]')).toBeNull();
   });
 
-  it("Enter/Space on the mute button toggles mute without also opening the log", async () => {
+  it("Enter and Space on the mute button toggle mute without also opening the log", async () => {
     const onOpenLog = vi.fn();
     render(<VoxStrip onOpenLog={onOpenLog} />);
     const btn = screen.getByRole("button", { name: /mute announcer/i });
     btn.focus();
+
     await userEvent.keyboard("{Enter}");
     expect(setAnnouncerMuted).toHaveBeenCalledWith(true);
+    expect(onOpenLog).not.toHaveBeenCalled();
+
+    // Space is the riskier half: a native <button> activates on keyup, unlike
+    // Enter which fires on keydown, so a regression that changed how the
+    // click is guarded could pass an Enter-only test and still double-fire
+    // (or fail to fire) on Space.
+    setAnnouncerMuted.mockClear();
+    await userEvent.keyboard(" ");
+    expect(setAnnouncerMuted).toHaveBeenCalledWith(false);
     expect(onOpenLog).not.toHaveBeenCalled();
   });
 
@@ -142,5 +151,44 @@ describe("VoxStrip", () => {
       useGui.setState({ workspace: "/ws" });
     });
     expect(personaImage).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not re-fetch the announcer face on a workspace change once it is already cached", () => {
+    render(<VoxStrip />);
+    act(() => {
+      useGui.getState().setPersona("__vox__", "data:image/png;base64,AA");
+    });
+    personaImage.mockClear();
+    act(() => {
+      useGui.setState({ workspace: "/ws" });
+    });
+    // The other workspace test never populates the cache, so it can't tell
+    // the `if (!personas[VOX_AVATAR_KEY])` guard apart from no guard at all —
+    // without it, this fetch would fire on every workspace change forever.
+    expect(personaImage).not.toHaveBeenCalled();
+  });
+
+  it("renders the announcer face once persona_image resolves and is stored (VOX-F09)", () => {
+    render(<VoxStrip />);
+    act(() => {
+      useGui.getState().setPersona("__vox__", "data:image/png;base64,AA");
+    });
+    const img = document.querySelector(".vox .face img") as HTMLImageElement | null;
+    expect(img).not.toBeNull();
+    expect(img?.getAttribute("src")).toBe("data:image/png;base64,AA");
+    // alt="" is deliberate — the face is decorative chrome, its state is
+    // already conveyed by the .lab text and aria-live .line.
+    expect(img?.getAttribute("alt")).toBe("");
+  });
+
+  it("re-probes announcer status when a mute call fails, instead of leaving a stale status reported", async () => {
+    setAnnouncerMuted.mockImplementationOnce(async () => {
+      throw new Error("ipc down");
+    });
+    render(<VoxStrip />);
+    announcerStatus.mockClear(); // isolate the post-failure call from the mount-time probe
+    const btn = screen.getByRole("button", { name: /mute announcer/i });
+    await userEvent.click(btn);
+    await waitFor(() => expect(announcerStatus).toHaveBeenCalledTimes(1));
   });
 });

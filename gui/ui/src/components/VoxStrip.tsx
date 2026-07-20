@@ -49,25 +49,21 @@ export default function VoxStrip({ onOpenLog }: { onOpenLog?: () => void }) {
 
   const title = state === "offline" && reason ? `VOX offline — ${reason}` : "Open the voice log";
 
+  // Deliberately a plain div, matching the brief and gui/design/vox-strip.html
+  // verbatim: NOT role="button". WAI-ARIA specifies the button role as
+  // "Children Presentational: True", so promoting this element would prune
+  // the nested mute <button> (name, role, aria-pressed) and the aria-live
+  // .line region out of the accessibility tree — the exact regression a prior
+  // review-fix pass introduced. Keyboard access to opening the log is the
+  // consumer's responsibility (Task 15/16 wiring), same as the mockup, which
+  // is mouse-only here too.
   return (
     <div
       className="vox"
       data-state={state}
       data-muted={String(muted)}
       title={title}
-      role="button"
-      tabIndex={0}
-      aria-label="Open voice log"
       onClick={onOpenLog}
-      onKeyDown={(e) => {
-        // Ignore keydowns that bubbled up from the mute button — it already
-        // handles its own activation, and firing onOpenLog too would open
-        // the log every time the operator mutes/unmutes from the keyboard.
-        if (e.target !== e.currentTarget) return;
-        if (e.key !== "Enter" && e.key !== " ") return;
-        e.preventDefault();
-        onOpenLog?.();
-      }}
     >
       <div className="face">
         {/* A missing asset degrades to the styled empty chip, never a broken
@@ -93,7 +89,13 @@ export default function VoxStrip({ onOpenLog }: { onOpenLog?: () => void }) {
         aria-pressed={muted}
         onClick={(e) => {
           e.stopPropagation(); // don't also open the log
-          void setAnnouncerMuted(!muted).catch(() => {});
+          void setAnnouncerMuted(!muted).catch(() => {
+            // A rejected mute call means the IPC (or the backend behind it)
+            // may have gone away; re-probe so a stale "available" status
+            // doesn't linger — same on-failure re-probe contract as the
+            // announce_done listener in api.ts.
+            void announcerStatus().catch(() => {});
+          });
         }}
       >
         <svg className="on" viewBox="0 0 24 24" aria-hidden="true">
