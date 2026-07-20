@@ -540,6 +540,45 @@ pub fn build_arena_dto(snap: &Snapshot, workspace: &Path) -> ArenaDto {
     }
 }
 
+/// Test-only DTO builders shared across modules (announcer tests build minimal
+/// arenas rather than standing up a real workspace).
+#[cfg(test)]
+pub mod test_support {
+    use super::*;
+
+    pub fn empty_arena() -> ArenaDto {
+        ArenaDto {
+            workspace: String::new(),
+            now: 0,
+            idle: false,
+            activity_ago: None,
+            objective: ObjectiveDto {
+                text: None,
+                mode: String::new(),
+                live: false,
+                clock_ms: 0,
+                done: 0,
+                total: 0,
+                counts: Default::default(),
+                tempo: Vec::new(),
+                tempo_peak: 0,
+                reaction_ms: None,
+            },
+            roster: Vec::new(),
+            loadouts: Vec::new(),
+            board: Vec::new(),
+            engines: EngineRosterDto {
+                known: Vec::new(),
+                installed: Vec::new(),
+            },
+            roster_max_level: 0,
+            roster_max_missions: 0,
+            graph: GraphDto { edges: Vec::new() },
+            alerts: Vec::new(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

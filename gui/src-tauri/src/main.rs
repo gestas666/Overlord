@@ -3,6 +3,7 @@
 //! The DB is the bus — this backend is a second reader of .drover/herd.db.
 //! No write-shaped command exists in this slice (spec GUI-N01).
 
+mod announcer;
 mod appstate;
 mod dto;
 mod personas;
