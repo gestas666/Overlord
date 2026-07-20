@@ -292,12 +292,25 @@ fn resolve_agent_voice_bin(gui: &Gui) -> Result<PathBuf, String> {
 /// Ask `agent-voice status` whether it can speak (VOX-N05). Absence, a failed
 /// run, or `enabled=false` are all honest non-Ready states — never a panic and
 /// never a startup dependency.
+///
+/// The `enabled=` line is matched by prefix + case-insensitive value rather
+/// than an exact-line string, so a future spacing/casing change in the script
+/// fails loudly (probe reports `Unavailable`/`Ready` honestly) instead of
+/// silently missing the match and reporting `Ready` for a disabled voice
+/// (review finding: probe_agent_voice enabled=false detection).
 #[allow(dead_code)]
 fn probe_agent_voice(bin: &Path) -> Availability {
     match std::process::Command::new(bin).arg("status").output() {
         Ok(out) if out.status.success() => {
             let text = String::from_utf8_lossy(&out.stdout);
-            if text.lines().any(|l| l.trim() == "enabled=false") {
+            let disabled = text.lines().any(|l| {
+                l.trim()
+                    .to_ascii_lowercase()
+                    .strip_prefix("enabled=")
+                    .map(|v| v == "false")
+                    .unwrap_or(false)
+            });
+            if disabled {
                 Availability::Disabled
             } else {
                 Availability::Ready
@@ -314,11 +327,25 @@ fn probe_agent_voice(bin: &Path) -> Availability {
 /// Speak one utterance, blocking until playback finishes. The caller runs this
 /// on the blocking pool (VOX-N02) — the SPEAKING state is driven by this
 /// process exiting, not by a timer, because ElevenLabs latency varies (§9).
+///
+/// `agent-voice say` exits 0 and prints `voice_disabled=true` on stdout
+/// instead of speaking when the operator's central voice is off (script
+/// `command_say`: `if not voice_enabled(): print("voice_disabled=true");
+/// return 0`) — that is a silent refusal, not success, so it must not be
+/// mapped to `Ok(())` (review finding: speak_blocking reports success when
+/// agent-voice silently refused to speak).
 #[allow(dead_code)]
 fn speak_blocking(bin: &Path, text: &str) -> Result<(), String> {
     let argv = agent_voice_argv("say", text)?;
     match std::process::Command::new(bin).args(&argv).output() {
-        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if stdout.lines().any(|l| l.trim() == "voice_disabled=true") {
+                Err("agent-voice say: voice_disabled=true (central voice is disabled; nothing was spoken)".to_string())
+            } else {
+                Ok(())
+            }
+        }
         Ok(out) => Err(format!(
             "agent-voice say exited {}: {}",
             out.status.code().unwrap_or(-1),
@@ -753,10 +780,98 @@ mod deck_tests {
     #[test]
     fn a_missing_binary_probes_as_unavailable_not_ready() {
         // VOX-N05: absence is a first-class state, never a startup failure.
-        let ghost = std::env::temp_dir().join("definitely-not-agent-voice");
+        // Uses a TempDir-scoped path (owner-only permissions, unique per run)
+        // rather than a bare std::env::temp_dir() join: on a world-writable
+        // /tmp (the default on Linux) a planted file at a predictable shared
+        // path would actually be spawned by this test instead of hitting the
+        // "missing binary" branch (review finding: shared temp dir probe test).
+        let dir = tempfile::tempdir().unwrap();
+        let ghost = dir.path().join("definitely-not-agent-voice");
         match probe_agent_voice(&ghost) {
             Availability::Unavailable(reason) => assert!(!reason.is_empty()),
             other => panic!("expected Unavailable, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn probe_agent_voice_treats_disabled_value_case_insensitively() {
+        // Strengthened matching (review finding: enabled=false detection was
+        // an exact-line match with no fallback): prefix + case-insensitive
+        // value, so a harmless future casing change in the script still gates
+        // correctly instead of silently reporting Ready for a disabled voice.
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = write_fake_agent_voice(
+            tmp.path(),
+            "#!/bin/sh\necho active=default\necho Enabled=FALSE\nexit 0\n",
+        );
+        assert_eq!(probe_agent_voice(&bin), Availability::Disabled);
+    }
+
+    /// Write an executable stub standing in for `agent-voice` (VOX safety
+    /// rule: the real `agent-voice say` is a paid ElevenLabs call and must
+    /// never run in a test). Unix-only — this crate targets macOS/Linux dev
+    /// machines, matching the rest of the announcer test suite.
+    #[cfg(unix)]
+    fn write_fake_agent_voice(dir: &Path, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = dir.join("agent-voice");
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn speak_blocking_treats_voice_disabled_stdout_as_a_failure_not_success() {
+        // Regression for the Important review finding: speak_blocking reports
+        // success when agent-voice silently refused to speak. The real
+        // `command_say` (script lines 228-230) prints `voice_disabled=true`
+        // and exits 0 — a stub reproduces exactly that shape.
+        let tmp = tempfile::tempdir().unwrap();
+        let bin =
+            write_fake_agent_voice(tmp.path(), "#!/bin/sh\necho voice_disabled=true\nexit 0\n");
+        let err = speak_blocking(&bin, "Coder. Lease expired.").expect_err(
+            "a voice_disabled=true stdout line must not be reported as a spoken utterance",
+        );
+        assert!(err.contains("voice_disabled"), "got {err}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn speak_blocking_reports_ok_when_the_stub_actually_speaks() {
+        // Positive control for the fix above: a normal exit-0 run (no
+        // voice_disabled marker) still reports success.
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = write_fake_agent_voice(tmp.path(), "#!/bin/sh\necho spoken=true\nexit 0\n");
+        speak_blocking(&bin, "Coder. Lease expired.").expect("stub run should report success");
+    }
+
+    #[test]
+    fn resolve_agent_voice_bin_reads_the_agent_voice_prefs_field_not_drover_path() {
+        // resolve_agent_voice_bin's body is a copy of resolve_drover_bin
+        // differing only by name/prefs-field; neither had a test, so a
+        // copy-paste that read prefs.drover_path instead would be invisible
+        // (review finding: resolve_agent_voice_bin has zero test coverage).
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let bin = bin_dir.join("agent-voice");
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+
+        save_prefs(
+            &data_dir,
+            &AppPrefs {
+                agent_voice_path: Some(bin.to_string_lossy().to_string()),
+                drover_path: Some("/definitely/not/agent-voice".to_string()),
+                ..Default::default()
+            },
+        );
+
+        let gui = Gui {
+            watcher: Mutex::new(None),
+            data_dir,
+        };
+        assert_eq!(resolve_agent_voice_bin(&gui).unwrap(), bin);
     }
 }
