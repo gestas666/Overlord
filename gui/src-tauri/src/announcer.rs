@@ -62,13 +62,23 @@ impl Suppress {
 /// Alert kind → spoken verb. Alerts are a *different* vocabulary from feed
 /// kinds (`dto.rs::verb_of`), so they get their own explicit map rather than a
 /// reuse that would silently mislabel.
+///
+/// Each value must stay consistent with what `dto.rs::alerts_of` actually
+/// means for that kind (VOX-N03) — no invented urgency:
+/// - `lease` fires while `left > 0` (dto.rs `LEASE_WARN_MS` guard), i.e. the
+///   lease has *not* expired yet; its own `head` is "Lease expiring". The
+///   real expiry is the separate `lease_expired` feed kind in
+///   `dto.rs::verb_of`. Saying "expired" here would assert a false event and
+///   collide with that real one once it fires.
+/// - `idle` is raised per stale+nudged *agent* (`head`: "Agent idle"), not a
+///   herd-wide condition — `ArenaDto.idle` is the herd's own, separate flag.
 fn alert_verb(kind: &str) -> &'static str {
     match kind {
         "down" => "Agent down",
         "bottleneck" => "Bottleneck",
-        "lease" => "Lease expired",
+        "lease" => "Lease expiring",
         "loop" => "Loop guard",
-        "idle" => "Herd idle",
+        "idle" => "Agent idle",
         _ => "Alert",
     }
 }
@@ -83,6 +93,13 @@ pub struct Announcer {
     /// agent id → display name, refreshed from each snapshot's roster.
     names: HashMap<String, String>,
     /// agent id → active task title, refreshed from each snapshot's roster.
+    /// LIMITATION: this is `AgentCardDto.task.title` — the agent's
+    /// most-recently-updated claimed/review task — not necessarily the task
+    /// a given alert is about. `lease`/`bottleneck` alerts are raised
+    /// per-task and can name a different task on the same agent (the
+    /// bottleneck alert exists precisely because an agent holds >=2 tasks).
+    /// `AlertDto` carries no task id, so a precise match isn't possible
+    /// without a DTO change. Tracked for Task 5's composer.
     tasks: HashMap<String, String>,
     /// Cooldown + rolling-minute bookkeeping (Task 7/8).
     pub(crate) last_spoke: Option<Instant>,
@@ -189,6 +206,39 @@ mod tests {
         }
     }
 
+    /// Minimal `AgentCardDto`, optionally carrying an active task, for tests
+    /// that need a non-empty roster (unlike `test_support::empty_arena()`,
+    /// whose `roster: Vec::new()` leaves `agent_name`/`task_title` untested).
+    fn card(id: &str, name: &str, task_title: Option<&str>) -> crate::dto::AgentCardDto {
+        crate::dto::AgentCardDto {
+            id: id.into(),
+            name: name.into(),
+            class: "worker".into(),
+            emblem: String::new(),
+            color: String::new(),
+            group: String::new(),
+            state: "DEPLOYED".into(),
+            seen_ts: 0,
+            seen_ago: String::new(),
+            unread: 0,
+            missions: 0,
+            mission_unit: String::new(),
+            level: 1,
+            xp_pct: 0,
+            branch: None,
+            velocity_per_day: 0.0,
+            contribution_pct: 0,
+            tenure_ms: 0,
+            task: task_title.map(|t| crate::dto::AgentTaskDto {
+                id: "t-000001".into(),
+                title: t.into(),
+                status: "claimed".into(),
+                lease_pct: None,
+            }),
+            comms: Vec::new(),
+        }
+    }
+
     #[test]
     fn a_new_alert_is_eligible_once_and_re_fires_only_after_it_clears() {
         // VOX-F02/F03. AlertDto has no id and is recomputed every snapshot, so
@@ -198,7 +248,10 @@ mod tests {
         let first = a.observe_snapshot(&arena(vec![alert("coder-1", "lease", "warn")]));
         assert_eq!(first.len(), 1, "first appearance is eligible");
         assert_eq!(first[0].agent_id, "coder-1");
-        assert_eq!(first[0].verb, "Lease expired");
+        // dto.rs `alerts_of` only raises `lease` while `left > 0` — the lease
+        // has NOT expired (its own `head` is "Lease expiring"). "expired"
+        // would assert an event that hasn't happened (VOX-N03).
+        assert_eq!(first[0].verb, "Lease expiring");
 
         // Same alert still present on the next 40 snapshots → silence.
         for _ in 0..40 {
@@ -231,10 +284,100 @@ mod tests {
     }
 
     #[test]
-    fn severity_and_head_are_carried_but_never_invented() {
+    fn severity_and_verb_are_carried_but_never_invented() {
+        // `Candidate` has no `head` field — only `severity` and `verb` are
+        // carried from the `AlertDto`, so this asserts exactly those two.
         let mut a = Announcer::new();
         let out = a.observe_snapshot(&arena(vec![alert("worker-2", "down", "danger")]));
         assert_eq!(out[0].severity, "danger");
         assert_eq!(out[0].verb, "Agent down");
+    }
+
+    #[test]
+    fn alert_verb_does_not_overstate_lease_or_idle_alerts() {
+        // VOX-N03 regression: `lease` fires while time REMAINS (dto.rs
+        // `alerts_of`, head "Lease expiring") and `idle` is raised per stale
+        // agent (head "Agent idle"), never herd-wide. The spoken verb must
+        // not claim a lease already expired, nor blame the whole herd for
+        // one silent agent.
+        let mut a = Announcer::new();
+        let out = a.observe_snapshot(&arena(vec![
+            alert("coder-1", "lease", "warn"),
+            alert("worker-2", "idle", "warn"),
+        ]));
+        let by_agent: HashMap<&str, &str> = out
+            .iter()
+            .map(|c| (c.agent_id.as_str(), c.verb.as_str()))
+            .collect();
+        assert_eq!(by_agent["coder-1"], "Lease expiring");
+        assert_ne!(by_agent["coder-1"], "Lease expired");
+        assert_eq!(by_agent["worker-2"], "Agent idle");
+        assert_ne!(by_agent["worker-2"], "Herd idle");
+    }
+
+    #[test]
+    fn roster_derived_fields_are_read_from_the_actual_roster() {
+        // VOX-N03 regression: agent_name/task_title must come from the
+        // roster's `name`/`task.title`, not swapped or discarded. Every prior
+        // test used an empty roster, so `agent_name` was always the id
+        // fallback and `task_title` was always `None` — a names/tasks
+        // insertion swap in `absorb_roster` would have stayed green.
+        let mut a = Announcer::new();
+        let mut snapshot = arena(vec![alert("coder-1", "down", "danger")]);
+        snapshot.roster = vec![card("coder-1", "Coder", Some("Refactor the parser"))];
+
+        let out = a.observe_snapshot(&snapshot);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].agent_name, "Coder");
+        assert_eq!(out[0].task_title, Some("Refactor the parser".to_string()));
+    }
+
+    #[test]
+    fn agent_name_falls_back_to_id_when_agent_is_absent_from_the_roster() {
+        let mut a = Announcer::new();
+        let mut snapshot = arena(vec![alert("worker-9", "down", "danger")]);
+        snapshot.roster = vec![card("coder-1", "Coder", Some("Refactor the parser"))];
+
+        let out = a.observe_snapshot(&snapshot);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].agent_name, "worker-9");
+        assert_eq!(out[0].task_title, None);
+    }
+
+    #[test]
+    fn suppress_reason_is_a_distinct_branch_per_variant() {
+        assert_eq!(Suppress::Muted.reason(), "muted");
+        assert_eq!(
+            Suppress::OnsetDedupe.reason(),
+            "already announced (onset dedupe)"
+        );
+        assert_eq!(Suppress::Coalesced.reason(), "cooldown coalesced");
+        assert_eq!(Suppress::RateCeiling.reason(), "rate ceiling reached");
+        assert_eq!(Suppress::Unavailable.reason(), "agent-voice unavailable");
+        assert_eq!(Suppress::Disabled.reason(), "agent-voice disabled");
+    }
+
+    #[test]
+    fn reset_clears_onset_roster_and_rate_state_so_recurrence_speaks_again() {
+        let mut a = Announcer::new();
+        let mut snapshot = arena(vec![alert("coder-1", "down", "danger")]);
+        snapshot.roster = vec![card("coder-1", "Coder", Some("Refactor the parser"))];
+        a.observe_snapshot(&snapshot);
+        assert!(!a.onset.is_empty());
+        assert!(!a.names.is_empty());
+        assert!(!a.tasks.is_empty());
+
+        a.reset();
+        assert!(a.onset.is_empty());
+        assert!(a.names.is_empty());
+        assert!(a.tasks.is_empty());
+        assert!(a.minute.is_empty());
+        assert!(a.last_spoke.is_none());
+        assert!(!a.objective_complete);
+
+        // State was genuinely forgotten, not just the onset key: the same
+        // alert is eligible again immediately, per VOX-F03.
+        let out = a.observe_snapshot(&snapshot);
+        assert_eq!(out.len(), 1);
     }
 }
