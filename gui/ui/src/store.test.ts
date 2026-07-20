@@ -81,9 +81,31 @@ describe("VOX announcer slice", () => {
 
   it("a suppressed announcement logs but never becomes the live line", () => {
     useGui.getState().applyAnnounce(muted("Coder. Lease expired."));
-    expect(useGui.getState().voxState).not.toBe("speaking");
+    // Pinned to the exact expected state, not just "isn't speaking" — an
+    // implementation that wrongly forced "offline" or "muted" on a
+    // suppressed line with nothing else blocking would still pass a weaker
+    // `not.toBe("speaking")` assertion.
+    expect(useGui.getState().voxState).toBe("ready");
     expect(useGui.getState().voxLine).toBeNull();
     expect(useGui.getState().voxLog[0].suppressed_reason).toBe("muted");
+  });
+
+  it("a suppressed candidate arriving mid-utterance does not drop the strip out of SPEAKING (VOX-N03)", () => {
+    // Reproduces the real emission path: `gate()` returns
+    // [speaking(cands[0]), Coalesced(cands[1..])] for a multi-candidate
+    // batch, and `TauriSink::announce` emits every verdict — spoken and
+    // suppressed — in that order, in the same tick, before agent-voice has
+    // even started. A suppressed verdict recomputing the strip from its OWN
+    // `state` (rather than whether an utterance is still in flight) would
+    // flip SPEAKING -> READY while the first utterance's audio is still
+    // playing.
+    useGui.getState().applyAnnounce(spoken("first", 1));
+    expect(useGui.getState().voxState).toBe("speaking");
+    useGui.getState().applyAnnounce(muted("second"));
+    expect(useGui.getState().voxState).toBe("speaking");
+    expect(useGui.getState().voxLine).toBe("first"); // the suppressed line never became live
+    useGui.getState().announceDone(1);
+    expect(useGui.getState().voxState).toBe("ready");
   });
 
   it("announceDone(id) for the current utterance returns to READY without clearing the last line", () => {
@@ -119,10 +141,36 @@ describe("VOX announcer slice", () => {
   });
 
   it("muted and offline outrank speaking in the rendered state", () => {
+    // Put the store into SPEAKING first so this actually exercises the
+    // muted/offline-outranks-*speaking* branches, not just outranking ready.
+    useGui.getState().applyAnnounce(spoken("Coder. Lease expired."));
+    expect(useGui.getState().voxState).toBe("speaking");
     useGui.getState().setVoxMuted(true);
     expect(useGui.getState().voxState).toBe("muted");
     useGui.getState().setVoxAvailability(false, "agent-voice is disabled");
     expect(useGui.getState().voxState).toBe("offline");
     expect(useGui.getState().voxReason).toBe("agent-voice is disabled");
+  });
+
+  it("un-muting or restoring availability mid-utterance returns to SPEAKING, not READY", () => {
+    // The Rust side does not abort a running `agent-voice say` when the mute
+    // flag flips or availability is re-checked, so the in-flight utterance
+    // genuinely outlives these calls. `setVoxMuted`/`setVoxAvailability` must
+    // consult the real in-flight signal, not hardcode "nothing is speaking".
+    useGui.getState().applyAnnounce(spoken("Coder. Lease expired.", 9));
+    expect(useGui.getState().voxState).toBe("speaking");
+
+    useGui.getState().setVoxMuted(true);
+    expect(useGui.getState().voxState).toBe("muted");
+    useGui.getState().setVoxMuted(false);
+    expect(useGui.getState().voxState).toBe("speaking"); // audio is still playing
+
+    useGui.getState().setVoxAvailability(false, "agent-voice is disabled");
+    expect(useGui.getState().voxState).toBe("offline");
+    useGui.getState().setVoxAvailability(true, null);
+    expect(useGui.getState().voxState).toBe("speaking"); // still the same in-flight utterance
+
+    useGui.getState().announceDone(9);
+    expect(useGui.getState().voxState).toBe("ready");
   });
 });
