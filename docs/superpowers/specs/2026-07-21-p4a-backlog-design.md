@@ -64,9 +64,14 @@ may route the operator past him to an individual agent.
 - **Risk-tiered verification depth.** **P4b.** No item carries a tier and nothing gates on one.
 - **The `gated` steering mode.** **P4b** — there is nothing worth gating until the compiler produces a
   plan to approve.
-- **Any GUI or deck surface.** **P4c.** P4a is CLI + the existing event feed. No `gui/` **source** is
-  modified — but note the version bump does touch `gui/src-tauri/Cargo.toml`, which carries its own
-  `version` (currently `0.8.0`) and depends on drover by path; every prior slice bumped both crates.
+- **Any GUI or deck surface.** **P4c.** P4a is CLI + the existing event feed. No GUI *behaviour*, no
+  frontend, no deck. Two things under `gui/` do move, and neither is a feature:
+  (a) the version bump touches `gui/src-tauri/Cargo.toml`, which carries its own `version` (currently
+  `0.8.0`) and depends on drover by path, plus its `Cargo.lock` and the three JSON version files —
+  every prior slice bumped both crates; and (b) `gui/src-tauri/src/dto.rs` gains **three
+  `answered_at: None,` lines inside its `#[cfg(test)]` fixtures**, forced by the new `MessageRecord`
+  column (BACK-F13a) because a struct literal must name every field. No non-test line of GUI source
+  changes.
 - **The `architect` role and in-drover plan authoring.** Explicitly deferred by Albert to a later slice.
 - **Cross-workspace or shared backlogs.** One backlog per drover workspace.
 - **Scheduling by time.** No cron, no "run this at 4am". Items advance on completion, not on a clock.
@@ -307,6 +312,17 @@ Each is testable and traced to a `T-##` in §11.
     when `store.goal()` is `Some`, so "work from GOAL above" is only permitted in that case. With no goal
     (never set, or wiped by `drover clean`, which drops `herd.db` and leaves `backlog.yml`) it **shall**
     say there is no live goal and name the remedies (`drover up`, `drover backlog release <id>`).
+  - **The complete-goal caveat is not the item's to carry.** The clause above corrects the reader through
+    the *item* line, so it reaches only the state in which an item owns the goal. `drover goal done`
+    leaves `goal` and `goal_set_at` untouched, so `cmd_join` keeps printing the closed-out text as `GOAL:`
+    in every other state too — above all with **no backlog at all**, the ordinary shape for a herd that
+    never used one and for one whose queue has drained. Therefore: whenever `cmd_join` prints a `GOAL:`
+    line and `meta["goal_done_at"]` is set, it **shall** say beneath that line that the goal is already
+    recorded complete and is not the joiner's assignment — **except** where the item line already says so
+    in the item's own terms, which must not be duplicated. Correspondingly, the disowned wording **shall
+    not** instruct the joiner to "work from GOAL above" when that goal is complete. Without this a
+    respawned orchestrator reads a finished mission as its live assignment and redoes the work — the same
+    failure the ownership rule exists to prevent, in the cases the item line does not reach.
 
 ### Non-functional
 
@@ -462,8 +478,11 @@ transitions. `herd.rs` gains `backlog_pass` (step 5 of `tick`) plus `effective_m
 parameter on `brief_orchestrator`/`set_goal_and_brief` (BACK-F16), and the `up` resume branch — calling
 into `backlog.rs` the same way `momentum_pass` calls into `store`. `main.rs` gains the `backlog`
 subcommand group and the three channel verbs. `config.rs` gains a `BacklogConfig` stanza. `store.rs`
-gains `KIND_QUESTION` and a `questions_for_supervisor()` query. **`tasks`, task claiming, leases,
-review and the whole `gui/` crate are untouched.**
+gains `KIND_QUESTION`, the additive `messages.answered_at` column with its `answer_question()`
+transaction (BACK-F13a), and a `questions_for_supervisor()` query. **`tasks`, task claiming, leases
+and review are untouched.** So is GUI *behaviour*: the only non-version line the slice writes under
+`gui/` is three `answered_at: None,` fields in `gui/src-tauri/src/dto.rs`'s `#[cfg(test)]` fixtures,
+which the new `MessageRecord` column forces on every struct literal in the tree.
 
 **Why the pass is step 5.** It must run after the settle-detection in step 3, so a herd that finished
 its tasks in the same tick has already been prodded to close the goal out; and after `momentum_pass`, so
@@ -624,7 +643,7 @@ explicit task. Whichever the plan picks, it must say so rather than assume a sha
 | T-17a | BACK-F13a | `drover ask`, then `drover receive drover` (a legal command — `drover` is a registered agent), then `drover inbox`: the question is still listed and still answerable, and the answered row carries `answered_at` while `read_at` is set independently by the delivery. |
 | T-17b | BACK-F13b | `drover receive drover` on an open question prints `drover reply <id>` and **does not** print a `drover send drover <asker>` hint. |
 | T-18 | BACK-F14 | `reply` threads via `reply_to`, marks the question answered, logs `question_answered`, and refuses (a) an unknown id, (b) a message not addressed to the supervisor, (c) an already-answered one, (d) **a non-`question`-kind message addressed to the supervisor**; and (e) when the asker is no longer active, fails naming that agent and leaves the question **unanswered** (`read_at` is untouched by `cmd_reply` — a question already delivered by `drover receive drover` stays read, and is still answerable). |
-| T-19 | BACK-F15 | Asserted on the **`(None, None)`** brief: it contains the two unconditional lines — `drover ask --as` and the `--as <agent>` backlog instruction — and **no** item line. With `item_id = Some(id)`: the conditional line carries that id and the `drover backlog show <id>` pointer. Separately, `cmd_join` prints the active item's id and pointer beneath `GOAL:` **only while that item owns the live goal**; with a stamp that does not match `meta["goal_set_at"]` — including when there is no live goal — it says so and emits no `drover backlog show` pointer. Three further cases: matching stamps with `goal_done_at` set (via `goal set` then `goal done`) name the item as already-complete and emit no pointer; a stamped item with no goal at all, and the same state reached through `drover clean --force`, say "there is no live goal" and never say "GOAL above". |
+| T-19 | BACK-F15 | Asserted on the **`(None, None)`** brief: it contains the two unconditional lines — `drover ask --as` and the `--as <agent>` backlog instruction — and **no** item line. With `item_id = Some(id)`: the conditional line carries that id and the `drover backlog show <id>` pointer. Separately, `cmd_join` prints the active item's id and pointer beneath `GOAL:` **only while that item owns the live goal**; with a stamp that does not match `meta["goal_set_at"]` — including when there is no live goal — it says so and emits no `drover backlog show` pointer. Three further cases: matching stamps with `goal_done_at` set (via `goal set` then `goal done`) name the item as already-complete and emit no pointer; a stamped item with no goal at all, and the same state reached through `drover clean --force`, say "there is no live goal" and never say "GOAL above". And two for the cases that item line does not reach: with **no `backlog.yml` at all**, `goal set` → `goal done` → `join` prints the `GOAL:` line, says the goal is already recorded complete and prints no `BACKLOG ITEM` line — while a merely live goal draws no such caveat; and a **disowned** item over a completed goal says the goal is complete and never says "work from GOAL above". |
 | T-20 | BACK-N08, D9 | `cargo build --no-default-features --features cli,tui` links, **and `cargo build --no-default-features` (lib alone, no `fs2`) links** — the configuration D9's std-only lock rationale actually rests on, and safe to assert since the bin is `required-features = ["cli", "tui"]` (`Cargo.toml:9-12`). `Cargo.toml`'s dependency list is unchanged. |
 | T-21 | BACK-F01, N09, F11 | End-to-end: seed a backlog with an `active` item, run `clean`, assert `backlog.yml` is byte-identical and still loads; then resume and assert the item's `started_goal_at` was re-stamped and the item **settles normally** on the next `goal done` — the regression this whole D5a/F11 interaction exists to prevent. |
 | T-22 | — | Joined gate: `cargo test`, `clippy --all-targets -D warnings`, `cargo fmt --check`, lean build — all green, plus `./gate.sh`. |
@@ -637,10 +656,10 @@ explicit task. Whichever the plan picks, it must say so rather than assume a sha
 | `src/herd.rs` | `backlog_pass` (tick step 5), `effective_mode`, the re-armed per-item settle prod (BACK-F17), `resume_goal` (returning `Option<(id, title, mode, body)>`) + its call site in `up`, **including the `started_goal_at` re-stamp** (BACK-F11/T-12), the `detail: Option<&str>` and `item_id: Option<&str>` parameters threaded through `brief_orchestrator`/`set_goal_and_brief` (BACK-F16, existing callers pass `None, None`), and the standing brief lines (BACK-F15). Removes the `all_done_notified` field (BACK-F17). |
 | `src/store.rs` | `KIND_QUESTION`, `questions_for_supervisor()` (kind- and `answered_at`-scoped, BACK-F13/F13a), `messages.answered_at` + `answer_question()` (BACK-F13a/F14) — **not** a bare stamper: one `BEGIN IMMEDIATE` transaction doing the `answered_at IS NULL` CAS, `require_active_agent(asker)`, the threaded delivery and the `question_answered` event, all-or-nothing — and a way to count tasks created since a timestamp for BACK-F17 — `task_counts` (`store.rs:1126`) is global and cannot serve it. `mark_read` already exists (`store.rs:682`, `&[i64]`). |
 | `src/config.rs` | `BacklogConfig { mode }` + a `backlog` field on `MainConfig`, defaulted and documented in the starter `drover.yml`. |
-| `src/main.rs` | `Backlog` subcommand group (incl. `release`, BACK-F18) + `Ask`/`Inbox`/`Reply` verbs and their `cmd_*` impls, plus `active_item_pointer` — the ownership + `goal_done_at` decision behind the active-item id and `backlog show` pointer under `cmd_join`'s `GOAL:` line (BACK-F15) — and the `question`-kind arm of `print_received`, which names `drover reply <id>` rather than the generic `drover send` hint. |
+| `src/main.rs` | `Backlog` subcommand group (incl. `release`, BACK-F18) + `Ask`/`Inbox`/`Reply` verbs and their `cmd_*` impls, plus `active_item_pointer` — the ownership + `goal_done_at` decision behind the active-item id and `backlog show` pointer under `cmd_join`'s `GOAL:` line (BACK-F15) — and `goal_is_complete`, the shared `meta["goal_done_at"]` read that both that decision and `cmd_join`'s complete-goal caveat use, so the caveat reaches the states with no owning item to carry it — and the `question`-kind arm of `print_received`, which names `drover reply <id>` rather than the generic `drover send` hint. |
 | `src/lib.rs` | `pub mod backlog;` |
 | `docs/`, `README.md`, `QUICKSTART.md`, `CHANGELOG.md` | Document the verbs, the file, and the modes. |
-| `gui/` | **No source changes** (P4c). The v0.9.0 bump does touch `gui/src-tauri/Cargo.toml` (its own `version`, line 3) and its `Cargo.lock`, since it depends on drover by path (line 15) — as every prior slice did. |
+| `gui/` | **No behaviour, no frontend, no deck surface** (P4c) — but two mechanical changes. (1) `gui/src-tauri/src/dto.rs`: three `answered_at: None,` lines inside its `#[cfg(test)]` fixtures, forced by the new `messages.answered_at` column (BACK-F13a), because a `MessageRecord` struct literal must name every field. No non-test line moves. (2) The v0.9.0 bump touches `gui/src-tauri/Cargo.toml` (its own `version`, line 3) and its `Cargo.lock`, since it depends on drover by path (line 15) — as every prior slice did. |
 
 ## 13. Open risks
 
