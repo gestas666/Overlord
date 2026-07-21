@@ -2565,6 +2565,80 @@ fn join_does_not_offer_a_finished_goals_item_as_the_joiners_work() {
         .stdout(predicate::str::contains("drover backlog show b-x22p0d").not());
 }
 
+/// The case the `Finished` arm does NOT reach: a completed goal with no active
+/// backlog item to name — the ordinary shape for a herd that never used a
+/// backlog at all, and for one whose queue has drained. `drover goal done`
+/// leaves `goal` and `goal_set_at` untouched, so `join` keeps printing the
+/// closed-out text as `GOAL:` while `drover goal show` says `STATUS: complete`.
+/// Nothing on the joiner's page contradicted it, so a respawned orchestrator
+/// read the previous mission's goal as its live assignment and redid finished
+/// work.
+#[test]
+fn join_says_a_completed_goal_is_complete_even_with_no_backlog_item() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    // No backlog.yml at all: ItemPointer::None, so no BACKLOG ITEM line runs.
+    drover(tmp.path())
+        .args(["goal", "set", "Wire the review loop"])
+        .assert()
+        .success();
+    drover(tmp.path())
+        .args(["goal", "done", "wired it, merged"])
+        .assert()
+        .success();
+
+    drover(tmp.path())
+        .args(["join", "orchestrator-1", "--role", "orchestrator"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("GOAL: Wire the review loop"))
+        .stdout(predicate::str::contains("already recorded complete"))
+        .stdout(predicate::str::contains("BACKLOG ITEM").not());
+
+    // …and the caveat is not printed on a goal that is merely live: a warning
+    // that fires on every join teaches the reader to skip it.
+    drover(tmp.path())
+        .args(["goal", "set", "Ship the migration"])
+        .assert()
+        .success();
+    drover(tmp.path())
+        .args(["join", "orchestrator-2", "--role", "orchestrator"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("GOAL: Ship the migration"))
+        .stdout(predicate::str::contains("already recorded complete").not());
+}
+
+/// The same gap on the other arm that prints a `GOAL:` line it does not own:
+/// a disowned item must not tell the joiner to "work from GOAL above" when the
+/// goal above is already closed out.
+#[test]
+fn join_does_not_send_a_disowned_items_joiner_to_a_completed_goal() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    write_active_backlog(tmp.path());
+    // Retarget, which disowns the item, then close the new goal out.
+    drover(tmp.path())
+        .args(["goal", "set", "something else entirely"])
+        .assert()
+        .success();
+    drover(tmp.path())
+        .args(["goal", "done", "shipped it"])
+        .assert()
+        .success();
+
+    drover(tmp.path())
+        .args(["join", "orchestrator-1", "--role", "orchestrator"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("GOAL: something else entirely"))
+        .stdout(predicate::str::contains("already recorded complete"))
+        .stdout(predicate::str::contains("b-x22p0d"))
+        .stdout(predicate::str::contains("drover backlog show b-x22p0d").not())
+        // The one instruction that would be wrong here.
+        .stdout(predicate::str::contains("work from GOAL above").not());
+}
+
 #[test]
 fn join_prints_the_pointer_even_while_the_backlog_lock_is_held() {
     let tmp = tempfile::tempdir().unwrap();

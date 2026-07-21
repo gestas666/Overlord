@@ -632,6 +632,22 @@ fn cmd_join(id: &str, role: Option<&str>, client: Option<&str>) -> Result<()> {
     }
     if let Some(goal) = &goal {
         println!("GOAL: {goal}");
+        // `ItemPointer::Finished` says this in the item's own terms — but only
+        // when there IS an item that owns the goal. With no backlog at all, or
+        // with one whose active item was retargeted away, nothing else on this
+        // page corrects the reader, and `store.goal()` keeps returning the
+        // closed-out text: `goal done` leaves `goal` and `goal_set_at`
+        // untouched and only adds `goal_done_at`. A respawned orchestrator
+        // would then read the previous mission's goal as its live assignment
+        // and redo finished work — the exact failure the `Finished` arm exists
+        // to prevent, in every case that arm does not reach.
+        if !matches!(pointer, ItemPointer::Finished(_)) && goal_is_complete(&store) {
+            println!(
+                "  ...and that goal is already recorded complete (`drover goal show`) — it is the \
+                 previous mission's, not your assignment. Wait for the next brief rather than \
+                 redoing it; `drover ask \"<question>\"` reaches the operator."
+            );
+        }
     }
     match &pointer {
         ItemPointer::Owns(item_id) => {
@@ -657,9 +673,18 @@ fn cmd_join(id: &str, role: Option<&str>, client: Option<&str>) -> Result<()> {
         // clean` wipes `herd.db` and leaves `backlog.yml` — has no GOAL line,
         // and "work from GOAL above" would point a respawned orchestrator at
         // text it cannot see.
-        ItemPointer::Disowned(item_id) if goal.is_some() => println!(
+        // Split again on whether that goal is still open. "Work from GOAL
+        // above" is the one instruction here, and it is wrong the moment the
+        // goal above is recorded complete — the caveat printed under the GOAL
+        // line says so, and these two must not contradict each other.
+        ItemPointer::Disowned(item_id) if goal.is_some() && !goal_is_complete(&store) => println!(
             "BACKLOG ITEM: none — backlog item {item_id} is active but does not own the live goal; \
              work from GOAL above, not from that item (operator: `drover backlog release {item_id}`)"
+        ),
+        ItemPointer::Disowned(item_id) if goal.is_some() => println!(
+            "BACKLOG ITEM: none — backlog item {item_id} is active but does not own the goal \
+             above, and that goal is already complete, so there is nothing here to work from — \
+             wait for the next brief (operator: `drover backlog release {item_id}`)"
         ),
         ItemPointer::Disowned(item_id) => println!(
             "BACKLOG ITEM: none — backlog item {item_id} is active but there is no live goal \
@@ -2263,6 +2288,23 @@ fn cmd_pending() -> Result<()> {
     Ok(())
 }
 
+/// Whether the live goal is stamped `goal_done_at` — the mission is closed out.
+///
+/// `drover goal done` leaves `goal` and `goal_set_at` untouched, so nothing that
+/// reads `store.goal()` can tell a finished mission from a live one; this is the
+/// only thing that can. `publish_goal` (herd.rs:298) and `goal set` both delete
+/// `goal_done_at` before publishing, so its presence is unambiguous.
+///
+/// A store read that fails is treated as "not complete": every caller uses this
+/// to ADD a caveat, and a caveat printed on no evidence is its own falsehood.
+fn goal_is_complete(store: &Store) -> bool {
+    store
+        .meta_timestamp("goal_done_at")
+        .ok()
+        .flatten()
+        .is_some()
+}
+
 /// What `drover join` may say about the backlog's active item.
 enum ItemPointer {
     /// The active item owns the live goal (D5a) — its `started_goal_at` is
@@ -2332,10 +2374,9 @@ fn active_item_pointer(workspace: &Path, store: &Store) -> ItemPointer {
     // A store read that fails is treated as "no live goal": it cannot prove
     // ownership, and this line may only be printed on proof.
     let live = store.meta_timestamp("goal_set_at").ok().flatten();
-    let done = store.meta_timestamp("goal_done_at").ok().flatten();
     match (item.started_goal_at, live) {
         (Some(stamp), Some(live)) if stamp == live => {
-            if done.is_some() {
+            if goal_is_complete(store) {
                 ItemPointer::Finished(item.id.clone())
             } else {
                 ItemPointer::Owns(item.id.clone())
