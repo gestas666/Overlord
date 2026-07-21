@@ -694,6 +694,108 @@ pub fn save(guard: &BacklogGuard, backlog: &Backlog) -> Result<()> {
     Ok(())
 }
 
+/// The one message that directs the operator off the active item (BACK-F06).
+/// Kept in one place so `rm`, `hold`, `resume` and any future verb say the
+/// same thing.
+fn active_item_error(id: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{id} is the active item — close it with `drover goal done`, advance with \
+         `drover backlog next`, or return it to the queue with `drover backlog release {id}`"
+    )
+}
+
+impl Backlog {
+    /// The item currently briefed to the orchestrator, if any. At most one
+    /// item is ever `active`; this returns the first.
+    pub fn active(&self) -> Option<&Item> {
+        self.items.iter().find(|i| i.status == Status::Active)
+    }
+
+    /// Look an item up by id.
+    pub fn find(&self, id: &str) -> Option<&Item> {
+        self.items.iter().find(|i| i.id == id)
+    }
+
+    /// Mutable lookup by id.
+    pub fn find_mut(&mut self, id: &str) -> Option<&mut Item> {
+        self.items.iter_mut().find(|i| i.id == id)
+    }
+
+    /// Append an item. Order in the file IS the queue order, so new work
+    /// lands at the back; `move_to` is how priority changes.
+    pub fn push(&mut self, item: Item) {
+        self.items.push(item);
+    }
+
+    /// Delete an item. Refuses the `active` item (BACK-F06) — deleting the
+    /// work the orchestrator is currently briefed on would strand the goal.
+    pub fn remove(&mut self, id: &str) -> Result<()> {
+        let Some(pos) = self.items.iter().position(|i| i.id == id) else {
+            bail!("no backlog item with id {id}");
+        };
+        if self.items[pos].status == Status::Active {
+            return Err(active_item_error(id));
+        }
+        self.items.remove(pos);
+        Ok(())
+    }
+
+    /// Move an item to a 0-based `position` in the queue. A position past the
+    /// end moves the item to the back rather than erroring.
+    pub fn move_to(&mut self, id: &str, position: usize) -> Result<()> {
+        let Some(from) = self.items.iter().position(|i| i.id == id) else {
+            bail!("no backlog item with id {id}");
+        };
+        let item = self.items.remove(from);
+        let to = position.min(self.items.len());
+        self.items.insert(to, item);
+        Ok(())
+    }
+
+    /// Set an item's status.
+    ///
+    /// Refuses EVERY transition away from `active` (BACK-F06/BACK-F18), not
+    /// just `hold`: `backlog resume` is `set_status(id, Pending)`, and letting
+    /// it run on the active item would produce a `pending` item still carrying
+    /// `started_goal_at` — a state BACK-F02 says exists only while `active`,
+    /// reached by the exact route BACK-F18 reserves for `release`. Settling is
+    /// [`Backlog::settle_active`]'s job, which clears the stamp itself.
+    pub fn set_status(&mut self, id: &str, status: Status) -> Result<()> {
+        let Some(current) = self.find(id).map(|i| i.status) else {
+            bail!("no backlog item with id {id}");
+        };
+        if current == Status::Active && status != Status::Active {
+            return Err(active_item_error(id));
+        }
+        if let Some(item) = self.find_mut(id) {
+            item.status = status;
+        }
+        Ok(())
+    }
+
+    /// Return an `active` item to `pending` and clear its `started_goal_at`
+    /// (BACK-F18) — the only escape from a stamp-mismatched active item.
+    ///
+    /// Deliberately writes NO `result`: settling on a `goal_summary` that
+    /// describes different work is exactly what D5 exists to prevent. This
+    /// does NOT compare the stamp — the caller owns that check, because only
+    /// the caller has the `Store`.
+    pub fn release(&mut self, id: &str) -> Result<()> {
+        let Some(item) = self.find_mut(id) else {
+            bail!("no backlog item with id {id}");
+        };
+        if item.status != Status::Active {
+            bail!(
+                "{id} is not active (status: {}) — only an active item can be released",
+                item.status
+            );
+        }
+        item.status = Status::Pending;
+        item.started_goal_at = None;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod backlog_tests {
     use super::*;
@@ -1726,5 +1828,164 @@ items:
             !save_tmp_path(&guard).exists(),
             "a refused save must not leave a temp behind"
         );
+    }
+
+    fn backlog_of(rows: &[(&str, Status)]) -> Backlog {
+        Backlog {
+            version: SCHEMA_VERSION,
+            items: rows.iter().map(|(id, s)| item(id, *s)).collect(),
+        }
+    }
+
+    fn ids(backlog: &Backlog) -> Vec<&str> {
+        backlog.items.iter().map(|i| i.id.as_str()).collect()
+    }
+
+    #[test]
+    fn active_and_find_locate_items() {
+        let backlog = backlog_of(&[
+            ("b-done01", Status::Done),
+            ("b-act001", Status::Active),
+            ("b-pen001", Status::Pending),
+        ]);
+        assert_eq!(backlog.active().unwrap().id, "b-act001");
+        assert_eq!(backlog.find("b-pen001").unwrap().status, Status::Pending);
+        assert!(backlog.find("b-nope00").is_none());
+
+        let mut empty = backlog_of(&[("b-pen001", Status::Pending)]);
+        assert!(empty.active().is_none());
+        empty.find_mut("b-pen001").unwrap().title = "renamed".to_string();
+        assert_eq!(empty.find("b-pen001").unwrap().title, "renamed");
+        assert!(empty.find_mut("b-nope00").is_none());
+    }
+
+    #[test]
+    fn push_appends_at_the_end() {
+        let mut backlog = backlog_of(&[("b-one001", Status::Pending)]);
+        backlog.push(item("b-two002", Status::Pending));
+        assert_eq!(ids(&backlog), vec!["b-one001", "b-two002"]);
+    }
+
+    #[test]
+    fn remove_deletes_and_refuses_the_active_item() {
+        let mut backlog = backlog_of(&[
+            ("b-pen001", Status::Pending),
+            ("b-act001", Status::Active),
+            ("b-pen002", Status::Pending),
+        ]);
+        backlog.remove("b-pen001").unwrap();
+        assert_eq!(ids(&backlog), vec!["b-act001", "b-pen002"]);
+
+        let err = backlog.remove("b-act001").unwrap_err().to_string();
+        assert!(err.contains("b-act001"), "got {err}");
+        assert!(
+            err.contains("goal done"),
+            "must point at `goal done`: {err}"
+        );
+        assert!(err.contains("backlog next"), "got {err}");
+        assert!(err.contains("backlog release"), "got {err}");
+        assert_eq!(ids(&backlog), vec!["b-act001", "b-pen002"]);
+
+        let err = backlog.remove("b-nope00").unwrap_err().to_string();
+        assert!(err.contains("b-nope00"), "got {err}");
+    }
+
+    #[test]
+    fn move_to_reorders_and_clamps_past_the_end() {
+        let mut backlog = backlog_of(&[
+            ("b-aaa001", Status::Pending),
+            ("b-bbb002", Status::Pending),
+            ("b-ccc003", Status::Pending),
+        ]);
+        backlog.move_to("b-ccc003", 0).unwrap();
+        assert_eq!(ids(&backlog), vec!["b-ccc003", "b-aaa001", "b-bbb002"]);
+
+        backlog.move_to("b-ccc003", 99).unwrap();
+        assert_eq!(ids(&backlog), vec!["b-aaa001", "b-bbb002", "b-ccc003"]);
+
+        backlog.move_to("b-bbb002", 1).unwrap();
+        assert_eq!(ids(&backlog), vec!["b-aaa001", "b-bbb002", "b-ccc003"]);
+
+        let err = backlog.move_to("b-nope00", 0).unwrap_err().to_string();
+        assert!(err.contains("b-nope00"), "got {err}");
+    }
+
+    #[test]
+    fn set_status_flips_and_refuses_holding_the_active_item() {
+        let mut backlog =
+            backlog_of(&[("b-pen001", Status::Pending), ("b-act001", Status::Active)]);
+        backlog.set_status("b-pen001", Status::Held).unwrap();
+        assert_eq!(backlog.find("b-pen001").unwrap().status, Status::Held);
+        backlog.set_status("b-pen001", Status::Pending).unwrap();
+        assert_eq!(backlog.find("b-pen001").unwrap().status, Status::Pending);
+
+        let err = backlog
+            .set_status("b-act001", Status::Held)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("backlog release"), "got {err}");
+        assert_eq!(backlog.find("b-act001").unwrap().status, Status::Active);
+
+        let err = backlog
+            .set_status("b-nope00", Status::Held)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("b-nope00"), "got {err}");
+    }
+
+    #[test]
+    fn set_status_refuses_walking_the_active_item_off_active() {
+        let mut backlog = backlog_of(&[("b-act001", Status::Active)]);
+        backlog.find_mut("b-act001").unwrap().started_goal_at = Some(1_753_000_105_000);
+
+        // `backlog resume <id>` is set_status(.., Pending); on the active item
+        // it must NOT produce a pending item still carrying the stamp.
+        let err = backlog
+            .set_status("b-act001", Status::Pending)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("backlog release"), "got {err}");
+        let unchanged = backlog.find("b-act001").unwrap();
+        assert_eq!(unchanged.status, Status::Active);
+        assert_eq!(unchanged.started_goal_at, Some(1_753_000_105_000));
+
+        // Settling is settle_active's job, not set_status's.
+        assert!(backlog.set_status("b-act001", Status::Done).is_err());
+        assert_eq!(backlog.find("b-act001").unwrap().status, Status::Active);
+
+        // Re-asserting `active` on an already-active item is a harmless no-op.
+        backlog.set_status("b-act001", Status::Active).unwrap();
+        assert_eq!(
+            backlog.find("b-act001").unwrap().started_goal_at,
+            Some(1_753_000_105_000)
+        );
+    }
+
+    #[test]
+    fn release_returns_active_to_pending_and_clears_the_stamp() {
+        let mut backlog = backlog_of(&[("b-act001", Status::Active)]);
+        backlog.find_mut("b-act001").unwrap().started_goal_at = Some(1_753_000_105_000);
+
+        backlog.release("b-act001").unwrap();
+        let released = backlog.find("b-act001").unwrap();
+        assert_eq!(released.status, Status::Pending);
+        assert_eq!(released.started_goal_at, None);
+        assert_eq!(
+            released.result, None,
+            "release must never settle on a foreign goal_summary (D5)"
+        );
+        assert_eq!(released.completed_at, None);
+    }
+
+    #[test]
+    fn release_refuses_a_non_active_item() {
+        let mut backlog = backlog_of(&[("b-pen001", Status::Pending)]);
+        let err = backlog.release("b-pen001").unwrap_err().to_string();
+        assert!(err.contains("b-pen001"), "got {err}");
+        assert!(err.contains("pending"), "must name the status, got {err}");
+        assert_eq!(backlog.find("b-pen001").unwrap().status, Status::Pending);
+
+        let err = backlog.release("b-nope00").unwrap_err().to_string();
+        assert!(err.contains("b-nope00"), "got {err}");
     }
 }
