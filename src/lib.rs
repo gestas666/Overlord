@@ -1,3 +1,4 @@
+pub mod backlog;
 pub mod config;
 pub mod digest;
 pub mod gitspace;

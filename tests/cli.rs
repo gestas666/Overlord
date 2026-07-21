@@ -62,6 +62,26 @@ fn create_task(dir: &Path, from: &str, to: &str, title: &str) -> String {
         .to_string()
 }
 
+/// `backlog list --json` is JSONL — one object per line, like `task list --json`.
+fn backlog_json(dir: &Path, all: bool) -> Vec<serde_json::Value> {
+    let mut cmd = drover(dir);
+    cmd.args(["backlog", "list", "--json"]);
+    if all {
+        cmd.arg("--all");
+    }
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "backlog list failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("one JSON object per line"))
+        .collect()
+}
+
 #[test]
 fn init_creates_workspace_layout() {
     let tmp = tempfile::tempdir().unwrap();
@@ -595,4 +615,2174 @@ fn loadout_subagent_add_rm_roundtrip() {
         .assert()
         .success()
         .stdout(predicates::str::contains("web-researcher"));
+}
+
+#[test]
+fn backlog_add_takes_its_body_from_flag_file_or_stdin() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+
+    drover(tmp.path())
+        .args(["backlog", "add", "Inline", "--body", "from the flag"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("pending"));
+
+    let plan = tmp.path().join("plan.md");
+    std::fs::write(&plan, "from the file").unwrap();
+    drover(tmp.path())
+        .args(["backlog", "add", "Filed", "--file", plan.to_str().unwrap()])
+        .assert()
+        .success();
+
+    drover(tmp.path())
+        .args(["backlog", "add", "Piped", "--file", "-"])
+        .write_stdin("from stdin")
+        .assert()
+        .success();
+
+    // Neither flag: the body IS the title, and nothing is read from stdin —
+    // the interactive form must never block on a terminal read (BACK-F03).
+    drover(tmp.path())
+        .args(["backlog", "add", "Bare", "--mode", "create"])
+        .assert()
+        .success();
+
+    // An unquoted multi-word title joins, like `drover plan`/`create`/`prompt`.
+    drover(tmp.path())
+        .args(["backlog", "add", "compiler", "dependency", "extraction"])
+        .assert()
+        .success();
+
+    let items = backlog_json(tmp.path(), true);
+    assert_eq!(items.len(), 5);
+    assert_eq!(items[0]["title"], "Inline");
+    assert_eq!(items[0]["body"], "from the flag");
+    assert_eq!(items[0]["mode"], "plan");
+    assert!(items[0]["created_at"].is_i64(), "{:?}", items[0]);
+    assert!(items[0].get("completed_at").is_none());
+    assert!(items[0].get("result").is_none());
+    assert!(items[0].get("started_goal_at").is_none());
+    assert_eq!(items[1]["body"], "from the file");
+    assert_eq!(items[2]["body"], "from stdin");
+    assert_eq!(items[3]["body"], "Bare");
+    assert_eq!(items[3]["mode"], "create");
+    assert_eq!(items[4]["title"], "compiler dependency extraction");
+    assert_eq!(items[4]["body"], "compiler dependency extraction");
+
+    let id = items[0]["id"].as_str().unwrap();
+    assert!(
+        id.starts_with("b-") && id.len() == 8,
+        "id must be b- + 6 base36 chars, got {id}"
+    );
+
+    // Bad mode is rejected before anything is written.
+    drover(tmp.path())
+        .args(["backlog", "add", "Nope", "--mode", "gated"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("plan or create"));
+    assert_eq!(backlog_json(tmp.path(), true).len(), 5);
+
+    // --body and --file together is a usage error, not a silent precedence.
+    drover(tmp.path())
+        .args(["backlog", "add", "Both", "--body", "x", "--file", "-"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("not both"));
+    assert_eq!(backlog_json(tmp.path(), true).len(), 5);
+
+    // `--file` failures name THIS flag and THIS content. The reader is shared
+    // with `drover send`, and inheriting its "message file" / "message content"
+    // wording sends the operator looking for a message they never sent.
+    drover(tmp.path())
+        .args(["backlog", "add", "Missing", "--file", "no-such-file.md"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--file"))
+        .stderr(predicate::str::contains("no-such-file.md"))
+        .stderr(predicate::str::contains("item body"))
+        .stderr(predicate::str::contains("message").not());
+    drover(tmp.path())
+        .args(["backlog", "add", "Empty", "--file", "-"])
+        .write_stdin("")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--file"))
+        .stderr(predicate::str::contains("item body"))
+        .stderr(predicate::str::contains("message").not());
+    assert_eq!(backlog_json(tmp.path(), true).len(), 5);
+}
+
+#[test]
+fn backlog_add_holds_agent_created_items() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+
+    drover(tmp.path())
+        .args(["backlog", "add", "Operator item"])
+        .assert()
+        .success();
+    drover(tmp.path())
+        .args(["backlog", "add", "Agent item", "--as", "orchestrator-1"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("held"));
+
+    let items = backlog_json(tmp.path(), true);
+    // The held item comes with the advisory that names who queued it and the
+    // one verb that promotes it — the operator's only cue that it will never
+    // start on its own (D8).
+    drover(tmp.path())
+        .args(["backlog", "add", "Second agent item", "--as", "coder-2"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "agent-created by coder-2: run `drover backlog resume",
+        ))
+        .stdout(predicate::str::contains("to queue it."));
+    // …and an operator-created item gets no such line.
+    drover(tmp.path())
+        .args(["backlog", "add", "Second operator item"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("agent-created").not());
+    assert_eq!(items[0]["created_by"], "drover");
+    assert_eq!(items[0]["status"], "pending");
+    assert_eq!(items[1]["created_by"], "orchestrator-1");
+    assert_eq!(items[1]["status"], "held");
+
+    // D8: "Creation is logged either way" — for the operator AND the agent.
+    // A best-effort log that nothing checks would make that claim untestable.
+    drover(tmp.path())
+        .args(["tail"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("backlog_item_added"))
+        .stdout(predicate::str::contains("Operator item"))
+        .stdout(predicate::str::contains("orchestrator-1"));
+}
+
+#[test]
+fn backlog_list_hides_done_and_show_prints_the_full_body() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    std::fs::write(
+        tmp.path().join(".drover").join("backlog.yml"),
+        "version: 1\nitems:\n  - id: b-done01\n    title: Shipped thing\n    body: |\n      line one\n      line two\n    mode: plan\n    status: done\n    created_by: drover\n    created_at: 1753000000000\n    completed_at: 1753003600000\n    result: shipped it\n  - id: b-next01\n    title: Next thing\n    body: do the next thing\n    mode: create\n    status: pending\n    created_by: drover\n    created_at: 1753000100000\n",
+    )
+    .unwrap();
+
+    // BACK-F04: the plain line carries id, status, mode, title AND creator.
+    drover(tmp.path())
+        .args(["backlog", "list"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("b-next01"))
+        .stdout(predicate::str::contains("pending"))
+        .stdout(predicate::str::contains("create"))
+        .stdout(predicate::str::contains("Next thing"))
+        .stdout(predicate::str::contains("drover"))
+        .stdout(predicate::str::contains("b-done01").not());
+    drover(tmp.path())
+        .args(["backlog", "list", "--all"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("b-done01"));
+
+    let open = backlog_json(tmp.path(), false);
+    assert_eq!(open.len(), 1);
+    let all = backlog_json(tmp.path(), true);
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0]["result"], "shipped it");
+    assert!(all[0]["completed_at"].is_i64(), "{:?}", all[0]);
+    assert!(all[0]["created_at"].is_i64(), "{:?}", all[0]);
+
+    // The plain-text status word and the JSON status word are the SAME token,
+    // because both come from `Status` — a rename in backlog.rs can never desync
+    // the human column from the file. Cross-checked by pulling the column out
+    // of the plain output and comparing it to the JSON field for the same item,
+    // rather than by asserting a hardcoded word that is already pinned above:
+    // a substring assertion would survive the column being dropped entirely.
+    let plain = drover(tmp.path())
+        .args(["backlog", "list", "--all"])
+        .output()
+        .unwrap()
+        .stdout;
+    let plain = String::from_utf8(plain).unwrap();
+    for item in &all {
+        let id = item["id"].as_str().unwrap();
+        let line = plain
+            .lines()
+            .find(|l| l.contains(id))
+            .unwrap_or_else(|| panic!("no plain line for {id}:\n{plain}"));
+        // "[b-done01] done    plan   Shipped thing (by drover)"
+        let column = line.split_whitespace().nth(1).unwrap();
+        assert_eq!(
+            column,
+            item["status"].as_str().unwrap(),
+            "plain-text status column and JSON status must be one token: {line}"
+        );
+    }
+
+    // BACK-F05: the body is printed IN FULL, and the line structure of a
+    // multi-line body survives. Two `contains` checks would also pass if the
+    // body were joined onto one line, which is exactly the drift to catch.
+    let shown = drover(tmp.path())
+        .args(["backlog", "show", "b-done01"])
+        .output()
+        .unwrap()
+        .stdout;
+    let shown = String::from_utf8(shown).unwrap();
+    assert!(
+        shown.contains("  body:\n    line one\n    line two\n"),
+        "body must keep its lines:\n{shown}"
+    );
+    assert!(shown.contains("shipped it"), "{shown}");
+
+    drover(tmp.path())
+        .args(["backlog", "show", "b-nope00"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no backlog item with id b-nope00"));
+}
+
+#[test]
+fn backlog_move_hold_resume_and_rm_reorder_the_queue() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    for title in ["First", "Second", "Third"] {
+        drover(tmp.path())
+            .args(["backlog", "add", title])
+            .assert()
+            .success();
+    }
+    let items = backlog_json(tmp.path(), true);
+    let a = items[0]["id"].as_str().unwrap().to_string();
+    let b = items[1]["id"].as_str().unwrap().to_string();
+    let c = items[2]["id"].as_str().unwrap().to_string();
+
+    // Positions are a 0-based index into `items`: 0 means the front.
+    drover(tmp.path())
+        .args(["backlog", "move", c.as_str(), "0"])
+        .assert()
+        .success();
+    let ids: Vec<String> = backlog_json(tmp.path(), true)
+        .iter()
+        .map(|i| i["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(ids, vec![c.clone(), a.clone(), b.clone()]);
+
+    // A position past the end moves to the back rather than erroring — and the
+    // success line reports the position the item is AT, not the one that was
+    // asked for. `move_to` clamps deliberately (BACK-F06), so echoing the
+    // request would name an index that does not exist.
+    drover(tmp.path())
+        .args(["backlog", "move", c.as_str(), "99"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("position 2."))
+        .stdout(predicate::str::contains("99").not());
+    let ids: Vec<String> = backlog_json(tmp.path(), true)
+        .iter()
+        .map(|i| i["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(ids, vec![a.clone(), b.clone(), c.clone()]);
+
+    drover(tmp.path())
+        .args(["backlog", "hold", a.as_str()])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("held"));
+    assert_eq!(backlog_json(tmp.path(), true)[0]["status"], "held");
+
+    drover(tmp.path())
+        .args(["backlog", "resume", a.as_str()])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("pending"));
+    assert_eq!(backlog_json(tmp.path(), true)[0]["status"], "pending");
+
+    drover(tmp.path())
+        .args(["backlog", "rm", b.as_str()])
+        .assert()
+        .success();
+    let ids: Vec<String> = backlog_json(tmp.path(), true)
+        .iter()
+        .map(|i| i["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(ids, vec![a, c]);
+
+    drover(tmp.path())
+        .args(["backlog", "rm", "b-nope00"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no backlog item with id b-nope00"));
+    drover(tmp.path())
+        .args(["backlog", "move", "b-nope00", "0"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no backlog item with id b-nope00"));
+}
+
+/// Seed an `active` item — Phase B has no verb that can produce one, and
+/// hand-editing `backlog.yml` is a supported operator action anyway.
+fn seed_active_item(dir: &Path, started_goal_at: i64) {
+    std::fs::write(
+        dir.join(".drover").join("backlog.yml"),
+        format!(
+            "version: 1\nitems:\n  - id: b-live01\n    title: Running item\n    body: the plan\n    mode: plan\n    status: active\n    created_by: drover\n    created_at: 1753000000000\n    started_goal_at: {started_goal_at}\n  - id: b-wait01\n    title: Waiting item\n    body: later\n    mode: plan\n    status: pending\n    created_by: drover\n    created_at: 1753000100000\n"
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn backlog_rm_hold_and_resume_refuse_the_active_item() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    seed_active_item(tmp.path(), 4242);
+
+    // All three name the item and point at `release` (BACK-F18)…
+    for verb in ["rm", "hold", "resume"] {
+        drover(tmp.path())
+            .args(["backlog", verb, "b-live01"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("active item"))
+            .stderr(predicate::str::contains("drover backlog release b-live01"));
+    }
+    // …but they are refused by DIFFERENT layers, and the two texts are kept in
+    // step by hand (`refuse_active`'s doc comment). Pin the phrase unique to
+    // each, or a collapse of one into the other would go unnoticed: the
+    // library text says `drover goal done` bare, the CLI's `resume` copy
+    // spells out the argument and the precondition for `release`.
+    for verb in ["rm", "hold"] {
+        drover(tmp.path())
+            .args(["backlog", verb, "b-live01"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("return it to the queue with"))
+            .stderr(predicate::str::contains("<summary>").not());
+    }
+    drover(tmp.path())
+        .args(["backlog", "resume", "b-live01"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("drover goal done \"<summary>\""))
+        .stderr(predicate::str::contains("free a stamp-mismatched item"));
+    // Nothing was mutated.
+    let items = backlog_json(tmp.path(), true);
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["status"], "active");
+    assert_eq!(items[1]["status"], "pending");
+}
+
+#[test]
+fn backlog_release_frees_a_stamp_mismatched_item() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    seed_active_item(tmp.path(), 4242);
+    // The goal was retargeted by hand: a fresh stamp that can never be 4242.
+    let store = drover::open_store(tmp.path()).unwrap();
+    store.set_meta("goal_set_at", "9999").unwrap();
+    // Seed the meta cache `advance_backlog` would have written, so the release
+    // has something real to clear (the cross-phase invariant above).
+    store
+        .set_meta(drover::herd::META_ACTIVE_ITEM, "b-live01")
+        .unwrap();
+    store
+        .set_meta(drover::herd::META_ACTIVE_ITEM_SINCE, "4242")
+        .unwrap();
+    store
+        .set_meta(drover::herd::META_SETTLE_PRODDED_FOR, "b-live01")
+        .unwrap();
+    drop(store);
+
+    plant_stale_lock(tmp.path());
+    drover(tmp.path())
+        .args(["backlog", "release", "b-live01"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("b-live01"))
+        // The line states a REASON, so it has to be the reason that applied:
+        // this item carried 4242 against a live 9999.
+        .stdout(predicate::str::contains("its goal stamp no longer matched"))
+        .stderr(predicate::str::contains("stale backlog lock"));
+
+    let items = backlog_json(tmp.path(), true);
+    assert_eq!(items[0]["status"], "pending");
+    assert!(items[0].get("started_goal_at").is_none());
+    assert!(
+        items[0].get("result").is_none(),
+        "release must never write a result"
+    );
+    assert!(items[0].get("completed_at").is_none());
+
+    // The active-item meta cache is cleared, or the settle prod would keep
+    // scoping itself to a released item's stamp forever.
+    let store = drover::open_store(tmp.path()).unwrap();
+    assert!(
+        store
+            .get_meta(drover::herd::META_ACTIVE_ITEM)
+            .unwrap()
+            .is_none(),
+        "release must clear META_ACTIVE_ITEM"
+    );
+    assert!(
+        store
+            .get_meta(drover::herd::META_ACTIVE_ITEM_SINCE)
+            .unwrap()
+            .is_none(),
+        "release must clear META_ACTIVE_ITEM_SINCE"
+    );
+    assert!(
+        store
+            .get_meta(drover::herd::META_SETTLE_PRODDED_FOR)
+            .unwrap()
+            .is_none(),
+        "release must clear META_SETTLE_PRODDED_FOR"
+    );
+    drop(store);
+
+    drover(tmp.path())
+        .args(["tail"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("backlog_item_released"));
+}
+
+/// BACK-F17 at the ORIGINAL site, and the primary operator goal-write path:
+/// `drover goal set`. The call was present and correct and pinned by nothing —
+/// deleting it left the whole suite green (Phase C residual 3).
+///
+/// What silently disappears without it: with `b-live01` active and all three
+/// prod keys naming it, `drover goal set "something else"` leaves the cache
+/// pointing at the abandoned item, so the next `Herder` tick counts b-live01's
+/// already-terminal tasks, fires a premature `%DROVER-5-SETTLED` for an
+/// objective with no tasks of its own, and re-latches `settle_prodded_for` to
+/// the old id — after which the new objective's genuine settle is never
+/// prodded at all. Byte for byte the palette defect this phase fixed.
+#[test]
+fn goal_set_re_arms_the_settle_prod_over_an_active_item() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    seed_active_item(tmp.path(), 4242);
+    let store = drover::open_store(tmp.path()).unwrap();
+    store.set_goal("human", "Running item").unwrap();
+    store
+        .set_meta(drover::herd::META_ACTIVE_ITEM, "b-live01")
+        .unwrap();
+    store
+        .set_meta(drover::herd::META_ACTIVE_ITEM_SINCE, "4242")
+        .unwrap();
+    store
+        .set_meta(drover::herd::META_SETTLE_PRODDED_FOR, "b-live01")
+        .unwrap();
+    store
+        .set_meta(drover::herd::META_STARTING_ITEM, "b-live01")
+        .unwrap();
+    drop(store);
+
+    drover(tmp.path())
+        .args(["goal", "set", "something", "else"])
+        .assert()
+        .success();
+
+    let store = drover::open_store(tmp.path()).unwrap();
+    assert_eq!(store.goal().unwrap().as_deref(), Some("something else"));
+    for key in [
+        drover::herd::META_SETTLE_PRODDED_FOR,
+        drover::herd::META_ACTIVE_ITEM,
+        drover::herd::META_ACTIVE_ITEM_SINCE,
+        drover::herd::META_STARTING_ITEM,
+    ] {
+        assert!(
+            store.get_meta(key).unwrap().is_none(),
+            "a hand-typed goal must re-arm the prod: {key} survived"
+        );
+    }
+    // The item itself is untouched — D5a parks it on the mismatch branch until
+    // `drover backlog release`, which is a different mechanism entirely.
+    assert_eq!(backlog_json(tmp.path(), true)[0]["status"], "active");
+}
+
+/// The other half of the tick's error advice (Phase C residual 4): `release`
+/// is NOT a remedy for a backlog the pass could not load. It begins with
+/// `backlog::load` — the very call that failed — so it exits 1 with the
+/// identical message, for every one of the load errors §9 enumerates. The tick
+/// used to advise it in as many words; `Herder::backlog_pass`'s line no longer
+/// mentions `release` at all, and this is why.
+#[test]
+fn backlog_release_cannot_clear_a_backlog_the_pass_could_not_load() {
+    for (label, body) in [
+        ("malformed", "version: 1\nitems: [ this is not: valid: yaml\n"),
+        (
+            "duplicate id",
+            "version: 1\nitems:\n  - id: b-dupdup\n    title: One\n    body: x\n    mode: plan\n    \
+             status: pending\n    created_by: drover\n    created_at: 1753000000000\n  \
+             - id: b-dupdup\n    title: Two\n    body: x\n    mode: plan\n    status: pending\n    \
+             created_by: drover\n    created_at: 1753000000000\n",
+        ),
+        ("future version", "version: 99\nitems: []\n"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        init_workspace(tmp.path());
+        std::fs::write(tmp.path().join(".drover").join("backlog.yml"), body).unwrap();
+        drover(tmp.path())
+            .args(["backlog", "release", "b-dupdup"])
+            .assert()
+            .failure()
+            .stderr(
+                predicate::str::contains("failed to parse backlog")
+                    .or(predicate::str::contains("duplicate backlog id"))
+                    .or(predicate::str::contains("upgrade drover")),
+            );
+        let _ = label;
+    }
+}
+
+#[test]
+fn backlog_release_says_which_reason_actually_applied() {
+    // The guard only bails on `active && stamp.is_some() && stamp == live`, so
+    // an active item carrying NO stamp is released too — by a different route.
+    // `Backlog::parse` forbids only the converse (a stamp on a non-active
+    // item), so this state is loadable, and hand-editing `backlog.yml` is a
+    // supported operator action (see `seed_active_item`'s callers).
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    std::fs::write(
+        tmp.path().join(".drover").join("backlog.yml"),
+        "version: 1\nitems:\n  - id: b-nostmp\n    title: Stampless item\n    body: x\n    \
+         mode: plan\n    status: active\n    created_by: drover\n    created_at: 1753000000000\n",
+    )
+    .unwrap();
+    let store = drover::open_store(tmp.path()).unwrap();
+    store.set_meta("goal_set_at", "9999").unwrap();
+    drop(store);
+
+    drover(tmp.path())
+        .args(["backlog", "release", "b-nostmp"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("carried no goal stamp"))
+        // …and NOT the mismatch wording: there was no stamp to mismatch, and
+        // telling an operator otherwise sends them hunting a false cause.
+        .stdout(predicate::str::contains("no longer matched").not());
+    assert_eq!(backlog_json(tmp.path(), true)[0]["status"], "pending");
+}
+
+#[test]
+fn backlog_release_does_not_claim_a_mismatch_when_there_is_no_live_goal() {
+    // The third state that reaches the success line: the item DOES carry a
+    // stamp, but no goal was ever set, so `goal_set_at` is absent. `stamp !=
+    // live_stamp` is true, yet "no longer matched" names a comparison that
+    // never happened — `drover goal show` says "No goal set."
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    seed_active_item(tmp.path(), 4242);
+    // Deliberately NO `goal_set_at` meta.
+
+    drover(tmp.path())
+        .args(["goal", "show"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("No goal set"));
+
+    drover(tmp.path())
+        .args(["backlog", "release", "b-live01"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("no live goal"))
+        .stdout(predicate::str::contains("no longer matched").not())
+        .stdout(predicate::str::contains("carried no goal stamp").not());
+    assert_eq!(backlog_json(tmp.path(), true)[0]["status"], "pending");
+}
+
+#[test]
+fn backlog_release_refuses_an_item_that_still_owns_the_goal() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    seed_active_item(tmp.path(), 4242);
+    let store = drover::open_store(tmp.path()).unwrap();
+    store.set_meta("goal_set_at", "4242").unwrap();
+    drop(store);
+
+    drover(tmp.path())
+        .args(["backlog", "release", "b-live01"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("goal done"))
+        .stderr(predicate::str::contains("backlog next"));
+    assert_eq!(backlog_json(tmp.path(), true)[0]["status"], "active");
+
+    // A non-active item is not releasable at all.
+    drover(tmp.path())
+        .args(["backlog", "release", "b-wait01"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "only an active item can be released",
+        ));
+    drover(tmp.path())
+        .args(["backlog", "release", "b-nope00"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no backlog item with id b-nope00"));
+}
+
+#[test]
+fn backlog_mode_resolves_meta_then_config_then_default() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    let cfg = tmp.path().join(".drover").join("drover.yml");
+
+    // (1) the file carries no backlog stanza at all → the built-in default.
+    // Written explicitly rather than leaned on: `drover init` happens to omit
+    // the default stanza today, so this pins the hand-trimmed shape the config
+    // header invites ("delete a line to fall back to the default") instead of
+    // silently testing whatever `init` last wrote.
+    std::fs::write(&cfg, "host: herdr\nteam: dev\n").unwrap();
+    drover(tmp.path())
+        .args(["backlog", "status"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("auto (default)"));
+
+    // (2) --project writes drover.yml, which beats the default
+    drover(tmp.path())
+        .args(["backlog", "mode", "manual", "--project"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("drover.yml"));
+    assert_eq!(drover::config::load(tmp.path()).backlog.mode, "manual");
+    drover(tmp.path())
+        .args(["backlog", "status"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("manual (project config)"));
+
+    // (3) the per-run override in meta beats the project config
+    drover(tmp.path())
+        .args(["backlog", "mode", "auto"])
+        .assert()
+        .success();
+    let store = drover::open_store(tmp.path()).unwrap();
+    assert_eq!(
+        store.get_meta("backlog_mode").unwrap().as_deref(),
+        Some("auto")
+    );
+    drop(store);
+    drover(tmp.path())
+        .args(["backlog", "status"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("auto (run override)"));
+
+    // (4) only the two shipped modes are accepted, and nothing is written
+    drover(tmp.path())
+        .args(["backlog", "mode", "gated"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("auto or manual"));
+    drover(tmp.path())
+        .args(["backlog", "mode", "gated", "--project"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("auto or manual"));
+    assert_eq!(drover::config::load(tmp.path()).backlog.mode, "manual");
+    let store = drover::open_store(tmp.path()).unwrap();
+    assert_eq!(
+        store.get_meta("backlog_mode").unwrap().as_deref(),
+        Some("auto")
+    );
+}
+
+/// Plant a lockfile older than `backlog::LOCK_STALE_MS`, exactly as a drover
+/// killed mid-write leaves behind. Staleness is judged from the ms stamp on
+/// line 1 (`backlog.rs:650`), so this needs no mtime games.
+fn plant_stale_lock(dir: &Path) {
+    let locks = dir.join(".drover").join("locks");
+    std::fs::create_dir_all(&locks).unwrap();
+    std::fs::write(locks.join("backlog.lock"), "1\n999999\ndead-token\n").unwrap();
+}
+
+#[test]
+fn mutating_backlog_verbs_report_a_broken_stale_lock() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+
+    // `add` breaks the corpse and SAYS so — spec §9's "broken and reported".
+    plant_stale_lock(tmp.path());
+    drover(tmp.path())
+        .args(["backlog", "add", "First"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("stale backlog lock"))
+        .stderr(predicate::str::contains("crashed mid-write"))
+        // …on stderr, so `backlog add`'s stdout stays machine-readable.
+        .stdout(predicate::str::contains("stale").not());
+    let id = backlog_json(tmp.path(), true)[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Every other mutating verb reports it too — one helper, not six.
+    for args in [
+        vec!["backlog", "move", id.as_str(), "0"],
+        vec!["backlog", "hold", id.as_str()],
+        vec!["backlog", "resume", id.as_str()],
+        vec!["backlog", "rm", id.as_str()],
+    ] {
+        plant_stale_lock(tmp.path());
+        drover(tmp.path())
+            .args(&args)
+            .assert()
+            .success()
+            .stderr(predicate::str::contains("stale backlog lock"));
+    }
+
+    // A clean acquisition says nothing at all.
+    drover(tmp.path())
+        .args(["backlog", "add", "Second"])
+        .assert()
+        .success()
+        .stderr(predicate::str::is_empty());
+
+    // `backlog next` is the FOURTH silent verb (Phase C residual 6) and the
+    // only mutating one, because it holds no guard: it delegates straight to
+    // `advance_backlog`, which takes the lock itself. It is silent on stderr
+    // BY DESIGN, and the design is only honest if the break still reaches the
+    // operator — so assert both halves, or `warn_if_broke_stale`'s doc is
+    // describing a coverage it does not have.
+    plant_stale_lock(tmp.path());
+    drover(tmp.path())
+        .args(["backlog", "next"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Started"))
+        .stderr(predicate::str::is_empty());
+    drover(tmp.path())
+        .args(["tail"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("backlog_lock_broken"));
+
+    // Read-only verbs stay silent by design: nothing they do is at risk from a
+    // crashed writer, and `backlog list` is scripted against.
+    plant_stale_lock(tmp.path());
+    drover(tmp.path())
+        .args(["backlog", "list"])
+        .assert()
+        .success()
+        .stderr(predicate::str::is_empty());
+}
+
+#[test]
+fn backlog_mode_project_edits_drover_yml_without_destroying_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    let cfg = tmp.path().join(".drover").join("drover.yml");
+
+    // A config the operator has hand-edited, as `drover init`'s own header
+    // invites ("delete a line to fall back to the default").
+    let hand_edited = "\
+# our settings — keep the comments
+host: herdr
+git:
+  isolation: off      # this repo is not a git repo
+  integration: merge
+telemetry:
+  enabled: true
+  endpoint: http://otel.internal:5080
+";
+    std::fs::write(&cfg, hand_edited).unwrap();
+
+    drover(tmp.path())
+        .args(["backlog", "mode", "manual", "--project"])
+        .assert()
+        .success();
+
+    let after = std::fs::read_to_string(&cfg).unwrap();
+    // The mode landed…
+    assert_eq!(drover::config::load(tmp.path()).backlog.mode, "manual");
+    // …and NOTHING else moved: comments, unmodelled-by-default settings and
+    // key order are all still there. A `load`/`save` round trip would have
+    // replaced every one of these with a default.
+    assert!(after.starts_with(hand_edited), "{after}");
+    assert!(
+        after.contains("# our settings — keep the comments"),
+        "{after}"
+    );
+    assert!(
+        after.contains("isolation: off      # this repo is not a git repo"),
+        "{after}"
+    );
+    assert!(after.contains("integration: merge"), "{after}");
+    assert!(
+        after.contains("endpoint: http://otel.internal:5080"),
+        "{after}"
+    );
+
+    // `auto` must WRITE the declaration, not silently drop the stanza: the
+    // project tier has to actually speak for `backlog status` to name it.
+    drover(tmp.path())
+        .args(["backlog", "mode", "auto", "--project"])
+        .assert()
+        .success();
+    let after = std::fs::read_to_string(&cfg).unwrap();
+    assert!(
+        after.contains("backlog:"),
+        "auto must still declare: {after}"
+    );
+    assert!(after.contains("mode: auto"), "{after}");
+    assert!(
+        after.contains("endpoint: http://otel.internal:5080"),
+        "{after}"
+    );
+    drover(tmp.path())
+        .args(["backlog", "status"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("auto (project config)"));
+
+    // Asking again for the mode the file now DECLARES writes nothing at all,
+    // and says so. Re-splicing a value that is not changing would re-emit that
+    // line — a diff in the operator's config produced by a command that
+    // changed no setting.
+    drover(tmp.path())
+        .args(["backlog", "mode", "auto", "--project"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("already auto"))
+        .stdout(predicate::str::contains("left unchanged"))
+        .stdout(predicate::str::contains("set to").not());
+    assert_eq!(
+        std::fs::read_to_string(&cfg).unwrap(),
+        after,
+        "a no-op must leave the file byte-identical"
+    );
+
+    // A drover.yml drover cannot parse is REFUSED, not overwritten from
+    // defaults — the operator's whole configuration is at stake.
+    let broken = format!("{hand_edited}policy:\n  stale_after_s: not-a-number\n");
+    std::fs::write(&cfg, &broken).unwrap();
+    drover(tmp.path())
+        .args(["backlog", "mode", "manual", "--project"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("drover.yml"))
+        .stderr(predicate::str::contains("refusing to overwrite"));
+    assert_eq!(std::fs::read_to_string(&cfg).unwrap(), broken);
+}
+
+#[test]
+fn backlog_status_reports_the_active_item_and_counts() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    std::fs::write(
+        tmp.path().join(".drover").join("backlog.yml"),
+        // PAIRWISE-DISTINCT counts per status: 2 pending, 1 active, 4 done,
+        // 3 held. No two are equal, so every one of the 4! permutations of the
+        // counter arms changes the printed line. Equal counts anywhere (one
+        // item each, or the earlier 2/1/3/2) leave the matching swap invisible.
+        {
+            let mut yaml = String::from("version: 1\nitems:\n");
+            let rows: [(&str, &str, i64); 10] = [
+                ("b-live01", "active", 4242),
+                ("b-wait01", "pending", 0),
+                ("b-wait02", "pending", 0),
+                ("b-done01", "done", 0),
+                ("b-done02", "done", 0),
+                ("b-done03", "done", 0),
+                ("b-done04", "done", 0),
+                ("b-held01", "held", 0),
+                ("b-held02", "held", 0),
+                ("b-held03", "held", 0),
+            ];
+            for (i, (id, status, stamp)) in rows.iter().enumerate() {
+                yaml.push_str(&format!(
+                    "  - id: {id}\n    title: Item {id}\n    body: x\n    mode: plan\n    \
+                     status: {status}\n    created_by: drover\n    created_at: {}\n",
+                    1753000000000i64 + i as i64
+                ));
+                if *stamp != 0 {
+                    yaml.push_str(&format!("    started_goal_at: {stamp}\n"));
+                }
+                if *status == "done" {
+                    yaml.push_str("    completed_at: 1753003600000\n");
+                }
+            }
+            yaml
+        },
+    )
+    .unwrap();
+
+    drover(tmp.path())
+        .args(["backlog", "status"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("b-live01"))
+        .stdout(predicate::str::contains("Item b-live01"))
+        .stdout(predicate::str::contains(
+            "2 pending, 1 active, 4 done, 3 held",
+        ))
+        // The held advisory names the count and the verb that clears it.
+        .stdout(predicate::str::contains(
+            "3 held (agent-created or parked) — `drover backlog resume <id>`",
+        ))
+        // …and in auto mode there is no manual-mode advisory to print.
+        .stdout(predicate::str::contains("waiting for").not());
+
+    // The manual-mode advisory fires only when the queue is genuinely stalled:
+    // manual mode, nothing active, something pending.
+    drover(tmp.path())
+        .args(["backlog", "mode", "manual"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("takes effect on the next"));
+    drover(tmp.path())
+        .args(["backlog", "status"])
+        .assert()
+        .success()
+        // An item is still active, so nothing is waiting.
+        .stdout(predicate::str::contains("waiting for").not());
+    drover(tmp.path())
+        .args(["backlog", "release", "b-live01"])
+        .assert()
+        .success();
+    drover(tmp.path())
+        .args(["backlog", "status"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "waiting for `drover backlog next` (manual mode).",
+        ));
+
+    // With no backlog file at all, status is still a clean report.
+    let bare = tempfile::tempdir().unwrap();
+    init_workspace(bare.path());
+    drover(bare.path())
+        .args(["backlog", "status"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("active:  none"))
+        .stdout(predicate::str::contains(
+            "0 pending, 0 active, 0 done, 0 held",
+        ));
+}
+
+/// T-11 / BACK-F10: `backlog next` runs the same settle-then-start sequence
+/// once, regardless of steering mode, and reports what it started. The second
+/// invocation proves it started EXACTLY one item.
+#[test]
+fn backlog_next_starts_exactly_one_item_in_manual_mode() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    drover(tmp.path())
+        .args(["backlog", "mode", "manual"])
+        .assert()
+        .success();
+    drover(tmp.path())
+        .args([
+            "backlog",
+            "add",
+            "first item",
+            "--body",
+            "do the first thing",
+        ])
+        .assert()
+        .success();
+    drover(tmp.path())
+        .args([
+            "backlog",
+            "add",
+            "second item",
+            "--body",
+            "do the second thing",
+        ])
+        .assert()
+        .success();
+
+    drover(tmp.path())
+        .args(["backlog", "next"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Started"))
+        .stdout(predicate::str::contains("first item"));
+
+    // The TITLE is the goal — never the body (D2a).
+    drover(tmp.path())
+        .args(["goal", "show"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("GOAL: first item"))
+        .stdout(predicate::str::contains("do the first thing").not());
+
+    // The first item is still running, so a second `next` starts nothing.
+    drover(tmp.path())
+        .args(["backlog", "next"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Nothing to start"));
+    drover(tmp.path())
+        .args(["goal", "show"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("GOAL: first item"));
+}
+
+/// Finding 16 / spec §9: the remedy `backlog next` prints on the stamp-mismatch
+/// branch has to be one that can actually work. It used to say "let the
+/// orchestrator finish it with `drover goal done`" — but `StampMismatch` is only
+/// REACHABLE once `goal_done_at` is already set, and the mismatch is on
+/// `goal_set_at`, which `goal done` never touches. `backlog release` is the only
+/// escape that exists, and the file must be left untouched either way.
+#[test]
+fn backlog_next_names_a_remedy_that_can_work_on_a_stamp_mismatch() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    drover(tmp.path())
+        .args(["backlog", "mode", "manual"])
+        .assert()
+        .success();
+    drover(tmp.path())
+        .args(["backlog", "add", "the item", "--body", "the plan"])
+        .assert()
+        .success();
+    drover(tmp.path())
+        .args(["backlog", "next"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Started"));
+
+    // Retarget by hand mid-item, then close the NEW objective out — the only
+    // way to reach the mismatch arm at all.
+    drover(tmp.path())
+        .args(["goal", "set", "something else entirely"])
+        .assert()
+        .success();
+    drover(tmp.path())
+        .args(["goal", "done", "shipped the other thing"])
+        .assert()
+        .success();
+
+    drover(tmp.path())
+        .args(["backlog", "next"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("backlog release b-"))
+        .stdout(predicate::str::contains("goal done").not());
+
+    // Untouched: still active, no result, no foreign summary recorded.
+    let items = backlog_json(tmp.path(), true);
+    assert_eq!(items[0]["status"], "active");
+    assert!(items[0]["result"].is_null(), "{items:?}");
+}
+
+#[test]
+fn ask_attributes_the_question_to_the_named_agent() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "coder-1", "coder");
+
+    drover(tmp.path())
+        .args([
+            "ask",
+            "ship the migration behind a flag?",
+            "--as",
+            "coder-1",
+        ])
+        .assert()
+        .success();
+
+    // The supervisor is registered on the way in, so the message actually
+    // lands (send_message calls require_active_agent on the recipient).
+    drover(tmp.path())
+        .args(["pending"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "coder-1 → drover: ship the migration behind a flag?",
+        ));
+
+    // The event names the ASKER, not `drover` (BACK-F12/D7).
+    drover(tmp.path())
+        .args(["tail", "--limit", "100"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("question_asked coder-1"));
+
+    // The whole point of BACK-F12 is the KIND, and no CLI surface prints it:
+    // `pending` prints "from → to: content" only. Without this assertion an
+    // implementation that sent KIND_NOTE would be green here and would only
+    // blow up in Task 15.
+    let store = drover::open_store(tmp.path()).unwrap();
+    let question = store
+        .all_messages(Some("coder-1"))
+        .unwrap()
+        .into_iter()
+        .find(|m| m.content == "ship the migration behind a flag?")
+        .expect("the question was stored");
+    assert_eq!(question.kind, "question");
+    assert_eq!(question.from_agent, "coder-1");
+    assert_eq!(question.to_agent, "drover");
+    assert!(question.read_at.is_none(), "a fresh question is unanswered");
+    assert!(question.reply_to.is_none());
+}
+
+#[test]
+fn ask_defaults_to_the_online_orchestrator_and_errors_when_none_is() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+
+    // No orchestrator online: refuse rather than silently attributing the
+    // question to `drover`, which would make the reply go drover → drover.
+    drover(tmp.path())
+        .args(["ask", "who decides this?"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no orchestrator online"));
+
+    // …and refusing must leave the herd untouched: registering the supervisor
+    // on a failing command would add a permanently-active `drover` agent that
+    // then receives every @all broadcast.
+    drover(tmp.path())
+        .args(["agents"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("No agents online"));
+
+    join(tmp.path(), "orchestrator-1", "orchestrator");
+    drover(tmp.path())
+        .args(["ask", "who decides this?"])
+        .assert()
+        .success();
+
+    drover(tmp.path())
+        .args(["pending"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "orchestrator-1 → drover: who decides this?",
+        ));
+
+    let store = drover::open_store(tmp.path()).unwrap();
+    let question = store
+        .all_messages(Some("orchestrator-1"))
+        .unwrap()
+        .into_iter()
+        .find(|m| m.content == "who decides this?")
+        .expect("the question was stored");
+    assert_eq!(question.kind, "question");
+    assert_eq!(question.from_agent, "orchestrator-1");
+    assert_eq!(question.to_agent, "drover");
+}
+
+#[test]
+fn inbox_lists_only_unanswered_questions_for_the_supervisor() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "coder-1", "coder");
+
+    drover(tmp.path())
+        .args(["ask", "flag or block?", "--as", "coder-1"])
+        .assert()
+        .success();
+    drover(tmp.path())
+        .args(["ask", "opus or sonnet for the reviewer?", "--as", "coder-1"])
+        .assert()
+        .success();
+    // A plain note to the supervisor and an @all broadcast that reaches it:
+    // neither is a question, so neither may show up (BACK-F13).
+    drover(tmp.path())
+        .args(["send", "coder-1", "drover", "just a note"])
+        .assert()
+        .success();
+    drover(tmp.path())
+        .args(["send", "coder-1", "@all", "goal complete"])
+        .assert()
+        .success();
+
+    let out = drover(tmp.path()).args(["inbox"]).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(out.status.success(), "inbox failed: {stdout}");
+    assert!(stdout.contains("flag or block?"), "got: {stdout}");
+    assert!(
+        stdout.contains("opus or sonnet for the reviewer?"),
+        "got: {stdout}"
+    );
+    assert!(stdout.contains("coder-1"), "got: {stdout}");
+    assert!(!stdout.contains("just a note"), "note leaked: {stdout}");
+    assert!(
+        !stdout.contains("goal complete"),
+        "broadcast leaked: {stdout}"
+    );
+
+    // --json is one object per line, oldest first, and carries all ten
+    // MessageRecord fields — including `kind`, which is the whole of BACK-F13,
+    // and `answered_at`, which is what BACK-F13a scopes on.
+    let out = drover(tmp.path())
+        .args(["inbox", "--json"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let lines: Vec<&str> = stdout.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(lines.len(), 2, "got: {stdout}");
+    let first: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+    let second: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+    assert!(first["id"].is_i64(), "got: {first}");
+    assert!(first["created_at"].is_i64(), "got: {first}");
+    assert_eq!(first["content"], "flag or block?");
+    assert_eq!(first["kind"], "question");
+    assert_eq!(first["from_agent"], "coder-1");
+    assert_eq!(first["to_agent"], "drover");
+    assert!(first["read_at"].is_null());
+    assert!(first["task_id"].is_null());
+    assert!(first["reply_to"].is_null());
+    assert!(first["answered_at"].is_null());
+    assert_eq!(second["content"], "opus or sonnet for the reviewer?");
+    assert!(
+        second["id"].as_i64().unwrap() > first["id"].as_i64().unwrap(),
+        "oldest first: {stdout}"
+    );
+
+    // …and the scoping column is `answered_at`: answering the first drops it
+    // from the inbox, and only answering does (BACK-F13a — `read_at` is set
+    // independently by delivery and never closes a question).
+    let first_id = first["id"].as_i64().unwrap().to_string();
+    drover(tmp.path())
+        .args(["reply", &first_id, "behind a flag"])
+        .assert()
+        .success();
+    drover(tmp.path())
+        .args(["inbox"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("flag or block?").not())
+        .stdout(predicate::str::contains("opus or sonnet for the reviewer?"));
+}
+
+#[test]
+fn reply_threads_answers_and_refuses_everything_else() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "coder-1", "coder");
+
+    // Message rowids are deterministic here: nothing but these three commands
+    // writes to `messages` in a fresh workspace (init and join write none).
+    //   #1 the question (coder-1 → drover, kind=question)
+    //   #2 a note addressed to coder-1
+    //   #3 a note addressed to drover
+    drover(tmp.path())
+        .args(["ask", "flag or block?", "--as", "coder-1"])
+        .assert()
+        .success();
+    drover(tmp.path())
+        .args(["send", "coder-1", "coder-1", "self note"])
+        .assert()
+        .success();
+    drover(tmp.path())
+        .args(["send", "coder-1", "drover", "just a note"])
+        .assert()
+        .success();
+
+    let out = drover(tmp.path())
+        .args(["inbox", "--json"])
+        .output()
+        .unwrap();
+    let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let question: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(question["id"], 1, "rowid assumption broke: {line}");
+    assert_eq!(question["kind"], "question");
+
+    // (a) unknown id
+    drover(tmp.path())
+        .args(["reply", "9999", "nope"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no message #9999"));
+    // (b) not addressed to the supervisor
+    drover(tmp.path())
+        .args(["reply", "2", "nope"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("addressed to coder-1"));
+    // (d) addressed to the supervisor, but not a question
+    drover(tmp.path())
+        .args(["reply", "3", "nope"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("not a question"));
+
+    // Nothing was consumed by the refusals.
+    drover(tmp.path())
+        .args(["inbox"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("flag or block?"));
+
+    // The real answer.
+    drover(tmp.path())
+        .args(["reply", "1", "behind a flag"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("coder-1"));
+
+    let store = drover::open_store(tmp.path()).unwrap();
+    let answer = store
+        .all_messages(Some("coder-1"))
+        .unwrap()
+        .into_iter()
+        .find(|m| m.content == "behind a flag")
+        .expect("the answer was delivered");
+    assert_eq!(answer.from_agent, "drover");
+    assert_eq!(answer.to_agent, "coder-1");
+    // The wire value, not the constant — the same omission the ask side was
+    // explicitly guarded against. An answer sent as a `question` would land in
+    // the operator's own inbox as a question from `drover`.
+    assert_eq!(answer.kind, "system");
+    assert_eq!(
+        answer.reply_to,
+        Some(1),
+        "the answer must thread via reply_to"
+    );
+    assert!(
+        store.get_message(1).unwrap().unwrap().answered_at.is_some(),
+        "answering must stamp the question answered"
+    );
+    drop(store);
+
+    drover(tmp.path())
+        .args(["inbox"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("No open questions."));
+    drover(tmp.path())
+        .args(["tail", "--limit", "100"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("question_answered coder-1"));
+
+    // (c) already answered
+    drover(tmp.path())
+        .args(["reply", "1", "again"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("already answered"));
+}
+
+/// The `require_active_agent(&asker)` guard in `cmd_ask` was exercised by
+/// nothing: both `ask` tests passed an id that had just joined, and the
+/// negative test bailed on the no-orchestrator path before the guard was
+/// reached. It is not decoration — `--as` is self-declared (D8a), so a typo is
+/// the normal way to hit it, and a question from an id that cannot receive the
+/// answer is a question the operator can never close.
+#[test]
+fn ask_refuses_an_asker_that_is_not_an_active_agent() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    // An orchestrator IS online, so the default-attribution path cannot bail
+    // first: the only thing that can refuse this is the asker guard.
+    join(tmp.path(), "orchestrator-1", "orchestrator");
+
+    drover(tmp.path())
+        .args(["ask", "flag or block?", "--as", "ghost-1"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("ghost-1 does not exist"));
+
+    // An archived agent is refused too — and named as archived, because the
+    // remedy (`drover join`) differs from the typo's.
+    join(tmp.path(), "coder-1", "coder");
+    drover(tmp.path())
+        .args(["leave", "coder-1"])
+        .assert()
+        .success();
+    drover(tmp.path())
+        .args(["ask", "flag or block?", "--as", "coder-1"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("coder-1 is archived"));
+
+    // A refused ask writes nothing at all: no question, and no supervisor
+    // registration (which would add a permanently active `drover` that then
+    // collects every @all broadcast).
+    drover(tmp.path())
+        .args(["pending"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("No pending messages."));
+    drover(tmp.path())
+        .args(["agents"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("drover").not());
+}
+
+/// Both empty-input guards, which had no assertion of any kind. Whitespace
+/// counts as empty on both sides: the guards trim.
+#[test]
+fn ask_and_reply_refuse_empty_input() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "coder-1", "coder");
+
+    drover(tmp.path())
+        .args(["ask", "   ", "--as", "coder-1"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("empty question"));
+    drover(tmp.path())
+        .args(["agents"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("drover").not());
+
+    drover(tmp.path())
+        .args(["ask", "flag or block?", "--as", "coder-1"])
+        .assert()
+        .success();
+    drover(tmp.path())
+        .args(["reply", "1", "  "])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("empty reply"));
+    // …and the question it refused to answer is still open.
+    drover(tmp.path())
+        .args(["inbox"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("flag or block?"));
+}
+
+/// Every other agent-facing verb refreshes the caller's heartbeat — `send`,
+/// `receive` and all five `task` subcommands. `ask` did not, so an agent that
+/// had just proved it was alive by calling drover looked silent to the
+/// supervisor's stale sweep — and the answer is asynchronous by design, so
+/// this is precisely the agent that then waits quietly.
+#[test]
+fn ask_refreshes_the_askers_heartbeat() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "coder-1", "coder");
+
+    let store = drover::open_store(tmp.path()).unwrap();
+    let before = store.get_agent("coder-1").unwrap().unwrap().last_seen;
+    drop(store);
+    assert!(before.is_some(), "join sets last_seen");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+
+    drover(tmp.path())
+        .args(["ask", "flag or block?", "--as", "coder-1"])
+        .assert()
+        .success();
+
+    let store = drover::open_store(tmp.path()).unwrap();
+    let after = store.get_agent("coder-1").unwrap().unwrap().last_seen;
+    assert!(
+        after > before,
+        "ask must touch the asker: {before:?} → {after:?}"
+    );
+}
+
+/// `ask` is the first verb that calls `ensure_supervisor_registered` from
+/// outside the supervisor process, so many agents can race the supervisor's
+/// cold-start registration at once. A lost race used to fall through to the
+/// `drover-2` candidate, insert it and then ARCHIVE it — leaving a permanent
+/// phantom supervisor in `drover agents --all`, one per race.
+#[test]
+fn concurrent_asks_do_not_leave_phantom_supervisors() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "coder-1", "coder");
+    join(tmp.path(), "coder-2", "coder");
+
+    let bin = assert_cmd::cargo::cargo_bin("drover");
+    let children: Vec<_> = ["coder-1", "coder-2", "coder-1", "coder-2"]
+        .iter()
+        .map(|asker| {
+            std::process::Command::new(&bin)
+                .current_dir(tmp.path())
+                .env("HOME", tmp.path())
+                .args(["ask", "flag or block?", "--as", asker])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for child in children {
+        assert!(child.wait_with_output().unwrap().status.success());
+    }
+
+    drover(tmp.path())
+        .args(["agents", "--all"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("drover-2").not())
+        .stdout(predicate::str::contains("drover-3").not());
+}
+
+/// The remedy `drover receive drover` prints for a question has to be the one
+/// that closes it. `drover send` writes a plain note with no `reply_to` and
+/// never stamps `answered_at`, so an operator obeying a `drover send` hint
+/// delivers an unattributable answer AND leaves the question open in `drover
+/// inbox` forever — where a second operator can answer it again.
+#[test]
+fn receiving_as_the_supervisor_names_reply_not_send_as_the_remedy() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "coder-1", "coder");
+    drover(tmp.path())
+        .args(["ask", "flag or block?", "--as", "coder-1"])
+        .assert()
+        .success();
+
+    drover(tmp.path())
+        .args(["receive", "drover"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("flag or block?"))
+        .stdout(predicate::str::contains("drover reply 1"))
+        // The hint that does not close the question must not be offered.
+        .stdout(predicate::str::contains("drover send drover coder-1").not());
+}
+
+/// BACK-F13a — a question is closed by being ANSWERED, not by being read.
+///
+/// `drover` is a fully registered agent, so `drover receive drover` is a legal
+/// command that marks every message addressed to the supervisor read. While
+/// the inbox was scoped on `read_at IS NULL`, one such call silently destroyed
+/// every open question: they vanished from `drover inbox`, unanswered and
+/// unrecoverable, and `reply` then refused them as "already answered".
+#[test]
+fn receiving_as_the_supervisor_does_not_close_open_questions() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "coder-1", "coder");
+
+    drover(tmp.path())
+        .args(["ask", "flag or block?", "--as", "coder-1"])
+        .assert()
+        .success();
+
+    // The one command that reproduces it. It is not exotic: `drover` is in
+    // `drover agents`, and reading the supervisor's mail is the obvious way
+    // for an operator to look at what the herd has sent it.
+    drover(tmp.path())
+        .args(["receive", "drover"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("flag or block?"));
+
+    // Delivery is not an answer.
+    drover(tmp.path())
+        .args(["inbox"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("flag or block?"));
+
+    // …and it is still answerable, which is the half that cannot be recovered
+    // once the question has been consumed.
+    drover(tmp.path())
+        .args(["reply", "1", "behind a flag"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("coder-1"));
+
+    drover(tmp.path())
+        .args(["inbox"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("No open questions."));
+
+    let store = drover::open_store(tmp.path()).unwrap();
+    let question = store.get_message(1).unwrap().unwrap();
+    assert!(
+        question.answered_at.is_some(),
+        "answering stamps the terminal column"
+    );
+    assert!(
+        question.read_at.is_some(),
+        "delivery still marks the row read — the two lifecycles are separate"
+    );
+}
+
+/// BACK-F14 — an answer has to be matchable to its question.
+///
+/// `reply` threads via `reply_to`, but the non-JSON `receive` path rendered
+/// neither the id nor a quote: the answer arrived as a bare
+/// `[from drover] <text>`. With more than one question outstanding — the normal
+/// case for a clarification round — it was unattributable.
+#[test]
+fn a_delivered_answer_quotes_the_question_it_answers() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "coder-1", "coder");
+
+    for question in ["flag or block?", "opus or sonnet for the reviewer?"] {
+        drover(tmp.path())
+            .args(["ask", question, "--as", "coder-1"])
+            .assert()
+            .success();
+    }
+    drover(tmp.path())
+        .args(["reply", "1", "behind a flag"])
+        .assert()
+        .success();
+    drover(tmp.path())
+        .args(["reply", "2", "sonnet"])
+        .assert()
+        .success();
+
+    let out = drover(tmp.path())
+        .args(["receive", "coder-1"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(out.status.success(), "receive failed: {stdout}");
+    assert!(
+        stdout.contains(r#"in reply to #1: "flag or block?""#),
+        "got: {stdout}"
+    );
+    assert!(
+        stdout.contains(r#"in reply to #2: "opus or sonnet for the reviewer?""#),
+        "got: {stdout}"
+    );
+    // The two answers are still distinguishable by their own text.
+    assert!(stdout.contains("behind a flag"), "got: {stdout}");
+    assert!(stdout.contains("sonnet"), "got: {stdout}");
+}
+
+/// A quote is only ever of a message the receiver was party to — `get_message`
+/// is deliberately unscoped (BACK-F14 needs it that way to refuse accurately),
+/// so `receive` does the scoping itself rather than echoing a stranger's text.
+#[test]
+fn a_reply_pointer_never_quotes_a_message_the_receiver_was_not_party_to() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "coder-1", "coder");
+    join(tmp.path(), "coder-2", "coder");
+
+    // #1 is between two other agents; #2 threads it at coder-2 anyway.
+    drover(tmp.path())
+        .args(["send", "coder-1", "coder-1", "private to coder-1"])
+        .assert()
+        .success();
+    drover(tmp.path())
+        .args([
+            "send",
+            "coder-1",
+            "coder-2",
+            "look at this",
+            "--reply-to",
+            "1",
+        ])
+        .assert()
+        .success();
+
+    drover(tmp.path())
+        .args(["receive", "coder-2"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("in reply to #1"))
+        .stdout(predicate::str::contains("private to coder-1").not());
+}
+
+/// BACK-F14 — two operators (or one operator and the dash pane) answering the
+/// same question must not both get through.
+///
+/// `cmd_reply` used to be three unsynchronised statements — read `answered_at`,
+/// insert the answer, stamp the question — so both processes observed the
+/// question open, both delivered an answer, and the loser's stamp was a silent
+/// no-op. The orchestrator then acted on whichever it read last, with nothing
+/// marking either as authoritative.
+#[test]
+fn concurrent_replies_deliver_exactly_one_answer() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "coder-1", "coder");
+    drover(tmp.path())
+        .args(["ask", "flag or block?", "--as", "coder-1"])
+        .assert()
+        .success();
+
+    let bin = assert_cmd::cargo::cargo_bin("drover");
+    let spawn = |text: &str| {
+        std::process::Command::new(&bin)
+            .current_dir(tmp.path())
+            .env("HOME", tmp.path())
+            .args(["reply", "1", text])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    // Both are already running before either can finish: the window between
+    // reading `answered_at` and stamping it is what this test aims at.
+    let a = spawn("ANSWER-A");
+    let b = spawn("ANSWER-B");
+    let ok_a = a.wait_with_output().unwrap().status.success();
+    let ok_b = b.wait_with_output().unwrap().status.success();
+
+    assert!(
+        ok_a ^ ok_b,
+        "exactly one reply may succeed (a={ok_a}, b={ok_b})"
+    );
+    let store = drover::open_store(tmp.path()).unwrap();
+    let answers: Vec<_> = store
+        .all_messages(Some("coder-1"))
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.reply_to == Some(1))
+        .collect();
+    assert_eq!(
+        answers.len(),
+        1,
+        "the asker must receive exactly one answer, got: {answers:?}"
+    );
+    assert!(store.get_message(1).unwrap().unwrap().answered_at.is_some());
+}
+
+#[test]
+fn reply_fails_naming_an_archived_asker_and_leaves_the_question_open() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "coder-1", "coder");
+    drover(tmp.path())
+        .args(["ask", "flag or block?", "--as", "coder-1"])
+        .assert()
+        .success();
+    drover(tmp.path())
+        .args(["leave", "coder-1"])
+        .assert()
+        .success();
+
+    // `Store::answer_question` calls `require_active_agent(asker)` inside the
+    // same transaction as the stamp, so a departed asker rolls the whole answer
+    // back — and that guard, not a blanket wrapper in `cmd_reply`, is what
+    // attaches the "no longer active" wording (BACK-F14).
+    drover(tmp.path())
+        .args(["reply", "1", "behind a flag"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("coder-1"))
+        .stderr(predicate::str::contains("no longer active"));
+
+    // The question survives so it can be answered once the agent is back.
+    drover(tmp.path())
+        .args(["inbox"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("flag or block?"));
+
+    let store = drover::open_store(tmp.path()).unwrap();
+    assert!(
+        store.get_message(1).unwrap().unwrap().answered_at.is_none(),
+        "a failed delivery must not consume the question"
+    );
+}
+
+/// Exactly the shipped file format (spec §7), hand-written so the join tests
+/// do not depend on the herder tick.
+///
+/// The active item is deliberately **second**: with it first, a pointer that
+/// simply printed `items[0]` — ignoring status entirely — would satisfy every
+/// assertion below. That matters more now that the pointer also has to check
+/// which item owns the live goal (D5a).
+///
+/// `STARTED_GOAL_AT` is substituted by the writer, because the D5a ownership
+/// link is a comparison against the store's `meta["goal_set_at"]` and a
+/// hard-coded stamp can never match a goal set at test time.
+const ACTIVE_BACKLOG_YML: &str = r#"version: 1
+items:
+  - id: b-a91m4c
+    title: Later work
+    body: later
+    mode: plan
+    status: pending
+    created_by: drover
+    created_at: 1753000100000
+  - id: b-x22p0d
+    title: Wire the review loop
+    body: |
+      Read docs/ and wire the review to stdin.
+    mode: plan
+    status: active
+    created_by: drover
+    created_at: 1753000000000
+    started_goal_at: STARTED_GOAL_AT
+"#;
+
+/// The store's live `goal_set_at`, set by `drover goal set`.
+fn live_goal_stamp(dir: &Path) -> i64 {
+    let store = drover::open_store(dir).unwrap();
+    store.meta_timestamp("goal_set_at").unwrap().unwrap()
+}
+
+/// A backlog whose active item OWNS the live goal: its `started_goal_at` is
+/// the store's `meta["goal_set_at"]`, exactly as `stamp_active` writes it.
+fn write_active_backlog(dir: &Path) {
+    drover(dir)
+        .args(["goal", "set", "Wire the review loop"])
+        .assert()
+        .success();
+    write_backlog_stamped(dir, live_goal_stamp(dir));
+}
+
+fn write_backlog_stamped(dir: &Path, stamp: i64) {
+    std::fs::write(
+        dir.join(".drover").join("backlog.yml"),
+        ACTIVE_BACKLOG_YML.replace("STARTED_GOAL_AT", &stamp.to_string()),
+    )
+    .unwrap();
+}
+
+#[test]
+fn join_prints_the_active_backlog_item_pointer() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    write_active_backlog(tmp.path());
+
+    // `Herder::respawn` never re-briefs, so join is the only thing that can
+    // hand a respawned orchestrator its way back to the body (BACK-F15).
+    drover(tmp.path())
+        .args(["join", "orchestrator-1", "--role", "orchestrator"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("BACKLOG ITEM: b-x22p0d"))
+        .stdout(predicate::str::contains("drover backlog show b-x22p0d"))
+        .stdout(predicate::str::contains("b-a91m4c").not());
+
+    // A workspace with no backlog.yml prints no pointer at all (BACK-N02).
+    let bare = tempfile::tempdir().unwrap();
+    init_workspace(bare.path());
+    drover(bare.path())
+        .args(["join", "orchestrator-1", "--role", "orchestrator"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("BACKLOG ITEM").not());
+}
+
+/// D5a — the pointer is the ONLY thing a respawned orchestrator gets (respawn
+/// never re-briefs), so pointing it at an item that does not own the live goal
+/// is worse than printing nothing at all.
+#[test]
+fn join_does_not_point_at_an_item_that_does_not_own_the_live_goal() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    // The item carries a stamp from a goal that has since been replaced —
+    // exactly the state `drover backlog release` exists to clean up.
+    write_active_backlog(tmp.path());
+    drover(tmp.path())
+        .args(["goal", "set", "something else entirely"])
+        .assert()
+        .success();
+
+    drover(tmp.path())
+        .args(["join", "orchestrator-1", "--role", "orchestrator"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("GOAL: something else entirely"))
+        .stdout(predicate::str::contains("does not own the live goal"))
+        .stdout(predicate::str::contains("b-x22p0d"))
+        .stdout(predicate::str::contains("drover backlog show b-x22p0d").not());
+}
+
+/// The other half of the same check: an item stamped for a goal that no longer
+/// exists at all. Nothing to compare against is not ownership — and the banner
+/// must not refer the joiner to a `GOAL:` line that `cmd_join` never printed
+/// (it prints one only when `store.goal()` is `Some`).
+#[test]
+fn join_does_not_point_at_a_stamped_item_when_there_is_no_live_goal() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    write_backlog_stamped(tmp.path(), 1_753_000_005_000);
+
+    drover(tmp.path())
+        .args(["join", "orchestrator-1", "--role", "orchestrator"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("there is no live goal"))
+        .stdout(predicate::str::contains("b-x22p0d"))
+        .stdout(predicate::str::contains("drover backlog show b-x22p0d").not())
+        // The only briefing line a respawned orchestrator gets must not point
+        // at text that was never printed.
+        .stdout(predicate::str::contains("GOAL above").not())
+        .stdout(predicate::str::contains("GOAL:").not());
+}
+
+/// The commonest way to reach the no-live-goal state in the field: `drover
+/// clean` wipes `herd.db` (goal and all) and leaves `.drover/backlog.yml`
+/// standing with its `active`, stamped item.
+#[test]
+fn join_after_a_clean_says_there_is_no_live_goal_rather_than_pointing_at_a_goal() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    write_active_backlog(tmp.path());
+    drover(tmp.path())
+        .args(["clean", "--force"])
+        .assert()
+        .success();
+
+    drover(tmp.path())
+        .args(["join", "orchestrator-1", "--role", "orchestrator"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("there is no live goal"))
+        .stdout(predicate::str::contains("drover backlog release b-x22p0d"))
+        .stdout(predicate::str::contains("GOAL above").not());
+}
+
+/// D5a's other boundary, the one `resume_goal` (herd.rs:815) and
+/// `heal_interrupted_start` (herd.rs:554) already pair with the stamp
+/// comparison: `drover goal done` leaves `goal` and `goal_set_at` untouched, so
+/// the stamps still match for a mission that is finished. Until a `backlog_pass`
+/// settles the item — never, in manual mode, and unboundedly long whenever the
+/// supervisor is down, which is precisely the respawn context this line serves —
+/// ownership alone would hand a respawned orchestrator the plan body of work
+/// that is already recorded done.
+#[test]
+fn join_does_not_offer_a_finished_goals_item_as_the_joiners_work() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    write_active_backlog(tmp.path());
+    drover(tmp.path())
+        .args(["goal", "done", "wired it, merged"])
+        .assert()
+        .success();
+
+    drover(tmp.path())
+        .args(["join", "orchestrator-1", "--role", "orchestrator"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("GOAL: Wire the review loop"))
+        .stdout(predicate::str::contains("already recorded complete"))
+        .stdout(predicate::str::contains("b-x22p0d"))
+        // The plan body must not be offered: reading it is how the orchestrator
+        // redoes finished work.
+        .stdout(predicate::str::contains("drover backlog show b-x22p0d").not());
+}
+
+/// The case the `Finished` arm does NOT reach: a completed goal with no active
+/// backlog item to name — the ordinary shape for a herd that never used a
+/// backlog at all, and for one whose queue has drained. `drover goal done`
+/// leaves `goal` and `goal_set_at` untouched, so `join` keeps printing the
+/// closed-out text as `GOAL:` while `drover goal show` says `STATUS: complete`.
+/// Nothing on the joiner's page contradicted it, so a respawned orchestrator
+/// read the previous mission's goal as its live assignment and redid finished
+/// work.
+#[test]
+fn join_says_a_completed_goal_is_complete_even_with_no_backlog_item() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    // No backlog.yml at all: ItemPointer::None, so no BACKLOG ITEM line runs.
+    drover(tmp.path())
+        .args(["goal", "set", "Wire the review loop"])
+        .assert()
+        .success();
+    drover(tmp.path())
+        .args(["goal", "done", "wired it, merged"])
+        .assert()
+        .success();
+
+    drover(tmp.path())
+        .args(["join", "orchestrator-1", "--role", "orchestrator"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("GOAL: Wire the review loop"))
+        .stdout(predicate::str::contains("already recorded complete"))
+        .stdout(predicate::str::contains("BACKLOG ITEM").not());
+
+    // …and the caveat is not printed on a goal that is merely live: a warning
+    // that fires on every join teaches the reader to skip it.
+    drover(tmp.path())
+        .args(["goal", "set", "Ship the migration"])
+        .assert()
+        .success();
+    drover(tmp.path())
+        .args(["join", "orchestrator-2", "--role", "orchestrator"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("GOAL: Ship the migration"))
+        .stdout(predicate::str::contains("already recorded complete").not());
+}
+
+/// The same gap on the other arm that prints a `GOAL:` line it does not own:
+/// a disowned item must not tell the joiner to "work from GOAL above" when the
+/// goal above is already closed out.
+#[test]
+fn join_does_not_send_a_disowned_items_joiner_to_a_completed_goal() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    write_active_backlog(tmp.path());
+    // Retarget, which disowns the item, then close the new goal out.
+    drover(tmp.path())
+        .args(["goal", "set", "something else entirely"])
+        .assert()
+        .success();
+    drover(tmp.path())
+        .args(["goal", "done", "shipped it"])
+        .assert()
+        .success();
+
+    drover(tmp.path())
+        .args(["join", "orchestrator-1", "--role", "orchestrator"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("GOAL: something else entirely"))
+        .stdout(predicate::str::contains("already recorded complete"))
+        .stdout(predicate::str::contains("b-x22p0d"))
+        .stdout(predicate::str::contains("drover backlog show b-x22p0d").not())
+        // The one instruction that would be wrong here.
+        .stdout(predicate::str::contains("work from GOAL above").not());
+}
+
+#[test]
+fn join_prints_the_pointer_even_while_the_backlog_lock_is_held() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    write_active_backlog(tmp.path());
+
+    // Simulate a ticking herder mid-`backlog_pass`: a live, NOT-stale lockfile
+    // (first line is the acquisition stamp, well inside the 60s window).
+    // A respawn-triggered join is precisely a join concurrent with a ticking
+    // herder, so if the pointer needed the lock it would vanish exactly when
+    // BACK-F15 exists to serve it.
+    std::fs::write(
+        tmp.path()
+            .join(".drover")
+            .join("locks")
+            .join("backlog.lock"),
+        format!("{}\n{}\n", drover::util::now_ms(), std::process::id()),
+    )
+    .unwrap();
+
+    drover(tmp.path())
+        .args(["join", "orchestrator-1", "--role", "orchestrator"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("BACKLOG ITEM: b-x22p0d"))
+        .stdout(predicate::str::contains("drover backlog show b-x22p0d"));
+
+    // And the join did not take, break or remove the other writer's lock.
+    assert!(
+        tmp.path()
+            .join(".drover")
+            .join("locks")
+            .join("backlog.lock")
+            .exists(),
+        "a read-only join must not disturb a live writer's lock"
+    );
+}
+
+#[test]
+fn join_warns_but_succeeds_when_the_backlog_is_unreadable() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    // Not YAML the backlog schema can accept: `peek` fails naming the file
+    // (BACK-N06). The join must still come online — but it must not go silent,
+    // or a broken file is indistinguishable from "no active item" exactly when
+    // a respawned orchestrator needs the pointer (BACK-F15).
+    std::fs::write(
+        tmp.path().join(".drover").join("backlog.yml"),
+        "version: [not, a, number\nitems: {{{\n",
+    )
+    .unwrap();
+
+    drover(tmp.path())
+        .args(["join", "orchestrator-1", "--role", "orchestrator"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("BACKLOG ITEM").not())
+        .stderr(predicate::str::contains("could not read backlog"))
+        .stderr(predicate::str::contains("backlog.yml"));
+}
+
+/// T-20 / BACK-N08 / D10 — P4a ships as v0.9.0 in **both** crates, and adds **no**
+/// dependency.
+///
+/// Two crates, because `gui/src-tauri` is a separate workspace with its own
+/// lockfile that depends on drover by path (`gui/src-tauri/Cargo.toml:15`,
+/// `drover = { path = "../.." }`); the two crates have moved in lockstep since
+/// v0.7.0, and leaving drover-gui at 0.8.0 would put a 0.9.0 drover inside a
+/// 0.8.0 GUI.
+///
+/// The dependency surface is pinned as an exact sorted set so a stray `cargo add`
+/// during the slice fails the suite instead of quietly landing in the release.
+/// Every table whose name contains `dependencies` is scanned — inline
+/// `[dependencies]`, `[dependencies.foo]`, `[build-dependencies]` and
+/// `[target.'cfg(..)'.dependencies]` alike — so the pin cannot be sidestepped by
+/// choosing a different table form. `[dev-dependencies]` is deliberately excluded:
+/// it never ships in the binary.
+#[test]
+fn version_and_dependency_surface_pinned() {
+    assert_eq!(
+        env!("CARGO_PKG_VERSION"),
+        "0.9.0",
+        "P4a ships as v0.9.0 (spec D10) — bump [package] version in Cargo.toml"
+    );
+
+    let gui_manifest = include_str!("../gui/src-tauri/Cargo.toml");
+    let gui_version = gui_manifest
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("version = "))
+        .expect("gui/src-tauri/Cargo.toml declares a [package] version");
+    assert_eq!(
+        gui_version.trim().trim_matches('"'),
+        "0.9.0",
+        "drover-gui moves with drover (it depends on drover by path) — \
+         bump [package] version in gui/src-tauri/Cargo.toml"
+    );
+
+    let manifest = include_str!("../Cargo.toml");
+    let mut deps: Vec<&str> = Vec::new();
+    let mut in_deps = false;
+    for raw in manifest.lines() {
+        let line = raw.trim();
+        if line.starts_with('[') {
+            let table = line.trim_start_matches('[').trim_end_matches(']');
+            if table.contains("dev-dependencies") {
+                // test-only; never linked into the shipped binary
+                in_deps = false;
+            } else if let Some(name) = table.strip_prefix("dependencies.") {
+                // `[dependencies.foo]` IS the declaration of `foo`; the keys
+                // inside it are foo's fields, not further dependencies.
+                deps.push(name);
+                in_deps = false;
+            } else {
+                // any other `…dependencies…` table (inline `[dependencies]`,
+                // `[build-dependencies]`, `[target.'cfg(..)'.dependencies]`)
+                // opens a scan; anything else closes it.
+                in_deps = table.contains("dependencies");
+            }
+            continue;
+        }
+        if !in_deps || line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((name, _)) = line.split_once('=') {
+            deps.push(name.trim());
+        }
+    }
+    deps.sort_unstable();
+
+    let expected = [
+        "anyhow",
+        "chrono",
+        "clap",
+        "fs2",
+        "ratatui",
+        "rusqlite",
+        "serde",
+        "serde_json",
+        "serde_yaml",
+        "ureq",
+        "uuid",
+    ];
+    assert_eq!(
+        deps, expected,
+        "BACK-N08: the backlog is serde + serde_yaml + anyhow + std — no new crate may enter"
+    );
 }

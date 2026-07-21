@@ -9,6 +9,11 @@ pub const KIND_NOTE: &str = "note";
 pub const KIND_TASK_ASSIGNED: &str = "task_assigned";
 pub const KIND_NUDGE: &str = "nudge";
 pub const KIND_SYSTEM: &str = "system";
+/// A message the herd is asking the *operator* — the return leg of the
+/// human↔orchestrator channel. Kind-scoped queries depend on this being
+/// distinct from `KIND_NOTE`: `drover` is a permanently registered agent and
+/// every `@all` broadcast lands unread in its mailbox.
+pub const KIND_QUESTION: &str = "question";
 
 pub const TASK_QUEUED: &str = "queued";
 pub const TASK_CLAIMED: &str = "claimed";
@@ -43,6 +48,12 @@ pub struct MessageRecord {
     pub kind: String,
     pub task_id: Option<String>,
     pub reply_to: Option<i64>,
+    /// When the OPERATOR answered this `question` — its terminal state, and
+    /// deliberately not `read_at`. Delivery and resolution are different
+    /// lifecycles: `drover receive drover` marks the supervisor's mail read
+    /// (as it does for every agent), and that must not close a question
+    /// nobody has answered. `None` on every other kind of message.
+    pub answered_at: Option<i64>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -76,6 +87,19 @@ pub struct EventRecord {
 #[derive(Debug)]
 pub struct Store {
     conn: Connection,
+    /// Whether `messages.answered_at` (BACK-F13a) existed in this file **at the
+    /// moment this handle was opened**. Always true through `Store::open`, which
+    /// migrates it in. False for a herd.db last written by a pre-0.9.0 drover and
+    /// opened through `open_read_only`, which never migrates (GUI-N01) — see
+    /// `answered_at_projection`.
+    ///
+    /// It is a property of the open, not of the file: a long-lived read-only
+    /// handle (the GUI watcher holds one for a whole session) keeps reporting
+    /// `false` even after a 0.9.0 writer migrates the column underneath it, so
+    /// `answered_at` reads back as `None` until the handle is reopened. Inert
+    /// today — no DTO or UI surface reads the field — but a GUI surface that
+    /// renders it would show a stale "unanswered" for the life of the session.
+    messages_have_answered_at: bool,
 }
 
 /// BEGIN IMMEDIATE transaction guard: takes the write lock up front so
@@ -133,14 +157,20 @@ pub fn validate_name(kind: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Additive column migration: adds `column` to `table` if not already present,
-/// so existing databases upgrade in place without a destructive rebuild.
-fn ensure_column(conn: &Connection, table: &str, column: &str, ddl: &str) -> Result<()> {
+/// The column names of `table`, in declaration order.
+fn table_columns(conn: &Connection, table: &str) -> Result<Vec<String>> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
     let cols: Vec<String> = stmt
         .query_map([], |row| row.get::<_, String>(1))?
         .filter_map(|r| r.ok())
         .collect();
+    Ok(cols)
+}
+
+/// Additive column migration: adds `column` to `table` if not already present,
+/// so existing databases upgrade in place without a destructive rebuild.
+fn ensure_column(conn: &Connection, table: &str, column: &str, ddl: &str) -> Result<()> {
+    let cols = table_columns(conn, table)?;
     if !cols.iter().any(|c| c == column) {
         conn.execute(
             &format!("ALTER TABLE {table} ADD COLUMN {column} {ddl}"),
@@ -217,7 +247,15 @@ impl Store {
         )?;
         ensure_column(&conn, "agents", "branch", "TEXT")?;
         ensure_column(&conn, "agents", "worktree", "TEXT")?;
-        Ok(Self { conn })
+        // A question's terminal column. Additive so a herd.db written by an
+        // older drover upgrades in place: every existing row reads NULL, i.e.
+        // "not answered", which is the honest state for a question and inert
+        // for every other kind.
+        ensure_column(&conn, "messages", "answered_at", "INTEGER")?;
+        Ok(Self {
+            conn,
+            messages_have_answered_at: true,
+        })
     }
 
     /// Open an existing herd DB as a pure observer (the GUI path, GUI-N01).
@@ -241,7 +279,40 @@ impl Store {
                 .with_context(|| format!("failed to open database: {}", path.display()))?,
         };
         conn.execute_batch("PRAGMA query_only=ON; PRAGMA busy_timeout=5000;")?;
-        Ok(Self { conn })
+        // Detected, never repaired: this handle must not write the operator's
+        // database, so a file that predates `messages.answered_at` is READ as
+        // it is (see `answered_at_projection`).
+        let messages_have_answered_at = table_columns(&conn, "messages")?
+            .iter()
+            .any(|c| c == "answered_at");
+        Ok(Self {
+            conn,
+            messages_have_answered_at,
+        })
+    }
+
+    /// The last item of the `messages` projection `map_message_row` expects.
+    ///
+    /// `answered_at` is the one column a herd.db in the wild can lack: 0.9.0
+    /// added it, `Store::open` migrates it in additively, and `open_read_only`
+    /// deliberately does neither (GUI-N01 — a GUI must never write the
+    /// operator's database). Against a file last written by 0.8.0 the literal
+    /// column name therefore failed the query outright, and the GUI could not
+    /// open the workspace at all. Selecting `NULL` instead yields exactly what
+    /// the migration itself produces for rows written before the column
+    /// existed — "not answered" — so the read-only snapshot degrades in the
+    /// one field rather than in whole.
+    ///
+    /// Only `recent_messages` needs this: it is the only message read a
+    /// read-only `Store` can reach (`Snapshot::load`, which is the GUI's and
+    /// the watcher's single entry point). Every other message `SELECT` runs
+    /// behind a write path whose `Store::open` has already migrated the file.
+    fn answered_at_projection(&self) -> &'static str {
+        if self.messages_have_answered_at {
+            "answered_at"
+        } else {
+            "NULL AS answered_at"
+        }
     }
 
     /// SQLite's data_version changes whenever another connection commits.
@@ -445,6 +516,46 @@ impl Store {
             }
         }
         bail!("Too many agents with base ID '{requested_id}'");
+    }
+
+    /// Bring a FIXED identity online: insert it if absent, reactivate it if
+    /// archived, refresh it if already active — all in one write transaction,
+    /// and never under a different id.
+    ///
+    /// `register_agent_unique` is the wrong tool for the supervisor. Its
+    /// suffix fallback exists for human agents racing for `coder-1`; applied
+    /// to `drover`, a lost cold-start race inserts `drover-2` and the caller
+    /// then archives it, leaving a phantom supervisor in `drover agents --all`
+    /// forever — one per race. `drover ask` calls this from every agent
+    /// process, so that race is routine rather than exotic.
+    pub fn ensure_fixed_agent(&self, id: &str, role: &str) -> Result<()> {
+        validate_name("agent id", id)?;
+        validate_name("role", role)?;
+        let now = now_ms();
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO agents
+                (id, role, joined_at, session_token, last_seen, status, archived_at)
+             VALUES (?1, ?2, ?3, ?4, ?3, 'active', NULL)",
+            params![id, role, now, uuid::Uuid::new_v4().to_string()],
+        )?;
+        if inserted == 0 {
+            // Everything except status and the heartbeat is left alone: role,
+            // joined_at and session_token belong to the live registration, and
+            // the existing behaviour of an already-active supervisor is a plain
+            // `touch_agent`. Reactivation is silent for the same reason it is
+            // silent there — only the first registration is an event.
+            tx.execute(
+                "UPDATE agents SET status = 'active', archived_at = NULL, last_seen = ?2
+                 WHERE id = ?1",
+                params![id, now],
+            )?;
+        }
+        tx.commit()?;
+        if inserted == 1 {
+            self.log_event("join", Some(id), None, Some(role))?;
+        }
+        Ok(())
     }
 
     pub fn unregister_agent(&self, id: &str) -> Result<()> {
@@ -670,7 +781,7 @@ impl Store {
     pub fn peek_unread(&self, agent_id: &str) -> Result<Vec<MessageRecord>> {
         self.require_active_agent(agent_id)?;
         let mut stmt = self.conn.prepare(
-            "SELECT id, from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to
+            "SELECT id, from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to, answered_at
              FROM messages WHERE to_agent = ?1 AND read_at IS NULL ORDER BY created_at, id",
         )?;
         let messages = stmt
@@ -694,13 +805,82 @@ impl Store {
         Ok(())
     }
 
+    /// Answer an open question in ONE write transaction: stamp `answered_at`
+    /// if and only if it is still `NULL`, then deliver the threaded answer and
+    /// log the event. Returns `false` when another writer answered it first —
+    /// in which case nothing at all was written.
+    ///
+    /// What the `answered_at IS NULL` clause guards is the whole of it: two
+    /// concurrent `drover reply`s cannot both deliver an answer, and a caller
+    /// that fails partway (`require_active_agent` on a departed asker) leaves
+    /// the question open with no orphaned answer. `BEGIN IMMEDIATE` is
+    /// required, not decorative — but not for the reason it would be in a
+    /// read-then-write body: this transaction's FIRST statement is the
+    /// `UPDATE`, so it takes no read snapshot to be invalidated. It is required
+    /// because the write lock has to be held across everything that FOLLOWS the
+    /// stamp — the `require_active_agent` read, the delivery and the event —
+    /// which is exactly `ImmediateTx`'s general contract (see its own doc,
+    /// `store.rs:92-95`) and what makes the rollback all-or-nothing.
+    ///
+    /// What it does NOT guard: `kind`, `to_agent` and `from_agent` are read by
+    /// the caller outside this transaction. They are immutable after insert —
+    /// no code path updates them — so re-reading them here would prove nothing.
+    /// Nor does it order two operators answering the same question in any
+    /// particular way; it only guarantees that exactly one of them wins and
+    /// the loser is told so.
+    pub fn answer_question(&self, question: &MessageRecord, text: &str) -> Result<bool> {
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let stamped = tx.execute(
+            "UPDATE messages SET answered_at = ?1 WHERE id = ?2 AND answered_at IS NULL",
+            params![now_ms(), question.id],
+        )?;
+        if stamped == 0 {
+            // Dropping the guard rolls back; nothing was written.
+            return Ok(false);
+        }
+        // Inside the transaction on purpose: an asker that left between the
+        // caller's read and this write must abort the whole answer, leaving the
+        // question open rather than stamped-but-undelivered (BACK-F14).
+        //
+        // The "no longer active" wording is attached HERE, to the one check
+        // that establishes it. Wrapping the whole call in it (as `cmd_reply`
+        // used to) told an operator their asker had left whenever any
+        // write-layer failure — busy past the timeout, disk full, an I/O error
+        // — aborted the transaction, and sent them to `drover join <asker>`
+        // for an agent that was online the whole time.
+        self.require_active_agent(&question.from_agent)
+            .with_context(|| {
+                format!(
+                    "cannot answer question #{}: {} is no longer active \
+                     (the question is still open)",
+                    question.id, question.from_agent
+                )
+            })?;
+        self.insert_message(
+            crate::herd::SUPERVISOR_ID,
+            &question.from_agent,
+            text,
+            KIND_SYSTEM,
+            None,
+            Some(question.id),
+        )?;
+        self.log_event(
+            "question_answered",
+            Some(question.from_agent.as_str()),
+            None,
+            Some(text),
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// Atomically read and mark messages as read (peek + mark in one write
     /// transaction). Use `peek_unread`/`mark_read` when delivery can fail.
     pub fn receive_messages(&self, agent_id: &str) -> Result<Vec<MessageRecord>> {
         self.require_active_agent(agent_id)?;
         let tx = ImmediateTx::begin(&self.conn)?;
         let mut stmt = self.conn.prepare(
-            "SELECT id, from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to
+            "SELECT id, from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to, answered_at
              FROM messages WHERE to_agent = ?1 AND read_at IS NULL ORDER BY created_at, id",
         )?;
         let messages: Vec<MessageRecord> = stmt
@@ -744,7 +924,7 @@ impl Store {
 
     pub fn pending_messages(&self) -> Result<Vec<MessageRecord>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to
+            "SELECT id, from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to, answered_at
              FROM messages WHERE read_at IS NULL ORDER BY created_at, id",
         )?;
         let messages = stmt
@@ -753,11 +933,61 @@ impl Store {
         Ok(messages)
     }
 
+    /// UNANSWERED `question`-kind messages addressed to the supervisor,
+    /// oldest first — the operator's inbox.
+    ///
+    /// The kind scoping is load-bearing, not cosmetic: `drover` is a
+    /// permanently active registered agent, `broadcast_message` excludes only
+    /// the sender, and the shipped orchestrator doctrine broadcasts at every
+    /// goal completion — so an unscoped inbox would accumulate one `@all` note
+    /// per completed item until somebody read the supervisor's mail.
+    ///
+    /// The `answered_at` scoping is load-bearing for a different reason.
+    /// `read_at` means "delivered", and the supervisor's mailbox CAN be
+    /// drained: `drover` is a registered agent, so `drover receive drover` is
+    /// a legal command and `mark_read` closes every unread row addressed to
+    /// it. Scoping the inbox on `read_at` therefore let one ordinary delivery
+    /// silently destroy every open question. A question is closed by being
+    /// ANSWERED (`cmd_reply` stamps `answered_at`), never by being read.
+    pub fn questions_for_supervisor(&self) -> Result<Vec<MessageRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to, answered_at
+             FROM messages
+             WHERE answered_at IS NULL AND to_agent = ?1 AND kind = ?2
+             ORDER BY created_at, id",
+        )?;
+        let messages = stmt
+            .query_map(
+                params![crate::herd::SUPERVISOR_ID, KIND_QUESTION],
+                map_message_row,
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(messages)
+    }
+
+    /// One message by row id, or `None` when there is no such row.
+    ///
+    /// Deliberately NOT kind-scoped or recipient-scoped: `drover reply` has to
+    /// be able to see a note, or a message addressed to somebody else, in
+    /// order to refuse it with an accurate reason (BACK-F14).
+    pub fn get_message(&self, id: i64) -> Result<Option<MessageRecord>> {
+        let message = self
+            .conn
+            .query_row(
+                "SELECT id, from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to, answered_at
+                 FROM messages WHERE id = ?1",
+                [id],
+                map_message_row,
+            )
+            .optional()?;
+        Ok(message)
+    }
+
     pub fn all_messages(&self, agent_id: Option<&str>) -> Result<Vec<MessageRecord>> {
         let messages = match agent_id {
             Some(id) => {
                 let mut stmt = self.conn.prepare(
-                    "SELECT id, from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to
+                    "SELECT id, from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to, answered_at
                      FROM messages WHERE from_agent = ?1 OR to_agent = ?1 ORDER BY created_at, id",
                 )?;
                 let rows = stmt
@@ -767,7 +997,7 @@ impl Store {
             }
             None => {
                 let mut stmt = self.conn.prepare(
-                    "SELECT id, from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to
+                    "SELECT id, from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to, answered_at
                      FROM messages ORDER BY created_at, id",
                 )?;
                 let rows = stmt
@@ -779,11 +1009,15 @@ impl Store {
         Ok(messages)
     }
 
+    /// The snapshot's message tail — the one message read reachable from a
+    /// read-only `Store`, hence the only one whose projection is built rather
+    /// than literal (`answered_at_projection`).
     pub fn recent_messages(&self, limit: i64) -> Result<Vec<MessageRecord>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT id, from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to, {}
              FROM messages ORDER BY id DESC LIMIT ?1",
-        )?;
+            self.answered_at_projection()
+        ))?;
         let mut messages = stmt
             .query_map([limit], map_message_row)?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1123,12 +1357,26 @@ impl Store {
     }
 
     /// (total, queued, claimed, review, done, cancelled)
+    ///
+    /// The whole table: `created_at` is `INTEGER NOT NULL`, so no row can fall
+    /// below `i64::MIN` and the scoped query below degenerates to "every task".
+    /// One implementation, so the status→field mapping can never drift between
+    /// the global and the per-item counts.
     pub fn task_counts(&self) -> Result<TaskCounts> {
+        self.tasks_created_since(i64::MIN)
+    }
+
+    /// `task_counts` restricted to tasks created at or after `since_ms` — the
+    /// backlog's per-item settle test (BACK-F17). The global counts cannot
+    /// serve it: they group the whole table, so an item briefed with zero
+    /// tasks of its own would read as "every task is settled" the instant it
+    /// starts, purely because the PREVIOUS item's tasks are all done.
+    pub fn tasks_created_since(&self, since_ms: i64) -> Result<TaskCounts> {
         let mut stmt = self
             .conn
-            .prepare("SELECT status, COUNT(*) FROM tasks GROUP BY status")?;
+            .prepare("SELECT status, COUNT(*) FROM tasks WHERE created_at >= ?1 GROUP BY status")?;
         let rows = stmt
-            .query_map([], |row| {
+            .query_map([since_ms], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1222,6 +1470,7 @@ fn map_message_row(row: &rusqlite::Row) -> rusqlite::Result<MessageRecord> {
         kind: row.get(6)?,
         task_id: row.get(7)?,
         reply_to: row.get(8)?,
+        answered_at: row.get(9)?,
     })
 }
 
@@ -1338,6 +1587,425 @@ mod store_p3a_tests {
                 .unwrap()
                 .as_deref(),
             Some("42")
+        );
+    }
+}
+
+#[cfg(test)]
+mod store_backlog_scope_tests {
+    use super::*;
+
+    fn open_tmp_scoped() -> Store {
+        let dir = std::env::temp_dir().join(format!("drover-scope-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Store::open(&dir.join("herd.db")).unwrap()
+    }
+
+    /// BACK-F17: the settle test must be scopeable to one backlog item.
+    /// `task_counts` groups the WHOLE tasks table, so a freshly briefed item
+    /// with zero tasks of its own would read as "every task is settled".
+    #[test]
+    fn tasks_created_since_scopes_the_counts_to_a_timestamp() {
+        let s = open_tmp_scoped();
+        s.register_agent_unique("orchestrator", Some("orchestrator"), None, None)
+            .unwrap();
+        s.register_agent_unique("worker-1", Some("worker"), None, None)
+            .unwrap();
+
+        let old = s
+            .create_task("orchestrator", "worker-1", "old", "b", 1)
+            .unwrap();
+        s.cancel_task(&old).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let cutoff = now_ms();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        s.create_task("orchestrator", "worker-1", "new", "b", 1)
+            .unwrap();
+
+        let global = s.task_counts().unwrap();
+        assert_eq!(global.total, 2);
+        assert_eq!(global.cancelled, 1);
+        assert_eq!(global.queued, 1);
+
+        let scoped = s.tasks_created_since(cutoff).unwrap();
+        assert_eq!(scoped.total, 1, "only the task created after the cutoff");
+        assert_eq!(scoped.queued, 1);
+        assert_eq!(scoped.cancelled, 0);
+
+        // A cutoff in the future scopes to nothing at all.
+        let empty = s.tasks_created_since(now_ms() + 60_000).unwrap();
+        assert_eq!(empty.total, 0);
+    }
+}
+
+#[cfg(test)]
+mod store_p4a_tests {
+    use super::*;
+    use crate::herd::SUPERVISOR_ID;
+
+    fn open_tmp() -> Store {
+        // uuid, not now_ms(): cargo runs tests in parallel and two tests
+        // landing in the same millisecond would collide on one db file.
+        let dir = std::env::temp_dir().join(format!("drover-store-p4a-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Store::open(&dir.join("herd.db")).unwrap()
+    }
+
+    #[test]
+    fn questions_for_supervisor_is_unanswered_kind_scoped_and_addressed_to_drover() {
+        let s = open_tmp();
+        s.register_agent_unique(SUPERVISOR_ID, Some("drover"), None, None)
+            .unwrap();
+        s.register_agent_unique("coder-1", Some("coder"), None, None)
+            .unwrap();
+
+        // The one thing the inbox must show.
+        let open_q = s
+            .send_message(
+                "coder-1",
+                SUPERVISOR_ID,
+                "flag or block?",
+                KIND_QUESTION,
+                None,
+                None,
+            )
+            .unwrap();
+        // Already answered → excluded.
+        let answered = s
+            .send_message(
+                "coder-1",
+                SUPERVISOR_ID,
+                "old question",
+                KIND_QUESTION,
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(s
+            .answer_question(&s.get_message(answered).unwrap().unwrap(), "old answer")
+            .unwrap());
+        // Merely DELIVERED, not answered → still in the inbox. `drover` is a
+        // registered agent, so `drover receive drover` marks its mail read;
+        // that must not close a question nobody answered.
+        s.mark_read(&[open_q]).unwrap();
+        // A plain note to the supervisor → excluded.
+        s.send_message(
+            "coder-1",
+            SUPERVISOR_ID,
+            "just a note",
+            KIND_NOTE,
+            None,
+            None,
+        )
+        .unwrap();
+        // An @all broadcast lands on `drover` as a note → excluded (BACK-F13:
+        // the orchestrator doctrine broadcasts at every goal completion). The
+        // kind scoping is what excludes it: the supervisor's mailbox IS
+        // drainable — `drover receive drover` reads it — so an unscoped inbox
+        // would show one such note per completed item until somebody did.
+        s.broadcast_message("coder-1", "goal complete").unwrap();
+        // A question addressed to somebody else → excluded.
+        s.send_message(
+            SUPERVISOR_ID,
+            "coder-1",
+            "not for the operator",
+            KIND_QUESTION,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let questions = s.questions_for_supervisor().unwrap();
+        assert_eq!(questions.len(), 1, "got: {questions:?}");
+        assert_eq!(questions[0].id, open_q);
+        assert_eq!(questions[0].content, "flag or block?");
+        assert_eq!(questions[0].from_agent, "coder-1");
+        assert_eq!(questions[0].to_agent, SUPERVISOR_ID);
+        // The wire value, not the constant: a rename of KIND_QUESTION that
+        // changed the stored string would break every already-written row.
+        assert_eq!(questions[0].kind, "question");
+        assert!(
+            questions[0].read_at.is_some(),
+            "delivered — and still open: read_at is not the terminal state"
+        );
+        assert!(questions[0].answered_at.is_none());
+    }
+
+    #[test]
+    fn answer_question_lets_exactly_one_writer_win() {
+        let s = open_tmp();
+        s.register_agent_unique(SUPERVISOR_ID, Some("drover"), None, None)
+            .unwrap();
+        s.register_agent_unique("coder-1", Some("coder"), None, None)
+            .unwrap();
+        let id = s
+            .send_message(
+                "coder-1",
+                SUPERVISOR_ID,
+                "flag or block?",
+                KIND_QUESTION,
+                None,
+                None,
+            )
+            .unwrap();
+        let question = s.get_message(id).unwrap().unwrap();
+
+        assert!(s.answer_question(&question, "behind a flag").unwrap());
+        // The SAME pre-read record — which is exactly what a second process
+        // holds: it read the row while the question was still open.
+        assert!(
+            !s.answer_question(&question, "block it").unwrap(),
+            "the second writer must lose"
+        );
+
+        let delivered: Vec<_> = s
+            .all_messages(Some("coder-1"))
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.reply_to == Some(id))
+            .collect();
+        assert_eq!(delivered.len(), 1, "got: {delivered:?}");
+        assert_eq!(delivered[0].content, "behind a flag");
+        assert_eq!(delivered[0].kind, "system");
+        assert!(s.get_message(id).unwrap().unwrap().answered_at.is_some());
+    }
+
+    /// A losing/failing answer writes NOTHING: the stamp, the delivery and the
+    /// event are one transaction, so an asker that left rolls the whole thing
+    /// back and the question stays answerable (BACK-F14).
+    #[test]
+    fn answer_question_rolls_back_entirely_when_the_asker_is_gone() {
+        let s = open_tmp();
+        s.register_agent_unique(SUPERVISOR_ID, Some("drover"), None, None)
+            .unwrap();
+        s.register_agent_unique("coder-1", Some("coder"), None, None)
+            .unwrap();
+        let id = s
+            .send_message(
+                "coder-1",
+                SUPERVISOR_ID,
+                "flag or block?",
+                KIND_QUESTION,
+                None,
+                None,
+            )
+            .unwrap();
+        let question = s.get_message(id).unwrap().unwrap();
+        s.unregister_agent("coder-1").unwrap();
+
+        assert!(s.answer_question(&question, "behind a flag").is_err());
+        assert!(
+            s.get_message(id).unwrap().unwrap().answered_at.is_none(),
+            "a failed answer must leave the question open"
+        );
+        assert_eq!(s.questions_for_supervisor().unwrap().len(), 1);
+    }
+
+    /// The "asker left" wording belongs to the guard that checked it, and to
+    /// nothing else. `answer_question` can also fail in the write layer
+    /// (SQLITE_BUSY past the timeout, disk full, an I/O error) with the asker
+    /// perfectly active; blaming the asker there sends the operator to `drover
+    /// join <asker>` for an agent that is already online.
+    #[test]
+    fn answer_question_blames_the_asker_only_when_the_asker_is_the_reason() {
+        let s = open_tmp();
+        s.register_agent_unique(SUPERVISOR_ID, Some("drover"), None, None)
+            .unwrap();
+        s.register_agent_unique("coder-1", Some("coder"), None, None)
+            .unwrap();
+        let id = s
+            .send_message(
+                "coder-1",
+                SUPERVISOR_ID,
+                "flag or block?",
+                KIND_QUESTION,
+                None,
+                None,
+            )
+            .unwrap();
+        let question = s.get_message(id).unwrap().unwrap();
+
+        // Stands in for any write-layer failure inside the transaction: the
+        // stamp lands, then the delivery insert fails.
+        s.conn
+            .execute_batch(
+                "CREATE TRIGGER boom BEFORE INSERT ON messages \
+                 BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END;",
+            )
+            .unwrap();
+        let err = s.answer_question(&question, "behind a flag").unwrap_err();
+        let chain = format!("{err:#}");
+        assert!(
+            !chain.contains("no longer active"),
+            "a write-layer failure must not be reported as a departed asker: {chain}"
+        );
+        assert!(
+            chain.contains("simulated write failure"),
+            "the real cause must survive: {chain}"
+        );
+        s.conn.execute_batch("DROP TRIGGER boom;").unwrap();
+
+        // …and when the asker really did leave, that IS what it says.
+        s.unregister_agent("coder-1").unwrap();
+        let err = s.answer_question(&question, "behind a flag").unwrap_err();
+        let chain = format!("{err:#}");
+        assert!(
+            chain.contains("no longer active") && chain.contains("coder-1"),
+            "a departed asker must be named as the reason: {chain}"
+        );
+    }
+
+    #[test]
+    fn questions_for_supervisor_orders_oldest_first() {
+        let s = open_tmp();
+        s.register_agent_unique(SUPERVISOR_ID, Some("drover"), None, None)
+            .unwrap();
+        s.register_agent_unique("coder-1", Some("coder"), None, None)
+            .unwrap();
+        let first = s
+            .send_message("coder-1", SUPERVISOR_ID, "first", KIND_QUESTION, None, None)
+            .unwrap();
+        let second = s
+            .send_message(
+                "coder-1",
+                SUPERVISOR_ID,
+                "second",
+                KIND_QUESTION,
+                None,
+                None,
+            )
+            .unwrap();
+        let ids: Vec<i64> = s
+            .questions_for_supervisor()
+            .unwrap()
+            .iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(ids, vec![first, second]);
+    }
+
+    #[test]
+    fn get_message_returns_the_row_or_none() {
+        let s = open_tmp();
+        s.register_agent_unique(SUPERVISOR_ID, Some("drover"), None, None)
+            .unwrap();
+        s.register_agent_unique("coder-1", Some("coder"), None, None)
+            .unwrap();
+        let id = s
+            .send_message(
+                "coder-1",
+                SUPERVISOR_ID,
+                "flag or block?",
+                KIND_QUESTION,
+                None,
+                None,
+            )
+            .unwrap();
+        let note = s
+            .send_message(
+                "coder-1",
+                SUPERVISOR_ID,
+                "just a note",
+                KIND_NOTE,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let got = s.get_message(id).unwrap().expect("the message exists");
+        assert_eq!(got.id, id);
+        assert_eq!(got.from_agent, "coder-1");
+        assert_eq!(got.to_agent, SUPERVISOR_ID);
+        assert_eq!(got.kind, "question");
+        assert!(got.read_at.is_none());
+
+        // get_message is NOT kind-scoped — `reply` needs to see a non-question
+        // in order to refuse it by kind (BACK-F14 refusal (d)).
+        assert_eq!(s.get_message(note).unwrap().unwrap().kind, "note");
+
+        s.mark_read(&[id]).unwrap();
+        assert!(s.get_message(id).unwrap().unwrap().read_at.is_some());
+        assert!(s.get_message(id + 9_999).unwrap().is_none());
+    }
+
+    /// The `messages` table exactly as drover 0.8.0's `Store::open` created it
+    /// — nine columns, no `answered_at`. Copied verbatim from the v0.8.0 tag
+    /// and verified against a herd.db built by a real 0.8.0 binary.
+    fn legacy_0_8_0_db() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("drover-legacy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("herd.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                from_agent TEXT NOT NULL,
+                to_agent TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                read_at INTEGER,
+                kind TEXT NOT NULL DEFAULT 'note',
+                task_id TEXT,
+                reply_to INTEGER
+             );
+             INSERT INTO messages (from_agent, to_agent, content, created_at, kind)
+                VALUES ('worker-1', 'worker-2', 'hello from 0.8.0', 1, 'note');",
+        )
+        .unwrap();
+        path
+    }
+
+    /// A GUI pointed at a herd.db written by 0.8.0 must still open it.
+    /// `open_read_only` never migrates (GUI-N01), so the read-only message
+    /// projection has to tolerate a `messages` table without `answered_at`
+    /// instead of failing the whole snapshot with `no such column`.
+    #[test]
+    fn read_only_reads_messages_from_a_db_that_predates_answered_at() {
+        let path = legacy_0_8_0_db();
+        let ro = Store::open_read_only(&path).unwrap();
+
+        let messages = ro.recent_messages(200).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].content, "hello from 0.8.0");
+        // NULL is what the migration itself would have produced for a row
+        // written before the column existed: "not answered".
+        assert!(messages[0].answered_at.is_none());
+
+        // …and the column is not silently invented in the operator's file.
+        let cols = table_columns(&Connection::open(&path).unwrap(), "messages").unwrap();
+        assert!(
+            !cols.iter().any(|c| c == "answered_at"),
+            "the read-only path must never migrate the operator's database"
+        );
+    }
+
+    /// The forward case: once a writing drover has opened the same file, the
+    /// real column is selected and a stamped `answered_at` reads back.
+    #[test]
+    fn the_migrated_db_still_reports_a_real_answered_at() {
+        let path = legacy_0_8_0_db();
+        let w = Store::open(&path).unwrap(); // migrates in place
+        w.register_agent_unique(SUPERVISOR_ID, Some("drover"), None, None)
+            .unwrap();
+        w.register_agent_unique("coder-1", Some("coder"), None, None)
+            .unwrap();
+        let id = w
+            .send_message("coder-1", SUPERVISOR_ID, "flag?", KIND_QUESTION, None, None)
+            .unwrap();
+        let q = w.get_message(id).unwrap().unwrap();
+        assert!(w.answer_question(&q, "flag it").unwrap());
+
+        let ro = Store::open_read_only(&path).unwrap();
+        let answered = ro
+            .recent_messages(200)
+            .unwrap()
+            .into_iter()
+            .find(|m| m.id == id)
+            .expect("the question is in the snapshot");
+        assert!(
+            answered.answered_at.is_some(),
+            "a migrated db must report the real column, not a NULL placeholder"
         );
     }
 }

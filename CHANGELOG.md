@@ -1,5 +1,127 @@
 # Changelog
 
+## [0.9.0] — 2026-07-21 — P4a backlog & feed pathway
+
+- **A backlog that outlives the mission** — `.drover/backlog.yml`: an ordered,
+  hand-editable list of work items that survives `drover clean` (which deletes
+  `herd.db`, `-wal` and `-shm` outright). It is never mirrored into the DB — the
+  file is the single source of truth, and no backlog state is reconstructable
+  from SQLite. A workspace with no `backlog.yml` behaves exactly as 0.8.0 did.
+- **Automatic feed, through the orchestrator.** When the orchestrator declares
+  the active item complete with `drover goal done "<summary>"`, the herder tick
+  settles that item — recording the summary as its `result` — and briefs the next
+  pending item via the *existing* `set_goal_and_brief`. No second scheduler, no
+  new dispatch path, and not one change to how tasks are created or claimed.
+- **The title becomes the goal; the body becomes the brief.** The goal stays a
+  one-line display string, so the dash header and the GUI objective bar are safe
+  at any plan length; the plan text rides the briefing message as a labelled
+  block. The brief also carries the item id and a `drover backlog show <id>`
+  pointer, so an orchestrator that loses the body from its own context mid-mission
+  can recover it without you.
+- **`drover join` prints the active item's id** and the same
+  `drover backlog show <id>` pointer beneath the `GOAL:` line — but **only while
+  that item owns the live goal** (its `started_goal_at` is the store's
+  `goal_set_at`) **and the goal is not already recorded done**. This is the
+  recovery route after a respawn: `Herder::respawn` re-injects the join command
+  but never re-briefs, so a respawned orchestrator would otherwise see the title
+  and nothing else — which is exactly why a wrong pointer is worse than none.
+  Retargeted, cleaned-away and already-completed items each get their own line
+  saying so, and no pointer.
+- **A completed goal says so under `GOAL:`, with or without a backlog.** `drover
+  goal done` records the mission complete but leaves the goal text standing, so
+  `drover join` keeps printing it — and in a workspace with no backlog, or one
+  whose active item was retargeted away, there is no item line to correct you.
+  The caveat names `drover goal show` and tells you to wait for the next brief
+  rather than redo the work.
+- **Two steering modes** — `auto` (default) and `manual` — resolved at exactly one
+  seam: `drover backlog mode` (run override, this herd) → `backlog.mode` in
+  `.drover/drover.yml` (this project) → `auto`. Re-read every tick, so a change
+  takes effect without a restart. `manual` stops the *tick* from advancing;
+  `drover backlog next` advances the queue in either mode. The run override lives
+  in the DB and is dropped by `drover clean` — there is no separate unset verb.
+- **The backlog never touches a goal it did not set, in either direction.** With a
+  live, unfinished goal and no active item the pass does nothing. And an item is
+  settled only if the live `meta["goal_set_at"]` still equals the stamp recorded
+  when that item set the goal — so retargeting the goal mid-item (CLI, palette,
+  GUI verb, `up --goal`) leaves the item neither completed, nor skipped, nor
+  credited with a foreign summary. The pass reports it; `drover backlog release
+  <id>` returns it to the queue and clears the stamp.
+- **New verbs:** `drover backlog add|list|show|rm|move|hold|resume|release|next|status|mode`.
+  `add` takes `--body <text>`, `--file <path>` or `--file -` (stdin) — with no
+  flag the body is the title and stdin is never read, so the interactive form
+  cannot hang on a terminal. `list --json` is one object per line, matching
+  `task list --json`.
+- **Agents may queue work but cannot start it.** `drover backlog add … --as
+  <agent>` lands the item `held`, not `pending`; promotion is your explicit
+  `drover backlog resume <id>`. Honest caveat: `--as` is self-declared and
+  unverified — drover has no operator-vs-agent identity — so an agent that omits
+  the flag is recorded as the operator and its item will auto-start. Every
+  creation is logged, so the failure is visible after the fact; closing it needs
+  the identity work P4b's gated mode owns.
+- **The human is now an addressable party** — new `question` message kind.
+  `drover ask "<q>" [--as <agent>]` sends agent → drover (defaulting to the online
+  orchestrator, and erroring rather than misattributing when none is);
+  `drover inbox [--json]` lists **only unanswered** `question`-kind messages to
+  the supervisor — kind-scoping keeps out the `@all` broadcasts the permanently
+  registered `drover` agent also collects, and scoping on `answered_at` rather
+  than `read_at` keeps a question open after `drover receive drover` has read the
+  supervisor's mail, because delivery is not an answer;
+  `drover reply <id> "<text>"` threads back via `reply_to`, marks the question
+  **answered**, and refuses anything that is not an unanswered question addressed
+  to the supervisor. `drover receive drover` prints `drover reply <id>` as the
+  remedy for a question, since `drover send` would neither thread nor close it. Both halves log events (`question_asked` / `question_answered`), so
+  a question appears in `drover tail` and the GUI chronicle with zero GUI work.
+- **`drover up` resumes an interrupted mission.** An `active` item with no goal in
+  the store is re-briefed from that item's own title/mode/body, in the same place
+  `up` already handles `--goal` — no second brief, no new brief path — and its
+  `started_goal_at` is **re-stamped**. That re-stamp is mandatory, not an edge
+  case: `clean` deletes the DB, so the old stamp could otherwise never match
+  again and the item would be stuck forever. An explicit `up --goal` wins over the
+  resume, and the resume never starts a *pending* item.
+- **The settle prod is re-armed per item, not per process.** The `all_done_notified`
+  `Herder` field — set once and never reset — is gone; while an item is active the
+  latch is `meta["settle_prodded_for"]`, so the "everything settled, declare
+  `goal done`" reminder fires at most once **per item** instead of once per
+  supervisor process, and the settle test counts only tasks created since that
+  item started, so a freshly briefed item with zero tasks of its own is not
+  instantly reported as "all settled". With no active item — including a workspace
+  that has no `backlog.yml` at all — the prod keeps today's global `task_counts`
+  semantics unchanged, and the new meta key is not consulted.
+- **Race-safe across concurrent supervisors.** `drover up` runs a dash pane beside
+  the herd loop, so two `Herder`s ticking one workspace is the normal
+  configuration — and `backlog next` is a third racer. `.drover/locks/backlog.lock`
+  (plain `std::fs` `create_new`, stale after 60s) is held across the *whole*
+  `load → settle → mark-active → save → brief → stamp → save` sequence, so exactly
+  one `backlog_item_start` and exactly one brief happen per item; the losing pass
+  observes the active item and no-ops. `save` takes a lock guard by reference and
+  never locks on its own, and every write commits by atomic temp+rename — a killed
+  writer leaves the old file or the new one, never a truncated one.
+- **The tick never fails because of the backlog.** A missing file, malformed YAML,
+  lock contention or an unwritable directory degrades to one action line and a
+  logged event; the tick continues. A `backlog.yml` that doesn't parse errors
+  naming the file and is never rewritten, repaired or partially dropped, and
+  duplicate ids are a load error rather than a silent last-wins.
+- **No new dependencies** — `serde`, `serde_yaml`, `anyhow` and std. Both
+  `cargo build --no-default-features --features cli,tui` **and**
+  `cargo build --no-default-features` (the lib alone, without `fs2`) link; the
+  second is now its own `gate.sh` stage, and the dependency set is pinned by a
+  test.
+- **Known limitations.** `.drover/` stays gitignored, so the backlog does not
+  travel with a clone (re-including it is not a one-liner — see the spec's §13).
+  A several-hundred-line body is still delivered as one briefing message. And
+  `goal done` remains the sole completion signal: a premature declaration advances
+  the queue, with `result` recording what was claimed — risk-tiered verification
+  is P4b.
+- **No GUI behaviour change in this slice** — P4a is CLI plus the existing event
+  feed, and the deck surface for the backlog is P4c. Two things under `gui/` do
+  move, and neither is a feature: `gui/src-tauri/src/dto.rs` gains three
+  `answered_at: None,` lines in its test fixtures, forced by the new
+  `MessageRecord` column; and the version bump moves `drover-gui` 0.8.0 → 0.9.0
+  across five files — `gui/src-tauri/Cargo.toml`, its `Cargo.lock` (that crate
+  depends on drover by path), `gui/src-tauri/tauri.conf.json`,
+  `gui/ui/package.json` and `gui/ui/package-lock.json` — exactly the set the
+  v0.8.0 bump moved.
+
 ## [0.8.0] — 2026-07-20 — P3d VOX announcer & persona polish
 
 - **VOX announcer** — a sparse spoken announcer over the central `agent-voice`

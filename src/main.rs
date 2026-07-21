@@ -6,6 +6,7 @@ use std::io::Read;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use drover::backlog::{self, Item, Status};
 use drover::store::{MessageRecord, Store, KIND_NUDGE, KIND_TASK_ASSIGNED};
 use drover::util::{fmt_ago, fmt_clock, fmt_duration, fmt_rfc3339, now_ms, parse_since_ms};
 use drover::watch;
@@ -116,6 +117,11 @@ enum Command {
     /// Show or set the mission goal
     #[command(subcommand)]
     Goal(GoalCommand),
+    /// Persistent, ordered work queue at .drover/backlog.yml (survives `drover clean`)
+    Backlog {
+        #[command(subcommand)]
+        cmd: BacklogCommand,
+    },
     /// Set a goal the orchestrator must fully roadmap as tasks BEFORE dispatching (then runs to completion).
     Plan { goal: Vec<String> },
     /// Set a goal the orchestrator decomposes and dispatches as it goes.
@@ -156,8 +162,28 @@ enum Command {
     },
     /// One-screen mission brief: goal, task counts, agents, open tasks
     Digest,
+    /// Ask the operator a question (they answer with `drover reply`)
+    Ask {
+        /// The question — quote it, or pass it as words
+        question: Vec<String>,
+        /// Who is asking; defaults to the online orchestrator. Self-declared
+        /// and unverified, like every other agent-facing verb.
+        #[arg(long = "as")]
+        as_agent: Option<String>,
+    },
     /// All unread messages across the herd
     Pending,
+    /// Open questions from the herd, waiting on the operator
+    Inbox {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Answer a question from `drover inbox`, threaded back to the asker
+    Reply {
+        message_id: i64,
+        /// The answer — quote it, or pass it as words
+        text: Vec<String>,
+    },
     /// Message history with filters
     History {
         agent: Option<String>,
@@ -258,6 +284,61 @@ enum TaskCommand {
     },
     /// Show one task in full
     Show { task_id: String },
+}
+
+#[derive(Subcommand)]
+enum BacklogCommand {
+    /// Append an item. The title becomes the goal; the body becomes the brief.
+    Add {
+        /// One-line title — this is what renders as the goal
+        title: Vec<String>,
+        /// The plan text (defaults to the title)
+        #[arg(long)]
+        body: Option<String>,
+        /// Read the body from a file, or - for stdin
+        #[arg(long)]
+        file: Option<String>,
+        /// Goal mode for this item: plan | create
+        #[arg(long, default_value = "plan")]
+        mode: String,
+        /// Self-declared creator; anything but `drover` lands the item held
+        #[arg(long = "as")]
+        as_agent: Option<String>,
+    },
+    /// List the backlog in queue order
+    List {
+        /// One JSON object per line
+        #[arg(long)]
+        json: bool,
+        /// Include done items
+        #[arg(long)]
+        all: bool,
+    },
+    /// Show one item in full, including its complete body
+    Show { id: String },
+    /// Delete an item (refuses the active one)
+    Rm { id: String },
+    /// Move an item to a 0-based position in the queue (past the end = back)
+    Move { id: String, position: usize },
+    /// Park an item so it never auto-starts (refuses the active one)
+    Hold { id: String },
+    /// Return a held item to the queue (refuses the active one)
+    Resume { id: String },
+    /// Force a stamp-mismatched ACTIVE item back to pending — the only escape
+    /// from an item whose goal was retargeted by hand
+    Release { id: String },
+    /// Effective steering mode and its source, the active item, and counts
+    Status,
+    /// Set the steering mode for the running herd (or the project)
+    Mode {
+        /// auto | manual
+        mode: String,
+        /// Write .drover/drover.yml instead of the running herd's meta
+        #[arg(long)]
+        project: bool,
+    },
+    /// Settle the finished item and start the next one, once, whatever the mode
+    Next,
 }
 
 #[derive(Subcommand)]
@@ -408,6 +489,7 @@ fn main() -> Result<()> {
         } => cmd_receive(&id, wait, timeout, json),
         Command::Task(task) => cmd_task(task),
         Command::Goal(goal) => cmd_goal(goal),
+        Command::Backlog { cmd } => cmd_backlog(cmd),
         Command::Plan { goal } => cmd_goal_mode(&goal.join(" "), "plan"),
         Command::Create { goal } => cmd_goal_mode(&goal.join(" "), "create"),
         Command::Prompt { text } => cmd_prompt(&text.join(" ")),
@@ -437,7 +519,10 @@ fn main() -> Result<()> {
         Command::Stats { remote, since } => cmd_stats(remote, since),
         Command::Export { flush } => cmd_export(flush),
         Command::Digest => cmd_digest(),
+        Command::Ask { question, as_agent } => cmd_ask(&question.join(" "), as_agent.as_deref()),
         Command::Pending => cmd_pending(),
+        Command::Inbox { json } => cmd_inbox(json),
+        Command::Reply { message_id, text } => cmd_reply(message_id, &text.join(" ")),
         Command::History {
             agent,
             from,
@@ -536,8 +621,77 @@ fn cmd_join(id: &str, role: Option<&str>, client: Option<&str>) -> Result<()> {
     } else {
         println!("Joined as {actual_id} (role: {role}).");
     }
-    if let Ok(Some(goal)) = store.goal() {
-        println!("\nGOAL: {goal}");
+    let goal = store.goal().ok().flatten();
+    // The goal is only the item's TITLE (D2a) and `Herder::respawn` never
+    // re-briefs (herd.rs:505-604 injects only the join command), so without
+    // this line a respawned orchestrator has no route back to the item's
+    // body (BACK-F15).
+    let pointer = active_item_pointer(&workspace, &store);
+    if goal.is_some() || !matches!(pointer, ItemPointer::None) {
+        println!();
+    }
+    if let Some(goal) = &goal {
+        println!("GOAL: {goal}");
+        // `ItemPointer::Finished` says this in the item's own terms — but only
+        // when there IS an item that owns the goal. With no backlog at all, or
+        // with one whose active item was retargeted away, nothing else on this
+        // page corrects the reader, and `store.goal()` keeps returning the
+        // closed-out text: `goal done` leaves `goal` and `goal_set_at`
+        // untouched and only adds `goal_done_at`. A respawned orchestrator
+        // would then read the previous mission's goal as its live assignment
+        // and redo finished work — the exact failure the `Finished` arm exists
+        // to prevent, in every case that arm does not reach.
+        if !matches!(pointer, ItemPointer::Finished(_)) && goal_is_complete(&store) {
+            println!(
+                "  ...and that goal is already recorded complete (`drover goal show`) — it is the \
+                 previous mission's, not your assignment. Wait for the next brief rather than \
+                 redoing it; `drover ask \"<question>\"` reaches the operator."
+            );
+        }
+    }
+    match &pointer {
+        ItemPointer::Owns(item_id) => {
+            println!("BACKLOG ITEM: {item_id} — full plan: `drover backlog show {item_id}`")
+        }
+        // Named, but not offered: the mission is already recorded complete and
+        // the item is only waiting for the next `backlog_pass` to settle it —
+        // which, in manual mode or with the supervisor down, may be never.
+        ItemPointer::Finished(item_id) => println!(
+            "BACKLOG ITEM: none — backlog item {item_id} owns the goal above, but that goal is \
+             already recorded complete (`drover goal show`); the item is awaiting settlement, so \
+             do not start work from it (`drover backlog next` settles it and starts the next item)"
+        ),
+        // Named, but explicitly not offered as the joiner's work: an
+        // orchestrator that goes and reads this body would roadmap the wrong
+        // item. The id is still printed because a stranded `active` item is
+        // something the operator has to resolve (`drover backlog release`).
+        //
+        // Split on `goal`, not on `goal_set_at`, because what this text may
+        // refer to is what was actually PRINTED above: `cmd_join` prints a
+        // `GOAL:` line only when `store.goal()` is `Some`. `Disowned`'s other
+        // reachable state — stamped for no goal at all, e.g. after a `drover
+        // clean` wipes `herd.db` and leaves `backlog.yml` — has no GOAL line,
+        // and "work from GOAL above" would point a respawned orchestrator at
+        // text it cannot see.
+        // Split again on whether that goal is still open. "Work from GOAL
+        // above" is the one instruction here, and it is wrong the moment the
+        // goal above is recorded complete — the caveat printed under the GOAL
+        // line says so, and these two must not contradict each other.
+        ItemPointer::Disowned(item_id) if goal.is_some() && !goal_is_complete(&store) => println!(
+            "BACKLOG ITEM: none — backlog item {item_id} is active but does not own the live goal; \
+             work from GOAL above, not from that item (operator: `drover backlog release {item_id}`)"
+        ),
+        ItemPointer::Disowned(item_id) if goal.is_some() => println!(
+            "BACKLOG ITEM: none — backlog item {item_id} is active but does not own the goal \
+             above, and that goal is already complete, so there is nothing here to work from — \
+             wait for the next brief (operator: `drover backlog release {item_id}`)"
+        ),
+        ItemPointer::Disowned(item_id) => println!(
+            "BACKLOG ITEM: none — backlog item {item_id} is active but there is no live goal \
+             (a `drover clean` wipes the goal and leaves the backlog standing); resume the herd \
+             with `drover up`, or requeue the item with `drover backlog release {item_id}`"
+        ),
+        ItemPointer::None => {}
     }
 
     // The loadout may point at a different doctrine (role prompt).
@@ -995,6 +1149,30 @@ fn cmd_receive(agent: &str, wait: bool, timeout_secs: u64, json: bool) -> Result
     }
 }
 
+/// A one-line quote of the message `id` threads, for the agent reading it.
+///
+/// Scoped to messages `receiver` was party to on purpose: `get_message` is
+/// deliberately unscoped so `drover reply` can refuse an id with an accurate
+/// reason (BACK-F14), and echoing an arbitrary row here would hand an agent
+/// text from a conversation it is not in. Missing rows and foreign rows both
+/// degrade to the bare id, never to a wrong quote.
+fn quoted_line(store: &Store, id: i64, receiver: &str) -> Option<String> {
+    let quoted = store.get_message(id).ok().flatten()?;
+    if quoted.from_agent != receiver && quoted.to_agent != receiver {
+        return None;
+    }
+    let flat = quoted
+        .content
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut short: String = flat.chars().take(120).collect();
+    if flat.chars().count() > 120 {
+        short.push('…');
+    }
+    Some(short)
+}
+
 fn print_received(
     store: &Store,
     messages: Vec<MessageRecord>,
@@ -1055,8 +1233,30 @@ fn print_received(
             k if k == KIND_NUDGE => {
                 println!("⚡ [nudge from {}] {}", msg.from_agent, msg.content);
             }
+            // An open question is closed by `drover reply`, which stamps
+            // `answered_at` and threads the answer back (`reply_to`). The
+            // generic arm's `drover send` hint does neither: it would leave the
+            // question open in `drover inbox` forever — answerable a second
+            // time by the next operator who looks — and deliver an answer the
+            // asker cannot attribute to the question it answers.
+            k if k == drover::store::KIND_QUESTION && receiver == drover::herd::SUPERVISOR_ID => {
+                println!("[question from {}] {}", msg.from_agent, msg.content);
+                println!("  → Answer: drover reply {} \"<response>\"", msg.id);
+                println!("  Until then it stays open in `drover inbox`.");
+            }
             _ => {
                 println!("[from {}] {}", msg.from_agent, msg.content);
+                // A threaded message is unattributable without this. `reply`
+                // sets `reply_to` to the question's id, and a clarification
+                // round normally has several questions outstanding from the
+                // same agent — so `[from drover] behind a flag` alone does not
+                // say which question was answered.
+                if let Some(quoted) = msg.reply_to {
+                    match quoted_line(store, quoted, receiver) {
+                        Some(text) => println!("  ↳ in reply to #{quoted}: \"{text}\""),
+                        None => println!("  ↳ in reply to #{quoted}"),
+                    }
+                }
                 println!(
                     "  → Reply: drover send {receiver} {} \"<response>\"",
                     msg.from_agent
@@ -1255,10 +1455,17 @@ fn cmd_goal(goal: GoalCommand) -> Result<()> {
             if text.is_empty() {
                 bail!("Usage: drover goal set <text...>");
             }
-            store.set_goal("human", &text)?;
-            // A new goal reopens the mission.
+            // A new goal reopens the mission — cleared BEFORE the goal is
+            // published, because `goal_done_at` is the flag a concurrently
+            // ticking `advance_backlog` gates its start on: with the new goal
+            // visible and the old `goal_done_at` still standing, the pass reads
+            // "finished mission" and starts a backlog item straight over it.
             store.delete_meta("goal_done_at")?;
             store.delete_meta("goal_summary")?;
+            store.set_goal("human", &text)?;
+            // …and re-arms the settle prod, whose latch is keyed on the active
+            // backlog item and would otherwise stay latched for this goal.
+            drover::herd::rearm_settle_prod(&store);
             println!("Goal set.");
             Ok(())
         }
@@ -1270,8 +1477,14 @@ fn cmd_goal(goal: GoalCommand) -> Result<()> {
             if store.goal()?.is_none() {
                 bail!("No goal set — nothing to complete.");
             }
-            store.set_meta("goal_done_at", &now_ms().to_string())?;
+            // Summary before flag: `advance_backlog` gates the settle on
+            // `goal_done_at` and then reads `goal_summary` into the item's
+            // permanent `result`. Settling is one-way (`Backlog::release`
+            // refuses non-`active` items), so a reader landing between the two
+            // writes records the item done with no result and nothing can
+            // repair it short of hand-editing `backlog.yml`.
             store.set_meta("goal_summary", &summary)?;
+            store.set_meta("goal_done_at", &now_ms().to_string())?;
             store.log_event("goal_complete", None, None, Some(&summary))?;
             let started: i64 = store
                 .get_meta("goal_set_at")?
@@ -1294,12 +1507,489 @@ fn cmd_goal(goal: GoalCommand) -> Result<()> {
 fn cmd_goal_mode(goal: &str, mode: &str) -> Result<()> {
     let workspace = drover::find_workspace()?;
     let store = drover::open_store(&workspace)?;
-    let briefed = drover::herd::set_goal_and_brief(&store, &workspace, goal, mode)?;
+    let briefed = drover::herd::set_goal_and_brief(&store, &workspace, goal, mode, None, None)?;
     if briefed {
         println!("goal set (mode: {mode}) — orchestrator briefed");
     } else {
         println!("goal set (mode: {mode}) — no orchestrator online yet; `drover up` will brief it");
     }
+    Ok(())
+}
+
+/// The persistent, ordered work queue at `.drover/backlog.yml` — the one
+/// thing that outlives a mission, since `drover clean` deletes `herd.db`.
+fn cmd_backlog(cmd: BacklogCommand) -> Result<()> {
+    let workspace = drover::find_workspace()?;
+    match cmd {
+        BacklogCommand::Add {
+            title,
+            body,
+            file,
+            mode,
+            as_agent,
+        } => {
+            let title = title.join(" ").trim().to_string();
+            if title.is_empty() {
+                bail!("Usage: drover backlog add \"<title>\" [--body <text> | --file <path|->]");
+            }
+            if body.is_some() && file.is_some() {
+                bail!("pass --body or --file, not both");
+            }
+            if !matches!(mode.as_str(), "plan" | "create") {
+                bail!("--mode must be plan or create (got '{mode}')");
+            }
+            // Opened BEFORE anything is written: D8 requires creation to be
+            // logged either way, so an unusable store fails the command rather
+            // than leaving a silently unlogged item on disk. That is a
+            // narrowing, NOT a guarantee — the log is written after the item is
+            // durable (below, inside the guard), so a store that dies between
+            // the two still leaves a queued, unlogged item. The alternative —
+            // logging first — trades that for logging items that were never
+            // created, which is the worse lie in a chronicle. The residual
+            // window is named here so no reader mistakes it for closed.
+            let store = drover::open_store(&workspace)?;
+            // With neither flag the body IS the title: drover never reads
+            // stdin implicitly, so the interactive form cannot block on a
+            // terminal read. `--file -` is the explicit stdin sentinel.
+            let body = match (body, file) {
+                (Some(text), _) => text,
+                (None, Some(path)) => read_file_arg(&path, "--file", "item body")?,
+                (None, None) => title.clone(),
+            };
+            let created_by = as_agent.unwrap_or_else(|| drover::herd::SUPERVISOR_ID.to_string());
+            // An item the operator did not write lands held, never pending:
+            // a herd can never start work it queued for itself (D8). The
+            // attribution is self-declared and unverified (D8a).
+            let status = if created_by == drover::herd::SUPERVISOR_ID {
+                Status::Pending
+            } else {
+                Status::Held
+            };
+            let item = Item {
+                id: backlog::short_backlog_id(),
+                title: title.clone(),
+                body,
+                mode,
+                status,
+                created_by: created_by.clone(),
+                created_at: now_ms(),
+                started_goal_at: None,
+                completed_at: None,
+                result: None,
+            };
+            let id = item.id.clone();
+            let guard = backlog::lock(&workspace)?;
+            warn_if_broke_stale(&guard);
+            let mut backlog = backlog::load(&guard)?;
+            backlog.push(item);
+            let position = backlog.items.len() - 1;
+            backlog::save(&guard, &backlog)?;
+            // Inside the guard: the save and the chronicle entry are one
+            // transition, so no other lock-taker can observe the item queued
+            // while the chronicle has no record of where it came from.
+            store.log_event("backlog_item_added", Some(&created_by), None, Some(&title))?;
+            drop(guard);
+            println!("Added {id} ({status}) at position {position} — {title}");
+            if status == Status::Held {
+                println!(
+                    "  agent-created by {created_by}: run `drover backlog resume {id}` to queue it."
+                );
+            }
+            Ok(())
+        }
+        BacklogCommand::List { json, all } => {
+            // READ-ONLY: a broken stale lock is deliberately NOT reported here
+            // or in `show`/`status`. Nothing this verb does is at risk from a
+            // crashed writer, `--json` is scripted against, and an advisory on
+            // a pure read would fire on every list until someone mutates. The
+            // mutating verbs all report it — see `warn_if_broke_stale`.
+            let guard = backlog::lock(&workspace)?;
+            let backlog = backlog::load(&guard)?;
+            drop(guard);
+            let items: Vec<&Item> = backlog
+                .items
+                .iter()
+                .filter(|i| all || i.status != Status::Done)
+                .collect();
+            if json {
+                // JSONL, one object per line — the convention `TaskCommand::List`
+                // already sets for `task list --json`, never a wrapping array.
+                for item in &items {
+                    println!("{}", serde_json::to_string(item)?);
+                }
+                return Ok(());
+            }
+            if items.is_empty() {
+                println!("Backlog is empty. Queue work with `drover backlog add \"<title>\"`.");
+                return Ok(());
+            }
+            for item in &items {
+                // `Status::as_str`, not a hand-kept copy: `Display` uses
+                // `write_str`, which ignores the `{:<7}` width, so the padded
+                // column has to go through `as_str`.
+                println!(
+                    "[{}] {:<7} {:<6} {} (by {})",
+                    item.id,
+                    item.status.as_str(),
+                    item.mode,
+                    item.title,
+                    item.created_by
+                );
+            }
+            Ok(())
+        }
+        BacklogCommand::Show { id } => {
+            // Read-only — silent about a broken stale lock, see `List`.
+            let guard = backlog::lock(&workspace)?;
+            let backlog = backlog::load(&guard)?;
+            drop(guard);
+            let item = backlog
+                .find(&id)
+                .with_context(|| format!("no backlog item with id {id}"))?;
+            println!("Item {}", item.id);
+            println!("  title:      {}", item.title);
+            println!("  status:     {}", item.status);
+            println!("  mode:       {}", item.mode);
+            println!(
+                "  created_by: {} at {}",
+                item.created_by,
+                fmt_rfc3339(item.created_at)
+            );
+            if let Some(ts) = item.started_goal_at {
+                println!("  goal stamp: {ts}");
+            }
+            if let Some(ts) = item.completed_at {
+                println!("  completed:  {}", fmt_rfc3339(ts));
+            }
+            println!("  body:");
+            for line in item.body.lines() {
+                println!("    {line}");
+            }
+            if let Some(result) = &item.result {
+                println!("  result:     {result}");
+            }
+            Ok(())
+        }
+        BacklogCommand::Rm { id } => {
+            let guard = backlog::lock(&workspace)?;
+            warn_if_broke_stale(&guard);
+            let mut backlog = backlog::load(&guard)?;
+            // `Backlog::remove` already refuses the active item and already
+            // names the three exits — duplicating that guard here would mean
+            // two texts for one rule, drifting the moment either changes.
+            backlog.remove(&id)?;
+            backlog::save(&guard, &backlog)?;
+            drop(guard);
+            println!("Removed {id}.");
+            Ok(())
+        }
+        BacklogCommand::Move { id, position } => {
+            let guard = backlog::lock(&workspace)?;
+            warn_if_broke_stale(&guard);
+            let mut backlog = backlog::load(&guard)?;
+            backlog.move_to(&id, position)?;
+            // Where the item ACTUALLY is, not what was asked for: `move_to`
+            // clamps a past-the-end position to the back on purpose
+            // (BACK-F06), so echoing `position` would report an index that does
+            // not exist and that no follow-up `move` would reproduce.
+            let landed = backlog
+                .items
+                .iter()
+                .position(|i| i.id == id)
+                .expect("move_to just placed it");
+            backlog::save(&guard, &backlog)?;
+            drop(guard);
+            println!("Moved {id} to position {landed}.");
+            Ok(())
+        }
+        BacklogCommand::Hold { id } => set_backlog_status(&workspace, &id, Status::Held),
+        BacklogCommand::Resume { id } => set_backlog_status(&workspace, &id, Status::Pending),
+        BacklogCommand::Release { id } => {
+            // The guard comes FIRST: the stamp comparison is the load-bearing
+            // half of BACK-F18, so it must be sampled inside the same guard
+            // that will write the release (D9/BACK-N05). Read outside it, a
+            // concurrent `set_goal` — CLI, TUI palette, or either of the two
+            // normally-ticking supervisors — could re-legitimize the item
+            // between the read and the write, and release would yank out an
+            // item that legitimately owns the live goal.
+            let guard = backlog::lock(&workspace)?;
+            warn_if_broke_stale(&guard);
+            let mut backlog = backlog::load(&guard)?;
+            let (status, stamp) = {
+                let item = backlog
+                    .find(&id)
+                    .with_context(|| format!("no backlog item with id {id}"))?;
+                (item.status, item.started_goal_at)
+            };
+            let store = drover::open_store(&workspace)?;
+            let live_stamp = store.meta_timestamp("goal_set_at")?;
+            if status == Status::Active && stamp.is_some() && stamp == live_stamp {
+                bail!(
+                    "{id} still owns the live goal — close it with `drover goal done \"<summary>\"` \
+                     or advance the queue with `drover backlog next`"
+                );
+            }
+            // No result is written: settling an item on a foreign goal_summary
+            // is exactly what the ownership rule exists to prevent. A
+            // non-active item is rejected by `release` itself.
+            backlog.release(&id)?;
+            backlog::save(&guard, &backlog)?;
+            // BACK-F18 + the cross-phase invariant: `release` is the one exit
+            // from `active` that does not go through `drover::herd::advance_backlog`
+            // (herd.rs), the other exit — so it owns clearing the meta cache
+            // the settle prod scopes itself by.
+            // STILL UNDER THE GUARD: the file write and these meta writes are
+            // one transition. Done after `drop(guard)`, the next lock-taker
+            // could observe the item pending while META_ACTIVE_ITEM still names
+            // it as active — precisely the desync the cache must never show.
+            clear_active_item_meta(&guard, &store);
+            store.log_event(
+                "backlog_item_released",
+                Some(drover::herd::SUPERVISOR_ID),
+                None,
+                Some(&id),
+            )?;
+            drop(guard);
+            // THREE states reach this line, and the reason differs in each.
+            // The guard above bails only on `status == Status::Active &&
+            // stamp.is_some() && stamp == live_stamp`, so everything else
+            // arrives here — and a line that states a cause has to state the
+            // one that applied, or it sends the operator hunting a cause that
+            // does not exist. A stampless item never had a stamp to mismatch,
+            // and when there is no live goal at all (`drover goal show` says
+            // "No goal set.") nothing was compared against anything.
+            match (stamp, live_stamp) {
+                (Some(_), Some(_)) => {
+                    println!("Released {id} back to pending — its goal stamp no longer matched.")
+                }
+                (Some(_), None) => {
+                    println!("Released {id} back to pending — there is no live goal.")
+                }
+                (None, _) => println!("Released {id} back to pending — it carried no goal stamp."),
+            }
+            Ok(())
+        }
+        BacklogCommand::Status => {
+            let store = drover::open_store(&workspace)?;
+            // ONE call to the one seam (BACK-N07), read fresh: meta →
+            // drover.yml → "auto". Asking a second reader which tier spoke
+            // would let the printed mode and the printed source disagree.
+            let (mode, source) = drover::herd::resolve_mode(&store, &workspace);
+            // Read-only — silent about a broken stale lock, see `List`.
+            let guard = backlog::lock(&workspace)?;
+            let backlog = backlog::load(&guard)?;
+            drop(guard);
+            let (mut pending, mut active, mut done, mut held) = (0, 0, 0, 0);
+            for item in &backlog.items {
+                match item.status {
+                    Status::Pending => pending += 1,
+                    Status::Active => active += 1,
+                    Status::Done => done += 1,
+                    Status::Held => held += 1,
+                }
+            }
+            println!("BACKLOG");
+            println!("  mode:    {mode} ({})", source.label());
+            match backlog.active() {
+                Some(item) => println!("  active:  {} — {}", item.id, item.title),
+                None => println!("  active:  none"),
+            }
+            println!("  items:   {pending} pending, {active} active, {done} done, {held} held");
+            if mode == "manual" && active == 0 && pending > 0 {
+                println!("  waiting for `drover backlog next` (manual mode).");
+            }
+            if held > 0 {
+                println!("  {held} held (agent-created or parked) — `drover backlog resume <id>`.");
+            }
+            Ok(())
+        }
+        BacklogCommand::Mode { mode, project } => {
+            // Validated against the same list the seam resolves against, so a
+            // mode this command accepts is always a mode the tick can steer by.
+            if !drover::config::BACKLOG_MODES.contains(&mode.as_str()) {
+                bail!("mode must be auto or manual (got '{mode}')");
+            }
+            if project {
+                // A SURGICAL edit of `drover.yml`, not a load/mutate/save round
+                // trip: `config::load` is infallible and answers a malformed
+                // file with the defaults, and `config::save` re-emits from the
+                // struct — together they would replace the operator's whole
+                // config with defaults, destroy every comment in a file drover
+                // itself ships as a commented template, and (because the
+                // stanza is `skip_serializing_if` default) write nothing at all
+                // for `auto`. See `config::set_backlog_mode`.
+                // …and a request for the mode the file already declares writes
+                // NOTHING, so the line says so rather than claiming an edit
+                // that never happened: the operator's formatting is left
+                // exactly as they wrote it.
+                let path = drover::config::config_path(&workspace);
+                match drover::config::set_backlog_mode(&workspace, &mode)? {
+                    drover::config::ModeWrite::Wrote => {
+                        println!(
+                            "Backlog mode set to {mode} for this project ({}).",
+                            path.display()
+                        )
+                    }
+                    drover::config::ModeWrite::AlreadyDeclared => println!(
+                        "Backlog mode is already {mode} for this project ({}) — left unchanged.",
+                        path.display()
+                    ),
+                }
+            } else {
+                let store = drover::open_store(&workspace)?;
+                store.set_meta(drover::herd::META_BACKLOG_MODE, &mode)?;
+                println!(
+                    "Backlog mode set to {mode} for the running herd — takes effect on the next \
+                     tick, no restart needed (cleared by `drover clean`)."
+                );
+            }
+            Ok(())
+        }
+        BacklogCommand::Next => {
+            let store = drover::open_store(&workspace)?;
+            match drover::herd::advance_backlog(&workspace, &store)? {
+                drover::herd::AdvanceOutcome::Idle => {
+                    // The third clause is not padding: after `drover clean` an
+                    // active item's goal is gone, so the settle step exits on
+                    // "nothing is stamped done" and the pass is `Idle` — the
+                    // two-clause version of this line was affirmatively false
+                    // there, since the item is neither running nor absent.
+                    println!(
+                        "Nothing to start — no pending item, the active item is still running, or \
+                         its goal went with a `drover clean` (in which case `drover up` resumes \
+                         it, and `drover backlog release <id>` requeues it instead)."
+                    );
+                }
+                drover::herd::AdvanceOutcome::StampMismatch { id } => {
+                    println!(
+                        "{id} is active but the goal was retargeted by hand — it was NOT settled."
+                    );
+                    // NOT "let the orchestrator finish it with `goal done`":
+                    // `StampMismatch` is only reachable once `goal_done_at` is
+                    // already set, and the mismatch is on `goal_set_at`, which
+                    // `goal done` never touches — that advice could not work.
+                    // `backlog release` is the only escape that exists (§9).
+                    println!(
+                        "The live goal belongs to something else, so settling {id} on its summary \
+                         would be wrong. Requeue it with `drover backlog release {id}` — that \
+                         returns it to `pending` and clears its stamp, so the next pass starts it \
+                         cleanly."
+                    );
+                }
+                drover::herd::AdvanceOutcome::Settled { settled } => {
+                    println!("Recorded {settled} done. Nothing pending to start.");
+                }
+                drover::herd::AdvanceOutcome::Started { id, title } => {
+                    println!("Started {id} — {title}");
+                }
+                drover::herd::AdvanceOutcome::SettledAndStarted { settled, id, title } => {
+                    println!("Recorded {settled} done. Started {id} — {title}");
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Surface a broken stale lock. `BacklogGuard::broke_stale` is documented
+/// "Callers should report it rather than swallow it" (backlog.rs:379), and the
+/// backlog CLI is one of its two populations of callers.
+/// `drover::herd::advance_backlog` is the other: it reports the same condition
+/// to the chronicle as a `backlog_lock_broken` event rather than as an
+/// advisory, because it returns an `AdvanceOutcome` and renders no strings.
+/// So this function is not the only reporter — it is the only one an operator
+/// sees on stderr.
+///
+/// THE MUTATING VERBS THAT TAKE THEIR OWN GUARD. Four verbs are silent, all
+/// deliberately:
+///
+/// - `list`, `show`, `status` take the lock purely to READ. `list --json` is
+///   scripted against, and a read cannot clear the condition, so the advisory
+///   would repeat on every read until somebody happened to write.
+/// - `next` MUTATES and is silent anyway, because it holds no guard of its
+///   own: it delegates straight to `advance_backlog`, which takes the lock
+///   itself and reports the break as the chronicle event above. Surfacing it
+///   here would mean plumbing `broke_stale` out through `AdvanceOutcome`, a
+///   return-type contract the tick, the CLI and the provenance appendix all
+///   pin. Operators see it in `drover tail`, the TUI chronicle and the GUI
+///   feed instead of on `next`'s stderr. Both halves — the empty stderr and
+///   the chronicle event that has to make up for it — are pinned by
+///   `mutating_backlog_verbs_report_a_broken_stale_lock` (tests/cli.rs).
+///
+/// stderr, not stdout: `backlog add`'s stdout is a one-line machine-readable
+/// result and this is an aside about the workspace, not about the item.
+fn warn_if_broke_stale(guard: &backlog::BacklogGuard) {
+    if guard.broke_stale() {
+        eprintln!(
+            "warning: broke a stale backlog lock — another drover process may have crashed \
+             mid-write. Check `drover backlog list` before trusting the queue."
+        );
+    }
+}
+
+/// Clear the active-item meta cache. It is written by
+/// `drover::herd::advance_backlog` (on every start), by
+/// `heal_interrupted_start` (rebuilding what an interrupted start never wrote)
+/// and by `apply_resume` (rebuilding it for the resumed item) — so these
+/// deletes are load-bearing on the live system, not scaffolding: `release` is
+/// the one exit from `active` that does not run through `advance_backlog`, and
+/// without them the settle prod would scope its task counts to a released item
+/// for ever.
+///
+/// The `&BacklogGuard` is unused at runtime and load-bearing at compile time —
+/// `backlog::save`'s idiom (backlog.rs:840): it is the borrow checker's proof
+/// that the backlog lock is STILL held, so these writes cannot drift back out
+/// of the transition that released the item. Best-effort (BACK-N04): a meta
+/// write must never fail the release.
+fn clear_active_item_meta(_guard: &backlog::BacklogGuard, store: &drover::store::Store) {
+    let _ = store.delete_meta(drover::herd::META_ACTIVE_ITEM);
+    let _ = store.delete_meta(drover::herd::META_ACTIVE_ITEM_SINCE);
+    let _ = store.delete_meta(drover::herd::META_SETTLE_PRODDED_FOR);
+    // And the start record, or `heal_interrupted_start` would re-drive the
+    // item the operator just requeued straight back to `active`.
+    let _ = store.delete_meta(drover::herd::META_STARTING_ITEM);
+}
+
+/// The refusal text for a verb that must not touch the active item, naming all
+/// three legitimate exits.
+///
+/// `Backlog::set_status` (via `backlog::active_item_error`) already refuses
+/// every transition off `active`, and its text already names
+/// `drover backlog release <id>` — so this is NOT the only place `release` is
+/// surfaced. The plan (Task 7) mandates this CLI copy as defence-in-depth for
+/// the `resume` path; what it adds over the library text is spelling out the
+/// argument `goal done` requires (`"<summary>"`) and the precondition under
+/// which `release` is the right exit (a stamp-mismatched item), rather than
+/// presenting `release` as an unconditional "return it to the queue".
+/// If either text changes, change both.
+fn refuse_active(id: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{id} is the active item — close it with `drover goal done \"<summary>\"`, \
+         advance the queue with `drover backlog next`, or free a stamp-mismatched \
+         item with `drover backlog release {id}`"
+    )
+}
+
+/// `hold` and `resume` differ only in the status they write.
+fn set_backlog_status(workspace: &Path, id: &str, status: Status) -> Result<()> {
+    let guard = backlog::lock(workspace)?;
+    warn_if_broke_stale(&guard);
+    let mut backlog = backlog::load(&guard)?;
+    let current = backlog
+        .find(id)
+        .with_context(|| format!("no backlog item with id {id}"))?
+        .status;
+    // `Backlog::set_status` already refuses this with a text that also names
+    // `drover backlog release <id>`, so this guard changes no behaviour — it is
+    // the plan-mandated defence-in-depth copy that words the `resume` case more
+    // precisely (see `refuse_active`). Two texts for one rule: keep them in step.
+    if current == Status::Active && status == Status::Pending {
+        return Err(refuse_active(id));
+    }
+    backlog.set_status(id, status)?;
+    backlog::save(&guard, &backlog)?;
+    drop(guard);
+    println!("{id} is now {status}.");
     Ok(())
 }
 
@@ -1500,6 +2190,80 @@ fn cmd_export(_flush: bool) -> Result<()> {
     Ok(())
 }
 
+/// Ask the operator something only they can decide. The question rides the
+/// existing message bus as a `question`-kind message to the supervisor, and is
+/// logged so it shows up in the chronicle without any GUI work (D7).
+///
+/// `--as` is self-declared and unverified (D8a): drover has no ambient caller
+/// identity, so every agent-facing verb takes the caller explicitly.
+fn cmd_ask(question: &str, as_agent: Option<&str>) -> Result<()> {
+    if question.trim().is_empty() {
+        bail!("empty question. Usage: drover ask \"<question>\" [--as <agent>]");
+    }
+    let workspace = drover::find_workspace()?;
+    let store = drover::open_store(&workspace)?;
+    // Resolve the asker BEFORE touching the herd: a refused `ask` must leave
+    // no trace, and registering the supervisor here would add a permanently
+    // active `drover` agent that then receives every @all broadcast.
+    let asker = match as_agent {
+        Some(agent) => agent.to_string(),
+        None => {
+            // Same resolution brief_orchestrator uses (herd.rs:45-49):
+            // canonical_role is a pure mapper and Herder::find_by_role is
+            // private. canonical_role("drover") == "drover", so the supervisor
+            // can never be picked up here.
+            let orch = store
+                .list_agents(false)?
+                .into_iter()
+                .find(|a| drover::roles::canonical_role(&a.role) == "orchestrator")
+                .map(|a| a.id);
+            match orch {
+                Some(id) => id,
+                None => bail!(
+                    "no orchestrator online to attribute this question to — \
+                     start the herd with `drover up`, or pass `--as <your-agent-id>` \
+                     to say who is asking"
+                ),
+            }
+        }
+    };
+    // The asker-existence guard lives in `touch_agent`, which calls
+    // `require_active_agent` first (store.rs:601) and writes nothing when it
+    // refuses. An explicit `require_active_agent` here would be dead code — no
+    // mutation of it is observable — so the guarantee is stated instead of
+    // duplicated: this call must stay ABOVE `ensure_supervisor_registered`,
+    // because a refused ask that has already registered `drover` leaves a
+    // permanently active supervisor that then absorbs every @all broadcast.
+    // Not authentication (`--as` is self-declared, D8a) — but the answer has to
+    // be deliverable, and `reply` hits require_active_agent on the way back.
+    //
+    // Same heartbeat every other agent-facing verb refreshes (`cmd_send`,
+    // `cmd_receive`, all five `task` subcommands). Load-bearing here in
+    // particular: the answer is asynchronous by design, so an agent that just
+    // proved it is alive by asking is then expected to be quiet — and without
+    // this it looks stale to the supervisor's sweep and gets nudged, then
+    // respawned, for doing exactly what the brief told it to do. No
+    // `check_session`: `--as` is self-declared (D8a), and `ask` must work for
+    // an agent with no session file.
+    store.touch_agent(&asker)?;
+    // send_message calls require_active_agent(to), so the supervisor has to
+    // exist before anything can be addressed to it (the same guard
+    // send_prompt_directive uses, herd.rs:93).
+    drover::herd::ensure_supervisor_registered(&store)?;
+    let id = store.send_message(
+        &asker,
+        drover::herd::SUPERVISOR_ID,
+        question,
+        drover::store::KIND_QUESTION,
+        None,
+        None,
+    )?;
+    store.log_event("question_asked", Some(asker.as_str()), None, Some(question))?;
+    println!("Asked the operator (question #{id}, from {asker}).");
+    println!("Keep working — the answer arrives on your next `drover receive {asker}`.");
+    Ok(())
+}
+
 fn cmd_pending() -> Result<()> {
     let workspace = drover::find_workspace()?;
     let store = drover::open_store(&workspace)?;
@@ -1521,6 +2285,199 @@ fn cmd_pending() -> Result<()> {
             msg.from_agent, msg.to_agent, preview, suffix
         );
     }
+    Ok(())
+}
+
+/// Whether the live goal is stamped `goal_done_at` — the mission is closed out.
+///
+/// `drover goal done` leaves `goal` and `goal_set_at` untouched, so nothing that
+/// reads `store.goal()` can tell a finished mission from a live one; this is the
+/// only thing that can. `publish_goal` (herd.rs:298) and `goal set` both delete
+/// `goal_done_at` before publishing, so its presence is unambiguous.
+///
+/// A store read that fails is treated as "not complete": every caller uses this
+/// to ADD a caveat, and a caveat printed on no evidence is its own falsehood.
+fn goal_is_complete(store: &Store) -> bool {
+    store
+        .meta_timestamp("goal_done_at")
+        .ok()
+        .flatten()
+        .is_some()
+}
+
+/// What `drover join` may say about the backlog's active item.
+enum ItemPointer {
+    /// The active item owns the live goal (D5a) — its `started_goal_at` is
+    /// the store's `meta["goal_set_at"]` — so it IS what the joiner is
+    /// working on and its body is worth reading.
+    Owns(String),
+    /// The active item owns the live goal, but the goal is stamped
+    /// `goal_done_at` — the mission is closed out and the item is only waiting
+    /// for a `backlog_pass` to settle it. Offering its body as work would send
+    /// a respawned orchestrator to redo finished work.
+    Finished(String),
+    /// There is an active item, but it does not own the live goal: it is
+    /// stamped for a goal that has since been replaced, or for no goal at
+    /// all. Naming it as the joiner's work would be a lie.
+    Disowned(String),
+    /// No backlog, no active item, or an unreadable file.
+    None,
+}
+
+/// The active backlog item and whether it owns the live goal.
+///
+/// The D5a ownership check is the same `started_goal_at == meta["goal_set_at"]`
+/// comparison `backlog release` and the feed pass make, and it is required
+/// here for the same reason it is required there: `active` alone does not mean
+/// "this item is the live goal". `Herder::respawn` never re-briefs, so this
+/// line is a respawned orchestrator's only source of truth about which item it
+/// is on — pointing it at the wrong body is worse than printing nothing.
+///
+/// `goal_done_at` is the other half of that check, exactly as `resume_goal`
+/// (herd.rs:815) and `heal_interrupted_start` (herd.rs:554) pair it: `drover
+/// goal done` leaves `goal` and `goal_set_at` untouched, so the stamps still
+/// match for a mission already recorded complete. `publish_goal` (herd.rs:298)
+/// and `goal set` both delete `goal_done_at` before publishing, so its presence
+/// unambiguously means the live goal is closed out — `Finished`, not `Owns`.
+///
+/// Deliberately lock-free: `backlog::save` commits by atomic rename
+/// (BACK-N05), so a reader never sees a torn file, and taking the D9 guard
+/// here would make every `drover join` contend with the herder's
+/// `backlog_pass` — losing that race would silently drop the one line a
+/// respawned orchestrator needs (BACK-F15). `peek` may therefore be one `save`
+/// stale, and that is acceptable *because of* the stamp comparison: a stale
+/// read can only lose the pointer, never falsify it. If the herder has just
+/// started a newer item, the stale item's stamp cannot match the new
+/// `goal_set_at`, so this returns `Disowned` — a missing pointer, which the
+/// next join or brief repairs. A stale item whose stamp still equals the live
+/// `goal_set_at` is an item that still legitimately owns that goal, because a
+/// new item's start rewrites both — so staleness alone cannot falsify `Owns`.
+/// What can, and what the stamp comparison does not see, is a goal completed
+/// under a stamp that still matches; that is what the `goal_done_at` read
+/// below is for, and it is read from the store, not the stale file.
+///
+/// Never fails a join: a broken backlog must not stop an agent from coming
+/// online — but it degrades *visibly*, warning on stderr, so an unreadable file
+/// is diagnosable instead of being indistinguishable from "no active item".
+/// stdout is untouched.
+fn active_item_pointer(workspace: &Path, store: &Store) -> ItemPointer {
+    let backlog = match drover::backlog::peek(workspace) {
+        Ok(backlog) => backlog,
+        Err(e) => {
+            eprintln!("warning: could not read backlog ({e:#}); no item pointer");
+            return ItemPointer::None;
+        }
+    };
+    let Some(item) = backlog.active() else {
+        return ItemPointer::None;
+    };
+    // A store read that fails is treated as "no live goal": it cannot prove
+    // ownership, and this line may only be printed on proof.
+    let live = store.meta_timestamp("goal_set_at").ok().flatten();
+    match (item.started_goal_at, live) {
+        (Some(stamp), Some(live)) if stamp == live => {
+            if goal_is_complete(store) {
+                ItemPointer::Finished(item.id.clone())
+            } else {
+                ItemPointer::Owns(item.id.clone())
+            }
+        }
+        _ => ItemPointer::Disowned(item.id.clone()),
+    }
+}
+
+/// The operator's inbox: unanswered questions from the herd, oldest first.
+fn cmd_inbox(json: bool) -> Result<()> {
+    let workspace = drover::find_workspace()?;
+    let store = drover::open_store(&workspace)?;
+    let questions = store.questions_for_supervisor()?;
+    if json {
+        // JSONL, one object per line — the `task list --json` convention.
+        for question in &questions {
+            println!("{}", serde_json::to_string(question)?);
+        }
+        return Ok(());
+    }
+    if questions.is_empty() {
+        println!("No open questions.");
+        return Ok(());
+    }
+    let now = now_ms();
+    println!("OPEN QUESTIONS  (answer: drover reply <id> \"<text>\")");
+    for question in &questions {
+        println!(
+            "\n  #{} from {} ({} ago)",
+            question.id,
+            question.from_agent,
+            fmt_ago(question.created_at, now)
+        );
+        for line in question.content.lines() {
+            println!("    {line}");
+        }
+    }
+    Ok(())
+}
+
+/// Answer one open question. Scope-checked hard: it may only ever answer an
+/// UNANSWERED `question` addressed to the supervisor, so it cannot be turned
+/// into a way to forge a message from `drover` to an arbitrary agent
+/// (BACK-F14).
+fn cmd_reply(message_id: i64, text: &str) -> Result<()> {
+    if text.trim().is_empty() {
+        bail!("empty reply. Usage: drover reply <message_id> \"<text>\"");
+    }
+    let workspace = drover::find_workspace()?;
+    let store = drover::open_store(&workspace)?;
+    let supervisor = drover::herd::SUPERVISOR_ID;
+    let Some(question) = store.get_message(message_id)? else {
+        bail!("no message #{message_id}. Open questions: `drover inbox`.");
+    };
+    if question.to_agent != supervisor {
+        bail!(
+            "message #{message_id} is addressed to {}, not the operator — \
+             `drover reply` only answers questions sent to {supervisor}.",
+            question.to_agent
+        );
+    }
+    if question.kind != drover::store::KIND_QUESTION {
+        bail!(
+            "message #{message_id} is a '{}' message, not a question — \
+             `drover reply` only answers questions.",
+            question.kind
+        );
+    }
+    // `answered_at`, NOT `read_at`: `drover receive drover` marks the
+    // supervisor's mail read like any other agent's, and a delivered question
+    // is still an open one.
+    if question.answered_at.is_some() {
+        bail!("question #{message_id} was already answered. Open questions: `drover inbox`.");
+    }
+    drover::herd::ensure_supervisor_registered(&store)?;
+    // Stamp-deliver-log is ONE write transaction (`answer_question`). The four
+    // checks above are advisory: `kind` and `to_agent` are immutable, but
+    // `answered_at` is not, so the store re-tests it under the write lock and
+    // says so when another writer got there first. Without that, two operators
+    // answering the same question both delivered an answer and the orchestrator
+    // acted on whichever it read last. `require_active_agent` on the asker runs
+    // inside the same transaction, so a departed asker aborts the whole answer
+    // and the question stays open (BACK-F14).
+    // Neutral by design: `answer_question` can fail in the write layer as well
+    // as on the asker guard, and the guard attaches its own "<asker> is no
+    // longer active" context where that is the actual reason. Blaming the asker
+    // for every error was a false headline on a busy-timeout or disk failure.
+    let answered = store
+        .answer_question(&question, text)
+        .with_context(|| format!("could not answer question #{message_id} (it is still open)"))?;
+    if !answered {
+        bail!(
+            "question #{message_id} was answered by somebody else just now — \
+             your reply was not sent. Open questions: `drover inbox`."
+        );
+    }
+    println!(
+        "Answered question #{message_id} — replied to {}.",
+        question.from_agent
+    );
     Ok(())
 }
 
@@ -1761,16 +2718,26 @@ fn check_session_token(
 }
 
 fn read_send_content(path: &str) -> Result<String> {
+    read_file_arg(path, "--file", "message body")
+}
+
+/// Read a `<path|->` flag argument. `flag` and `noun` are the caller's, not
+/// `send`'s: `backlog add --file` reads an item body, and inheriting a
+/// "message file" error would send the operator hunting for a message they
+/// never sent.
+fn read_file_arg(path: &str, flag: &str, noun: &str) -> Result<String> {
     let content = if path == "-" {
         let mut content = String::new();
-        std::io::stdin().read_to_string(&mut content)?;
+        std::io::stdin()
+            .read_to_string(&mut content)
+            .with_context(|| format!("failed to read the {noun} from stdin ({flag} -)"))?;
         content
     } else {
         std::fs::read_to_string(path)
-            .with_context(|| format!("failed to read message file: {path}"))?
+            .with_context(|| format!("failed to read the {noun} from {flag} {path}"))?
     };
     if content.is_empty() {
-        bail!("message content is empty");
+        bail!("the {noun} given by {flag} is empty");
     }
     Ok(content)
 }

@@ -121,7 +121,8 @@ with it. Same controls from the CLI: `drover loadout list|show|set|perk-add|gear
 ## Goal modes
 
 Once a goal is set, the herd runs to completion — there's no approval gate to click
-through. Three ways to set one:
+through. Three ways to set one by hand — and a fourth, the backlog, which sets one
+for you (below):
 
 - **`drover plan "<goal>"`** — the orchestrator roadmaps *every* task before dispatching
   any of them.
@@ -131,6 +132,69 @@ through. Three ways to set one:
   exactly the task(s) this needs, no goal-scale replanning.
 
 `drover goal` shows the goal **and** which mode it's running in.
+
+## The backlog (P4a)
+
+A goal dies with the mission. A **backlog** doesn't: `.drover/backlog.yml` is an
+ordered, hand-editable list of work items that outlives any single mission and
+survives `drover clean`. When the orchestrator declares the active item complete
+with `drover goal done "<summary>"`, the herder settles it — recording that
+summary as the item's `result` — and briefs the next pending item, with no human
+action. The herd is never idle just because you're asleep.
+
+```bash
+drover backlog add "Wire the review→stdin loop" --file plan.md   # --body <text>; --file - reads stdin
+drover backlog list                  # the queue in order (done hidden; --all shows it, --json is JSONL)
+drover backlog show b-7fk2xq         # the full plan body, and the result once it's done
+drover backlog move b-7fk2xq 0       # order in the file IS the priority
+drover backlog hold|resume b-7fk2xq  # park an item / put it back in the queue
+drover backlog next                  # settle the active item and start exactly one more
+drover backlog status                # effective mode + where it came from, active item, counts
+drover backlog mode manual [--project]
+```
+
+- **The title becomes the goal; the body becomes the brief.** The dash header and
+  the GUI objective bar stay one line long no matter how big the plan is, and the
+  brief carries the item id plus a `drover backlog show <id>` pointer — the route
+  back to the plan for an orchestrator that has lost it from its own context
+  mid-mission. (After a *respawn* the pointer comes from `drover join` instead,
+  which prints it under `GOAL:` — but **only while that item still owns the live
+  goal**; otherwise `join` says which of the other states it is in, and offers no
+  pointer to a body that is not your work.)
+- **Two steering modes.** `auto` (default) advances on the herder tick; `manual`
+  advances only on `drover backlog next`. Resolution is `drover backlog mode`
+  (this herd) → `backlog.mode` in `.drover/drover.yml` (this project) → `auto`,
+  re-read every tick — a mode change needs no restart. The run override lives in
+  the DB, so `drover clean` drops it; there is no separate "unset" verb.
+- **The backlog never touches a goal it did not set, in either direction.** A
+  hand-typed `drover plan|create` is left alone; and an item whose goal you
+  retargeted mid-flight is neither settled nor skipped nor given someone else's
+  summary — the pass says so, and `drover backlog release <id>` returns it to the
+  queue.
+- **Agents may queue work, but not start it.** `drover backlog add … --as <agent>`
+  lands the item **`held`**, not `pending` — captured and visible, promoted only
+  by your own `drover backlog resume <id>`. `--as` is self-declared, not
+  authenticated: an honest default, not a security boundary.
+- **`drover clean` leaves it alone**, and `drover up` re-briefs whatever was
+  active when you tidied up.
+- **A workspace with no `backlog.yml` behaves exactly as before** — absent file =
+  empty backlog = no-op pass.
+
+Full reference: [`docs/backlog.md`](docs/backlog.md).
+
+### Asking you a question
+
+The orchestrator can now reach *you*, not just the other way round:
+
+```bash
+drover ask "ship the migration behind a flag, or block release on it?" --as orchestrator
+drover inbox                       # unanswered questions addressed to the drover
+drover reply 412 "behind a flag"   # threaded back to the asker, marks it answered
+```
+
+Both halves log events (`question_asked` / `question_answered`), so a question
+shows up in `drover tail` and in the GUI chronicle with no extra wiring. Nothing
+blocks on an unanswered question — the herd keeps working.
 
 ## The task lifecycle
 
@@ -201,14 +265,38 @@ drover task done worker-1 t-9fk2xq --summary "shipped, tests green"
 drover task pass reviewer t-9fk2xq --note "verified"
 drover send worker-1 orchestrator "BLOCKED: need the API schema"
 drover send orchestrator @all "rebase on main"
+drover ask "which auth scheme?" --as orchestrator   # ask the operator; the answer lands in your inbox
+drover backlog add "Compiler: dep extraction" --file plan.md --as orchestrator   # queues it HELD
 ```
 
 `drover <anything>` joins as that role: `drover cto` gets you a CTO agent.
+
+`drover join` prints the goal — and, when the active backlog item is the one
+that set that goal, its id and a `drover backlog show <id>` pointer beneath it.
+That is the recovery route after a respawn: the drover re-injects the join
+command but never re-briefs, so an orchestrator that came back from the dead
+finds its plan through `join`, not through a second briefing message it will
+never receive.
+
+The pointer is offered only while the item owns the live goal, because it is the
+*only* thing a respawned orchestrator reads: an item stamped for a goal that has
+since been replaced, an item left standing after `drover clean` wiped the goal,
+and an item whose goal you have already closed with `drover goal done` each get a
+line saying which of those it is — and no `backlog show` pointer to a body that
+is not your work.
+
+A completed goal is called out on its own line too, backlog or no backlog.
+`drover goal done` records the mission complete but leaves the goal text in
+place, so `join` keeps printing it; without that line a respawned orchestrator
+would read the last mission's goal as its assignment and do it again.
 
 ## Customize the herd
 
 - **Main config** — `.drover/drover.yml`: default host, default team, and the
   herder's supervision policy (stale threshold, nudge cooldown, restart rules).
+- **Backlog** — `.drover/backlog.yml`: the ordered work queue (`drover backlog …`,
+  or edit it by hand), plus the `backlog:` block in `drover.yml` — `mode: auto`
+  or `manual`.
 - **Loadouts** — `.drover/loadouts/<class>.yml`: per-class runtime, model,
   doctrine, perks, MCP gear, and subagents. Edit in the armory (`a`), via
   `drover loadout …`, or by hand.
