@@ -1147,6 +1147,35 @@ impl Store {
         Ok(counts)
     }
 
+    /// `task_counts` restricted to tasks created at or after `since_ms` — the
+    /// backlog's per-item settle test (BACK-F17). The global counts cannot
+    /// serve it: they group the whole table, so an item briefed with zero
+    /// tasks of its own would read as "every task is settled" the instant it
+    /// starts, purely because the PREVIOUS item's tasks are all done.
+    pub fn tasks_created_since(&self, since_ms: i64) -> Result<TaskCounts> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT status, COUNT(*) FROM tasks WHERE created_at >= ?1 GROUP BY status")?;
+        let rows = stmt
+            .query_map([since_ms], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut counts = TaskCounts::default();
+        for (status, n) in rows {
+            counts.total += n;
+            match status.as_str() {
+                TASK_QUEUED => counts.queued = n,
+                TASK_CLAIMED => counts.claimed = n,
+                TASK_REVIEW => counts.review = n,
+                TASK_DONE => counts.done = n,
+                TASK_CANCELLED => counts.cancelled = n,
+                _ => {}
+            }
+        }
+        Ok(counts)
+    }
+
     /// Per-agent completed-task counts (for the dashboard leaderboard).
     pub fn completed_by_agent(&self) -> Result<Vec<(String, i64)>> {
         let mut stmt = self.conn.prepare(
@@ -1339,5 +1368,52 @@ mod store_p3a_tests {
                 .as_deref(),
             Some("42")
         );
+    }
+}
+
+#[cfg(test)]
+mod store_backlog_scope_tests {
+    use super::*;
+
+    fn open_tmp_scoped() -> Store {
+        let dir = std::env::temp_dir().join(format!("drover-scope-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Store::open(&dir.join("herd.db")).unwrap()
+    }
+
+    /// BACK-F17: the settle test must be scopeable to one backlog item.
+    /// `task_counts` groups the WHOLE tasks table, so a freshly briefed item
+    /// with zero tasks of its own would read as "every task is settled".
+    #[test]
+    fn tasks_created_since_scopes_the_counts_to_a_timestamp() {
+        let s = open_tmp_scoped();
+        s.register_agent_unique("orchestrator", Some("orchestrator"), None, None)
+            .unwrap();
+        s.register_agent_unique("worker-1", Some("worker"), None, None)
+            .unwrap();
+
+        let old = s
+            .create_task("orchestrator", "worker-1", "old", "b", 1)
+            .unwrap();
+        s.cancel_task(&old).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let cutoff = now_ms();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        s.create_task("orchestrator", "worker-1", "new", "b", 1)
+            .unwrap();
+
+        let global = s.task_counts().unwrap();
+        assert_eq!(global.total, 2);
+        assert_eq!(global.cancelled, 1);
+        assert_eq!(global.queued, 1);
+
+        let scoped = s.tasks_created_since(cutoff).unwrap();
+        assert_eq!(scoped.total, 1, "only the task created after the cutoff");
+        assert_eq!(scoped.queued, 1);
+        assert_eq!(scoped.cancelled, 0);
+
+        // A cutoff in the future scopes to nothing at all.
+        let empty = s.tasks_created_since(now_ms() + 60_000).unwrap();
+        assert_eq!(empty.total, 0);
     }
 }
