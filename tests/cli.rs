@@ -2751,10 +2751,11 @@ fn version_and_dependency_surface_pinned() {
                 // inside it are foo's fields, not further dependencies.
                 deps.push(name);
                 in_deps = false;
-            } else if table.contains("dependencies") {
-                in_deps = true;
             } else {
-                in_deps = false;
+                // any other `…dependencies…` table (inline `[dependencies]`,
+                // `[build-dependencies]`, `[target.'cfg(..)'.dependencies]`)
+                // opens a scan; anything else closes it.
+                in_deps = table.contains("dependencies");
             }
             continue;
         }
