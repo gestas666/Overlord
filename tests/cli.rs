@@ -2699,3 +2699,89 @@ fn join_warns_but_succeeds_when_the_backlog_is_unreadable() {
         .stderr(predicate::str::contains("could not read backlog"))
         .stderr(predicate::str::contains("backlog.yml"));
 }
+
+/// T-20 / BACK-N08 / D10 — P4a ships as v0.9.0 in **both** crates, and adds **no**
+/// dependency.
+///
+/// Two crates, because `gui/src-tauri` is a separate workspace with its own
+/// lockfile that depends on drover by path (`gui/src-tauri/Cargo.toml:15`,
+/// `drover = { path = "../.." }`); the two crates have moved in lockstep since
+/// v0.7.0, and leaving drover-gui at 0.8.0 would put a 0.9.0 drover inside a
+/// 0.8.0 GUI.
+///
+/// The dependency surface is pinned as an exact sorted set so a stray `cargo add`
+/// during the slice fails the suite instead of quietly landing in the release.
+/// Every table whose name contains `dependencies` is scanned — inline
+/// `[dependencies]`, `[dependencies.foo]`, `[build-dependencies]` and
+/// `[target.'cfg(..)'.dependencies]` alike — so the pin cannot be sidestepped by
+/// choosing a different table form. `[dev-dependencies]` is deliberately excluded:
+/// it never ships in the binary.
+#[test]
+fn version_and_dependency_surface_pinned() {
+    assert_eq!(
+        env!("CARGO_PKG_VERSION"),
+        "0.9.0",
+        "P4a ships as v0.9.0 (spec D10) — bump [package] version in Cargo.toml"
+    );
+
+    let gui_manifest = include_str!("../gui/src-tauri/Cargo.toml");
+    let gui_version = gui_manifest
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("version = "))
+        .expect("gui/src-tauri/Cargo.toml declares a [package] version");
+    assert_eq!(
+        gui_version.trim().trim_matches('"'),
+        "0.9.0",
+        "drover-gui moves with drover (it depends on drover by path) — \
+         bump [package] version in gui/src-tauri/Cargo.toml"
+    );
+
+    let manifest = include_str!("../Cargo.toml");
+    let mut deps: Vec<&str> = Vec::new();
+    let mut in_deps = false;
+    for raw in manifest.lines() {
+        let line = raw.trim();
+        if line.starts_with('[') {
+            let table = line.trim_start_matches('[').trim_end_matches(']');
+            if table.contains("dev-dependencies") {
+                // test-only; never linked into the shipped binary
+                in_deps = false;
+            } else if let Some(name) = table.strip_prefix("dependencies.") {
+                // `[dependencies.foo]` IS the declaration of `foo`; the keys
+                // inside it are foo's fields, not further dependencies.
+                deps.push(name);
+                in_deps = false;
+            } else if table.contains("dependencies") {
+                in_deps = true;
+            } else {
+                in_deps = false;
+            }
+            continue;
+        }
+        if !in_deps || line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((name, _)) = line.split_once('=') {
+            deps.push(name.trim());
+        }
+    }
+    deps.sort_unstable();
+
+    let expected = [
+        "anyhow",
+        "chrono",
+        "clap",
+        "fs2",
+        "ratatui",
+        "rusqlite",
+        "serde",
+        "serde_json",
+        "serde_yaml",
+        "ureq",
+        "uuid",
+    ];
+    assert_eq!(
+        deps, expected,
+        "BACK-N08: the backlog is serde + serde_yaml + anyhow + std — no new crate may enter"
+    );
+}
