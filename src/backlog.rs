@@ -607,6 +607,25 @@ mod backlog_tests {
             "base36 only, got {a}"
         );
         assert_ne!(a, b);
+
+        // Two samples cannot detect a collapsed id space: dropping the base
+        // shift in the generator leaves every id six copies of one character —
+        // 36 distinct ids ever — and `assert_ne!(a, b)` still passes 35 times
+        // out of 36. Assert on a population, and on each position separately.
+        let ids: std::collections::HashSet<String> =
+            (0..1000).map(|_| short_backlog_id()).collect();
+        assert_eq!(ids.len(), 1000, "1000 ids must all be distinct");
+        for position in 0..6 {
+            let seen: std::collections::HashSet<char> = ids
+                .iter()
+                .map(|id| id[2..].chars().nth(position).unwrap())
+                .collect();
+            assert!(
+                seen.len() > 20,
+                "position {position} carries almost no entropy: {} distinct chars in 1000 ids",
+                seen.len()
+            );
+        }
     }
 
     #[test]
@@ -630,6 +649,22 @@ mod backlog_tests {
         assert!(yaml.contains("status: held"), "{yaml}");
         assert!(yaml.contains("started_goal_at: 1753000105000"), "{yaml}");
         assert!(yaml.contains("created_by: orchestrator-1"), "{yaml}");
+
+        // Every remaining field's ON-DISK key name, pinned to a value only that
+        // field carries. `assert_eq!(parsed.items, backlog.items)` below is a
+        // serde-to-serde round trip, symmetric by construction, and therefore
+        // blind to a renamed key or to two same-typed fields swapped — a
+        // `title`/`body` swap would silently invert D2a in every hand-edited
+        // backlog. These assertions are what catch that.
+        assert!(yaml.contains("version: 1"), "{yaml}");
+        assert!(yaml.contains("id: b-7fk2xq"), "{yaml}");
+        assert!(yaml.contains("title: title for b-7fk2xq"), "{yaml}");
+        assert!(yaml.contains("body: body for b-7fk2xq"), "{yaml}");
+        assert!(yaml.contains("mode: plan"), "{yaml}");
+        assert!(yaml.contains("mode: create"), "{yaml}");
+        assert!(yaml.contains("created_at: 1753000000000"), "{yaml}");
+        assert!(yaml.contains("completed_at: 1753003600000"), "{yaml}");
+        assert!(yaml.contains("result: shipped it"), "{yaml}");
 
         let parsed = parse(&yaml, Path::new("backlog.yml")).unwrap();
         assert_eq!(parsed.version, SCHEMA_VERSION);
@@ -910,11 +945,18 @@ items:
     /// The other half of the same finding: two live guards must never share a
     /// temp file, or their `write_all`s interleave and `rename` commits a
     /// garbled document over a valid backlog (BACK-N05).
+    ///
+    /// This test observes what `save` DOES, never what the test thinks it does:
+    /// the temp path comes from `save_tmp_path`, the one definition `save` also
+    /// uses, and the constant name the brief originally pinned is booby-trapped
+    /// with a directory so a regression to it cannot pass.
     #[test]
     fn concurrent_guards_do_not_share_a_save_temp_file() {
         let ws = tmp_workspace();
         let path = lock_path(ws.path());
         let first = lock(ws.path()).unwrap();
+        let dir = backlog_path(ws.path()).parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&dir).unwrap();
 
         let content = std::fs::read_to_string(&path).unwrap();
         let old = (crate::util::now_ms() - LOCK_STALE_MS - 5_000).to_string();
@@ -923,16 +965,22 @@ items:
         std::fs::write(&path, lines.join("\n")).unwrap();
         let second = lock(ws.path()).unwrap();
 
-        let tmp_of = |g: &BacklogGuard| {
-            backlog_path(g.workspace()).with_file_name(format!("{BACKLOG_FILE}.{}.tmp", g.token))
-        };
         assert_ne!(
-            tmp_of(&first),
-            tmp_of(&second),
+            save_tmp_path(&first),
+            save_tmp_path(&second),
             "two live guards must write to different temp files"
         );
 
-        // And a save through either still commits a loadable file.
+        // A live writer's temp, standing in for `first` mid-save. If `second`
+        // wrote through it, its bytes would change.
+        let firsts_temp = save_tmp_path(&first);
+        std::fs::write(&firsts_temp, "first's in-flight bytes").unwrap();
+        // A booby trap on the shared constant name the brief pinned: a
+        // directory, which `File::create` can never open. A `save` that fell
+        // back to `backlog.yml.tmp` fails here instead of passing quietly.
+        let shared = dir.join(format!("{BACKLOG_FILE}.tmp"));
+        std::fs::create_dir_all(&shared).unwrap();
+
         save(
             &second,
             &Backlog {
@@ -940,8 +988,19 @@ items:
                 items: vec![item("b-tmp001", Status::Pending)],
             },
         )
-        .unwrap();
+        .expect("save must not use the shared constant temp name");
+
         assert_eq!(load(&second).unwrap().items.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(&firsts_temp).unwrap(),
+            "first's in-flight bytes",
+            "one guard's save must not write through another guard's temp"
+        );
+        assert!(shared.is_dir(), "the shared constant name must go unused");
+        assert!(
+            !save_tmp_path(&second).exists(),
+            "a committed save leaves no temp of its own behind"
+        );
     }
 
     /// Back-date a path's mtime well past [`LOCK_STALE_MS`]. `std` cannot set
@@ -1183,6 +1242,12 @@ items:
         }
     }
 
+    /// BACK-N05's crash-safety half. The old version of this test planted a
+    /// file at a path `save` cannot produce and asserted things `load` alone
+    /// already guaranteed, so it passed even against a `save` rewritten to
+    /// truncate `backlog.yml` in place. It now forces `save` to fail *while
+    /// writing its temp* and asserts the committed file is byte-identical —
+    /// which only a temp-then-rename implementation can satisfy.
     #[test]
     fn an_orphaned_temp_file_leaves_the_real_backlog_intact() {
         let ws = tmp_workspace();
@@ -1194,19 +1259,34 @@ items:
         save(&guard, &backlog).unwrap();
         let before = std::fs::read(backlog_path(ws.path())).unwrap();
 
-        // A writer killed between temp-write and rename leaves the temp behind.
-        std::fs::write(
-            ws.path().join(".drover").join("backlog.yml.tmp"),
-            "version: !!truncated",
-        )
-        .unwrap();
+        // An orphan at the name `save` really uses is inert to `load`.
+        let orphan = save_tmp_path(&guard).with_file_name(format!("{BACKLOG_FILE}.9999-1-0.tmp"));
+        std::fs::write(&orphan, "version: !!truncated").unwrap();
+        assert_eq!(load(&guard).unwrap().items.len(), 1);
 
-        let reloaded = load(&guard).unwrap();
-        assert_eq!(reloaded.items.len(), 1);
+        // Now make the temp unwritable — a directory `File::create` cannot open
+        // — so `save` fails at exactly the step before the rename.
+        std::fs::create_dir_all(save_tmp_path(&guard)).unwrap();
+        let doomed = Backlog {
+            version: SCHEMA_VERSION,
+            items: vec![item("b-lost01", Status::Pending)],
+        };
+        save(&guard, &doomed).unwrap_err();
         assert_eq!(
             std::fs::read(backlog_path(ws.path())).unwrap(),
             before,
-            "the committed file must be untouched by an orphaned temp"
+            "a save that cannot write its temp must leave the committed file \
+             byte-identical — an in-place write would have truncated it"
+        );
+        assert_eq!(load(&guard).unwrap().items[0].id, "b-keep01");
+
+        // With the trap removed the same save commits, leaving no temp behind.
+        std::fs::remove_dir(save_tmp_path(&guard)).unwrap();
+        save(&guard, &doomed).unwrap();
+        assert_eq!(load(&guard).unwrap().items[0].id, "b-lost01");
+        assert!(
+            !save_tmp_path(&guard).exists(),
+            "a committed save leaves no temp behind"
         );
     }
 }
