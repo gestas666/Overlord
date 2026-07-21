@@ -390,6 +390,73 @@ pub fn advance_backlog(workspace: &Path, store: &Store) -> Result<AdvanceOutcome
     })
 }
 
+/// The `drover up` resume DECISION (BACK-F11), extracted so it is unit
+/// testable — `up` itself resolves a real pane host, spawns real agent CLIs
+/// and sleeps in `wait_ready`, so no test can call it.
+///
+/// Returns the active item's `(id, title, mode, body)`. `None` when the
+/// operator passed an explicit `--goal` (which always wins), when a goal is
+/// already set, or when no item is active. A `pending` item is never started
+/// here — resuming is not advancing.
+pub fn resume_goal(
+    store: &Store,
+    backlog: &crate::backlog::Backlog,
+    opts_goal: Option<&str>,
+) -> Option<(String, String, String, String)> {
+    if opts_goal.is_some() {
+        return None;
+    }
+    if store.goal().ok().flatten().is_some() {
+        return None;
+    }
+    let item = backlog.active()?;
+    Some((
+        item.id.clone(),
+        item.title.clone(),
+        item.mode.clone(),
+        item.body.clone(),
+    ))
+}
+
+/// Apply the resume under the backlog lock and hand `up` the `(id, body)` its
+/// stage-6 brief needs — no second brief and no new brief path (BACK-F11).
+///
+/// The re-stamp is the load-bearing part: `set_goal` mints a fresh
+/// `goal_set_at` on every write, and after `drover clean` the old DB is gone
+/// entirely, so without overwriting `started_goal_at` here the item's stamp
+/// could never match again and the settle step would take the mismatch branch
+/// forever. Every failure degrades to `None` — a resume must never abort `up`.
+pub(crate) fn apply_resume(
+    store: &Store,
+    workspace: &Path,
+    opts_goal: Option<&str>,
+) -> Option<(String, String)> {
+    let guard = crate::backlog::lock(workspace).ok()?;
+    let mut backlog = crate::backlog::load(&guard).ok()?;
+    let (id, title, mode, body) = resume_goal(store, &backlog, opts_goal)?;
+    store.set_goal(SUPERVISOR_ID, &title).ok()?;
+    // Same normalization as `advance_backlog`: `set_goal_mode` bails on
+    // anything outside plan|create|prompt, and a hand-edited file could carry
+    // any string — erroring here would leave the item active and unstamped.
+    let mode = if mode == "create" { "create" } else { "plan" };
+    store.set_goal_mode(mode).ok()?;
+    store.delete_meta("goal_done_at").ok()?;
+    store.delete_meta("goal_summary").ok()?;
+    let stamp = store
+        .meta_timestamp("goal_set_at")
+        .ok()
+        .flatten()
+        .unwrap_or_else(now_ms);
+    backlog.stamp_active(stamp);
+    crate::backlog::save(&guard, &backlog).ok()?;
+    // Rebuild the settle prod's cache and re-arm it for the resumed item.
+    let _ = store.set_meta(META_ACTIVE_ITEM, &id);
+    let _ = store.set_meta(META_ACTIVE_ITEM_SINCE, &stamp.to_string());
+    let _ = store.delete_meta(META_SETTLE_PRODDED_FOR);
+    let _ = store.log_event("backlog_item_resume", None, None, Some(&id));
+    Some((id, body))
+}
+
 #[derive(Debug, Clone)]
 pub struct Policy {
     /// No heartbeat for this long → agent counts as stale.
@@ -1171,11 +1238,22 @@ pub fn up(workspace: &Path, opts: UpOptions) -> Result<()> {
     ensure_supervisor_registered(&store)?;
     // Persist the roster that ACTUALLY launched — respawns read this.
     store.set_meta(META_TEAM, &serde_yaml::to_string(&team)?)?;
-    if let Some(goal) = &opts.goal {
+    // An explicit --goal wins; otherwise resume the item that was active when
+    // the last mission was interrupted (BACK-F11).
+    let resumed: Option<(String, String)> = if let Some(goal) = &opts.goal {
         store.set_goal(SUPERVISOR_ID, goal)?;
         store.set_goal_mode("create")?;
         store.delete_meta("goal_done_at")?;
         store.delete_meta("goal_summary")?;
+        None
+    } else {
+        // `None` rather than `opts.goal.as_deref()`: this arm IS the no-goal
+        // case, and `resume_goal`'s own `opts_goal` guard is what the unit
+        // test pins for callers that cannot branch first.
+        apply_resume(&store, workspace, None)
+    };
+    if let Some((id, _)) = resumed.as_ref() {
+        println!("    · resuming backlog item {id}");
     }
     let _ = store.log_event("up", None, None, Some(&team.name));
     stage(
@@ -1394,7 +1472,12 @@ pub fn up(workspace: &Path, opts: UpOptions) -> Result<()> {
     // 6. Brief the orchestrator.
     {
         let s = Instant::now();
-        if brief_orchestrator(&store, workspace, None, None)? {
+        if brief_orchestrator(
+            &store,
+            workspace,
+            resumed.as_ref().map(|(_, body)| body.as_str()),
+            resumed.as_ref().map(|(id, _)| id.as_str()),
+        )? {
             stage("orchestrator briefed", s);
         } else {
             println!("  \x1b[33m⚠\x1b[0m orchestrator never joined — brief it manually");
@@ -2535,6 +2618,116 @@ mod backlog_prod_resume_tests {
         assert!(
             restarted.tick(&store).iter().any(|a| a.contains("SETTLED")),
             "a restarted supervisor must still re-prod (BACK-N02)"
+        );
+    }
+
+    /// T-12: the resume DECISION, tested at the seam — `up` itself shells out
+    /// to a real pane host and cannot run in the harness. Four branches here,
+    /// the fifth (the re-stamp) below.
+    #[test]
+    fn resume_goal_declines_unless_an_active_item_owns_an_unset_goal() {
+        let dir = ws();
+        let store = crate::open_store(dir.path()).unwrap();
+        let mut backlog = crate::backlog::Backlog {
+            version: crate::backlog::SCHEMA_VERSION,
+            items: Vec::new(),
+        };
+
+        // (a) no active item → None, even with work queued.
+        backlog.push(item(
+            "b-000009",
+            "pending title",
+            "pending body",
+            Status::Pending,
+        ));
+        assert_eq!(resume_goal(&store, &backlog, None), None);
+
+        // (b) an active item and no goal → resume it.
+        let mut active = item("b-000001", "active title", "active body", Status::Active);
+        active.started_goal_at = Some(1);
+        backlog.push(active);
+        assert_eq!(
+            resume_goal(&store, &backlog, None),
+            Some((
+                "b-000001".to_string(),
+                "active title".to_string(),
+                "plan".to_string(),
+                "active body".to_string(),
+            ))
+        );
+
+        // (c) an explicit `up --goal` always wins.
+        assert_eq!(resume_goal(&store, &backlog, Some("typed goal")), None);
+
+        // (d) a goal is already set → nothing to resume.
+        store.set_goal(SUPERVISOR_ID, "already running").unwrap();
+        assert_eq!(resume_goal(&store, &backlog, None), None);
+    }
+
+    /// T-12 (fifth branch) / T-21 / BACK-N09: `clean` deletes herd.db, so the
+    /// item's old stamp can NEVER match again. Without the re-stamp the item
+    /// would take the mismatch branch forever and be unsettleable.
+    #[test]
+    fn resume_restamps_the_item_so_it_settles_after_a_clean() {
+        let dir = ws();
+        {
+            let store = crate::open_store(dir.path()).unwrap();
+            store.set_goal(SUPERVISOR_ID, "the item title").unwrap();
+            let mut active = item(
+                "b-000001",
+                "the item title",
+                "the plan body",
+                Status::Active,
+            );
+            active.started_goal_at = store.meta_timestamp("goal_set_at").unwrap();
+            seed(dir.path(), vec![active]);
+        }
+        // `drover clean` removes the DB and its WAL siblings; backlog.yml stays.
+        for suffix in ["", "-wal", "-shm"] {
+            let _ =
+                std::fs::remove_file(dir.path().join(".drover").join(format!("herd.db{suffix}")));
+        }
+        assert!(
+            read(dir.path()).active().is_some(),
+            "the backlog survives clean"
+        );
+
+        let store = crate::open_store(dir.path()).unwrap();
+        let (id, body) = apply_resume(&store, dir.path(), None).unwrap();
+        assert_eq!(id, "b-000001");
+        assert_eq!(body, "the plan body");
+        assert_eq!(store.goal().unwrap(), Some("the item title".to_string()));
+        assert_eq!(store.goal_mode().unwrap(), "plan");
+        assert_eq!(
+            read(dir.path()).active().unwrap().started_goal_at,
+            store.meta_timestamp("goal_set_at").unwrap(),
+            "the D5a link must be re-established by the resume"
+        );
+        // The prod's cache is rebuilt too, or the resumed item would be
+        // prodded on today's global counts.
+        assert_eq!(
+            store.get_meta(META_ACTIVE_ITEM).unwrap().as_deref(),
+            Some("b-000001")
+        );
+        assert_eq!(
+            store.meta_timestamp(META_ACTIVE_ITEM_SINCE).unwrap(),
+            store.meta_timestamp("goal_set_at").unwrap()
+        );
+
+        // …and the item now settles normally on the next `goal done`.
+        store
+            .set_meta("goal_done_at", &now_ms().to_string())
+            .unwrap();
+        store.set_meta("goal_summary", "done and dusted").unwrap();
+        assert_eq!(
+            advance_backlog(dir.path(), &store).unwrap(),
+            AdvanceOutcome::Settled {
+                settled: "b-000001".to_string()
+            }
+        );
+        assert_eq!(
+            read(dir.path()).find("b-000001").unwrap().result.as_deref(),
+            Some("done and dusted")
         );
     }
 }
