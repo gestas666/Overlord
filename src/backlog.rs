@@ -114,8 +114,10 @@ pub fn short_backlog_id() -> String {
 }
 
 /// BACK-N10: ids are unique within a file. Checked on the way in (`parse`) AND
-/// on the way out (`save`), so drover can never write a file its own loader
-/// refuses.
+/// on the way out (`save`). Duplicate ids are one of the two things `parse`
+/// refuses; the other is a schema version from the future, which `save` checks
+/// beside this one ([`check_writable`]) — between them, drover can never write
+/// a file its own loader refuses.
 fn check_unique_ids(items: &[Item], path: &Path, verb: &str) -> Result<()> {
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for item in items {
@@ -128,6 +130,23 @@ fn check_unique_ids(items: &[Item], path: &Path, verb: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Everything [`parse`] would refuse, checked on the way out. `parse` rejects a
+/// document whose `version` is newer than this drover understands, so a `save`
+/// that serialised one would produce a file the very next `load` refuses —
+/// wedging the workspace with a file drover itself wrote. Checked before any
+/// filesystem work, so a refused save touches nothing.
+fn check_writable(backlog: &Backlog, path: &Path) -> Result<()> {
+    if backlog.version > SCHEMA_VERSION {
+        bail!(
+            "refusing to write {} at schema version {} — this drover understands \
+             {SCHEMA_VERSION} and could not read it back",
+            path.display(),
+            backlog.version
+        );
+    }
+    check_unique_ids(&backlog.items, path, "save")
 }
 
 /// Parse a backlog document. Blank content is an empty backlog; anything that
@@ -179,11 +198,18 @@ fn lock_path(workspace: &Path) -> PathBuf {
 ///
 /// The lockfile is advisory and best-effort: `create_new` makes *acquisition*
 /// atomic, and breaking a stale lock cannot be made atomic with `std::fs`
-/// alone. What is guaranteed is that **at most one writer's bytes ever reach
-/// `backlog.yml`** — [`save`] revalidates ownership immediately before the
-/// rename and refuses loudly if this guard's lock was broken while the pass was
-/// in flight. A displaced writer loses its work and is told so; it never
-/// silently overwrites a successor's.
+/// alone. [`save`] revalidates ownership immediately before the rename and
+/// refuses loudly if this guard's lock was broken while the pass was in flight,
+/// so a writer displaced before that check loses its work and is told so
+/// instead of overwriting a successor's commit.
+///
+/// That is a bound, not a closure, and this comment must not be read as one:
+/// the check and the rename are two syscalls, so a guard preempted between them
+/// can still land its document over a successor's. What the check buys is that
+/// the exposure shrinks from the whole pass to one scheduling gap. The
+/// precondition underneath is stronger and is the one to design against — see
+/// [`lock`]: displacement is only reachable at all once a holder has held the
+/// lock for longer than [`LOCK_STALE_MS`].
 //
 // DELIBERATE DEVIATION from the P4a Task 2 brief (review round 2, finding 1,
 // `plan_mandated`): the brief pins this struct to `{ workspace, path,
@@ -240,10 +266,12 @@ impl Drop for BacklogGuard {
         //
         // This is compare-then-delete, not an atomic compare-and-delete, so a
         // breaker slipping between the two syscalls can still make a releaser
-        // unlink a successor's lockfile. That residual window is bounded rather
-        // than closed: `save` revalidates ownership before its rename, so the
-        // worst case is a spurious extra acquisition whose commit is refused —
-        // never a silent lost update.
+        // unlink a successor's lockfile. The residual consequence is that the
+        // guard whose lockfile was unlinked loses ITS pass at `save`, while the
+        // writer that acquired into the gap commits normally: the intruder
+        // wins, the incumbent is the one refused. That is a lost pass, not a
+        // lost file — subject to the check-then-rename window documented on
+        // `save`.
         if self.owns_lock() {
             let _ = std::fs::remove_file(&self.path);
         }
@@ -275,19 +303,40 @@ fn lock_token(path: &Path) -> Option<String> {
     (!token.is_empty()).then(|| token.to_string())
 }
 
-/// Age of an existing lockfile in ms: the timestamp its holder wrote on the
-/// first line, falling back to the file's mtime if that line is unreadable —
-/// or absurd.
+/// What [`lock_age`] could work out about an existing lockfile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockAge {
+    /// Age in ms, from the holder's stamp or from mtime.
+    Ms(i64),
+    /// Both the holder's stamp AND the file's mtime are in the future. Neither
+    /// clock is usable, so no age can be computed — and pretending the lock is
+    /// simply young would wedge the backlog forever.
+    FutureDated,
+    /// No stamp and no mtime: the file vanished, or its metadata is unreadable.
+    Unknown,
+}
+
+/// Age of an existing lockfile: the timestamp its holder wrote on the first
+/// line, falling back to the file's mtime if that line is unreadable — or
+/// absurd.
 ///
 /// A holder-written stamp is only trusted when it is not in the future. A
-/// workspace restored from a backup, synced from a host whose clock runs
-/// ahead, or written just before an NTP step-back carries a future stamp,
-/// which yields a negative age that can never exceed [`LOCK_STALE_MS`] — the
-/// lock would wedge the backlog until wall-clock caught up while every error
-/// message claimed the condition was transient. mtime is monotonic with
-/// respect to the local filesystem, so it is the safer authority there.
-fn lock_age_ms(path: &Path) -> Option<i64> {
+/// workspace restored from a backup, synced from a host whose clock runs ahead,
+/// or written just before an NTP step-back carries a future stamp, which yields
+/// a negative age that can never exceed [`LOCK_STALE_MS`] — the lock would
+/// wedge the backlog until wall-clock caught up while every error message
+/// claimed the condition was transient.
+///
+/// mtime is a second, independent witness — not a monotonic one. It is written
+/// from the same wall clock, and every scenario above can deliver a future
+/// mtime too: tar, rsync and file-sync clients all preserve mtimes, and an NTP
+/// step-back leaves every recently written local mtime ahead. So the fallback
+/// gets the same absurdity test as the stamp, and when BOTH are in the future
+/// this reports [`LockAge::FutureDated`] rather than a negative age that
+/// silently wedges the lock.
+fn lock_age(path: &Path) -> LockAge {
     let now = crate::util::now_ms();
+    let mut saw_future = false;
     if let Ok(content) = std::fs::read_to_string(path) {
         if let Some(stamp) = content
             .lines()
@@ -295,16 +344,72 @@ fn lock_age_ms(path: &Path) -> Option<i64> {
             .and_then(|line| line.trim().parse::<i64>().ok())
         {
             if now - stamp >= 0 {
-                return Some(now - stamp);
+                return LockAge::Ms(now - stamp);
             }
+            saw_future = true;
         }
     }
-    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
-    let ms = modified
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_millis() as i64;
-    Some(now - ms)
+    let modified = std::fs::metadata(path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| now - d.as_millis() as i64);
+    match modified {
+        Some(age) if age >= 0 => LockAge::Ms(age),
+        Some(_) => LockAge::FutureDated,
+        None if saw_future => LockAge::FutureDated,
+        None => LockAge::Unknown,
+    }
+}
+
+/// Unlink a lockfile judged stale.
+///
+/// `NotFound` is success, not failure: it means another breaker unlinked the
+/// same stale lockfile first, which is a benign lost race — hard-failing there
+/// would tell the operator to hand-delete a file that does not exist. Any other
+/// error IS permanent and operator-fixable (a read-only `.drover/locks`, an
+/// immutable flag), and must never be reported as contention.
+fn break_stale_lock(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| {
+            format!(
+                "backlog lock {} is stale but could not be removed; \
+                 delete it by hand and retry",
+                path.display()
+            )
+        }),
+    }
+}
+
+/// The error [`lock`] returns when its retry budget is spent.
+///
+/// Three distinct operator stories, and conflating them wastes the operator's
+/// time: a lock we broke that keeps being retaken is not a live holder, and a
+/// live holder can usually be named by the pid on line 2 of its lockfile.
+fn lock_exhausted(path: &Path, broke_stale: bool) -> anyhow::Error {
+    if broke_stale {
+        return anyhow::anyhow!(
+            "a stale backlog lock was broken but {} was immediately retaken; retry in a moment",
+            path.display()
+        );
+    }
+    let held_by = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|c| c.lines().nth(1).map(|line| line.trim().to_string()))
+        .filter(|pid| !pid.is_empty());
+    match held_by {
+        Some(pid) => anyhow::anyhow!(
+            "backlog is locked by another drover process (pid {pid}, {}); \
+             if no drover is running, delete that file",
+            path.display()
+        ),
+        None => anyhow::anyhow!(
+            "backlog is locked by another drover process ({}); retry in a moment",
+            path.display()
+        ),
+    }
 }
 
 /// Acquire the workspace's backlog lock.
@@ -327,6 +432,15 @@ fn lock_age_ms(path: &Path) -> Option<i64> {
 /// most one of them return a guard *for that round*, and [`save`]'s ownership
 /// revalidation is what makes the data safe regardless. This function does not
 /// promise absolute mutual exclusion, and no comment here should say it does.
+///
+/// It does promise something stronger than that disclaimer suggests, and the
+/// precondition matters more than the disclaimer: displacement is only
+/// reachable once a holder has held the lock longer than [`LOCK_STALE_MS`],
+/// because the only paths that unlink `backlog.lock` are the owner's
+/// token-checked `Drop` and the stale break. A pass that completes inside the
+/// stale window is exactly mutually excluded — keeping critical sections under
+/// that threshold is what makes the residual race unreachable rather than
+/// merely narrow.
 pub fn lock(workspace: &Path) -> Result<BacklogGuard> {
     let dir = crate::locks_dir(workspace);
     std::fs::create_dir_all(&dir).with_context(|| format!("failed to create {}", dir.display()))?;
@@ -391,25 +505,28 @@ pub fn lock(workspace: &Path) -> Result<BacklogGuard> {
                 // Read the owner token BEFORE measuring the age and confirm the
                 // file did not change underneath: this narrows the break window,
                 // it does not close it. The guarantee that survives a lost race
-                // is enforced in `save`, not here.
+                // is enforced in `save`, not here. The narrowing itself cannot
+                // be unit-tested without a scheduler seam this module does not
+                // have; the phase report records it as unverified rather than
+                // claiming a test covers it.
                 let observed = lock_token(&path);
-                let stale = lock_age_ms(&path).is_some_and(|age| age > LOCK_STALE_MS);
+                let age = lock_age(&path);
+                if age == LockAge::FutureDated {
+                    // Neither the holder's stamp nor the mtime is usable, so
+                    // staleness cannot be decided and the lock would never be
+                    // broken. That is permanent and operator-fixable, and it is
+                    // NOT contention: say so instead of looping.
+                    bail!(
+                        "backlog lock {} is timestamped in the future — clock skew or a \
+                         restored backup; delete it by hand",
+                        path.display()
+                    );
+                }
+                let stale = matches!(age, LockAge::Ms(age) if age > LOCK_STALE_MS);
                 if stale && lock_token(&path) == observed {
                     // A crashed writer never removes its lockfile; breaking it
                     // is the only way a herd recovers without the operator.
-                    // A break that CANNOT happen is a permanent, operator-fixable
-                    // filesystem condition — never report it as contention.
-                    if let Err(e) = std::fs::remove_file(&path) {
-                        if e.kind() != std::io::ErrorKind::NotFound {
-                            return Err(e).with_context(|| {
-                                format!(
-                                    "backlog lock {} is stale but could not be removed; \
-                                     delete it by hand and retry",
-                                    path.display()
-                                )
-                            });
-                        }
-                    }
+                    break_stale_lock(&path)?;
                     broke_stale = true;
                     continue;
                 }
@@ -423,29 +540,7 @@ pub fn lock(workspace: &Path) -> Result<BacklogGuard> {
         }
     }
 
-    // Distinguish the two exhaustion cases: a lock that keeps being retaken
-    // after we broke it is a different operator story from a live holder.
-    if broke_stale {
-        bail!(
-            "a stale backlog lock was broken but {} was immediately retaken; retry in a moment",
-            path.display()
-        );
-    }
-    let held_by = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|c| c.lines().nth(1).map(|line| line.trim().to_string()))
-        .filter(|pid| !pid.is_empty());
-    match held_by {
-        Some(pid) => bail!(
-            "backlog is locked by another drover process (pid {pid}, {}); \
-             if no drover is running, delete that file",
-            path.display()
-        ),
-        None => bail!(
-            "backlog is locked by another drover process ({}); retry in a moment",
-            path.display()
-        ),
-    }
+    Err(lock_exhausted(&path, broke_stale))
 }
 
 /// Read the backlog. An absent file is an empty backlog, so a workspace that
@@ -521,17 +616,25 @@ fn sweep_stale_temps(dir: &Path) {
 /// release the pass's lock on drop (D9). The `&BacklogGuard` parameter is the
 /// compile-time proof that the caller already holds it.
 ///
-/// Rejects duplicate ids before touching the filesystem (BACK-N10), so drover
-/// can never write a file its own `load` refuses.
+/// Rejects duplicate ids and a schema version its own `load` would refuse
+/// before touching the filesystem (BACK-N10), so drover can never write a file
+/// it cannot read back.
 ///
 /// Refuses to commit at all if this guard's lock was broken as stale while the
-/// pass was in flight. That check, not the lockfile, is what makes **at most
-/// one writer's bytes ever reach `backlog.yml`** true (BACK-N05): a displaced
-/// writer loses its work and is told so, loudly and retryably, instead of
-/// renaming a stale document over its successor's commit.
+/// pass was in flight. That check, not the lockfile, is what keeps a displaced
+/// writer from renaming a stale document over its successor's commit
+/// (BACK-N05): it loses its work and is told so, loudly and retryably.
+///
+/// The check and the rename are two syscalls and nothing fuses them, so this
+/// bounds the exposure rather than closing it: a guard preempted between the
+/// check and the rename can still overwrite a successor's commit. What the
+/// check buys is that the window shrinks from the whole pass to one scheduling
+/// gap, and that a guard displaced before the check fails loudly. The window is
+/// unreachable altogether while no pass holds the lock longer than
+/// [`LOCK_STALE_MS`] (see [`lock`]).
 pub fn save(guard: &BacklogGuard, backlog: &Backlog) -> Result<()> {
     let path = backlog_path(&guard.workspace);
-    check_unique_ids(&backlog.items, &path, "save")?;
+    check_writable(backlog, &path)?;
     let dir = path.parent().unwrap_or(&guard.workspace).to_path_buf();
     std::fs::create_dir_all(&dir).with_context(|| format!("failed to create {}", dir.display()))?;
     sweep_stale_temps(&dir);
@@ -558,11 +661,28 @@ pub fn save(guard: &BacklogGuard, backlog: &Backlog) -> Result<()> {
     // while this pass was in flight would otherwise rename a stale document
     // over everything its successor committed — a clean, silent, undetectable
     // lost update. Fail loudly instead; the caller can retry from a fresh load.
+    //
+    // This is check-then-rename: two syscalls, nothing fusing them. A guard
+    // preempted between them can still land its document over a successor's.
+    // The check narrows that from the whole pass to one scheduling gap; the
+    // stale window is what makes it unreachable (see `lock`).
     if !guard.owns_lock() {
         let _ = std::fs::remove_file(&tmp);
+        // Two distinct states make `owns_lock` false, and reporting the wrong
+        // one sends the operator looking for a process that does not exist:
+        // the lockfile now carries a successor's token (a real stale break), or
+        // it is simply gone (drover's own contention message tells operators to
+        // delete it by hand). Read once more to say which actually happened.
+        if guard.path.exists() {
+            bail!(
+                "the backlog lock {} was broken as stale while this pass was in flight; \
+                 nothing was written — retry",
+                guard.path.display()
+            );
+        }
         bail!(
-            "the backlog lock {} was broken as stale while this pass was in flight; \
-             nothing was written — retry",
+            "the backlog lock {} no longer exists — it was removed while this pass was \
+             in flight; nothing was written — retry",
             guard.path.display()
         );
     }
@@ -883,6 +1003,14 @@ items:
             err.to_string().contains("backlog.lock"),
             "must name the lockfile, got: {err}"
         );
+        // Line 2 of the lockfile is the holder's pid, and naming it is the
+        // whole point of writing it: "some other drover" sends the operator
+        // hunting, "pid 41234" does not. Both bail arms contain "backlog.lock",
+        // so only this assertion tells them apart.
+        assert!(
+            err.to_string().contains(&std::process::id().to_string()),
+            "must name the holding pid, got: {err}"
+        );
 
         drop(held);
         assert!(
@@ -1017,6 +1145,19 @@ items:
         assert!(ok, "touch must back-date {}", path.display());
     }
 
+    /// The mirror of [`backdate`]: an mtime in the future, as a restored
+    /// backup, an rsync from a clock-ahead host or an NTP step-back leaves.
+    #[cfg(unix)]
+    fn future_date(path: &Path) {
+        let ok = std::process::Command::new("touch")
+            .args(["-t", "209901010000"])
+            .arg(path)
+            .status()
+            .expect("touch")
+            .success();
+        assert!(ok, "touch must future-date {}", path.display());
+    }
+
     /// Decision item 3: a guard whose lock was broken as stale must NOT rename
     /// its temp over the successor's committed `backlog.yml`. It must fail
     /// loudly and leave the file exactly as the successor wrote it.
@@ -1085,14 +1226,36 @@ items:
         let ws = tmp_workspace();
         let dir = crate::locks_dir(ws.path());
         std::fs::create_dir_all(&dir).unwrap();
+
+        // Root — and most root-by-default CI containers — has DAC_OVERRIDE, so
+        // a 0o555 directory does not actually block unlink there and `lock`
+        // would succeed. Probe the assumption instead of asserting against it,
+        // so the failure is never "unwrap_err on an Ok value" pointing at the
+        // wrong property.
+        let probe = dir.join("probe");
+        std::fs::write(&probe, "").unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let unlink_is_blocked = std::fs::remove_file(&probe).is_err();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_file(&probe);
+        if !unlink_is_blocked {
+            eprintln!("skipped: this user can unlink inside a 0o555 directory (root?)");
+            return;
+        }
+
         let path = lock_path(ws.path());
         let old = crate::util::now_ms() - LOCK_STALE_MS - 5_000;
         std::fs::write(&path, format!("{old}\n999999\n999999-1-0\n")).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
 
-        let err = lock(ws.path()).unwrap_err();
-        let msg = format!("{err:#}");
+        // Restore BEFORE asserting: an assertion that panics between the two
+        // chmods would leave the TempDir unwritable.
+        let outcome = lock(ws.path());
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let msg = format!(
+            "{:#}",
+            outcome.expect_err("a stale lock that cannot be removed must fail")
+        );
 
         assert!(
             msg.contains("could not be removed") && msg.contains("backlog.lock"),
@@ -1118,7 +1281,7 @@ items:
         backdate(&path);
 
         assert!(
-            lock_age_ms(&path).is_some_and(|age| age > LOCK_STALE_MS),
+            matches!(lock_age(&path), LockAge::Ms(age) if age > LOCK_STALE_MS),
             "a future stamp must fall through to mtime"
         );
         let guard = lock(ws.path()).unwrap();
@@ -1126,6 +1289,40 @@ items:
             guard.broke_stale(),
             "a future-stamped lock must be breakable"
         );
+    }
+
+    /// The other half of decision item 6, which the mtime fallback does NOT
+    /// solve: mtime is written from the same wall clock, and every scenario the
+    /// fallback exists for — a restored backup, an rsync from a fast host, an
+    /// NTP step-back — delivers a future mtime too. A negative age is never
+    /// greater than LOCK_STALE_MS, so the lock would wedge the workspace
+    /// forever while the message called it contention.
+    #[test]
+    #[cfg(unix)]
+    fn a_future_mtimed_lock_is_a_loud_clock_skew_error() {
+        let ws = tmp_workspace();
+        std::fs::create_dir_all(crate::locks_dir(ws.path())).unwrap();
+        let path = lock_path(ws.path());
+        let future = crate::util::now_ms() + 86_400_000;
+        std::fs::write(&path, format!("{future}\n999999\n999999-1-0\n")).unwrap();
+        future_date(&path);
+
+        assert_eq!(
+            lock_age(&path),
+            LockAge::FutureDated,
+            "both clocks are unusable — this must not read as a young lock"
+        );
+        let err = lock(ws.path()).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("timestamped in the future") && msg.contains("delete it by hand"),
+            "must name clock skew and the manual fix, got: {msg}"
+        );
+        assert!(
+            !msg.contains("retry in a moment") && !msg.contains("locked by another drover"),
+            "a permanently wedged lock must not be reported as contention, got: {msg}"
+        );
+        assert!(path.exists(), "a skewed lock must not be silently unlinked");
     }
 
     /// The `lock_age_ms` mtime fallback, which no test exercised: a writer
@@ -1141,7 +1338,7 @@ items:
         backdate(&path);
 
         assert!(
-            lock_age_ms(&path).is_some_and(|age| age > LOCK_STALE_MS),
+            matches!(lock_age(&path), LockAge::Ms(age) if age > LOCK_STALE_MS),
             "an unparseable stamp must fall through to mtime"
         );
         let guard = lock(ws.path()).unwrap();
@@ -1166,8 +1363,84 @@ items:
             "a displaced guard does not own the lock"
         );
 
+        // An absent or blank third line is deliberately `None`, not `Some("")`:
+        // pre-token and fixture-written lockfiles must not alias each other by
+        // both carrying the empty token. Without this, two such lockfiles
+        // compare equal and a guard would "own" a lockfile it never wrote.
+        std::fs::write(&path, "1\n2\n\n").unwrap();
+        assert!(lock_token(&path).is_none(), "a blank token line is None");
+        assert!(
+            !guard.owns_lock(),
+            "a tokenless lockfile is owned by nobody"
+        );
+        std::fs::write(&path, "1\n2\n   \n").unwrap();
+        assert!(
+            lock_token(&path).is_none(),
+            "a whitespace token line is None"
+        );
+        assert!(
+            !guard.owns_lock(),
+            "a tokenless lockfile is owned by nobody"
+        );
+        std::fs::write(&path, "1\n2\n").unwrap();
+        assert!(lock_token(&path).is_none(), "a missing token line is None");
+
         std::fs::remove_file(&path).unwrap();
         assert!(!guard.owns_lock(), "a vanished lock is not owned either");
+    }
+
+    /// Decision item 5's tolerated case, which no test reached through `lock`:
+    /// another breaker unlinking the same stale lockfile first is a benign lost
+    /// race, not a filesystem fault. Reporting it would tell the operator to
+    /// hand-delete a file that is already gone.
+    #[test]
+    fn a_lock_already_removed_by_another_breaker_is_not_an_error() {
+        let ws = tmp_workspace();
+        std::fs::create_dir_all(crate::locks_dir(ws.path())).unwrap();
+        break_stale_lock(&lock_path(ws.path())).expect("NotFound must be tolerated");
+
+        let path = lock_path(ws.path());
+        std::fs::write(&path, "1\n2\n3\n").unwrap();
+        break_stale_lock(&path).expect("an existing lockfile must be removed");
+        assert!(!path.exists(), "the break must actually unlink it");
+    }
+
+    /// The three exhaustion stories `lock` can tell. Only the live-holder arm
+    /// is reachable end-to-end without a second process, so the message
+    /// construction is asserted directly.
+    #[test]
+    fn lock_exhaustion_distinguishes_its_three_operator_stories() {
+        let ws = tmp_workspace();
+        std::fs::create_dir_all(crate::locks_dir(ws.path())).unwrap();
+        let path = lock_path(ws.path());
+        std::fs::write(&path, "1\n41234\ntok-1\n").unwrap();
+
+        // Broken-then-retaken is NOT a live holder: never name a pid we no
+        // longer believe in, and never tell the operator to delete a lockfile
+        // that a live writer has since created.
+        let broke = lock_exhausted(&path, true).to_string();
+        assert!(
+            broke.contains("broken but") && broke.contains("immediately retaken"),
+            "a retaken break must say so, got: {broke}"
+        );
+        assert!(
+            !broke.contains("41234"),
+            "must not attribute the lock to the pid it broke, got: {broke}"
+        );
+
+        let held = lock_exhausted(&path, false).to_string();
+        assert!(
+            held.contains("pid 41234") && held.contains("delete that file"),
+            "a live holder must be named by pid, got: {held}"
+        );
+
+        // A lockfile with no pid line: no invented attribution.
+        std::fs::write(&path, "1\n").unwrap();
+        let anon = lock_exhausted(&path, false).to_string();
+        assert!(
+            anon.contains("another drover process") && !anon.contains("pid "),
+            "an unattributable lock must not claim a pid, got: {anon}"
+        );
     }
 
     /// Decision item 7: a temp orphaned by a killed writer must not accumulate
@@ -1185,8 +1458,22 @@ items:
         backdate(&old_orphan);
         let fresh_orphan = dir.join(format!("{BACKLOG_FILE}.5678-2-0.tmp"));
         std::fs::write(&fresh_orphan, "fresh").unwrap();
+
+        // Both halves of the name filter must be load-bearing, and only a
+        // BACK-DATED bystander proves it: a fresh one is protected by the age
+        // floor alone, so the filter could be deleted outright and this test
+        // would stay green. `.drover/herd.db` is exactly the long-lived file
+        // whose mtime is routinely older than LOCK_STALE_MS in production —
+        // a widened filter would delete the herd database on the first
+        // `backlog add`.
         let unrelated = dir.join("herd.db");
         std::fs::write(&unrelated, "keep me").unwrap();
+        backdate(&unrelated);
+        // Matches the `backlog.yml.` prefix but is not a temp: this is what
+        // makes the `.tmp` suffix half of the filter load-bearing.
+        let sibling = dir.join(format!("{BACKLOG_FILE}.bak"));
+        std::fs::write(&sibling, "hand-made backup").unwrap();
+        backdate(&sibling);
 
         save(
             &guard,
@@ -1202,6 +1489,15 @@ items:
         assert!(
             unrelated.exists(),
             "the sweep must touch only backlog temps"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&unrelated).unwrap(),
+            "keep me",
+            "the sweep must not touch the herd database"
+        );
+        assert!(
+            sibling.exists(),
+            "a non-temp backlog.yml sibling must survive the sweep"
         );
         assert!(
             !save_tmp_path(&guard).exists(),
@@ -1246,8 +1542,14 @@ items:
     /// file at a path `save` cannot produce and asserted things `load` alone
     /// already guaranteed, so it passed even against a `save` rewritten to
     /// truncate `backlog.yml` in place. It now forces `save` to fail *while
-    /// writing its temp* and asserts the committed file is byte-identical —
-    /// which only a temp-then-rename implementation can satisfy.
+    /// writing its temp* and asserts the committed file is byte-identical: an
+    /// implementation that writes directly to `backlog.yml` fails this.
+    ///
+    /// That discriminates against an in-place truncating write and nothing
+    /// else — a `copy(tmp, path)` + `remove_file(tmp)` commit passes it while
+    /// still truncating the real file mid-write. BACK-N05's actual atomicity
+    /// requirement is asserted by
+    /// [`a_commit_swaps_the_inode_so_it_is_a_rename_not_a_copy`].
     #[test]
     fn an_orphaned_temp_file_leaves_the_real_backlog_intact() {
         let ws = tmp_workspace();
@@ -1287,6 +1589,142 @@ items:
         assert!(
             !save_tmp_path(&guard).exists(),
             "a committed save leaves no temp behind"
+        );
+    }
+
+    /// BACK-N05's atomicity requirement, which nothing in the phase asserted: a
+    /// killed writer must leave the old file or the new one, never a truncated
+    /// one. Only a rename can satisfy that, and a rename swaps the inode while
+    /// every in-place commit (`copy`, truncate-then-write) keeps it. One
+    /// assertion, and it kills them all.
+    #[test]
+    #[cfg(unix)]
+    fn a_commit_swaps_the_inode_so_it_is_a_rename_not_a_copy() {
+        use std::os::unix::fs::MetadataExt;
+        let ws = tmp_workspace();
+        let guard = lock(ws.path()).unwrap();
+        let path = backlog_path(ws.path());
+        let mut backlog = Backlog {
+            version: SCHEMA_VERSION,
+            items: vec![item("b-ino001", Status::Pending)],
+        };
+        save(&guard, &backlog).unwrap();
+        let before = std::fs::metadata(&path).unwrap().ino();
+
+        backlog.items.push(item("b-ino002", Status::Pending));
+        save(&guard, &backlog).unwrap();
+        let after = std::fs::metadata(&path).unwrap().ino();
+
+        assert_ne!(
+            before, after,
+            "a commit must REPLACE backlog.yml by rename; an unchanged inode \
+             means the bytes were written into the live file, which a crash \
+             would leave truncated"
+        );
+        assert_eq!(load(&guard).unwrap().items.len(), 2);
+    }
+
+    /// Decision item 7's other two cleanup paths. The ownership-refusal path is
+    /// covered by `a_displaced_writer_refuses_to_commit_and_says_so`; this is
+    /// the rename path, where the temp write SUCCEEDS and only the commit
+    /// fails. Without it, deleting `save`'s `remove_file` on that arm reopens
+    /// unbounded orphan accumulation with the whole suite still green.
+    #[test]
+    fn a_save_whose_rename_fails_still_removes_its_temp() {
+        let ws = tmp_workspace();
+        let guard = lock(ws.path()).unwrap();
+        let path = backlog_path(ws.path());
+
+        // A non-empty DIRECTORY where backlog.yml belongs: `File::create` on
+        // the temp still succeeds, `write_all`/`sync_all` still succeed, and
+        // only `rename(file → dir)` fails. No other trap reaches this arm.
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("occupant"), "in the way").unwrap();
+
+        let err = save(
+            &guard,
+            &Backlog {
+                version: SCHEMA_VERSION,
+                items: vec![item("b-ren001", Status::Pending)],
+            },
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("failed to commit"),
+            "must fail at the commit, not earlier, got: {err:#}"
+        );
+        assert!(
+            !save_tmp_path(&guard).exists(),
+            "a save whose rename failed must not leave its temp behind"
+        );
+    }
+
+    /// `save`'s refusal must not diagnose a cause it did not observe.
+    /// `owns_lock` is false for two different states, and drover's own
+    /// contention message tells operators to delete the lockfile by hand — so
+    /// "broken as stale" sends an operator who followed that advice looking for
+    /// a second drover process that does not exist.
+    #[test]
+    fn a_removed_lockfile_is_reported_as_removed_not_as_a_stale_break() {
+        let ws = tmp_workspace();
+        let guard = lock(ws.path()).unwrap();
+        std::fs::remove_file(lock_path(ws.path())).unwrap();
+
+        let err = save(
+            &guard,
+            &Backlog {
+                version: SCHEMA_VERSION,
+                items: vec![item("b-gon001", Status::Pending)],
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("no longer exists") && err.contains("nothing was written"),
+            "must report the lockfile as removed, got: {err}"
+        );
+        assert!(
+            !err.contains("broken as stale"),
+            "must not claim a stale break that never happened, got: {err}"
+        );
+        assert!(
+            !backlog_path(ws.path()).exists(),
+            "a refused save must still write nothing"
+        );
+        assert!(
+            !save_tmp_path(&guard).exists(),
+            "a refused save must not leave its temp behind"
+        );
+    }
+
+    /// `check_unique_ids`'s doc claims drover can never write a file its own
+    /// loader refuses. `parse` refuses two things, so `save` must check both:
+    /// a future schema version round-trips into a `load` failure that wedges
+    /// the workspace with a file drover itself produced.
+    #[test]
+    fn save_refuses_a_schema_version_its_own_loader_would_refuse() {
+        let ws = tmp_workspace();
+        let guard = lock(ws.path()).unwrap();
+        let err = save(
+            &guard,
+            &Backlog {
+                version: SCHEMA_VERSION + 1,
+                items: vec![item("b-ver001", Status::Pending)],
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains(&(SCHEMA_VERSION + 1).to_string()),
+            "must name the version it refused, got: {err}"
+        );
+        assert!(
+            !backlog_path(ws.path()).exists(),
+            "a refused save must not write anything"
+        );
+        assert!(
+            !save_tmp_path(&guard).exists(),
+            "a refused save must not leave a temp behind"
         );
     }
 }
