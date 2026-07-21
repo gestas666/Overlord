@@ -160,8 +160,13 @@ fn check_unique_ids(items: &[Item], path: &Path, verb: &str) -> Result<()> {
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for item in items {
         if !seen.insert(item.id.as_str()) {
+            // BACK-N13: `backlog rm <id>` is what an operator would reach for
+            // to delete the copy, and it loads the file first like every other
+            // verb, so it cannot run. Name the hand edit instead.
             bail!(
-                "duplicate backlog id {} in {} — ids must be unique ({verb})",
+                "duplicate backlog id {} in {} — ids must be unique; edit the file and \
+                 give one of them a different id or delete it (no drover verb can fix \
+                 this, they all have to load the file first) ({verb})",
                 item.id,
                 path.display()
             );
@@ -1168,6 +1173,18 @@ items:
             "must name the file, got: {msg}"
         );
         assert!(msg.contains("(load)"), "must say which side refused: {msg}");
+        // BACK-N13, the same dead end `check_single_active` names: `rm` is the
+        // verb an operator would reach for to delete the duplicate, and it —
+        // like every other verb — loads the file first, so it cannot run. The
+        // message must send them to the file.
+        assert!(
+            msg.contains("edit the file"),
+            "must name a reachable remedy, got: {msg}"
+        );
+        assert!(
+            msg.contains("load the file first"),
+            "must say why no verb can do it for them, got: {msg}"
+        );
     }
 
     #[test]
