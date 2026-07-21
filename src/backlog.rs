@@ -476,6 +476,43 @@ fn save_tmp_path(guard: &BacklogGuard) -> PathBuf {
     backlog_path(&guard.workspace).with_file_name(format!("{BACKLOG_FILE}.{}.tmp", guard.token))
 }
 
+/// Remove `backlog.yml.*.tmp` siblings older than [`LOCK_STALE_MS`].
+///
+/// A per-guard temp name is never reused, so a writer killed between
+/// `File::create` and the rename leaves an orphan that nothing would ever clean
+/// — 200 crashed sessions leave 200 full copies of the backlog in `.drover/`,
+/// invisible because the directory is gitignored. The age floor is what makes
+/// this safe next to a concurrent writer: a temp younger than the stale window
+/// may belong to a live `save`, and the caller's guard already proves the
+/// common case is exclusive. Best-effort throughout — a sweep that fails must
+/// never fail the write it precedes.
+fn sweep_stale_temps(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let prefix = format!("{BACKLOG_FILE}.");
+    let now = crate::util::now_ms();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.starts_with(&prefix) || !name.ends_with(".tmp") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let age = meta
+            .modified()
+            .ok()
+            .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| now - d.as_millis() as i64);
+        if age.is_some_and(|age| age > LOCK_STALE_MS) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Write the backlog by atomic temp+rename, so a killed writer leaves either
 /// the previous file or the new one, never a truncated one (BACK-N05).
 ///
@@ -497,6 +534,7 @@ pub fn save(guard: &BacklogGuard, backlog: &Backlog) -> Result<()> {
     check_unique_ids(&backlog.items, &path, "save")?;
     let dir = path.parent().unwrap_or(&guard.workspace).to_path_buf();
     std::fs::create_dir_all(&dir).with_context(|| format!("failed to create {}", dir.display()))?;
+    sweep_stale_temps(&dir);
 
     let yaml = serde_yaml::to_string(backlog).context("failed to serialize backlog")?;
     let tmp = save_tmp_path(guard);
@@ -1071,6 +1109,45 @@ items:
 
         std::fs::remove_file(&path).unwrap();
         assert!(!guard.owns_lock(), "a vanished lock is not owned either");
+    }
+
+    /// Decision item 7: a temp orphaned by a killed writer must not accumulate
+    /// forever — `save` sweeps siblings older than LOCK_STALE_MS.
+    #[test]
+    #[cfg(unix)]
+    fn save_sweeps_stale_orphan_temp_files() {
+        let ws = tmp_workspace();
+        let guard = lock(ws.path()).unwrap();
+        let dir = backlog_path(ws.path()).parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let old_orphan = dir.join(format!("{BACKLOG_FILE}.1234-1-0.tmp"));
+        std::fs::write(&old_orphan, "stale").unwrap();
+        backdate(&old_orphan);
+        let fresh_orphan = dir.join(format!("{BACKLOG_FILE}.5678-2-0.tmp"));
+        std::fs::write(&fresh_orphan, "fresh").unwrap();
+        let unrelated = dir.join("herd.db");
+        std::fs::write(&unrelated, "keep me").unwrap();
+
+        save(
+            &guard,
+            &Backlog {
+                version: SCHEMA_VERSION,
+                items: vec![item("b-swp001", Status::Pending)],
+            },
+        )
+        .unwrap();
+
+        assert!(!old_orphan.exists(), "a stale orphan temp must be swept");
+        assert!(fresh_orphan.exists(), "a live writer's temp must survive");
+        assert!(
+            unrelated.exists(),
+            "the sweep must touch only backlog temps"
+        );
+        assert!(
+            !save_tmp_path(&guard).exists(),
+            "a successful save must leave no temp of its own"
+        );
     }
 
     #[test]
