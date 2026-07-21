@@ -303,6 +303,16 @@ const LOCK_FILE: &str = "backlog.lock";
 /// Retry budget while another writer holds the lock: 50 × 20ms ≈ 1s.
 const LOCK_ATTEMPTS: u32 = 50;
 const LOCK_RETRY_MS: u64 = 20;
+/// How far ahead of the reader a lockfile's own timestamps may sit before
+/// [`lock_age`] calls the clocks unusable.
+///
+/// Not a fudge factor for skew: it is the slack between two processes writing
+/// and reading the same wall clock across a scheduling gap, a filesystem's
+/// mtime rounding, and the millisecond truncation of `now_ms` itself. The real
+/// conditions this guards against — a restored backup, an rsync from a
+/// clock-ahead host, an NTP step-back — are hours or years out, never one
+/// second, so the tolerance costs the genuine detection nothing.
+const LOCK_FUTURE_TOLERANCE_MS: i64 = 1_000;
 
 /// `<workspace>/.drover/backlog.yml`. Always composed internally — never
 /// taken from user input.
@@ -429,6 +439,23 @@ fn lock_token(path: &Path) -> Option<String> {
     (!token.is_empty()).then(|| token.to_string())
 }
 
+/// Whether an existing lockfile carries a body at all.
+///
+/// This is a strictly weaker question than [`lock_token`], and the difference
+/// is the point. `lock_token` returns `None` for two unrelated situations: a
+/// lockfile whose third line is absent or blank — a pre-token drover or a test
+/// fixture, which is a complete file we simply cannot attribute — and a
+/// lockfile with *no bytes yet*, which is a live holder caught in the window
+/// between its `create_new` and its `write_all`. Only the second is in-flight,
+/// and only the second must never be used as evidence about clocks: an empty
+/// file's sole witness is its mtime, which is by construction the instant a
+/// racing holder created it and can therefore land after a contender's clock
+/// sample. Conflating the two is what made [`lock`] tell operators to
+/// hand-delete a lockfile a live process legitimately held.
+fn lock_body_written(path: &Path) -> bool {
+    matches!(std::fs::read_to_string(path), Ok(c) if !c.trim().is_empty())
+}
+
 /// What [`lock_age`] could work out about an existing lockfile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LockAge {
@@ -460,30 +487,49 @@ enum LockAge {
 /// gets the same absurdity test as the stamp, and when BOTH are in the future
 /// this reports [`LockAge::FutureDated`] rather than a negative age that
 /// silently wedges the lock.
+///
+/// The skew test is about *clocks being wrong*, not about a witness landing a
+/// hair after the observer looked. Two things keep ordinary contention out of
+/// it: the clock is sampled after both reads rather than before, and a witness
+/// up to [`LOCK_FUTURE_TOLERANCE_MS`] ahead is clamped to age 0 instead of
+/// being called absurd. Both are deliberately conservative — the worst a
+/// mis-tolerated witness can do is make a lock look young, which is the
+/// retryable direction; calling a live holder skewed is the direction that
+/// hands the operator a `rm` for a lockfile in use.
 fn lock_age(path: &Path) -> LockAge {
-    let now = crate::util::now_ms();
-    let mut saw_future = false;
-    if let Ok(content) = std::fs::read_to_string(path) {
-        if let Some(stamp) = content
+    let stamp = std::fs::read_to_string(path).ok().and_then(|content| {
+        content
             .lines()
             .next()
             .and_then(|line| line.trim().parse::<i64>().ok())
-        {
-            if now - stamp >= 0 {
-                return LockAge::Ms(now - stamp);
-            }
-            saw_future = true;
-        }
-    }
+    });
     let modified = std::fs::metadata(path)
         .ok()
         .and_then(|meta| meta.modified().ok())
         .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| now - d.as_millis() as i64);
+        .map(|d| d.as_millis() as i64);
+    // Sample the clock AFTER both reads, not before. Sampling first dates the
+    // observer earlier than everything it is about to observe, so a holder that
+    // stamps its lockfile one millisecond into the read window reads back as a
+    // time traveller — and the skew bail is permanent, so that lost race told
+    // the operator to hand-delete a lockfile a live process held.
+    let now = crate::util::now_ms();
+    if let Some(stamp) = stamp {
+        let age = now - stamp;
+        if age >= -LOCK_FUTURE_TOLERANCE_MS {
+            return LockAge::Ms(age.max(0));
+        }
+    }
     match modified {
-        Some(age) if age >= 0 => LockAge::Ms(age),
-        Some(_) => LockAge::FutureDated,
-        None if saw_future => LockAge::FutureDated,
+        Some(mtime) => {
+            let age = now - mtime;
+            if age >= -LOCK_FUTURE_TOLERANCE_MS {
+                LockAge::Ms(age.max(0))
+            } else {
+                LockAge::FutureDated
+            }
+        }
+        None if stamp.is_some() => LockAge::FutureDated,
         None => LockAge::Unknown,
     }
 }
@@ -637,7 +683,16 @@ pub fn lock(workspace: &Path) -> Result<BacklogGuard> {
                 // claiming a test covers it.
                 let observed = lock_token(&path);
                 let age = lock_age(&path);
-                if age == LockAge::FutureDated {
+                // A lockfile that exists with no body at all is not evidence
+                // about anybody's clock — it is a holder caught between its
+                // `create_new` and its `write_all`, and its mtime is that
+                // holder's creation instant. Judging skew from it is judging
+                // incomplete evidence, and the verdict is permanent. Fall
+                // through to the retry instead, which is what contention is.
+                // (An empty lockfile left by a writer that died in that window
+                // still ages by mtime and is still broken as stale — that path
+                // never reaches `FutureDated`.)
+                if age == LockAge::FutureDated && lock_body_written(&path) {
                     // Neither the holder's stamp nor the mtime is usable, so
                     // staleness cannot be decided and the lock would never be
                     // broken. That is permanent and operator-fixable, and it is
@@ -2001,6 +2056,75 @@ items:
             "a permanently wedged lock must not be reported as contention, got: {msg}"
         );
         assert!(path.exists(), "a skewed lock must not be silently unlinked");
+    }
+
+    /// The lost race this lock used to punish permanently: a contender reaches
+    /// the lockfile in the window between a live holder's `create_new` and its
+    /// `write_all`, so the file exists with no body and its only witness is an
+    /// mtime that can sit after the contender's own clock sample. That is
+    /// contention — the retryable story — and must never produce the permanent
+    /// "delete it by hand" verdict, which if obeyed manufactures the two-live-
+    /// writers situation the lock exists to prevent.
+    ///
+    /// The fixture pins the state directly rather than racing for it: an empty
+    /// lockfile whose mtime is unambiguously ahead of now.
+    #[test]
+    #[cfg(unix)]
+    fn a_bodyless_lockfile_is_contention_not_a_skew_bail() {
+        let ws = tmp_workspace();
+        std::fs::create_dir_all(crate::locks_dir(ws.path())).unwrap();
+        let path = lock_path(ws.path());
+        std::fs::write(&path, "").unwrap();
+        future_date(&path);
+        assert_eq!(
+            lock_age(&path),
+            LockAge::FutureDated,
+            "fixture: mtime is the only witness and it is ahead of now"
+        );
+        assert!(
+            !lock_body_written(&path),
+            "fixture: the holder has not written its body yet"
+        );
+
+        let msg = format!(
+            "{:#}",
+            lock(ws.path()).expect_err("a held lockfile must not be acquired")
+        );
+        assert!(
+            !msg.contains("timestamped in the future") && !msg.contains("delete it by hand"),
+            "a body-less lockfile is a live holder mid-write, not clock skew: {msg}"
+        );
+        assert!(
+            msg.contains("locked by another drover"),
+            "must read as contention the caller can retry, got: {msg}"
+        );
+        assert!(
+            path.exists(),
+            "the contended lockfile must be left exactly as its holder left it"
+        );
+    }
+
+    /// The other half of the same lost race, once the holder's body HAS landed:
+    /// its stamp and its mtime are both written a hair after the contender
+    /// sampled its clock. Sampling `now` before the reads made that read as two
+    /// unusable clocks; a holder one millisecond ahead is not a time traveller.
+    #[test]
+    fn a_lockfile_stamped_a_hair_ahead_is_not_clock_skew() {
+        let ws = tmp_workspace();
+        std::fs::create_dir_all(crate::locks_dir(ws.path())).unwrap();
+        let path = lock_path(ws.path());
+        let ahead = crate::util::now_ms() + 5;
+        std::fs::write(&path, format!("{ahead}\n4242\n4242-1-0\n")).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_millis(5))
+            .expect("set mtime");
+        drop(file);
+
+        assert!(
+            matches!(lock_age(&path), LockAge::Ms(age) if (0..LOCK_STALE_MS).contains(&age)),
+            "a holder a few ms ahead is a young lock, got {:?}",
+            lock_age(&path)
+        );
     }
 
     /// The `lock_age_ms` mtime fallback, which no test exercised: a writer
