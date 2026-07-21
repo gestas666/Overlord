@@ -1780,7 +1780,7 @@ fn ask_defaults_to_the_online_orchestrator_and_errors_when_none_is() {
 }
 
 #[test]
-fn inbox_lists_only_unread_questions_for_the_supervisor() {
+fn inbox_lists_only_unanswered_questions_for_the_supervisor() {
     let tmp = tempfile::tempdir().unwrap();
     init_workspace(tmp.path());
     join(tmp.path(), "coder-1", "coder");
@@ -1819,8 +1819,9 @@ fn inbox_lists_only_unread_questions_for_the_supervisor() {
         "broadcast leaked: {stdout}"
     );
 
-    // --json is one object per line, oldest first, and carries all nine
-    // MessageRecord fields — including `kind`, which is the whole of BACK-F13.
+    // --json is one object per line, oldest first, and carries all ten
+    // MessageRecord fields — including `kind`, which is the whole of BACK-F13,
+    // and `answered_at`, which is what BACK-F13a scopes on.
     let out = drover(tmp.path())
         .args(["inbox", "--json"])
         .output()
@@ -1839,11 +1840,27 @@ fn inbox_lists_only_unread_questions_for_the_supervisor() {
     assert!(first["read_at"].is_null());
     assert!(first["task_id"].is_null());
     assert!(first["reply_to"].is_null());
+    assert!(first["answered_at"].is_null());
     assert_eq!(second["content"], "opus or sonnet for the reviewer?");
     assert!(
         second["id"].as_i64().unwrap() > first["id"].as_i64().unwrap(),
         "oldest first: {stdout}"
     );
+
+    // …and the scoping column is `answered_at`: answering the first drops it
+    // from the inbox, and only answering does (BACK-F13a — `read_at` is set
+    // independently by delivery and never closes a question).
+    let first_id = first["id"].as_i64().unwrap().to_string();
+    drover(tmp.path())
+        .args(["reply", &first_id, "behind a flag"])
+        .assert()
+        .success();
+    drover(tmp.path())
+        .args(["inbox"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("flag or block?").not())
+        .stdout(predicate::str::contains("opus or sonnet for the reviewer?"));
 }
 
 #[test]

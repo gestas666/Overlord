@@ -759,8 +759,13 @@ impl Store {
     /// concurrent `drover reply`s cannot both deliver an answer, and a caller
     /// that fails partway (`require_active_agent` on a departed asker) leaves
     /// the question open with no orphaned answer. `BEGIN IMMEDIATE` is
-    /// required, not decorative: a DEFERRED read-then-write under WAL fails
-    /// with SQLITE_BUSY_SNAPSHOT, which the busy handler does not retry.
+    /// required, not decorative — but not for the reason it would be in a
+    /// read-then-write body: this transaction's FIRST statement is the
+    /// `UPDATE`, so it takes no read snapshot to be invalidated. It is required
+    /// because the write lock has to be held across everything that FOLLOWS the
+    /// stamp — the `require_active_agent` read, the delivery and the event —
+    /// which is exactly `ImmediateTx`'s general contract (see its own doc,
+    /// `store.rs:92-95`) and what makes the rollback all-or-nothing.
     ///
     /// What it does NOT guard: `kind`, `to_agent` and `from_agent` are read by
     /// the caller outside this transaction. They are immutable after insert —
@@ -1635,8 +1640,10 @@ mod store_p4a_tests {
         )
         .unwrap();
         // An @all broadcast lands on `drover` as a note → excluded (BACK-F13:
-        // the orchestrator doctrine broadcasts at every goal completion and
-        // nothing ever drains the supervisor mailbox).
+        // the orchestrator doctrine broadcasts at every goal completion). The
+        // kind scoping is what excludes it: the supervisor's mailbox IS
+        // drainable — `drover receive drover` reads it — so an unscoped inbox
+        // would show one such note per completed item until somebody did.
         s.broadcast_message("coder-1", "goal complete").unwrap();
         // A question addressed to somebody else → excluded.
         s.send_message(
