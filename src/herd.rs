@@ -435,7 +435,13 @@ pub struct Herder {
     pub workspace: PathBuf,
     pub host: Option<Box<dyn PaneHost>>,
     pub policy: Policy,
-    all_done_notified: bool,
+    /// The settle prod's latch for the NO-ACTIVE-ITEM case only (A4/BACK-N02).
+    /// While a backlog item is active the latch is `meta[settle_prodded_for]`,
+    /// which two concurrent supervisors share and which re-arms per item; with
+    /// no item active the prod must behave exactly as pre-P4a drover did,
+    /// including re-prodding after a supervisor restart — which only a process
+    /// field reproduces. Never read or written on the active-item path.
+    settle_prodded_without_item: bool,
     #[cfg(feature = "telemetry")]
     exporter: Option<crate::telemetry::Exporter>,
 }
@@ -468,7 +474,7 @@ impl Herder {
                 loop_break_after: cfg.loop_break_after,
                 momentum_cooldown_ms: cfg.momentum_cooldown_s * 1000,
             },
-            all_done_notified: false,
+            settle_prodded_without_item: false,
             #[cfg(feature = "telemetry")]
             exporter,
         }
@@ -611,35 +617,74 @@ impl Herder {
         }
 
         // 3. All tasks settled → remind the orchestrator to close the goal out.
-        if !self.all_done_notified {
-            if let (Ok(counts), Ok(goal), Ok(done_at)) = (
-                store.task_counts(),
-                store.goal(),
-                store.meta_timestamp("goal_done_at"),
+        //    Two changes from the pre-P4a one-shot (BACK-F17). While an item is
+        //    active the test counts only tasks created since that item was
+        //    briefed — the global counts would call a fresh item settled the
+        //    instant it starts — and the latch lives in meta, so it re-arms for
+        //    every item and two concurrent supervisors agree on it. With NO
+        //    active item both halves revert to today's behaviour exactly
+        //    (global counts, process-scoped one-shot), which is what BACK-N02
+        //    requires; the meta latch is never consulted there.
+        //
+        //    Whether an item is active is read from meta, written under the
+        //    backlog lock by `advance_backlog`. This pass must not take that
+        //    lock: it runs every 5-15s, and a contended read would fall back to
+        //    global counts and fire the premature prod this block exists to
+        //    prevent. An absent cache (e.g. `drover clean` dropped herd.db) is
+        //    safe: the same clean emptied `tasks`, so `total > 0` cannot hold.
+        {
+            let active_item = match (
+                store.get_meta(META_ACTIVE_ITEM).ok().flatten(),
+                store.meta_timestamp(META_ACTIVE_ITEM_SINCE).ok().flatten(),
             ) {
-                if goal.is_some()
-                    && done_at.is_none()
-                    && counts.total > 0
-                    && counts.queued == 0
-                    && counts.claimed == 0
-                    && counts.review == 0
+                (Some(id), Some(since)) => Some((id, since)),
+                _ => None,
+            };
+            let counts = match active_item.as_ref() {
+                Some((_, since)) => store.tasks_created_since(*since),
+                None => store.task_counts(),
+            };
+            let already_prodded = match active_item.as_ref() {
+                Some((id, _)) => store
+                    .get_meta(META_SETTLE_PRODDED_FOR)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|v| v == *id),
+                None => self.settle_prodded_without_item,
+            };
+            if !already_prodded {
+                if let (Ok(counts), Ok(goal), Ok(done_at)) =
+                    (counts, store.goal(), store.meta_timestamp("goal_done_at"))
                 {
-                    if let Some(orchestrator) = self.find_by_role(store, "orchestrator") {
-                        let _ = store.send_message(
-                            SUPERVISOR_ID,
-                            &orchestrator,
-                            "Every task is settled. If the goal is met, run `drover goal done \"<summary>\"` — otherwise assign what's missing.",
-                            KIND_SYSTEM,
-                            None,
-                            None,
+                    if goal.is_some()
+                        && done_at.is_none()
+                        && counts.total > 0
+                        && counts.queued == 0
+                        && counts.claimed == 0
+                        && counts.review == 0
+                    {
+                        if let Some(orchestrator) = self.find_by_role(store, "orchestrator") {
+                            let _ = store.send_message(
+                                SUPERVISOR_ID,
+                                &orchestrator,
+                                "Every task is settled. If the goal is met, run `drover goal done \"<summary>\"` — otherwise assign what's missing.",
+                                KIND_SYSTEM,
+                                None,
+                                None,
+                            );
+                        }
+                        let _ = store.log_event("herd_settled", None, None, None);
+                        actions.push(
+                            "%DROVER-5-SETTLED: all tasks settled; asked orchestrator to close out the goal"
+                                .to_string(),
                         );
+                        match active_item.as_ref() {
+                            Some((id, _)) => {
+                                let _ = store.set_meta(META_SETTLE_PRODDED_FOR, id);
+                            }
+                            None => self.settle_prodded_without_item = true,
+                        }
                     }
-                    let _ = store.log_event("herd_settled", None, None, None);
-                    actions.push(
-                        "%DROVER-5-SETTLED: all tasks settled; asked orchestrator to close out the goal"
-                            .to_string(),
-                    );
-                    self.all_done_notified = true;
                 }
             }
         }
@@ -2284,5 +2329,212 @@ mod backlog_pass_tests {
         let actions = herder.backlog_pass(&store);
         assert_eq!(actions.len(), 1, "{actions:?}");
         assert!(actions[0].contains("BACKLOG"), "{actions:?}");
+    }
+}
+
+#[cfg(test)]
+mod backlog_prod_resume_tests {
+    use super::*;
+    use crate::backlog::{Item, Status};
+    use crate::util::now_ms;
+    use std::path::Path;
+
+    fn ws() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".drover")).unwrap();
+        dir
+    }
+
+    fn item(id: &str, title: &str, body: &str, status: Status) -> Item {
+        Item {
+            id: id.to_string(),
+            title: title.to_string(),
+            body: body.to_string(),
+            mode: "plan".to_string(),
+            status,
+            created_by: SUPERVISOR_ID.to_string(),
+            created_at: now_ms(),
+            started_goal_at: None,
+            completed_at: None,
+            result: None,
+        }
+    }
+
+    fn seed(dir: &Path, items: Vec<Item>) {
+        let guard = crate::backlog::lock(dir).unwrap();
+        let mut backlog = crate::backlog::load(&guard).unwrap();
+        for it in items {
+            backlog.push(it);
+        }
+        crate::backlog::save(&guard, &backlog).unwrap();
+    }
+
+    fn read(dir: &Path) -> crate::backlog::Backlog {
+        let guard = crate::backlog::lock(dir).unwrap();
+        crate::backlog::load(&guard).unwrap()
+    }
+
+    fn crew(store: &Store) {
+        store
+            .register_agent_unique("orchestrator", Some("orchestrator"), None, None)
+            .unwrap();
+        store
+            .register_agent_unique("worker-1", Some("worker"), None, None)
+            .unwrap();
+    }
+
+    /// A task that reaches any terminal state satisfies the settle condition
+    /// (queued/claimed/review all zero with total > 0).
+    fn settled_task(store: &Store, title: &str) {
+        let id = store
+            .create_task("orchestrator", "worker-1", title, "b", 1)
+            .unwrap();
+        store.cancel_task(&id).unwrap();
+    }
+
+    /// T-07e: the moment a fresh item is briefed it has zero tasks of its own,
+    /// while the PREVIOUS item's tasks are all settled. The global counts would
+    /// prod immediately; the per-item scoping must not. The item is driven
+    /// through the real pass, so this also proves the meta cache tick step 3
+    /// reads is actually written (A5 — no lock is taken by the prod).
+    #[test]
+    fn settle_prod_ignores_tasks_created_before_the_active_item() {
+        let dir = ws();
+        let store = crate::open_store(dir.path()).unwrap();
+        crew(&store);
+        settled_task(&store, "the previous item's work");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+
+        seed(
+            dir.path(),
+            vec![item(
+                "b-000010",
+                "fresh item",
+                "fresh body",
+                Status::Pending,
+            )],
+        );
+        let mut herder = Herder::new(dir.path(), None);
+
+        // Tick 1: no goal yet, so step 3 cannot prod; step 5 starts the item.
+        let first = herder.tick(&store);
+        assert!(
+            first.iter().any(|a| a.contains("started b-000010")),
+            "{first:?}"
+        );
+        assert!(!first.iter().any(|a| a.contains("SETTLED")), "{first:?}");
+        assert_eq!(read(dir.path()).active().unwrap().id, "b-000010");
+        assert_eq!(store.task_counts().unwrap().total, 1, "globally settled");
+
+        // Tick 2: the item is live with zero tasks of its own. The global
+        // counts say "all settled"; the scoped counts must say "nothing yet".
+        let second = herder.tick(&store);
+        assert!(
+            !second.iter().any(|a| a.contains("SETTLED")),
+            "no premature prod: {second:?}"
+        );
+    }
+
+    /// T-07e: the prod must fire again for the SECOND item on the SAME Herder —
+    /// the old `all_done_notified` process field made that impossible.
+    #[test]
+    fn settle_prod_re_arms_for_every_item_not_once_per_process() {
+        let dir = ws();
+        let store = crate::open_store(dir.path()).unwrap();
+        crew(&store);
+        seed(
+            dir.path(),
+            vec![
+                item("b-000001", "first title", "first body", Status::Pending),
+                item("b-000002", "second title", "second body", Status::Pending),
+            ],
+        );
+
+        let mut herder = Herder::new(dir.path(), None);
+        let start = herder.tick(&store);
+        assert!(
+            start.iter().any(|a| a.contains("started b-000001")),
+            "{start:?}"
+        );
+
+        // Item one's own work settles → the prod fires, once.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        settled_task(&store, "item one's work");
+        let prod = herder.tick(&store);
+        assert!(prod.iter().any(|a| a.contains("SETTLED")), "{prod:?}");
+        assert_eq!(
+            store.get_meta(META_SETTLE_PRODDED_FOR).unwrap().as_deref(),
+            Some("b-000001")
+        );
+        let again = herder.tick(&store);
+        assert!(
+            !again.iter().any(|a| a.contains("SETTLED")),
+            "at most once per item: {again:?}"
+        );
+
+        // The orchestrator closes item one out; the pass starts item two.
+        store
+            .set_meta("goal_done_at", &now_ms().to_string())
+            .unwrap();
+        store.set_meta("goal_summary", "shipped").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let advancing = herder.tick(&store);
+        assert!(
+            advancing.iter().any(|a| a.contains("started b-000002")),
+            "{advancing:?}"
+        );
+        assert_eq!(read(dir.path()).active().unwrap().id, "b-000002");
+
+        // Item two's OWN work settles → the SAME Herder prods again.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        settled_task(&store, "item two's work");
+        let third = herder.tick(&store);
+        assert!(
+            third.iter().any(|a| a.contains("SETTLED")),
+            "the prod must re-arm per item: {third:?}"
+        );
+        assert_eq!(
+            store.get_meta(META_SETTLE_PRODDED_FOR).unwrap().as_deref(),
+            Some("b-000002")
+        );
+    }
+
+    /// T-13 / BACK-N02 / A4: with no `backlog.yml` the prod keeps today's
+    /// GLOBAL `task_counts` semantics AND today's process-scoped one-shot —
+    /// `settle_prodded_for` is never consulted, so backlog-less behaviour is
+    /// byte-identical to pre-P4a drover.
+    #[test]
+    fn settle_prod_keeps_global_semantics_without_a_backlog() {
+        let dir = ws();
+        let store = crate::open_store(dir.path()).unwrap();
+        crew(&store);
+        store.set_goal(SUPERVISOR_ID, "hand-typed goal").unwrap();
+        settled_task(&store, "hand-typed work");
+
+        let mut herder = Herder::new(dir.path(), None);
+        let actions = herder.tick(&store);
+        assert!(actions.iter().any(|a| a.contains("SETTLED")), "{actions:?}");
+        assert!(
+            !actions.iter().any(|a| a.contains("BACKLOG")),
+            "{actions:?}"
+        );
+        assert_eq!(store.goal().unwrap(), Some("hand-typed goal".to_string()));
+        assert!(
+            store.get_meta(META_SETTLE_PRODDED_FOR).unwrap().is_none(),
+            "the meta latch must not be touched with no active item"
+        );
+
+        let again = herder.tick(&store);
+        assert!(
+            !again.iter().any(|a| a.contains("SETTLED")),
+            "one prod per objective, as today: {again:?}"
+        );
+
+        // A fresh supervisor process re-prods, exactly as today.
+        let mut restarted = Herder::new(dir.path(), None);
+        assert!(
+            restarted.tick(&store).iter().any(|a| a.contains("SETTLED")),
+            "a restarted supervisor must still re-prod (BACK-N02)"
+        );
     }
 }
