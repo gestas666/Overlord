@@ -64,7 +64,9 @@ may route the operator past him to an individual agent.
 - **Risk-tiered verification depth.** **P4b.** No item carries a tier and nothing gates on one.
 - **The `gated` steering mode.** **P4b** — there is nothing worth gating until the compiler produces a
   plan to approve.
-- **Any GUI or deck surface.** **P4c.** P4a is CLI + the existing event feed. `gui/` is not modified.
+- **Any GUI or deck surface.** **P4c.** P4a is CLI + the existing event feed. No `gui/` **source** is
+  modified — but note the version bump does touch `gui/src-tauri/Cargo.toml`, which carries its own
+  `version` (currently `0.8.0`) and depends on drover by path; every prior slice bumped both crates.
 - **The `architect` role and in-drover plan authoring.** Explicitly deferred by Albert to a later slice.
 - **Cross-workspace or shared backlogs.** One backlog per drover workspace.
 - **Scheduling by time.** No cron, no "run this at 4am". Items advance on completion, not on a clock.
@@ -503,7 +505,7 @@ explicit task. Whichever the plan picks, it must say so rather than assume a sha
 | `src/main.rs` | `Backlog` subcommand group (incl. `release`, BACK-F18) + `Ask`/`Inbox`/`Reply` verbs and their `cmd_*` impls, plus the active-item id + `backlog show` pointer under `cmd_join`'s `GOAL:` line (`main.rs:538-541`, BACK-F15). |
 | `src/lib.rs` | `pub mod backlog;` |
 | `docs/`, `README.md`, `QUICKSTART.md`, `CHANGELOG.md` | Document the verbs, the file, and the modes. |
-| `gui/` | **Untouched** (P4c). |
+| `gui/` | **No source changes** (P4c). The v0.9.0 bump does touch `gui/src-tauri/Cargo.toml` (its own `version`, line 3) and its `Cargo.lock`, since it depends on drover by path (line 15) — as every prior slice did. |
 
 ## 13. Open risks
 
