@@ -887,10 +887,13 @@ impl Backlog {
     /// reached by the exact route BACK-F18 reserves for `release`. Settling is
     /// [`Backlog::settle_active`]'s job, which clears the stamp itself.
     ///
-    /// Refuses a transition INTO `active` while a DIFFERENT item is active,
-    /// which is what makes [`Backlog::active`]'s at-most-one invariant true in
-    /// memory rather than merely asserted. Re-asserting `active` on the item
-    /// that already holds the slot stays a harmless no-op.
+    /// Refuses a transition INTO `active` while a DIFFERENT item is active.
+    /// That is one of the two guarded methods [`Backlog::active`]'s doc names,
+    /// not a type-level invariant: `items` and `Item::status` are `pub` and
+    /// [`Backlog::find_mut`]/[`Backlog::push`] hand out unguarded mutation, so
+    /// a second `active` item remains reachable in memory and is caught at the
+    /// file boundary by [`check_single_active`]. Re-asserting `active` on the
+    /// item that already holds the slot stays a harmless no-op.
     ///
     /// Refuses `Status::Done` outright. [`Status::Done`] is documented as
     /// carrying a `completed_at` and this method has none to supply, so setting
@@ -978,10 +981,11 @@ impl Backlog {
     /// itself (D8). The returned clone carries `started_goal_at: None`; the
     /// stamp is written by [`Backlog::stamp_active`] once the goal is set.
     ///
-    /// `None` when an item is ALREADY active, upholding
-    /// [`Backlog::active`]'s at-most-one invariant: the pass settles (or
-    /// releases) before it starts, and the D5a-mismatch branch that leaves the
-    /// active item standing must not promote behind it. The settle-only fields
+    /// `None` when an item is ALREADY active — the other of the two guarded
+    /// methods [`Backlog::active`]'s doc names (again a guard, not a type-level
+    /// invariant): the pass settles (or releases) before it starts, and the
+    /// D5a-mismatch branch that leaves the active item standing must not
+    /// promote behind it. The settle-only fields
     /// are cleared alongside the stamp by [`clear_fields_foreign_to`], the one
     /// seam both routes into `active` share, so neither can drift from the
     /// other and both are self-healing against a hand-edited row (BACK-F02).
