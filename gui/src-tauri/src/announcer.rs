@@ -2287,6 +2287,13 @@ mod tests {
             alert("coder-1", "lease", "warn"),
             alert("worker-2", "down", "danger"),
             alert("overlord", "loop", "warn"),
+            // `bottleneck` and `idle` are here so this test earns its name:
+            // without them "Bottleneck" was pinned by NOTHING
+            // (`alert_verb_covers_every_kind_alerts_of_can_emit` only asserts
+            // the verb is not the `"Alert"` wildcard, so any other string
+            // kept the suite green).
+            alert("reviewer-1", "bottleneck", "warn"),
+            alert("researcher-1", "idle", "warn"),
         ];
         let said: Vec<String> = a
             .observe_snapshot(&arena, std::time::Instant::now())
@@ -2299,6 +2306,8 @@ mod tests {
                 "coder-1. Lease expiring.".to_string(),
                 "worker-2. Agent down.".to_string(),
                 "overlord. Loop guard.".to_string(),
+                "reviewer-1. Bottleneck.".to_string(),
+                "researcher-1. Agent idle.".to_string(),
             ]
         );
     }

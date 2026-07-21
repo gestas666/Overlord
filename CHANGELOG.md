@@ -43,6 +43,14 @@
   with a reason; the announcer is never a startup dependency.
 - **Removed** the dead `Persona::voice` field (declared and unread since P3a).
   Manifests carrying `voice:` still load.
+- **`FeedItemDto` gains `task_id: Option<String>`** (mirrored as `FeedItem.task_id`
+  in the TypeScript types) — the one schema change P3d makes to a shared DTO.
+  Purely additive; it is what lets `task_fail` resolve its real assignee.
+- **Known limitation — spoken callsigns are per ROLE, not per agent.** They come
+  from the persona name, and the default teams carry two `worker` agents, so
+  "Worker. Agent down." does not say *which* worker. Speech stays consistent
+  with what the roster cards show; the real fix is per-instance personas in
+  `personas.rs`/`teams.rs` and is deliberately out of P3d's scope.
 
 ## [0.7.0] — 2026-07-19 — P3c Command Deck (compose · command · re-arm)
 

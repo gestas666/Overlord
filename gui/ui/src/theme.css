@@ -1383,8 +1383,17 @@ button.es:hover{color:var(--amber)}
  * glow + pulsing eyes; muted: dimmed + warn tint; offline: faded). Above the
  * threshold the full strip returns on its own — no state, no toggle.
  *
- * jsdom has no `matchMedia`, so nothing in the suite can pin this; it is
- * verified in the native Tauri window (Task 17 smoke) at 1440 and ~1370. */
+ * jsdom has no `matchMedia`, so nothing in the suite can pin this. What WAS
+ * done: the shipped CSS was measured through same-origin iframes, which give
+ * a media query a genuine viewport, at 1600/1440/1401/1372/1300/1280/1200 —
+ * `.head`'s floor drops 1397 -> 1302 and the Mission Clock stays visible down
+ * to 1280 (it clips again by 1200). A Chrome tab could not be used directly:
+ * page zoom reported `innerWidth` 1725 for a 1372px window, so no viewport
+ * media query fired.
+ * NOT yet done: validation in the native Tauri WKWebView. `cargo run` yields
+ * a bare binary rather than a bundled .app, and the tauri CLI is not
+ * installed here, so the native pass is still outstanding — low risk for a
+ * `max-width` query over flexbox, but not zero. */
 @media (max-width:1400px){
   .vox{flex:0 0 auto;min-width:0}
   .vox .txt{display:none}
