@@ -287,6 +287,10 @@ Each is testable and traced to a `T-##` in §11.
   items **shall** be an error (BACK-N06) naming both ids, not a silent first-wins; `save` **shall** refuse
   to write one. `backlog.yml` is hand-editable, and the settle and stamp steps operate on the first
   `active` item in file order, so a second one is settled on another item's summary rather than rejected.
+  In memory the model **shall** hold the same line at the one method that could cross it: a transition
+  into `active` while a DIFFERENT item is `active` **shall** be refused, naming both ids. That is a guard
+  on a method, not a type-level invariant — `items`, `Item::status`, `find_mut` and `push` are all
+  unguarded on purpose — so the file boundary above remains the gate.
 - **BACK-N12** — **Fields sit in their phase, in the file too.** Loading or saving a `backlog.yml` in
   which a non-`active` item carries `started_goal_at`, or a non-`done` item carries `completed_at` or
   `result`, **shall** be an error (BACK-N06) naming the item and the field. The in-memory mutations all
@@ -299,7 +303,7 @@ Each is testable and traced to a `T-##` in §11.
   is the one exception, and names the remedy that does exist for it: upgrade drover.
 - **BACK-N14** — **A file from a newer drover is refused, not misread.** Loading a `backlog.yml` whose
   `version` exceeds the schema version this drover understands **shall** be an error (BACK-N06) naming the
-  file and the version it found and telling the operator to upgrade drover — the one loader refusal whose
+  file and both versions — the file's and this drover's — and telling the operator to upgrade drover — the one loader refusal whose
   remedy is *not* a hand edit. `save` **shall** mirror it: writing a file at a version this drover could
   not read back would wedge the workspace with a file drover itself produced. Unknown *keys* are not
   covered by this; only the declared `version`.
@@ -517,7 +521,7 @@ explicit task. Whichever the plan picks, it must say so rather than assume a sha
 | T-02 | BACK-F02, N10 | Item id shape (`b-` + 6 base36); a file with duplicate ids fails to load. |
 | T-02b | BACK-N11, N13 | A file with two `active` items fails to load and fails to `save`, naming both ids and the file, saying which side refused, and directing the operator to edit the file rather than to a verb that would itself have to load it. |
 | T-02c | BACK-F02, N12 | A file with `completed_at`/`result` on a non-`done` item, or `started_goal_at` on a non-`active` item, fails to load and fails to `save`, naming the item and the field; the legal shapes still load — `done` with settlement fields, `active` with a stamp, **and a `done` row carrying neither**, since the pinning runs in one direction only (BACK-F02). |
-| T-02d | BACK-F02 | Every mutation route normalises the pinned fields: `release` and `set_status` off `done` drop `completed_at`/`result`, `set_status` and `start_next_pending` into `active` drop a stale `started_goal_at`, and `set_status` refuses `done` outright since it has no `completed_at` to supply. |
+| T-02d | BACK-F02, N11 | `set_status` refuses a transition into `active` while a different item is active, naming both ids; every mutation route normalises the pinned fields: `release` and `set_status` off `done` drop `completed_at`/`result`, `set_status` and `start_next_pending` into `active` drop a stale `started_goal_at`, and `set_status` refuses `done` outright since it has no `completed_at` to supply. |
 | T-02e | BACK-N14 | A file whose `version` exceeds `SCHEMA_VERSION` fails to load, naming the file and the version; `save` refuses to write one and leaves neither the file nor a temp behind. |
 | T-03 | BACK-F03 | `add` with `--body`; with `--file <path>`; with `--file -` and piped stdin (`assert_cmd`'s `.write_stdin`); and with neither flag, where the body becomes the title **and the command returns without reading stdin**. `--mode` honoured; item appends at the end. |
 | T-03b | BACK-F03, D8, D8a | `add` with no `--as` → `created_by == "drover"` and status `pending`; `add --as orchestrator-1` → `created_by` recorded and status **`held`**. |
