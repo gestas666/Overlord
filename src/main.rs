@@ -1317,10 +1317,14 @@ fn cmd_goal(goal: GoalCommand) -> Result<()> {
             if text.is_empty() {
                 bail!("Usage: drover goal set <text...>");
             }
-            store.set_goal("human", &text)?;
-            // A new goal reopens the mission.
+            // A new goal reopens the mission — cleared BEFORE the goal is
+            // published, because `goal_done_at` is the flag a concurrently
+            // ticking `advance_backlog` gates its start on: with the new goal
+            // visible and the old `goal_done_at` still standing, the pass reads
+            // "finished mission" and starts a backlog item straight over it.
             store.delete_meta("goal_done_at")?;
             store.delete_meta("goal_summary")?;
+            store.set_goal("human", &text)?;
             // …and re-arms the settle prod, whose latch is keyed on the active
             // backlog item and would otherwise stay latched for this goal.
             drover::herd::rearm_settle_prod(&store);
@@ -1335,8 +1339,14 @@ fn cmd_goal(goal: GoalCommand) -> Result<()> {
             if store.goal()?.is_none() {
                 bail!("No goal set — nothing to complete.");
             }
-            store.set_meta("goal_done_at", &now_ms().to_string())?;
+            // Summary before flag: `advance_backlog` gates the settle on
+            // `goal_done_at` and then reads `goal_summary` into the item's
+            // permanent `result`. Settling is one-way (`Backlog::release`
+            // refuses non-`active` items), so a reader landing between the two
+            // writes records the item done with no result and nothing can
+            // repair it short of hand-editing `backlog.yml`.
             store.set_meta("goal_summary", &summary)?;
+            store.set_meta("goal_done_at", &now_ms().to_string())?;
             store.log_event("goal_complete", None, None, Some(&summary))?;
             let started: i64 = store
                 .get_meta("goal_set_at")?

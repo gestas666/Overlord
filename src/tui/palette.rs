@@ -708,17 +708,34 @@ impl Palette {
                 self.say(format!("  ⊘ {} cancelled", args[0]));
             }
             "goal set" => {
-                ctx.store.set_goal("human", &args[0])?;
+                // The two clears come FIRST: `goal_done_at` is the flag a
+                // concurrently ticking `advance_backlog` gates its start on, so
+                // publishing the new goal while the OLD `goal_done_at` still
+                // stands is a window in which the pass reads "goal finished"
+                // for a goal that was just set and starts a backlog item over
+                // it. Clearing first only ever makes the pass read
+                // "live-and-unfinished", which is the safe direction.
                 ctx.store.delete_meta("goal_done_at")?;
                 ctx.store.delete_meta("goal_summary")?;
+                ctx.store.set_goal("human", &args[0])?;
+                // …and re-arms the settle prod, exactly as the identical CLI
+                // write does (`main.rs`, `GoalCommand::Set`). This must happen
+                // on EVERY goal write (BACK-F17): without it the prod's cache
+                // still names the item the operator just abandoned.
+                crate::herd::rearm_settle_prod(ctx.store);
                 self.say("  goal set");
             }
             "goal done" => {
                 if ctx.store.goal()?.is_none() {
                     anyhow::bail!("no goal set — nothing to complete");
                 }
-                ctx.store.set_meta("goal_done_at", &now_ms().to_string())?;
+                // Summary before flag: `advance_backlog` gates the settle on
+                // `goal_done_at` and then reads `goal_summary`, and settling is
+                // one-way (`Backlog::release` refuses non-`active` items), so a
+                // reader landing between the two writes would record the item
+                // `done` with `result: None` and nothing could repair it.
                 ctx.store.set_meta("goal_summary", &args[0])?;
+                ctx.store.set_meta("goal_done_at", &now_ms().to_string())?;
                 ctx.store
                     .log_event("goal_complete", None, None, Some(&args[0]))?;
                 self.say("  🏁 goal complete");
@@ -863,6 +880,126 @@ mod tests {
 
         let (cmd, _) = resolve(&["pr", "fix", "the", "login"]).unwrap();
         assert_eq!(cmd.path, &["prompt"]);
+    }
+
+    /// Every goal write in the tree must re-arm the settle prod
+    /// (`herd::rearm_settle_prod`, whose doc comment says so in as many words —
+    /// BACK-F17). The palette was the one path that skipped it, so a `goal set`
+    /// typed into the dash left `META_ACTIVE_ITEM`, `META_ACTIVE_ITEM_SINCE`
+    /// and `META_SETTLE_PRODDED_FOR` pointing at the item the operator had just
+    /// abandoned: the next tick counts the OLD item's already-terminal tasks,
+    /// fires a premature `%DROVER-5-SETTLED` for an objective with no tasks of
+    /// its own, and latches the persistent meta latch to the old id — after
+    /// which the new objective's genuine settle is never prodded at all.
+    ///
+    /// Driven through `execute`, not by re-running the arm's statements, so the
+    /// test fails if the wiring is ever removed rather than only the helper.
+    #[test]
+    fn palette_goal_set_re_arms_the_settle_prod() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".drover")).unwrap();
+        let store = crate::open_store(dir.path()).unwrap();
+        store.set_goal("human", "the item title").unwrap();
+        store
+            .set_meta(crate::herd::META_ACTIVE_ITEM, "b-000001")
+            .unwrap();
+        store
+            .set_meta(crate::herd::META_ACTIVE_ITEM_SINCE, &now_ms().to_string())
+            .unwrap();
+        store
+            .set_meta(crate::herd::META_SETTLE_PRODDED_FOR, "b-000001")
+            .unwrap();
+        store
+            .set_meta("goal_done_at", &now_ms().to_string())
+            .unwrap();
+        store.set_meta("goal_summary", "shipped").unwrap();
+
+        let snapshot = crate::snapshot::Snapshot::load(&store, dir.path()).unwrap();
+        let ctx = ExecCtx {
+            store: &store,
+            host: None,
+            snapshot: &snapshot,
+            workspace: dir.path(),
+        };
+        let mut palette = Palette::new(dir.path());
+        palette.execute("goal set a brand new objective", &ctx);
+
+        assert_eq!(
+            store.goal().unwrap(),
+            Some("a brand new objective".to_string()),
+            "{:?}",
+            palette.output
+        );
+        assert!(store.get_meta("goal_done_at").unwrap().is_none());
+        assert!(store.get_meta("goal_summary").unwrap().is_none());
+        assert!(
+            store
+                .get_meta(crate::herd::META_SETTLE_PRODDED_FOR)
+                .unwrap()
+                .is_none(),
+            "the palette's goal write must re-arm the settle prod (BACK-F17)"
+        );
+        assert!(
+            store
+                .get_meta(crate::herd::META_ACTIVE_ITEM)
+                .unwrap()
+                .is_none(),
+            "the prod's item cache must go with the latch — a goal the backlog \
+             did not set has no item"
+        );
+        assert!(
+            store
+                .get_meta(crate::herd::META_ACTIVE_ITEM_SINCE)
+                .unwrap()
+                .is_none(),
+            "the since stamp must go with the id"
+        );
+    }
+
+    /// `goal done` writes the flag a concurrent reader gates on
+    /// (`advance_backlog` settles as soon as `goal_done_at` is set) and the
+    /// payload that reader consumes (`goal_summary`). The payload must land
+    /// first, or a tick landing between the two statements settles the item
+    /// `done` with `result: None` — permanently, since `release` refuses
+    /// non-`active` items.
+    #[test]
+    fn palette_goal_done_writes_the_summary_before_the_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".drover")).unwrap();
+        let store = crate::open_store(dir.path()).unwrap();
+        store.set_goal("human", "the mission").unwrap();
+
+        let snapshot = crate::snapshot::Snapshot::load(&store, dir.path()).unwrap();
+        let ctx = ExecCtx {
+            store: &store,
+            host: None,
+            snapshot: &snapshot,
+            workspace: dir.path(),
+        };
+        let mut palette = Palette::new(dir.path());
+        palette.execute("goal done shipped the parser", &ctx);
+
+        assert_eq!(
+            store.get_meta("goal_summary").unwrap().as_deref(),
+            Some("shipped the parser"),
+            "{:?}",
+            palette.output
+        );
+        assert!(store.get_meta("goal_done_at").unwrap().is_some());
+        assert_eq!(
+            store
+                .recent_events(50)
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.kind == "goal_complete")
+                .count(),
+            1
+        );
+        // The ORDER of the two writes is not observable from outside the
+        // process — there is no hook between two autocommit statements — so it
+        // is pinned by the comment at the write site, not here. This test pins
+        // the postcondition, which is what the palette had no coverage of at
+        // all.
     }
 
     #[test]

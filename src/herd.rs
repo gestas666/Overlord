@@ -209,6 +209,19 @@ pub fn brief_orchestrator(
 /// `drover plan`/`drover create`, the palette's `plan`/`create` arms, and the
 /// backlog pass, which differ only in mode and in whether they carry an item's
 /// body/id. Returns whether the orchestrator was briefed.
+///
+/// THE COMPLETE SET of `meta["goal"]` writers in the tree (`grep -n 'set_goal('
+/// src/`), and how each satisfies BACK-F17's "every goal write re-arms the
+/// settle prod":
+///
+/// | writer | re-arm |
+/// |---|---|
+/// | `set_goal_and_brief` (here) — `drover plan`/`create`, the palette's `plan`/`create`, the backlog pass | calls `rearm_settle_prod` below |
+/// | `main.rs` `GoalCommand::Set` (`drover goal set`) | calls `rearm_settle_prod` |
+/// | `tui/palette.rs` `"goal set"` | calls `rearm_settle_prod` |
+/// | `herd.rs` `up`'s `--goal` arm | calls `rearm_settle_prod` |
+/// | `herd.rs` `apply_resume`'s write closure | does NOT route through the helper, on purpose: it is the one writer that HAS an item, and it rebuilds `META_ACTIVE_ITEM`/`_SINCE` for the resumed item and deletes `META_SETTLE_PRODDED_FOR` itself, immediately after re-stamping. Routing through the helper would delete the two cache keys and then write them straight back — the same end state by a longer path, and it would have to happen after the re-stamp anyway, so the helper cannot own the sequence. |
+/// | `digest.rs` / `herd.rs` test fixtures | tests; no prod to re-arm |
 pub fn set_goal_and_brief(
     store: &Store,
     workspace: &Path,
@@ -218,11 +231,32 @@ pub fn set_goal_and_brief(
     item_id: Option<&str>,
 ) -> Result<bool> {
     ensure_supervisor_registered(store)?;
-    store.set_goal(SUPERVISOR_ID, goal)?;
-    store.set_goal_mode(mode)?;
+    // The two clears come BEFORE the goal is published. `goal_done_at` is the
+    // flag a concurrently ticking `advance_backlog` gates its start on, and it
+    // samples `goal()` and `goal_done_at` as two separate reads; with the new
+    // goal visible and the previous mission's `goal_done_at` still standing it
+    // computes `goal_live_unfinished == false` and starts a backlog item
+    // straight over the goal just set. Clearing first can only ever make that
+    // read "live-and-unfinished", which is the safe direction.
     store.delete_meta("goal_done_at")?;
     store.delete_meta("goal_summary")?;
+    store.set_goal(SUPERVISOR_ID, goal)?;
+    store.set_goal_mode(mode)?;
     rearm_settle_prod(store);
+    // Re-publish the prod's per-item cache IMMEDIATELY, in the same breath as
+    // the re-arm that just deleted it — not several operations later after the
+    // brief. `rearm_settle_prod` drops `META_ACTIVE_ITEM`/`_SINCE` because a
+    // goal the backlog did not set has no item; when this call DOES carry an
+    // item the keys must come straight back, or every concurrent reader of tick
+    // step 3 inside the window (the dash pane's `Herder` ticks in its own
+    // process) falls back to GLOBAL task counts and fires the premature settle
+    // prod that per-item scoping exists to prevent (T-07e, BACK-F17).
+    if let Some(id) = item_id {
+        if let Ok(Some(stamp)) = store.meta_timestamp("goal_set_at") {
+            let _ = store.set_meta(META_ACTIVE_ITEM, id);
+            let _ = store.set_meta(META_ACTIVE_ITEM_SINCE, &stamp.to_string());
+        }
+    }
     brief_orchestrator(store, workspace, detail, item_id)
 }
 
@@ -1390,10 +1424,13 @@ pub fn up(workspace: &Path, opts: UpOptions) -> Result<()> {
     // An explicit --goal wins; otherwise resume the item that was active when
     // the last mission was interrupted (BACK-F11).
     let resumed: Option<(String, String)> = if let Some(goal) = &opts.goal {
-        store.set_goal(SUPERVISOR_ID, goal)?;
-        store.set_goal_mode("create")?;
+        // Clears first, goal second — same reason as `set_goal_and_brief`: a
+        // concurrently ticking pass must never see a new goal beside the
+        // previous mission's `goal_done_at`.
         store.delete_meta("goal_done_at")?;
         store.delete_meta("goal_summary")?;
+        store.set_goal(SUPERVISOR_ID, goal)?;
+        store.set_goal_mode("create")?;
         // A hand-typed goal retargets the mission; the prod must re-arm for it
         // even if a backlog item is still active (BACK-F17).
         rearm_settle_prod(&store);
@@ -2116,6 +2153,9 @@ mod backlog_advance_tests {
             .set_meta("goal_done_at", &now_ms().to_string())
             .unwrap();
         store.set_meta("goal_summary", "shipped it").unwrap();
+        // Seed the latch for the item that is FINISHING, or the re-arm
+        // assertion below holds against an implementation that deletes nothing.
+        store.set_meta(META_SETTLE_PRODDED_FOR, "b-000001").unwrap();
 
         let outcome = advance_backlog(dir.path(), &store).unwrap();
         assert_eq!(
@@ -2170,6 +2210,59 @@ mod backlog_advance_tests {
             briefed.iter().any(|m| m.content.contains("second body")),
             "the body must be briefed as the plan block: {briefed:?}"
         );
+    }
+
+    /// Finding 8 / BACK-F17: `set_goal_and_brief` calls `rearm_settle_prod`,
+    /// which DELETES `META_ACTIVE_ITEM`/`_SINCE` — correct for a goal with no
+    /// item, wrong for four operations while the backlog pass is mid-start.
+    /// `brief_orchestrator` runs inside that window, and so does every
+    /// concurrent `Herder`'s tick step 3 (the dash pane ticks in its own
+    /// process), which falls back to GLOBAL task counts with the keys absent
+    /// and fires the premature settle prod per-item scoping exists to prevent.
+    ///
+    /// The helper itself must restore them, in the same breath as the re-arm —
+    /// not the caller several operations later.
+    #[test]
+    fn set_goal_and_brief_restores_the_item_cache_it_re_armed() {
+        let dir = ws();
+        let store = crate::open_store(dir.path()).unwrap();
+        store
+            .register_agent_unique("orchestrator", Some("orchestrator"), None, None)
+            .unwrap();
+        // A previous item's cache, so the re-arm's deletes can actually fail.
+        store.set_meta(META_ACTIVE_ITEM, "b-000000").unwrap();
+        store.set_meta(META_ACTIVE_ITEM_SINCE, "1").unwrap();
+        store.set_meta(META_SETTLE_PRODDED_FOR, "b-000000").unwrap();
+
+        set_goal_and_brief(
+            &store,
+            dir.path(),
+            "the item title",
+            "plan",
+            Some("the body"),
+            Some("b-000042"),
+        )
+        .unwrap();
+
+        assert_eq!(
+            store.get_meta(META_ACTIVE_ITEM).unwrap().as_deref(),
+            Some("b-000042"),
+            "an item-carrying goal write must republish the prod's cache itself"
+        );
+        assert_eq!(
+            store.meta_timestamp(META_ACTIVE_ITEM_SINCE).unwrap(),
+            store.meta_timestamp("goal_set_at").unwrap(),
+            "the window must be scoped to THIS item's goal"
+        );
+        assert!(
+            store.get_meta(META_SETTLE_PRODDED_FOR).unwrap().is_none(),
+            "the latch still re-arms for the new item"
+        );
+
+        // A goal with NO item still reverts to pre-P4a semantics (BACK-N02).
+        set_goal_and_brief(&store, dir.path(), "hand typed", "create", None, None).unwrap();
+        assert!(store.get_meta(META_ACTIVE_ITEM).unwrap().is_none());
+        assert!(store.get_meta(META_ACTIVE_ITEM_SINCE).unwrap().is_none());
     }
 
     /// T-08: an active item with no `goal_done_at` means the work is still
