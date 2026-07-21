@@ -647,6 +647,9 @@ impl Herder {
         // 4. Momentum: prod whoever is the bottleneck when work exists but nobody's moving it.
         actions.extend(self.momentum_pass(store).unwrap_or_default());
 
+        // 5. Backlog: settle the finished item and feed the herd the next one.
+        actions.extend(self.backlog_pass(store));
+
         #[cfg(feature = "telemetry")]
         if let Some(exp) = self.exporter.as_mut() {
             if let Err(e) = exp.export_tick(store) {
@@ -779,6 +782,40 @@ impl Herder {
             }
         }
         Ok(actions)
+    }
+
+    /// Tick step 5 (BACK-F09): in `auto` steering, settle the finished item
+    /// and feed the next one. Runs LAST on purpose — after the settle prod
+    /// (step 3), so a herd that finished its tasks this tick has already been
+    /// asked to close the goal out, and after `momentum_pass` (step 4), so an
+    /// item is never advanced on a tick that also diagnosed a bottleneck in
+    /// the item being abandoned.
+    ///
+    /// Every failure degrades to one action line plus a logged event; this
+    /// never returns `Err` and never panics (BACK-N04).
+    fn backlog_pass(&self, store: &Store) -> Vec<String> {
+        if effective_mode(store, &self.workspace) != "auto" {
+            return Vec::new();
+        }
+        match advance_backlog(&self.workspace, store) {
+            Ok(AdvanceOutcome::Idle) => Vec::new(),
+            Ok(AdvanceOutcome::StampMismatch { id }) => vec![format!(
+                "%DROVER-4-BACKLOG: {id} is active but the goal was retargeted by hand; not settled — `drover backlog release {id}` to requeue it"
+            )],
+            Ok(AdvanceOutcome::Settled { settled }) => vec![format!(
+                "%DROVER-5-BACKLOG: recorded {settled} done; nothing pending to start"
+            )],
+            Ok(AdvanceOutcome::Started { id, title }) => {
+                vec![format!("%DROVER-5-BACKLOG: started {id} — {title}")]
+            }
+            Ok(AdvanceOutcome::SettledAndStarted { settled, id, title }) => vec![format!(
+                "%DROVER-5-BACKLOG: recorded {settled} done; started {id} — {title}"
+            )],
+            Err(e) => {
+                let _ = store.log_event("backlog_error", None, None, Some(&e.to_string()));
+                vec![format!("%DROVER-4-BACKLOG: pass skipped ({e})")]
+            }
+        }
     }
 
     /// Archive the dead registration and respawn the agent's pane; the fresh
@@ -2137,5 +2174,115 @@ mod backlog_advance_tests {
 
         assert_eq!(event_details(&store, "backlog_item_done"), vec!["b-000001"]);
         assert!(event_details(&store, "backlog_item_start").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod backlog_pass_tests {
+    use super::*;
+    use crate::backlog::{Item, Status};
+    use crate::util::now_ms;
+    use std::path::Path;
+
+    fn ws() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".drover")).unwrap();
+        dir
+    }
+
+    fn pending(id: &str, title: &str) -> Item {
+        Item {
+            id: id.to_string(),
+            title: title.to_string(),
+            body: format!("{title} body"),
+            mode: "plan".to_string(),
+            status: Status::Pending,
+            created_by: SUPERVISOR_ID.to_string(),
+            created_at: now_ms(),
+            started_goal_at: None,
+            completed_at: None,
+            result: None,
+        }
+    }
+
+    fn seed(dir: &Path, items: Vec<Item>) {
+        let guard = crate::backlog::lock(dir).unwrap();
+        let mut backlog = crate::backlog::load(&guard).unwrap();
+        for it in items {
+            backlog.push(it);
+        }
+        crate::backlog::save(&guard, &backlog).unwrap();
+    }
+
+    fn read(dir: &Path) -> crate::backlog::Backlog {
+        let guard = crate::backlog::lock(dir).unwrap();
+        crate::backlog::load(&guard).unwrap()
+    }
+
+    /// T-10 / D4: `manual` steering advances only on `drover backlog next`.
+    #[test]
+    fn backlog_pass_starts_nothing_in_manual_mode() {
+        let dir = ws();
+        let store = crate::open_store(dir.path()).unwrap();
+        store.set_meta(META_BACKLOG_MODE, "manual").unwrap();
+        seed(dir.path(), vec![pending("b-000005", "queued title")]);
+
+        let herder = Herder::new(dir.path(), None);
+        let actions = herder.backlog_pass(&store);
+        assert!(actions.is_empty(), "{actions:?}");
+        assert_eq!(
+            read(dir.path()).find("b-000005").unwrap().status,
+            Status::Pending
+        );
+        assert!(store.goal().unwrap().is_none());
+    }
+
+    /// The same workspace in `auto` mode does start it — proving the gate is
+    /// the mode, not the wiring.
+    #[test]
+    fn backlog_pass_starts_the_next_item_in_auto_mode() {
+        let dir = ws();
+        let store = crate::open_store(dir.path()).unwrap();
+        seed(dir.path(), vec![pending("b-000006", "queued title")]);
+
+        let herder = Herder::new(dir.path(), None);
+        let actions = herder.backlog_pass(&store);
+        assert!(
+            actions.iter().any(|a| a.contains("started b-000006")),
+            "{actions:?}"
+        );
+        assert_eq!(read(dir.path()).active().unwrap().id, "b-000006");
+        assert_eq!(store.goal().unwrap(), Some("queued title".to_string()));
+    }
+
+    /// T-13 / BACK-N02: no `backlog.yml` at all means today's drover exactly —
+    /// no action lines, no goal written.
+    #[test]
+    fn backlog_pass_is_silent_without_a_backlog_file() {
+        let dir = ws();
+        let store = crate::open_store(dir.path()).unwrap();
+        let herder = Herder::new(dir.path(), None);
+        assert!(herder.backlog_pass(&store).is_empty());
+        assert!(store.goal().unwrap().is_none());
+    }
+
+    /// BACK-N04: a malformed hand edit degrades to one action line — the tick
+    /// must never fail because of the backlog.
+    #[test]
+    fn backlog_pass_degrades_a_malformed_file_to_an_action_line() {
+        let dir = ws();
+        let store = crate::open_store(dir.path()).unwrap();
+        std::fs::write(
+            dir.path()
+                .join(".drover")
+                .join(crate::backlog::BACKLOG_FILE),
+            "version: 1\nitems: [ this is not: valid: yaml\n",
+        )
+        .unwrap();
+
+        let herder = Herder::new(dir.path(), None);
+        let actions = herder.backlog_pass(&store);
+        assert_eq!(actions.len(), 1, "{actions:?}");
+        assert!(actions[0].contains("BACKLOG"), "{actions:?}");
     }
 }
