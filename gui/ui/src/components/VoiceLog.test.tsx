@@ -30,13 +30,16 @@ describe("VoiceLog", () => {
   });
 
   it("marks a suppressed row with its reason and does not present it as spoken", () => {
+    // "cooldown coalesced" (not "onset dedupe" — MUST-FIX 3 removed that
+    // reason as unreachable dead code; this fixture must only use a reason
+    // string that can actually ship, see announcer.rs's Suppress enum).
     useGui.getState().applyAnnounce(
-      row({ state: "suppressed", suppressed_reason: "already announced (onset dedupe)" }),
+      row({ state: "suppressed", suppressed_reason: "cooldown coalesced" }),
     );
     render(<VoiceLog />);
     const r = document.querySelector(".log .row") as HTMLElement;
     expect(r.classList.contains("suppressed")).toBe(true);
-    expect(r.textContent).toContain("already announced (onset dedupe)");
+    expect(r.textContent).toContain("cooldown coalesced");
   });
 
   it("shows running spoken and suppressed counts", () => {

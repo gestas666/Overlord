@@ -2,9 +2,6 @@
 //! the webview needs no filesystem scope and no asset-protocol config.
 //! Resolution: workspace-relative manifest path → bundled default → None.
 
-// Consumed by the `persona_image` Tauri command in Task 7; tests exercise it now.
-#![allow(dead_code)]
-
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use drover::roles::canonical_role;

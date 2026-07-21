@@ -80,7 +80,6 @@ pub struct Candidate {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Suppress {
     Muted,
-    OnsetDedupe,
     Coalesced,
     RateCeiling,
     Unavailable,
@@ -101,7 +100,6 @@ impl Suppress {
     pub fn reason(self) -> &'static str {
         match self {
             Suppress::Muted => "muted",
-            Suppress::OnsetDedupe => "already announced (onset dedupe)",
             Suppress::Coalesced => "cooldown coalesced",
             Suppress::RateCeiling => "rate ceiling reached",
             Suppress::Unavailable => "agent-voice unavailable",
@@ -170,8 +168,25 @@ fn truncate_title(title: &str) -> String {
 ///   `<Agent name>. <Verb>. <Task title>.`
 /// The task clause is omitted entirely when there is no task. Task **ids** are
 /// never spoken — they are base36 randoms (`src/util.rs::short_task_id`).
+///
+/// The callsign clause is likewise omitted entirely when `agent_name` is
+/// empty (MUST-FIX 2, whole-branch review): the objective-complete
+/// candidate resolves an empty callsign when the roster has no
+/// `orchestrator`-class agent (see `observe_snapshot`'s fallback, which
+/// deliberately does NOT invent a herd-wide name — VOX-N03) — composing it
+/// unconditionally produced a malformed leading-dot fragment, ". Mission
+/// complete.", that reached a paid `agent-voice say` call, the Voice Log,
+/// and VoxStrip's `.line`. This mirrors `observe_events`'s own empty-actor
+/// guard for feed events (same underlying rule: an empty string is not a
+/// callsign), applied here at composition time because a mission-complete
+/// candidate is legitimately herd-wide, not per-agent, so staying silent
+/// would lose real information the operator should still hear.
 pub fn compose(c: &Candidate) -> String {
-    let mut s = format!("{}. {}.", c.agent_name, c.verb);
+    let mut s = if c.agent_name.is_empty() {
+        format!("{}.", c.verb)
+    } else {
+        format!("{}. {}.", c.agent_name, c.verb)
+    };
     if let Some(title) = &c.task_title {
         let clause = truncate_title(title);
         if !clause.is_empty() {
@@ -471,55 +486,6 @@ impl Announcer {
         self.objective_complete = complete;
 
         out
-    }
-
-    /// Verdicts for alerts that are ALREADY held (onset-deduped) as of the
-    /// last `observe_snapshot` call — i.e. a standing condition the operator
-    /// was already told about. Never call this for a new/never-primed
-    /// arena; call it BEFORE `observe_snapshot(arena, now)` for the same
-    /// tick, so it reads the PRIOR tick's held state rather than one this
-    /// tick just committed (which would double-report a fresh onset as both
-    /// a new `Candidate` and an `OnsetDedupe` verdict).
-    ///
-    /// Exists purely for Voice Log auditability (VOX-F08 / spec walkthrough
-    /// #2: "already announced (onset dedupe)") — nothing here should ever be
-    /// spoken; `observe_snapshot` remains the sole source of candidates that
-    /// reach `gate`.
-    ///
-    /// Genuinely unreached from `main` as of Task 10: the Voice Log UI that
-    /// would call this to render its dedupe rows has not been wired yet (a
-    /// later task). Scoped `allow` rather than the module-level blanket one
-    /// this replaced (review finding: the old module-level allow's "not yet
-    /// wired into main" justification went stale the moment Task 9/10 wired
-    /// the REST of this module in, silently hiding this one genuinely dead
-    /// item behind it).
-    #[allow(dead_code)]
-    pub fn onset_dedupe_verdicts(&self, arena: &ArenaDto) -> Vec<Verdict> {
-        arena
-            .alerts
-            .iter()
-            .filter(|a| self.onset.contains(&onset_key(a)))
-            .map(|a| {
-                let candidate = Candidate {
-                    agent_name: self.name_of(&a.agent),
-                    agent_id: a.agent.clone(),
-                    verb: alert_verb(&a.kind).to_string(),
-                    task_title: None,
-                    severity: a.severity.clone(),
-                };
-                Verdict {
-                    // Genuinely dead code (see the `#[allow(dead_code)]`
-                    // above): never enters the `announce_done` correlation
-                    // flow `Verdict::id` exists for, so a sentinel is
-                    // honest here rather than threading `&mut self` into an
-                    // otherwise read-only query method.
-                    id: 0,
-                    utterance: compose(&candidate),
-                    candidate,
-                    suppressed: Some(Suppress::OnsetDedupe),
-                }
-            })
-            .collect()
     }
 
     /// Allow-listed chronicle events (VOX-F02b). An event with no actor is
@@ -1230,48 +1196,18 @@ mod tests {
     }
 
     #[test]
-    fn onset_dedupe_verdicts_surfaces_a_suppressed_row_for_an_already_announced_alert() {
-        // VOX-F08 / spec walkthrough #2: a persisting alert must produce a
-        // suppressed Voice Log row reading "already announced (onset
-        // dedupe)" — not just silently vanish, which is all
-        // `observe_snapshot` alone does (by design, VOX-F03).
-        let mut a = Announcer::new();
-        primed(&mut a);
-        let snap = arena(vec![alert("coder-1", "down", "danger")]);
-
-        // Nothing held yet — first appearance, no dedupe row.
-        assert!(a.onset_dedupe_verdicts(&snap).is_empty());
-        let first = a.observe_snapshot(&snap, Instant::now());
-        assert_eq!(first.len(), 1);
-
-        // Now held: a dedupe check against the SAME still-present alert
-        // (called, per its contract, before the next `observe_snapshot`)
-        // surfaces exactly one OnsetDedupe verdict.
-        let dedupe = a.onset_dedupe_verdicts(&snap);
-        assert_eq!(dedupe.len(), 1);
-        assert_eq!(dedupe[0].suppressed, Some(Suppress::OnsetDedupe));
-        assert_eq!(
-            dedupe[0].suppressed.unwrap().reason(),
-            "already announced (onset dedupe)"
-        );
-        assert_eq!(dedupe[0].candidate.agent_id, "coder-1");
-
-        // `observe_snapshot` itself is untouched by this — still silent.
-        assert!(a.observe_snapshot(&snap, Instant::now()).is_empty());
-
-        // An alert that was never held produces no dedupe row.
-        assert!(a
-            .onset_dedupe_verdicts(&arena(vec![alert("worker-2", "down", "danger")]))
-            .is_empty());
-    }
-
-    #[test]
     fn suppress_reason_is_a_distinct_branch_per_variant() {
+        // MUST-FIX 3 (whole-branch review): `Suppress::OnsetDedupe` and its
+        // reason string were removed — `Announcer::onset_dedupe_verdicts`
+        // was genuinely dead code (zero production call sites; the Voice
+        // Log renders only rows arriving on the `announce` event) behind a
+        // stale `#[allow(dead_code)]`, and wiring it in naively would have
+        // been actively harmful (it returns one verdict per STANDING alert
+        // on every ~25ms watcher tick — two standing alerts would push
+        // ~80 rows/second into the 200-entry Voice Log ring, evicting every
+        // real row within ~2.5s). The six variants below are the reason set
+        // that actually ships (spec VOX-F08 amended to match).
         assert_eq!(Suppress::Muted.reason(), "muted");
-        assert_eq!(
-            Suppress::OnsetDedupe.reason(),
-            "already announced (onset dedupe)"
-        );
         assert_eq!(Suppress::Coalesced.reason(), "cooldown coalesced");
         assert_eq!(Suppress::RateCeiling.reason(), "rate ceiling reached");
         assert_eq!(Suppress::Unavailable.reason(), "agent-voice unavailable");
@@ -1282,13 +1218,12 @@ mod tests {
         );
 
         // The test's name promises distinctness (VOX-F08: "no generic
-        // 'skipped'") — assert that property directly, not just the seven
+        // 'skipped'") — assert that property directly, not just the six
         // literals above, so a future copy-paste collision between two
         // variants (e.g. Coalesced's string reused for RateCeiling) fails on
         // the stated property rather than by accident of a literal mismatch.
         let reasons: std::collections::HashSet<&'static str> = [
             Suppress::Muted,
-            Suppress::OnsetDedupe,
             Suppress::Coalesced,
             Suppress::RateCeiling,
             Suppress::Unavailable,
@@ -1300,7 +1235,7 @@ mod tests {
         .collect();
         assert_eq!(
             reasons.len(),
-            7,
+            6,
             "every variant must have a distinct reason"
         );
     }
@@ -1807,6 +1742,11 @@ mod tests {
         let first = a.observe_snapshot(&done, Instant::now());
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].verb, "Mission complete");
+        // MUST-FIX 2: this arena's roster is empty (no orchestrator-class
+        // agent), so the composed utterance must read "Mission complete."
+        // — never the malformed leading-dot ". Mission complete." that an
+        // unguarded empty callsign used to produce.
+        assert_eq!(compose(&first[0]), "Mission complete.");
 
         assert!(
             a.observe_snapshot(&done, Instant::now()).is_empty(),
@@ -1854,6 +1794,10 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].agent_id, "orchestrator-1");
         assert_eq!(out[0].agent_name, "Overlord");
+        // Companion case for MUST-FIX 2's compose fix: when a real callsign
+        // IS available, it must be kept, not dropped alongside the empty
+        // case's clause.
+        assert_eq!(compose(&out[0]), "Overlord. Mission complete.");
     }
 
     #[test]
@@ -1874,6 +1818,35 @@ mod tests {
         assert_eq!(out[0].agent_id, "");
         assert_eq!(out[0].agent_name, "");
         assert_ne!(out[0].agent_name, "Herd");
+    }
+
+    #[test]
+    fn compose_drops_a_missing_callsign_instead_of_leaving_a_leading_dot() {
+        // MUST-FIX 2 (whole-branch review, CONFIRMED-BLOCKER): a roster with
+        // no orchestrator-class agent resolves an empty callsign for the
+        // objective-complete candidate (see the fallback test above), and
+        // `compose` used to build the callsign clause unconditionally —
+        // producing ". Mission complete.", a malformed leading-dot fragment
+        // that reached a paid `agent-voice say` call, the Voice Log, and
+        // VoxStrip's `.line`. Drop the callsign clause entirely when it is
+        // empty, exactly the way the task clause is already dropped when
+        // `task_title` is `None` — this is the compose-level guard, and
+        // `objective_complete_fires_once_on_the_edge_only` /
+        // `objective_complete_is_attributed_to_the_orchestrator_when_present`
+        // pin the two real call sites (no orchestrator / an orchestrator
+        // present) that flow through it.
+        let empty_callsign = Candidate {
+            agent_id: String::new(),
+            agent_name: String::new(),
+            verb: "Mission complete".into(),
+            task_title: None,
+            severity: "ok".into(),
+        };
+        assert_eq!(compose(&empty_callsign), "Mission complete.");
+        assert!(
+            !compose(&empty_callsign).starts_with('.'),
+            "an empty callsign must never leave a leading-dot fragment"
+        );
     }
 
     fn cand(name: &str, verb: &str, title: Option<&str>) -> Candidate {

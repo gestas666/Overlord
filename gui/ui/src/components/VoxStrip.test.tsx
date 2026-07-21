@@ -58,6 +58,30 @@ describe("VoxStrip", () => {
     expect(strip().getAttribute("title")).toContain("agent-voice is disabled");
   });
 
+  it("carries the live state and last utterance in the title outside OFFLINE, not a static caption (MUST-FIX 4 / VOX-N08)", () => {
+    // The narrow-window collapse (theme.css, VOX-N10) visually hides `.txt`
+    // below 1400px and relies on this `title` as the promised fallback —
+    // jsdom has no matchMedia so the collapse itself cannot be pinned here,
+    // but the title's CONTENT is plain React state and is fully testable.
+    // Before the fix this was always the static "Open the voice log" text
+    // outside OFFLINE, carrying neither the state word nor the utterance.
+    render(<VoxStrip />);
+    expect(strip().getAttribute("title")).toBe("VOX READY — standing by");
+
+    act(() => {
+      useGui.getState().applyAnnounce({
+        id: 1, state: "speaking", utterance: "Coder. Lease expired.", verb: "Lease expired",
+        agent: "coder-1", severity: "warn", suppressed_reason: null, ts: 1,
+      });
+    });
+    expect(strip().getAttribute("title")).toBe("VOX SPEAKING — Coder. Lease expired.");
+
+    act(() => {
+      useGui.getState().setVoxMuted(true);
+    });
+    expect(strip().getAttribute("title")).toBe("VOX MUTED — Coder. Lease expired.");
+  });
+
   it("the mute control is a labeled aria-pressed button that round-trips", async () => {
     render(<VoxStrip />);
     const btn = screen.getByRole("button", { name: /mute announcer/i });

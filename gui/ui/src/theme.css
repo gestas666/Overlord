@@ -1367,9 +1367,21 @@ button.es:hover{color:var(--amber)}
  * What collapses is the `.txt` block ENTIRELY — not just the utterance
  * `.line`. Hiding the line alone frees NOTHING: `.txt`'s own floor (the
  * "VOX <state>" label) is what pins the strip at 220px in the first place.
- * Dropping it takes the strip to ~118px (face 34 + wave 22 + mute 26 +
- * 3x9 gap + 9 padding), so `.head`'s floor falls 1397 -> ~1295 and a
- * half-screen ~1370px window fits with room to spare.
+ * Visually collapsing it takes the strip to ~118px (face 34 + wave 22 +
+ * mute 26 + 3x9 gap + 9 padding), so `.head`'s floor falls 1397 -> ~1295 and
+ * a half-screen ~1370px window fits with room to spare.
+ *
+ * `.txt` is visually hidden below with the classic clip technique
+ * (`position:absolute` + 1x1px + `clip:rect(0,0,0,0)`), NOT `display:none`
+ * (MUST-FIX 4, whole-branch review, 2026-07-20): `display:none` removes an
+ * element from the accessibility tree, and `.line` (the utterance) inside
+ * `.txt` is the `aria-live="polite"` region the announcer's sound-off/
+ * screen-reader path (VOX-N08) depends on — hidden that way, an alert onset
+ * below this breakpoint produced audible speech and a Voice Log row but
+ * nothing at all for a screen-reader user, silently regressing VOX-N08. The
+ * layout math above is UNCHANGED by this: `position:absolute` takes an
+ * element out of normal flow entirely, so — like `display:none` — it is not
+ * sized as a flex item at all and costs `.head`'s row zero width.
  *
  * `.wave` deliberately STAYS: it is no longer decoration but the focusable
  * <button> that opens the Voice Log (the keyboard/AT path added in Task 16's
@@ -1378,25 +1390,39 @@ button.es:hover{color:var(--amber)}
  * most. `.mute` stays for D4 — mute reachable from every view.
  *
  * Nothing is lost, only relocated: the state word and the last utterance
- * remain in the `title` tooltip and in the Voice Log, and the face still
- * carries state through the existing `[data-state]` styling (speaking: blue
- * glow + pulsing eyes; muted: dimmed + warn tint; offline: faded). Above the
+ * remain in the `title` tooltip (`VoxStrip.tsx`'s `title`, which reads
+ * `VOX <STATE> — <last utterance>` outside OFFLINE) and in the Voice Log;
+ * the aria-live `.line` region keeps announcing to a screen reader even
+ * while visually hidden (see above); and the face still carries state
+ * through the existing `[data-state]` styling (speaking: blue glow +
+ * pulsing eyes; muted: dimmed + warn tint; offline: faded). Above the
  * threshold the full strip returns on its own — no state, no toggle.
  *
- * jsdom has no `matchMedia`, so nothing in the suite can pin this. What WAS
- * done: the shipped CSS was measured through same-origin iframes, which give
- * a media query a genuine viewport, at 1600/1440/1401/1372/1300/1280/1200 —
- * `.head`'s floor drops 1397 -> 1302 and the Mission Clock stays visible down
- * to 1280 (it clips again by 1200). A Chrome tab could not be used directly:
- * page zoom reported `innerWidth` 1725 for a 1372px window, so no viewport
- * media query fired.
+ * jsdom has no `matchMedia`, so nothing in the suite can pin this media
+ * query itself or the resulting layout width — `VoxStrip.test.tsx` instead
+ * pins the `title` string's content directly (state + last utterance, not a
+ * static caption), which is the part of this fix that IS reachable from
+ * jsdom. What WAS done for the layout claims above: the shipped CSS was
+ * measured through same-origin iframes, which give a media query a genuine
+ * viewport, at 1600/1440/1401/1372/1300/1280/1200 — `.head`'s floor drops
+ * 1397 -> 1302 and the Mission Clock stays visible down to 1280 (it clips
+ * again by 1200). A Chrome tab could not be used directly: page zoom
+ * reported `innerWidth` 1725 for a 1372px window, so no viewport media
+ * query fired. The clip-vs-display:none swap was not re-measured live in a
+ * browser after the MUST-FIX 4 change — it is the standard, widely-used
+ * visually-hidden idiom and changes no sized property `.head`'s floor
+ * depends on, but flag it as unverified in a real WKWebView alongside the
+ * NOT-yet-done item below.
  * NOT yet done: validation in the native Tauri WKWebView. `cargo run` yields
  * a bare binary rather than a bundled .app, and the tauri CLI is not
  * installed here, so the native pass is still outstanding — low risk for a
  * `max-width` query over flexbox, but not zero. */
 @media (max-width:1400px){
   .vox{flex:0 0 auto;min-width:0}
-  .vox .txt{display:none}
+  .vox .txt{
+    position:absolute;width:1px;height:1px;padding:0;margin:-1px;
+    overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0
+  }
 }
 /* Second step. Measured: the first step alone lands `.head` at 1288px, which
  * still overruns a 1280 window by 8px. Tightening the strip's own internal

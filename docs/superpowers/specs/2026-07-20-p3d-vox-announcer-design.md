@@ -161,8 +161,19 @@ Each is testable and traced to a `T-##` in §11.
   `prefs.json`, and restore on next launch. Default is **unmuted** (D9).
 - **VOX-F08** — The app **shall** render a **Voice Log** (opened from the strip) listing, newest-first:
   timestamp, verb, and either the spoken utterance or — for a suppressed event — the utterance struck
-  through with its reason from `{ muted, onset dedupe, cooldown coalesced, agent-voice unavailable,
-  agent-voice disabled }`. It **shall** show running spoken/suppressed counts and be capped as a ring buffer.
+  through with its reason from `{ muted, cooldown coalesced, rate ceiling reached, previous utterance
+  still playing, agent-voice unavailable, agent-voice disabled }`. It **shall** show running
+  spoken/suppressed counts and be capped as a ring buffer.
+  **Amended after execution (2026-07-20, whole-branch review MUST-FIX 3):** the reason set above
+  replaces the original, which read `{ muted, onset dedupe, cooldown coalesced, agent-voice
+  unavailable, agent-voice disabled }` — wrong in both directions. `onset dedupe` never shipped:
+  `Announcer::onset_dedupe_verdicts` was fully implemented and unit-tested but had zero production
+  call sites (the Voice Log renders only rows arriving on the `announce` event), so it was removed
+  as genuinely dead code rather than wired in — wiring it naively would have been actively harmful,
+  since it returns one verdict per *standing* alert on every ~25ms watcher tick; two standing alerts
+  would push ~80 rows/second into the 200-entry ring, evicting every real row within ~2.5s. The
+  original list also omitted two reasons the shipped `Suppress` enum always had: `rate ceiling
+  reached` (VOX-N09) and `previous utterance still playing` (the in-flight guard, §9/Phase C).
 - **VOX-F09** — The announcer's art **shall** be served via the existing `persona_image` data-URL command
   extended with an announcer key (D6). A missing asset **shall** degrade to a styled empty chip, never a
   broken image.
@@ -232,12 +243,12 @@ Each is testable and traced to a `T-##` in §11.
    absence — VOX-F03); if it expires again later, it speaks again.
 
    **Amended after execution (2026-07-20):** the original walkthrough promised a suppressed Voice Log row
-   reading *already announced (onset dedupe)*, per VOX-F08's suppression-reason vocabulary. The mechanism
-   exists — `Announcer::onset_dedupe_verdicts` constructs exactly that `Verdict`, `Suppress::OnsetDedupe` is
-   fully implemented, and both are unit-tested — but the method is **never called from `main.rs`**; nothing
-   in the shipped `TauriSink`/watcher wiring invokes it. VOX-F08's "onset dedupe" suppression reason is
-   therefore currently unreachable in the running app. VOX-F08 is left as written (it is not weakened here)
-   — this is a real, tracked gap against it; see §13.
+   reading *already announced (onset dedupe)*. That mechanism (`Announcer::onset_dedupe_verdicts` /
+   `Suppress::OnsetDedupe`) was implemented and unit-tested but never called from `main.rs`, and the
+   whole-branch review (MUST-FIX 3, 2026-07-20) removed it as dead code rather than wire it in — see the
+   VOX-F08 amendment above for why. Corrected walkthrough: nothing is spoken and **nothing is logged** for
+   a persisting alert; the Voice Log row from its first onset stands as the record, and the operator learns
+   the condition is still active from the HUD card, which stays lit for as long as `AlertDto` reports it.
 3. **A cascade.** Four eligible events land inside the cooldown. The first is spoken with a `(+3 more)`
    tail; all four appear in the Voice Log, three marked *cooldown coalesced*. The announcer never overlaps
    itself.
@@ -322,7 +333,7 @@ outbound spawn — it introduces no new read path and no DB write.
 | Objective-complete utterance | `ObjectiveDto.done == total && total > 0` edge; agent = the orchestrator from the roster |
 | Onset key | `AlertDto.agent + ":" + AlertDto.kind` — synthetic, because `AlertDto` has no id (F03). **Amended after execution:** release of a held key is gated by `VOX_ONSET_HYSTERESIS_MS` (45s of continuous absence), not the first missing tick — see the VOX-F03 amendment |
 | Strip state | announcer state machine (F01), not inferred client-side |
-| Suppressed reason | the branch that rejected the event (F08) — a real cause, never a generic "skipped". **Note:** the `onset dedupe` reason is implemented and tested but not currently reachable from the live pipeline — see the §5 Use Case 2 amendment |
+| Suppressed reason | the branch that rejected the event (F08) — a real cause, never a generic "skipped" |
 | Announcer face / booth art | `assets/announcer/*` via `persona_image` (D6) |
 
 **Not derivable, therefore not spoken:** urgency adjectives, counts the DTO does not carry, elapsed-time
@@ -492,12 +503,17 @@ design:**
   production call site (see the VOX-F05/D7 amendments) because the only available title source names the
   wrong task for every spoken kind. A real fix needs the task id threaded through `AlertDto` as well as
   `FeedItemDto` (which already gained it), so alert-derived candidates can resolve a title too. Backlog.
-- **VOX-F08's "onset dedupe" Voice Log row is currently unreachable.** `Announcer::onset_dedupe_verdicts`
-  and `Suppress::OnsetDedupe` are fully implemented and unit-tested, but nothing in `main.rs`'s `TauriSink`
-  wiring calls the method, so a persisting alert produces no suppressed row at all (see the §5 Use Case 2
-  amendment). This is a real requirement gap, left as-is rather than weakened; wiring it is a small,
-  well-scoped follow-up (call `onset_dedupe_verdicts` before `observe_snapshot` each tick and emit the
-  resulting verdicts the same way `gate`'s are).
+- **Resolved (whole-branch review MUST-FIX 3, 2026-07-20): the "onset dedupe" Voice Log row was removed,
+  not wired in.** `Announcer::onset_dedupe_verdicts` and `Suppress::OnsetDedupe` were fully implemented and
+  unit-tested, but nothing in `main.rs`'s `TauriSink` wiring ever called the method — genuinely dead code
+  behind a stale `#[allow(dead_code)]`. The naive follow-up this bullet used to suggest (call
+  `onset_dedupe_verdicts` before `observe_snapshot` each tick) was checked and found actively harmful: the
+  method returns one verdict per *standing* alert on **every** ~25ms watcher tick, so two standing alerts
+  would push ~80 rows/second into the 200-entry Voice Log ring, evicting every real row within ~2.5s — not
+  a "small, well-scoped follow-up". Removed instead; VOX-F08 amended to the reason set that actually ships
+  (see its amendment above). A persisting alert now produces no suppressed row at all, matching the §5 Use
+  Case 2 amendment — the HUD card, which stays lit for as long as `AlertDto` reports the condition, is the
+  operator's signal that it is still active.
 - **Shared per-role callsigns (Albert-accepted, Phase B).** `AgentCardDto.name` resolves per role, so the
   default teams' two `worker` agents share one spoken callsign — see the §7 Callsign row. The real fix is
   per-instance personas in `personas.rs`/`teams.rs`, out of this slice's scope.

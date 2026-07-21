@@ -47,7 +47,19 @@ export default function VoxStrip({ onOpenLog }: { onOpenLog?: () => void }) {
     }
   }, [workspace]);
 
-  const title = state === "offline" && reason ? `VOX offline — ${reason}` : "Open the voice log";
+  // MUST-FIX 4 (whole-branch review): below the VOX-N10 narrow-window
+  // breakpoint, `.txt` (the "VOX <state>" label and the aria-live `.line`)
+  // is visually hidden — see theme.css's narrow-window collapse comment for
+  // the accessible-hiding technique that keeps `.line` in the a11y tree.
+  // This `title` is the OTHER promised fallback at that width: a hover/
+  // focus tooltip carrying the state word and the last utterance, matching
+  // what the collapse's own CSS comment claims. It previously always read
+  // the static "Open the voice log" outside OFFLINE, which was that claim's
+  // false half — nothing was actually relocated there.
+  const title =
+    state === "offline" && reason
+      ? `VOX offline — ${reason}`
+      : `VOX ${STATE_LABEL[state]} — ${line ?? "standing by"}`;
 
   // Deliberately a plain div, matching the brief and gui/design/vox-strip.html
   // verbatim: NOT role="button". WAI-ARIA specifies the button role as
@@ -113,8 +125,12 @@ export default function VoxStrip({ onOpenLog }: { onOpenLog?: () => void }) {
           void setAnnouncerMuted(!muted).catch(() => {
             // A rejected mute call means the IPC (or the backend behind it)
             // may have gone away; re-probe so a stale "available" status
-            // doesn't linger — same on-failure re-probe contract as the
-            // announce_done listener in api.ts.
+            // doesn't linger. This is a narrow, user-triggered recovery
+            // path — NOT the same contract as the backend's own re-probe
+            // (MUST-FIX 1: `reprobe_if_stale` in `main.rs`, run the next
+            // time `TauriSink::announce` sees an eligible candidate). The
+            // `announce_done` listener in api.ts does not re-probe at all
+            // on its own; it only records the failure via `announceDone`.
             void announcerStatus().catch(() => {});
           });
         }}

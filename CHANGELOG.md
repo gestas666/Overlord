@@ -38,9 +38,15 @@
   utterance, mute. Mute persists GUI-locally and defaults to unmuted; the
   strip collapses gracefully in narrow windows instead of clipping the
   header (VOX-N10).
-- **Voice Log** — what was said and what was suppressed, with the reason.
+- **Voice Log** — what was said and what was suppressed, with the reason:
+  one of `muted`, `cooldown coalesced`, `rate ceiling reached`, `previous
+  utterance still playing`, `agent-voice unavailable`, or `agent-voice
+  disabled` — never a generic "skipped".
 - **Honest degradation** — a missing or disabled `agent-voice` renders OFFLINE
-  with a reason; the announcer is never a startup dependency.
+  with a reason; the announcer is never a startup dependency. Availability
+  re-probes automatically the next time there is something eligible to
+  speak (never on a timer, per VOX-N05), so a transient failure does not
+  latch VOX silent for the rest of the session.
 - **Removed** the dead `Persona::voice` field (declared and unread since P3a).
   Manifests carrying `voice:` still load.
 - **`FeedItemDto` gains `task_id: Option<String>`** (mirrored as `FeedItem.task_id`

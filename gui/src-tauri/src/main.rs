@@ -83,6 +83,47 @@ fn gate_and_resolve(
     (verdicts, v.voice_bin.clone())
 }
 
+/// Re-probe `agent-voice` if the announcer's availability is stale
+/// (`Unavailable` or `Disabled`) and there is at least one eligible
+/// candidate to speak in this batch (MUST-FIX 1, whole-branch review: a
+/// single transient `agent-voice say` failure — or a startup probe that
+/// happened to miss a not-yet-mounted binary — used to latch
+/// `Availability` one-way; nothing ever re-probed, so VOX stayed silent
+/// for the rest of the session with no in-app recovery beyond quitting).
+///
+/// Gated on `cands` being non-empty rather than run unconditionally is
+/// what makes this "a re-probe on the next eligible utterance, not a
+/// timer" (VOX-N05 forbids polling): `TauriSink::snapshot`/`events` call
+/// `announce` on every ~25ms watcher tick, almost all of them with an
+/// EMPTY candidate batch, so gating here means this does not run on those
+/// ticks and cannot reintroduce the Phase C problem of stalling the poll
+/// loop on a subprocess spawn. `probe_voice` itself already runs outside
+/// any lock (see its own doc comment), so even on an eligible tick this
+/// never blocks the watcher thread for longer than the two short lock
+/// acquisitions below.
+///
+/// Re-probing a `Disabled` availability too, not just `Unavailable`, is
+/// safe under spec §8: `agent-voice status` is read-only, so the only
+/// thing this can ever discover is that the operator re-enabled the
+/// central voice themselves — drover still never flips that state itself.
+fn reprobe_if_stale(gui: &Gui, cands: &[announcer::Candidate]) {
+    if cands.is_empty() {
+        return;
+    }
+    let stale = {
+        let v = gui.vox.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(
+            v.availability,
+            Availability::Unavailable(_) | Availability::Disabled
+        )
+    };
+    if stale {
+        let probed = probe_voice(gui);
+        let mut v = gui.vox.lock().unwrap_or_else(|e| e.into_inner());
+        seed_voice(&mut v, probed);
+    }
+}
+
 /// The production sink: pushes DTOs to the webview AND drives the announcer.
 ///
 /// The announcer hooks here rather than inside `watcher.rs` because this is the
@@ -112,6 +153,11 @@ impl TauriSink {
     /// the one that survived — on the blocking pool, never on this thread
     /// (VOX-N02: the watcher poll must not wait on ElevenLabs).
     fn announce(&self, cands: Vec<announcer::Candidate>) {
+        // MUST-FIX 1: give a latched Availability a recovery path before it
+        // is used to gate this very batch — see `reprobe_if_stale`'s doc
+        // comment for why gating on a non-empty batch is what keeps this
+        // off the ~25ms empty-tick hot path.
+        reprobe_if_stale(&self.app.state::<Gui>(), &cands);
         let (verdicts, bin) = gate_and_resolve(&self.vox, cands);
         for v in &verdicts {
             let _ = self.app.emit("announce", announce_dto(v));
@@ -1670,5 +1716,97 @@ mod deck_tests {
             "a resolvable, working bin must be recorded"
         );
         assert_eq!(v.availability, Availability::Ready);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn reprobe_if_stale_recovers_availability_once_a_working_binary_is_findable_again() {
+        // MUST-FIX 1 (whole-branch review): Availability::Unavailable used to
+        // be a one-way latch — nothing ever re-probed once set, so a single
+        // transient `agent-voice say` failure silenced VOX for the rest of
+        // the session with no in-app recovery. reprobe_if_stale must clear a
+        // stale latch the next time there is an eligible candidate to speak.
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let bin = write_fake_agent_voice(
+            tmp.path(),
+            "#!/bin/sh\necho active=default\necho enabled=true\nexit 0\n",
+        );
+        save_prefs(
+            &data_dir,
+            &AppPrefs {
+                agent_voice_path: Some(bin.to_string_lossy().to_string()),
+                ..Default::default()
+            },
+        );
+        let gui = Gui {
+            watcher: Mutex::new(None),
+            data_dir,
+            vox: Arc::new(Mutex::new(announcer::Announcer::new())),
+        };
+        {
+            let mut v = gui.vox.lock().unwrap();
+            v.availability = Availability::Unavailable("agent-voice unavailable: boom".into());
+        }
+        let cand = announcer::Candidate {
+            agent_id: "coder-1".into(),
+            agent_name: "Coder".into(),
+            verb: "Lease expiring".into(),
+            task_title: None,
+            severity: "warn".into(),
+        };
+
+        reprobe_if_stale(&gui, std::slice::from_ref(&cand));
+
+        let v = gui.vox.lock().unwrap();
+        assert_eq!(
+            v.availability,
+            Availability::Ready,
+            "a working binary must clear the latch on the next eligible candidate"
+        );
+        assert_eq!(v.voice_bin, Some(bin));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn reprobe_if_stale_does_not_probe_on_an_empty_batch() {
+        // VOX-N05 forbids polling: gating on a non-empty candidate batch is
+        // what makes this "re-probe on the next eligible utterance", not a
+        // timer. `TauriSink::announce` runs on every ~25ms watcher tick,
+        // almost all of them with an empty batch, so a probe here would
+        // reintroduce the Phase C subprocess-under-lock problem. Use a fake
+        // binary that WOULD flip availability to Ready if this probed it, so
+        // an accidental probe on an empty batch is caught positively rather
+        // than by a mere absence of change.
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let bin = write_fake_agent_voice(
+            tmp.path(),
+            "#!/bin/sh\necho active=default\necho enabled=true\nexit 0\n",
+        );
+        save_prefs(
+            &data_dir,
+            &AppPrefs {
+                agent_voice_path: Some(bin.to_string_lossy().to_string()),
+                ..Default::default()
+            },
+        );
+        let gui = Gui {
+            watcher: Mutex::new(None),
+            data_dir,
+            vox: Arc::new(Mutex::new(announcer::Announcer::new())),
+        };
+        {
+            let mut v = gui.vox.lock().unwrap();
+            v.availability = Availability::Unavailable("boom".into());
+        }
+
+        reprobe_if_stale(&gui, &[]);
+
+        assert_eq!(
+            gui.vox.lock().unwrap().availability,
+            Availability::Unavailable("boom".into()),
+            "an empty batch must not trigger a re-probe"
+        );
     }
 }
