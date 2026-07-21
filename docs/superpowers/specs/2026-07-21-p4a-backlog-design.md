@@ -295,7 +295,14 @@ Each is testable and traced to a `T-##` in §11.
   completed run's summary on a queued item.
 - **BACK-N13** — **A refusal names a remedy that exists.** BACK-N10/N11/N12 are raised by the loader, and
   every drover verb loads the backlog before doing anything, so no verb can clear them. Those messages
-  **shall** direct the operator to edit the file by hand rather than to a verb that cannot run.
+  **shall** direct the operator to edit the file by hand rather than to a verb that cannot run. BACK-N14
+  is the one exception, and names the remedy that does exist for it: upgrade drover.
+- **BACK-N14** — **A file from a newer drover is refused, not misread.** Loading a `backlog.yml` whose
+  `version` exceeds the schema version this drover understands **shall** be an error (BACK-N06) naming the
+  file and the version it found and telling the operator to upgrade drover — the one loader refusal whose
+  remedy is *not* a hand edit. `save` **shall** mirror it: writing a file at a version this drover could
+  not read back would wedge the workspace with a file drover itself produced. Unknown *keys* are not
+  covered by this; only the declared `version`.
 
 ## 5. Use cases (black-box)
 
@@ -462,6 +469,7 @@ Security-relevant properties, all of which follow existing precedent:
 | Duplicate ids in the file | Load error (BACK-N10); `save` refuses to write one. |
 | Two `active` items in the file | Load error naming both ids (BACK-N11); `save` refuses to write one. Only a hand edit can clear it — every verb loads first (BACK-N13). |
 | A field outside its phase in the file (`started_goal_at` on a non-`active` item; `completed_at`/`result` on a non-`done` item) | Load error naming the item and the field (BACK-N12); `save` refuses to write one. Only a hand edit can clear it (BACK-N13). |
+| `version` newer than this drover understands | Load error naming the file and the version found, telling the operator to upgrade drover (BACK-N14) — the one load failure a hand edit is the wrong answer to, since the file may use fields this drover would drop. `save` refuses to write one for the same reason. |
 | Lock held by another writer | Retry briefly, then fail with a clear message. A stale lock older than the timeout is broken and reported. |
 | Writer killed mid-write | Temp file is orphaned; the real file is either the old or the new one, never partial (BACK-N05). |
 | Item `active` but herd has no goal (post-`clean`, post-crash) | `drover up` re-briefs it **and re-stamps its `started_goal_at`** (BACK-F11) — mandatory, since `clean` deletes the DB and the old stamp could never match again. The tick does not silently restart it, so a mission is never re-briefed twice by two different paths. |
@@ -510,6 +518,7 @@ explicit task. Whichever the plan picks, it must say so rather than assume a sha
 | T-02b | BACK-N11, N13 | A file with two `active` items fails to load and fails to `save`, naming both ids and the file, saying which side refused, and directing the operator to edit the file rather than to a verb that would itself have to load it. |
 | T-02c | BACK-F02, N12 | A file with `completed_at`/`result` on a non-`done` item, or `started_goal_at` on a non-`active` item, fails to load and fails to `save`, naming the item and the field; the legal shapes still load — `done` with settlement fields, `active` with a stamp, **and a `done` row carrying neither**, since the pinning runs in one direction only (BACK-F02). |
 | T-02d | BACK-F02 | Every mutation route normalises the pinned fields: `release` and `set_status` off `done` drop `completed_at`/`result`, `set_status` and `start_next_pending` into `active` drop a stale `started_goal_at`, and `set_status` refuses `done` outright since it has no `completed_at` to supply. |
+| T-02e | BACK-N14 | A file whose `version` exceeds `SCHEMA_VERSION` fails to load, naming the file and the version; `save` refuses to write one and leaves neither the file nor a temp behind. |
 | T-03 | BACK-F03 | `add` with `--body`; with `--file <path>`; with `--file -` and piped stdin (`assert_cmd`'s `.write_stdin`); and with neither flag, where the body becomes the title **and the command returns without reading stdin**. `--mode` honoured; item appends at the end. |
 | T-03b | BACK-F03, D8, D8a | `add` with no `--as` → `created_by == "drover"` and status `pending`; `add --as orchestrator-1` → `created_by` recorded and status **`held`**. |
 | T-04 | BACK-F04, F05 | `list` hides `done` without `--all`; `--json` parses and carries every field; `show` prints the full body and the result when done. |

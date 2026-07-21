@@ -263,7 +263,7 @@ fn check_writable(backlog: &Backlog, path: &Path) -> Result<()> {
 /// does not parse, that carries duplicate ids, that carries more than one
 /// `active` item, that carries a field outside its lifecycle phase, or that was
 /// written by a newer drover is an error naming `path` (BACK-N06 / BACK-N10 /
-/// BACK-N11 / BACK-N12). Never repairs, never drops items silently — the
+/// BACK-N11 / BACK-N12 / BACK-N14). Never repairs, never drops items silently — the
 /// mirror of these refusals on the way out is [`check_writable`].
 fn parse(content: &str, path: &Path) -> Result<Backlog> {
     if content.trim().is_empty() {
@@ -1414,6 +1414,14 @@ items:
         assert!(
             msg.contains("/ws/.drover/backlog.yml"),
             "must name the file, got: {msg}"
+        );
+        // BACK-N14/BACK-N13: this is the one loader refusal whose remedy is not
+        // a hand edit, and it must say so — an operator told only "edit the
+        // file" would lower the version and lose whatever the newer drover
+        // wrote.
+        assert!(
+            msg.contains("upgrade drover"),
+            "must name the remedy that exists for this refusal: {msg}"
         );
     }
 
