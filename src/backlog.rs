@@ -208,6 +208,16 @@ impl BacklogGuard {
     pub fn broke_stale(&self) -> bool {
         self.broke_stale
     }
+
+    /// Whether the lockfile still carries THIS guard's token. Ownership is a
+    /// live property of the file, not a fact the guard remembers: a guard that
+    /// held the lock for longer than [`LOCK_STALE_MS`] can legitimately have
+    /// been broken by a successor while it was still running. [`save`] checks
+    /// this immediately before its rename, which is what makes "at most one
+    /// writer's bytes ever reach `backlog.yml`" true.
+    pub fn owns_lock(&self) -> bool {
+        lock_token(&self.path).as_deref() == Some(self.token.as_str())
+    }
 }
 
 impl Drop for BacklogGuard {
@@ -216,7 +226,7 @@ impl Drop for BacklogGuard {
         // lock was broken as stale (a slow-but-alive writer) must NOT remove
         // the file its successor now owns, or the release admits a third
         // writer while the successor still believes it holds the lock.
-        if lock_token(&self.path).as_deref() == Some(self.token.as_str()) {
+        if self.owns_lock() {
             let _ = std::fs::remove_file(&self.path);
         }
     }
@@ -248,7 +258,16 @@ fn lock_token(path: &Path) -> Option<String> {
 }
 
 /// Age of an existing lockfile in ms: the timestamp its holder wrote on the
-/// first line, falling back to the file's mtime if that line is unreadable.
+/// first line, falling back to the file's mtime if that line is unreadable —
+/// or absurd.
+///
+/// A holder-written stamp is only trusted when it is not in the future. A
+/// workspace restored from a backup, synced from a host whose clock runs
+/// ahead, or written just before an NTP step-back carries a future stamp,
+/// which yields a negative age that can never exceed [`LOCK_STALE_MS`] — the
+/// lock would wedge the backlog until wall-clock caught up while every error
+/// message claimed the condition was transient. mtime is monotonic with
+/// respect to the local filesystem, so it is the safer authority there.
 fn lock_age_ms(path: &Path) -> Option<i64> {
     let now = crate::util::now_ms();
     if let Ok(content) = std::fs::read_to_string(path) {
@@ -257,7 +276,9 @@ fn lock_age_ms(path: &Path) -> Option<i64> {
             .next()
             .and_then(|line| line.trim().parse::<i64>().ok())
         {
-            return Some(now - stamp);
+            if now - stamp >= 0 {
+                return Some(now - stamp);
+            }
         }
     }
     let modified = std::fs::metadata(path).ok()?.modified().ok()?;
@@ -296,11 +317,42 @@ pub fn lock(workspace: &Path) -> Result<BacklogGuard> {
                 let token = new_lock_token();
                 // First line is the acquisition stamp, so staleness is decided
                 // from what the holder wrote rather than from filesystem mtime.
-                // Second is the pid, third the ownership token (see below).
-                let _ = writeln!(file, "{}", crate::util::now_ms());
-                let _ = writeln!(file, "{}", std::process::id());
-                let _ = writeln!(file, "{token}");
-                let _ = file.sync_all();
+                // Second is the pid, third the ownership token.
+                //
+                // The write is fallible and its failure is fatal to the
+                // acquisition: `Drop` releases only a lockfile that carries
+                // this guard's token, so a body that never reached disk would
+                // be released by nobody and would wedge the workspace for
+                // LOCK_STALE_MS while reporting it as contention.
+                let body = format!(
+                    "{}\n{}\n{token}\n",
+                    crate::util::now_ms(),
+                    std::process::id()
+                );
+                if let Err(e) = file
+                    .write_all(body.as_bytes())
+                    .and_then(|()| file.sync_all())
+                {
+                    drop(file);
+                    let _ = std::fs::remove_file(&path);
+                    return Err(e).with_context(|| {
+                        format!("failed to write backlog lock {}", path.display())
+                    });
+                }
+                drop(file);
+
+                // Confirm ownership before believing we hold anything. Breaking
+                // a stale lock is {observe, unlink, recreate} and cannot be made
+                // atomic with `std::fs`, so a concurrent breaker may have
+                // unlinked this brand-new lockfile and created its own. A loser
+                // must never return a guard.
+                if lock_token(&path).as_deref() != Some(token.as_str()) {
+                    if attempt + 1 < LOCK_ATTEMPTS {
+                        std::thread::sleep(std::time::Duration::from_millis(LOCK_RETRY_MS));
+                    }
+                    continue;
+                }
+
                 return Ok(BacklogGuard {
                     workspace: workspace.to_path_buf(),
                     path,
@@ -309,16 +361,28 @@ pub fn lock(workspace: &Path) -> Result<BacklogGuard> {
                 });
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                // Read the owner token BEFORE measuring the age, and confirm it
-                // is still the same file afterwards: without that check the
-                // break is a bare TOCTOU and two breakers can both unlink and
-                // both then win `create_new`.
+                // Read the owner token BEFORE measuring the age and confirm the
+                // file did not change underneath: this narrows the break window,
+                // it does not close it. The guarantee that survives a lost race
+                // is enforced in `save`, not here.
                 let observed = lock_token(&path);
                 let stale = lock_age_ms(&path).is_some_and(|age| age > LOCK_STALE_MS);
                 if stale && lock_token(&path) == observed {
                     // A crashed writer never removes its lockfile; breaking it
                     // is the only way a herd recovers without the operator.
-                    let _ = std::fs::remove_file(&path);
+                    // A break that CANNOT happen is a permanent, operator-fixable
+                    // filesystem condition — never report it as contention.
+                    if let Err(e) = std::fs::remove_file(&path) {
+                        if e.kind() != std::io::ErrorKind::NotFound {
+                            return Err(e).with_context(|| {
+                                format!(
+                                    "backlog lock {} is stale but could not be removed; \
+                                     delete it by hand and retry",
+                                    path.display()
+                                )
+                            });
+                        }
+                    }
                     broke_stale = true;
                     continue;
                 }
@@ -332,10 +396,29 @@ pub fn lock(workspace: &Path) -> Result<BacklogGuard> {
         }
     }
 
-    bail!(
-        "backlog is locked by another drover process ({}); retry in a moment",
-        path.display()
-    )
+    // Distinguish the two exhaustion cases: a lock that keeps being retaken
+    // after we broke it is a different operator story from a live holder.
+    if broke_stale {
+        bail!(
+            "a stale backlog lock was broken but {} was immediately retaken; retry in a moment",
+            path.display()
+        );
+    }
+    let held_by = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|c| c.lines().nth(1).map(|line| line.trim().to_string()))
+        .filter(|pid| !pid.is_empty());
+    match held_by {
+        Some(pid) => bail!(
+            "backlog is locked by another drover process (pid {pid}, {}); \
+             if no drover is running, delete that file",
+            path.display()
+        ),
+        None => bail!(
+            "backlog is locked by another drover process ({}); retry in a moment",
+            path.display()
+        ),
+    }
 }
 
 /// Read the backlog. An absent file is an empty backlog, so a workspace that
@@ -351,6 +434,19 @@ pub fn load(guard: &BacklogGuard) -> Result<Backlog> {
         }),
         Err(e) => Err(e).with_context(|| format!("failed to read backlog: {}", path.display())),
     }
+}
+
+/// The temp file [`save`] writes before renaming it onto `backlog.yml`.
+///
+/// Per-guard, not a constant: should two guards ever be live at once (a stale
+/// break that raced), they must not interleave `write_all` into one temp file
+/// and rename a garbled document over a valid backlog. `load` reads only
+/// `backlog.yml`, so an orphan here is inert.
+///
+/// This is THE definition of the path — tests call it too, so no test can
+/// assert against its own re-implementation of the name.
+fn save_tmp_path(guard: &BacklogGuard) -> PathBuf {
+    backlog_path(&guard.workspace).with_file_name(format!("{BACKLOG_FILE}.{}.tmp", guard.token))
 }
 
 /// Write the backlog by atomic temp+rename, so a killed writer leaves either
@@ -370,21 +466,40 @@ pub fn save(guard: &BacklogGuard, backlog: &Backlog) -> Result<()> {
     std::fs::create_dir_all(&dir).with_context(|| format!("failed to create {}", dir.display()))?;
 
     let yaml = serde_yaml::to_string(backlog).context("failed to serialize backlog")?;
-    // Per-guard temp name, not a constant one: should two guards ever be live
-    // at once (a stale break that raced), they must not interleave `write_all`
-    // into one temp file and rename a garbled document over a valid backlog.
-    // `load` reads only `backlog.yml`, so any orphan here is inert.
-    let tmp = path.with_file_name(format!("{BACKLOG_FILE}.{}.tmp", guard.token));
+    let tmp = save_tmp_path(guard);
     {
         use std::io::Write;
         let mut file = std::fs::File::create(&tmp)
             .with_context(|| format!("failed to write {}", tmp.display()))?;
-        file.write_all(yaml.as_bytes())
-            .with_context(|| format!("failed to write {}", tmp.display()))?;
-        file.sync_all()
-            .with_context(|| format!("failed to flush {}", tmp.display()))?;
+        if let Err(e) = file
+            .write_all(yaml.as_bytes())
+            .and_then(|()| file.sync_all())
+        {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("failed to write {}", tmp.display()));
+        }
     }
-    std::fs::rename(&tmp, &path).with_context(|| format!("failed to commit {}", path.display()))?;
+
+    // THE load-bearing check. Everything above is private to this guard; the
+    // rename is the only step that touches shared state, so ownership is
+    // revalidated as late as possible. A guard whose lock was broken as stale
+    // while this pass was in flight would otherwise rename a stale document
+    // over everything its successor committed — a clean, silent, undetectable
+    // lost update. Fail loudly instead; the caller can retry from a fresh load.
+    if !guard.owns_lock() {
+        let _ = std::fs::remove_file(&tmp);
+        bail!(
+            "the backlog lock {} was broken as stale while this pass was in flight; \
+             nothing was written — retry",
+            guard.path.display()
+        );
+    }
+
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("failed to commit {}", path.display()));
+    }
     Ok(())
 }
 
@@ -756,6 +871,173 @@ items:
         )
         .unwrap();
         assert_eq!(load(&second).unwrap().items.len(), 1);
+    }
+
+    /// Back-date a path's mtime well past [`LOCK_STALE_MS`]. `std` cannot set
+    /// mtimes and BACK-N08 forbids a new dependency (`filetime`), so this
+    /// shells out to `touch`, which is why these tests are `cfg(unix)`.
+    #[cfg(unix)]
+    fn backdate(path: &Path) {
+        let ok = std::process::Command::new("touch")
+            .args(["-t", "202001010000"])
+            .arg(path)
+            .status()
+            .expect("touch")
+            .success();
+        assert!(ok, "touch must back-date {}", path.display());
+    }
+
+    /// Decision item 3: a guard whose lock was broken as stale must NOT rename
+    /// its temp over the successor's committed `backlog.yml`. It must fail
+    /// loudly and leave the file exactly as the successor wrote it.
+    #[test]
+    fn a_displaced_writer_refuses_to_commit_and_says_so() {
+        let ws = tmp_workspace();
+        let path = lock_path(ws.path());
+        let displaced = lock(ws.path()).unwrap();
+        save(
+            &displaced,
+            &Backlog {
+                version: SCHEMA_VERSION,
+                items: vec![item("b-aaa111", Status::Pending)],
+            },
+        )
+        .unwrap();
+
+        // Age the lockfile past the stale window, leaving its token intact —
+        // exactly how a slow-but-alive writer looks to a breaker.
+        let content = std::fs::read_to_string(&path).unwrap();
+        let old = (crate::util::now_ms() - LOCK_STALE_MS - 5_000).to_string();
+        let mut lines: Vec<&str> = content.lines().collect();
+        lines[0] = &old;
+        std::fs::write(&path, lines.join("\n")).unwrap();
+
+        let successor = lock(ws.path()).unwrap();
+        assert!(successor.broke_stale(), "the aged lock must be broken");
+        let mut committed = load(&successor).unwrap();
+        committed.items.push(item("b-bbb222", Status::Pending));
+        save(&successor, &committed).unwrap();
+        let after_successor = std::fs::read(backlog_path(ws.path())).unwrap();
+
+        // The displaced writer still holds a &BacklogGuard and a stale
+        // in-memory backlog. Committing it would erase b-bbb222.
+        let err = save(
+            &displaced,
+            &Backlog {
+                version: SCHEMA_VERSION,
+                items: vec![item("b-ccc333", Status::Pending)],
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("broken as stale") && err.contains("nothing was written"),
+            "must say the lock was broken mid-pass, got: {err}"
+        );
+        assert_eq!(
+            std::fs::read(backlog_path(ws.path())).unwrap(),
+            after_successor,
+            "a displaced writer must never overwrite its successor's commit"
+        );
+        assert!(
+            !save_tmp_path(&displaced).exists(),
+            "a refused save must not leave its temp behind"
+        );
+    }
+
+    /// Decision item 5: a stale lock that cannot be removed is a permanent,
+    /// operator-fixable condition, not contention. The real errno must reach
+    /// the operator instead of "retry in a moment".
+    #[test]
+    #[cfg(unix)]
+    fn a_stale_lock_that_cannot_be_removed_is_a_loud_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let ws = tmp_workspace();
+        let dir = crate::locks_dir(ws.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = lock_path(ws.path());
+        let old = crate::util::now_ms() - LOCK_STALE_MS - 5_000;
+        std::fs::write(&path, format!("{old}\n999999\n999999-1-0\n")).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let err = lock(ws.path()).unwrap_err();
+        let msg = format!("{err:#}");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(
+            msg.contains("could not be removed") && msg.contains("backlog.lock"),
+            "must name the file and the real failure, got: {msg}"
+        );
+        assert!(
+            !msg.contains("retry in a moment"),
+            "must not call a permanent condition transient, got: {msg}"
+        );
+    }
+
+    /// Decision item 6: a lockfile stamped in the future (a restored backup, a
+    /// clock-skewed sync, an NTP step-back) must not wedge the backlog until
+    /// wall-clock catches up. An absurd stamp falls through to mtime.
+    #[test]
+    #[cfg(unix)]
+    fn a_future_stamped_lock_is_still_breakable() {
+        let ws = tmp_workspace();
+        std::fs::create_dir_all(crate::locks_dir(ws.path())).unwrap();
+        let path = lock_path(ws.path());
+        let future = crate::util::now_ms() + 3_600_000;
+        std::fs::write(&path, format!("{future}\n4242\n4242-1-0\n")).unwrap();
+        backdate(&path);
+
+        assert!(
+            lock_age_ms(&path).is_some_and(|age| age > LOCK_STALE_MS),
+            "a future stamp must fall through to mtime"
+        );
+        let guard = lock(ws.path()).unwrap();
+        assert!(
+            guard.broke_stale(),
+            "a future-stamped lock must be breakable"
+        );
+    }
+
+    /// The `lock_age_ms` mtime fallback, which no test exercised: a writer
+    /// killed between `create_new` and the body write leaves a lockfile with no
+    /// parseable stamp, and only mtime can age it.
+    #[test]
+    #[cfg(unix)]
+    fn a_lockfile_with_no_readable_stamp_is_broken_by_its_mtime() {
+        let ws = tmp_workspace();
+        std::fs::create_dir_all(crate::locks_dir(ws.path())).unwrap();
+        let path = lock_path(ws.path());
+        std::fs::write(&path, "").unwrap();
+        backdate(&path);
+
+        assert!(
+            lock_age_ms(&path).is_some_and(|age| age > LOCK_STALE_MS),
+            "an unparseable stamp must fall through to mtime"
+        );
+        let guard = lock(ws.path()).unwrap();
+        assert!(
+            guard.broke_stale(),
+            "a 0-byte lockfile older than LOCK_STALE_MS must be broken"
+        );
+    }
+
+    /// Decision item 1's predicate: ownership is a live property of the file,
+    /// not a fact the guard remembers.
+    #[test]
+    fn a_guard_whose_token_was_replaced_no_longer_owns_the_lock() {
+        let ws = tmp_workspace();
+        let guard = lock(ws.path()).unwrap();
+        assert!(guard.owns_lock(), "a fresh guard owns its lock");
+
+        let path = lock_path(ws.path());
+        std::fs::write(&path, "1\n2\nsomeone-else-0\n").unwrap();
+        assert!(
+            !guard.owns_lock(),
+            "a displaced guard does not own the lock"
+        );
+
+        std::fs::remove_file(&path).unwrap();
+        assert!(!guard.owns_lock(), "a vanished lock is not owned either");
     }
 
     #[test]
