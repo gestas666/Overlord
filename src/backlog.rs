@@ -7,7 +7,7 @@
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The backlog file, always at `<workspace>/.drover/backlog.yml`.
 pub const BACKLOG_FILE: &str = "backlog.yml";
@@ -113,13 +113,9 @@ pub fn short_backlog_id() -> String {
     out
 }
 
-// `#[allow(dead_code)]`: `parse`/`check_unique_ids` are module-private and,
-// until Task 2 adds `load`/`save`, reachable only from `#[cfg(test)]`. Task 2
-// deletes both attributes.
 /// BACK-N10: ids are unique within a file. Checked on the way in (`parse`) AND
 /// on the way out (`save`), so drover can never write a file its own loader
 /// refuses.
-#[allow(dead_code)]
 fn check_unique_ids(items: &[Item], path: &Path, verb: &str) -> Result<()> {
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for item in items {
@@ -138,7 +134,6 @@ fn check_unique_ids(items: &[Item], path: &Path, verb: &str) -> Result<()> {
 /// does not parse, that carries duplicate ids, or that was written by a newer
 /// drover is an error naming `path` (BACK-N06 / BACK-N10). Never repairs,
 /// never drops items silently.
-#[allow(dead_code)]
 fn parse(content: &str, path: &Path) -> Result<Backlog> {
     if content.trim().is_empty() {
         return Ok(Backlog {
@@ -157,6 +152,178 @@ fn parse(content: &str, path: &Path) -> Result<Backlog> {
     }
     check_unique_ids(&backlog.items, path, "load")?;
     Ok(backlog)
+}
+
+/// The lockfile name under `.drover/locks/`.
+const LOCK_FILE: &str = "backlog.lock";
+/// Retry budget while another writer holds the lock: 50 × 20ms ≈ 1s.
+const LOCK_ATTEMPTS: u32 = 50;
+const LOCK_RETRY_MS: u64 = 20;
+
+/// `<workspace>/.drover/backlog.yml`. Always composed internally — never
+/// taken from user input.
+pub fn backlog_path(workspace: &Path) -> PathBuf {
+    workspace.join(".drover").join(BACKLOG_FILE)
+}
+
+fn lock_path(workspace: &Path) -> PathBuf {
+    crate::locks_dir(workspace).join(LOCK_FILE)
+}
+
+/// Proof that the caller holds the workspace's backlog lock. Held across a
+/// whole `load → settle → save → brief → stamp → save` sequence (D9), and
+/// released by `Drop`. [`save`] takes one by reference precisely so no caller
+/// can write the file without it.
+#[derive(Debug)]
+pub struct BacklogGuard {
+    workspace: PathBuf,
+    path: PathBuf,
+    broke_stale: bool,
+}
+
+impl BacklogGuard {
+    /// The workspace this guard locks.
+    pub fn workspace(&self) -> &Path {
+        &self.workspace
+    }
+
+    /// True when acquiring broke a lock older than [`LOCK_STALE_MS`] — a
+    /// crashed writer. Callers should report it rather than swallow it.
+    pub fn broke_stale(&self) -> bool {
+        self.broke_stale
+    }
+}
+
+impl Drop for BacklogGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Age of an existing lockfile in ms: the timestamp its holder wrote on the
+/// first line, falling back to the file's mtime if that line is unreadable.
+fn lock_age_ms(path: &Path) -> Option<i64> {
+    let now = crate::util::now_ms();
+    if let Ok(content) = std::fs::read_to_string(path) {
+        if let Some(stamp) = content
+            .lines()
+            .next()
+            .and_then(|line| line.trim().parse::<i64>().ok())
+        {
+            return Some(now - stamp);
+        }
+    }
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    let ms = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_millis() as i64;
+    Some(now - ms)
+}
+
+/// Acquire the workspace's backlog lock.
+///
+/// Creates `.drover/locks` if it is missing: `drover init` makes it
+/// (`init.rs:12-15`), but lib callers and tests hand us bare directories, and
+/// a lock that only works post-`init` is a lock with a hole in it.
+///
+/// Uses `std::fs` `create_new` — NOT `fs2`, which is `cli`-feature-gated,
+/// while this module is lib code called from `herd.rs` and must link with no
+/// features at all (BACK-N08). Retries briefly while a live writer holds it,
+/// and breaks a lock older than [`LOCK_STALE_MS`], reporting that through
+/// [`BacklogGuard::broke_stale`].
+pub fn lock(workspace: &Path) -> Result<BacklogGuard> {
+    let dir = crate::locks_dir(workspace);
+    std::fs::create_dir_all(&dir).with_context(|| format!("failed to create {}", dir.display()))?;
+    let path = lock_path(workspace);
+    let mut broke_stale = false;
+
+    for attempt in 0..LOCK_ATTEMPTS {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                use std::io::Write;
+                // First line is the acquisition stamp, so staleness is decided
+                // from what the holder wrote rather than from filesystem mtime.
+                let _ = writeln!(file, "{}", crate::util::now_ms());
+                let _ = writeln!(file, "{}", std::process::id());
+                return Ok(BacklogGuard {
+                    workspace: workspace.to_path_buf(),
+                    path,
+                    broke_stale,
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if lock_age_ms(&path).is_some_and(|age| age > LOCK_STALE_MS) {
+                    // A crashed writer never removes its lockfile; breaking it
+                    // is the only way a herd recovers without the operator.
+                    let _ = std::fs::remove_file(&path);
+                    broke_stale = true;
+                    continue;
+                }
+                if attempt + 1 < LOCK_ATTEMPTS {
+                    std::thread::sleep(std::time::Duration::from_millis(LOCK_RETRY_MS));
+                }
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("failed to create {}", path.display()));
+            }
+        }
+    }
+
+    bail!(
+        "backlog is locked by another drover process ({}); retry in a moment",
+        path.display()
+    )
+}
+
+/// Read the backlog. An absent file is an empty backlog, so a workspace that
+/// never ran `backlog add` behaves exactly as drover does today (BACK-N02).
+/// A malformed file is an error naming the file — never a silent repair.
+pub fn load(guard: &BacklogGuard) -> Result<Backlog> {
+    let path = backlog_path(&guard.workspace);
+    match std::fs::read_to_string(&path) {
+        Ok(content) => parse(&content, &path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Backlog {
+            version: SCHEMA_VERSION,
+            items: Vec::new(),
+        }),
+        Err(e) => Err(e).with_context(|| format!("failed to read backlog: {}", path.display())),
+    }
+}
+
+/// Write the backlog by atomic temp+rename, so a killed writer leaves either
+/// the previous file or the new one, never a truncated one (BACK-N05).
+///
+/// This function NEVER takes the lock: `create_new` is not re-entrant, so a
+/// self-locking save called from inside a locked pass would either error or
+/// release the pass's lock on drop (D9). The `&BacklogGuard` parameter is the
+/// compile-time proof that the caller already holds it.
+///
+/// Rejects duplicate ids before touching the filesystem (BACK-N10), so drover
+/// can never write a file its own `load` refuses.
+pub fn save(guard: &BacklogGuard, backlog: &Backlog) -> Result<()> {
+    let path = backlog_path(&guard.workspace);
+    check_unique_ids(&backlog.items, &path, "save")?;
+    let dir = path.parent().unwrap_or(&guard.workspace).to_path_buf();
+    std::fs::create_dir_all(&dir).with_context(|| format!("failed to create {}", dir.display()))?;
+
+    let yaml = serde_yaml::to_string(backlog).context("failed to serialize backlog")?;
+    let tmp = path.with_file_name(format!("{BACKLOG_FILE}.tmp"));
+    {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&tmp)
+            .with_context(|| format!("failed to write {}", tmp.display()))?;
+        file.write_all(yaml.as_bytes())
+            .with_context(|| format!("failed to write {}", tmp.display()))?;
+        file.sync_all()
+            .with_context(|| format!("failed to flush {}", tmp.display()))?;
+    }
+    std::fs::rename(&tmp, &path).with_context(|| format!("failed to commit {}", path.display()))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -331,5 +498,193 @@ items:
         assert_eq!(Status::Done.as_str(), "done");
         assert_eq!(Status::Held.as_str(), "held");
         assert_eq!(format!("{}", Status::Held), "held");
+    }
+
+    /// backlog.rs's OWN workspace fixture, and deliberately BARE — no
+    /// `.drover`, no `.drover/locks`, exactly what a caller that never ran
+    /// `drover init` hands us. `herd.rs`'s `tmp_workspace` is private to
+    /// `mod herder_tests` and unreachable from here.
+    fn tmp_workspace() -> tempfile::TempDir {
+        tempfile::tempdir().expect("tempdir")
+    }
+
+    #[test]
+    fn lock_creates_the_locks_dir_on_a_bare_workspace() {
+        let ws = tmp_workspace();
+        assert!(!ws.path().join(".drover").exists(), "fixture must be bare");
+        let guard = lock(ws.path()).unwrap();
+        assert!(crate::locks_dir(ws.path()).is_dir(), "lock must mkdir -p");
+        assert!(lock_path(ws.path()).exists());
+        assert!(!guard.broke_stale());
+    }
+
+    #[test]
+    fn absent_file_loads_as_an_empty_backlog() {
+        let ws = tmp_workspace();
+        let guard = lock(ws.path()).unwrap();
+        let backlog = load(&guard).unwrap();
+        assert_eq!(backlog.version, SCHEMA_VERSION);
+        assert!(backlog.items.is_empty());
+        assert!(!backlog_path(ws.path()).exists(), "load must not create it");
+    }
+
+    #[test]
+    fn save_then_load_round_trips_at_the_canonical_path() {
+        let ws = tmp_workspace();
+        let guard = lock(ws.path()).unwrap();
+        let backlog = Backlog {
+            version: SCHEMA_VERSION,
+            items: vec![
+                item("b-aaa111", Status::Pending),
+                item("b-bbb222", Status::Held),
+            ],
+        };
+        save(&guard, &backlog).unwrap();
+
+        let path = ws.path().join(".drover").join("backlog.yml");
+        assert!(path.exists(), "must write .drover/backlog.yml");
+        assert_eq!(backlog_path(ws.path()), path);
+
+        let reloaded = load(&guard).unwrap();
+        assert_eq!(reloaded.items, backlog.items);
+    }
+
+    #[test]
+    fn save_refuses_a_duplicate_id() {
+        let ws = tmp_workspace();
+        let guard = lock(ws.path()).unwrap();
+        let backlog = Backlog {
+            version: SCHEMA_VERSION,
+            items: vec![
+                item("b-same01", Status::Pending),
+                item("b-same01", Status::Pending),
+            ],
+        };
+        let err = save(&guard, &backlog).unwrap_err().to_string();
+        assert!(err.contains("b-same01"), "got {err}");
+        assert!(
+            !backlog_path(ws.path()).exists(),
+            "a refused save must not write anything"
+        );
+    }
+
+    #[test]
+    fn malformed_file_errors_and_is_never_overwritten() {
+        let ws = tmp_workspace();
+        let path = backlog_path(ws.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let garbage = "version: 1\nitems:\n  - id: \"unterminated\n";
+        std::fs::write(&path, garbage).unwrap();
+
+        let guard = lock(ws.path()).unwrap();
+        let err = load(&guard).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("backlog.yml"),
+            "must name the file, got: {err:#}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            garbage,
+            "a failed parse must leave the file byte-identical"
+        );
+    }
+
+    #[test]
+    fn a_held_lock_blocks_and_drop_releases_it() {
+        let ws = tmp_workspace();
+        let held = lock(ws.path()).unwrap();
+        assert!(lock_path(ws.path()).exists());
+
+        let err = lock(ws.path()).unwrap_err();
+        assert!(
+            err.to_string().contains("backlog.lock"),
+            "must name the lockfile, got: {err}"
+        );
+
+        drop(held);
+        assert!(
+            !lock_path(ws.path()).exists(),
+            "Drop must remove the lockfile"
+        );
+        let again = lock(ws.path()).unwrap();
+        assert!(!again.broke_stale());
+    }
+
+    #[test]
+    fn a_stale_lock_is_broken_and_reported() {
+        let ws = tmp_workspace();
+        std::fs::create_dir_all(crate::locks_dir(ws.path())).unwrap();
+        let path = lock_path(ws.path());
+        let old = crate::util::now_ms() - LOCK_STALE_MS - 5_000;
+        std::fs::write(&path, format!("{old}\n999999")).unwrap();
+
+        let guard = lock(ws.path()).unwrap();
+        assert!(
+            guard.broke_stale(),
+            "a lock older than LOCK_STALE_MS must be broken and reported"
+        );
+        assert_eq!(guard.workspace(), ws.path());
+        drop(guard);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn two_guard_holding_writers_both_land() {
+        let ws = tmp_workspace();
+        let root = ws.path().to_path_buf();
+        let mut handles = Vec::new();
+        for n in 0..2 {
+            let root = root.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..5 {
+                    let guard = lock(&root).expect("lock");
+                    let mut backlog = load(&guard).expect("load");
+                    backlog
+                        .items
+                        .push(item(&format!("b-w{n}{i}"), Status::Pending));
+                    save(&guard, &backlog).expect("save");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("writer thread");
+        }
+
+        let guard = lock(&root).unwrap();
+        let backlog = load(&guard).unwrap();
+        assert_eq!(backlog.items.len(), 10, "no writer may lose an item");
+        for n in 0..2 {
+            for i in 0..5 {
+                let id = format!("b-w{n}{i}");
+                assert!(backlog.items.iter().any(|it| it.id == id), "missing {id}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_orphaned_temp_file_leaves_the_real_backlog_intact() {
+        let ws = tmp_workspace();
+        let guard = lock(ws.path()).unwrap();
+        let backlog = Backlog {
+            version: SCHEMA_VERSION,
+            items: vec![item("b-keep01", Status::Pending)],
+        };
+        save(&guard, &backlog).unwrap();
+        let before = std::fs::read(backlog_path(ws.path())).unwrap();
+
+        // A writer killed between temp-write and rename leaves the temp behind.
+        std::fs::write(
+            ws.path().join(".drover").join("backlog.yml.tmp"),
+            "version: !!truncated",
+        )
+        .unwrap();
+
+        let reloaded = load(&guard).unwrap();
+        assert_eq!(reloaded.items.len(), 1);
+        assert_eq!(
+            std::fs::read(backlog_path(ws.path())).unwrap(),
+            before,
+            "the committed file must be untouched by an orphaned temp"
+        );
     }
 }
