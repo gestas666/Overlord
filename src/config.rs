@@ -2,7 +2,7 @@
 //! default, so the file is optional; `drover init` writes a commented
 //! starter copy. Loadouts (per-class gear) live in `.drover/loadouts/`.
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -196,6 +196,165 @@ pub fn declared_backlog_mode(workspace: &Path) -> Option<String> {
     BACKLOG_MODES.contains(&mode.as_str()).then_some(mode)
 }
 
+/// Set `backlog.mode` in `.drover/drover.yml` — the one read-modify-write of
+/// the main config anywhere in drover, and therefore the one place that has to
+/// take the file itself seriously rather than the struct it deserializes into.
+///
+/// It deliberately does NOT go `load` → mutate → [`save`]. All three steps of
+/// that shape are unsafe here:
+///
+/// 1. [`load`] is infallible by design (every other caller reads on a hot path
+///    and must not fail). It answers a `drover.yml` with one bad indent with
+///    `MainConfig::default()` — so a `load`/`save` round trip would silently
+///    replace git isolation, integration mode, telemetry and policy with
+///    defaults while reporting that it set one field. Here the file is parsed
+///    *fallibly* and a file drover cannot read is refused, never rewritten.
+/// 2. Re-emitting from the struct destroys every comment and drops every key
+///    `MainConfig` does not model — and `drover init` ships this file as a
+///    commented template whose own header invites hand-editing. So the edit is
+///    textual and surgical: only the `mode:` value changes, and the result is
+///    re-parsed to prove the splice landed before anything is written.
+/// 3. `MainConfig::backlog` is `skip_serializing_if = "BacklogConfig::is_default"`,
+///    so a serializer round trip cannot express `mode: auto` at all — it would
+///    silently DELETE an existing stanza. A textual splice is immune.
+///
+/// The write is temp+rename (`.drover/drover.yml` has concurrent readers:
+/// [`load`] runs on every `Herder` tick), matching `backlog::save`.
+pub fn set_backlog_mode(workspace: &Path, mode: &str) -> Result<()> {
+    let path = config_path(workspace);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("failed to create {}", dir.display()))?;
+    }
+    // No file yet: lay down the documented starter template first, so the
+    // operator's config still arrives commented rather than as one bare stanza.
+    if !path.exists() {
+        write_default_if_missing(workspace)?;
+    }
+    let original = std::fs::read_to_string(&path)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    // Fallible on purpose — see the doc comment. A parse error names the file
+    // and says the file was left alone.
+    serde_yaml::from_str::<MainConfig>(&original).map_err(|e| {
+        anyhow::anyhow!(
+            "{} is not valid drover config YAML ({e}) — refusing to overwrite it; \
+             fix the file by hand, then re-run",
+            path.display()
+        )
+    })?;
+
+    let updated = splice_backlog_mode(&original, mode);
+    if updated == original {
+        return Ok(());
+    }
+    // Prove the splice landed before it reaches disk. This covers the shapes a
+    // line-oriented edit cannot reason about (a flow-style `backlog: {…}`, a
+    // stanza buried in a block scalar) by refusing them rather than by
+    // pretending to have handled them.
+    match serde_yaml::from_str::<MainConfig>(&updated) {
+        Ok(parsed) if parsed.backlog.mode == mode => {}
+        _ => bail!(
+            "could not set backlog.mode in {} without disturbing the rest of the file \
+             — set the `backlog: mode:` stanza by hand",
+            path.display()
+        ),
+    }
+    write_atomic(&path, &updated)
+}
+
+/// Replace (or add) the `mode:` value under a top-level `backlog:` stanza,
+/// changing nothing else in the text — not one comment, not one key order, not
+/// one key `MainConfig` does not model.
+fn splice_backlog_mode(text: &str, mode: &str) -> String {
+    let ends_with_newline = text.is_empty() || text.ends_with('\n');
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+
+    // A top-level stanza only: column 0, not inside a comment.
+    let stanza = lines
+        .iter()
+        .position(|l| l.starts_with("backlog:") || l.trim_end() == "backlog:");
+    let Some(stanza) = stanza else {
+        let mut out = lines.join("\n");
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&format!("backlog:\n  mode: {mode}\n"));
+        return out;
+    };
+
+    // The stanza's body is the run of indented (or blank) lines after it.
+    let mut end = stanza + 1;
+    while end < lines.len() && (lines[end].trim().is_empty() || lines[end].starts_with([' ', '\t']))
+    {
+        end += 1;
+    }
+    for i in stanza + 1..end {
+        let line = lines[i].clone();
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#') || !trimmed.starts_with("mode:") {
+            continue;
+        }
+        lines[i] = replace_scalar_value(&line, "mode:", mode);
+        return finish(lines, ends_with_newline);
+    }
+    // Stanza present, key absent: insert it at the body's indent.
+    let indent = lines[stanza + 1..end]
+        .iter()
+        .find(|l| !l.trim().is_empty())
+        .map(|l| l[..l.len() - l.trim_start().len()].to_string())
+        .unwrap_or_else(|| "  ".to_string());
+    lines.insert(stanza + 1, format!("{indent}mode: {mode}"));
+    finish(lines, ends_with_newline)
+}
+
+fn finish(lines: Vec<String>, ends_with_newline: bool) -> String {
+    let mut out = lines.join("\n");
+    if ends_with_newline {
+        out.push('\n');
+    }
+    out
+}
+
+/// Rewrite `key: <value>` in one line, keeping the line's indent and any
+/// trailing `#` comment the operator wrote on it.
+fn replace_scalar_value(line: &str, key: &str, value: &str) -> String {
+    let at = line.find(key).expect("caller matched the key");
+    let (head, rest) = line.split_at(at + key.len());
+    match rest.find('#') {
+        Some(hash) => format!("{head} {value} {}", &rest[hash..]),
+        None => format!("{head} {value}"),
+    }
+}
+
+/// Temp+rename, so a killed writer leaves either the old config or the new one
+/// — never a truncated one. `save` is a plain `fs::write` (truncate in place),
+/// which was safe while nothing but `init` wrote this file; `backlog mode
+/// --project` makes it a runtime writer with concurrent readers.
+fn write_atomic(path: &Path, content: &str) -> Result<()> {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| CONFIG_FILE.to_string());
+    let tmp = path.with_file_name(format!("{name}.{}.tmp", std::process::id()));
+    {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&tmp)
+            .with_context(|| format!("failed to write {}", tmp.display()))?;
+        if let Err(e) = file
+            .write_all(content.as_bytes())
+            .and_then(|()| file.sync_all())
+        {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("failed to write {}", tmp.display()));
+        }
+    }
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        anyhow::Error::from(e).context(format!("failed to replace {}", path.display()))
+    })
+}
+
 /// Load the main config; a missing or empty file is the defaults.
 pub fn load(workspace: &Path) -> MainConfig {
     let path = config_path(workspace);
@@ -345,5 +504,142 @@ mod backlog_config_tests {
         let header = header_comment();
         assert!(header.contains("backlog.mode"), "{header}");
         assert!(header.contains("auto|manual"), "{header}");
+    }
+
+    /// A hand-edited `drover.yml`: comments the operator wrote, a key
+    /// `MainConfig` does not model, and a `backlog.mode` to change.
+    const HAND_EDITED: &str = "\
+# my project's drover config — do not re-generate
+host: herdr
+team: dev          # the small team
+
+# steering
+backlog:
+  # auto is too eager while the migration is in flight
+  mode: auto       # flip me back after the cutover
+
+policy:
+  stale_after_s: 45
+experimental_thing: 7
+";
+
+    #[test]
+    fn set_backlog_mode_edits_one_line_and_leaves_every_other_byte_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".drover")).unwrap();
+        std::fs::write(config_path(dir.path()), HAND_EDITED).unwrap();
+
+        set_backlog_mode(dir.path(), "manual").unwrap();
+        let after = std::fs::read_to_string(config_path(dir.path())).unwrap();
+
+        // Exactly one line differs, and it is the `mode:` line.
+        let before_lines: Vec<&str> = HAND_EDITED.lines().collect();
+        let after_lines: Vec<&str> = after.lines().collect();
+        assert_eq!(
+            before_lines.len(),
+            after_lines.len(),
+            "no line may be added or removed:\n{after}"
+        );
+        let changed: Vec<usize> = (0..before_lines.len())
+            .filter(|&i| before_lines[i] != after_lines[i])
+            .collect();
+        assert_eq!(changed.len(), 1, "exactly one line changes:\n{after}");
+        let line = after_lines[changed[0]];
+        assert!(line.contains("mode: manual"), "{line}");
+        // The operator's inline comment on that very line survives too.
+        assert!(line.contains("flip me back after the cutover"), "{line}");
+
+        // Every comment and the unmodelled key are still there byte-for-byte.
+        for kept in [
+            "# my project's drover config — do not re-generate",
+            "team: dev          # the small team",
+            "# steering",
+            "  # auto is too eager while the migration is in flight",
+            "experimental_thing: 7",
+            "  stale_after_s: 45",
+        ] {
+            assert!(after.contains(kept), "lost {kept:?}:\n{after}");
+        }
+        assert_eq!(load(dir.path()).backlog.mode, "manual");
+        assert_eq!(declared_backlog_mode(dir.path()).as_deref(), Some("manual"));
+    }
+
+    #[test]
+    fn set_backlog_mode_auto_still_writes_a_declaration() {
+        // The write must not go through `MainConfig`'s serializer: `auto` is
+        // the built-in default and `skip_serializing_if` would drop the stanza
+        // entirely, so the command would print success having written nothing.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".drover")).unwrap();
+        std::fs::write(config_path(dir.path()), "host: herdr\nteam: dev\n").unwrap();
+
+        set_backlog_mode(dir.path(), "auto").unwrap();
+        let after = std::fs::read_to_string(config_path(dir.path())).unwrap();
+        assert!(after.starts_with("host: herdr\nteam: dev\n"), "{after}");
+        assert_eq!(
+            declared_backlog_mode(dir.path()).as_deref(),
+            Some("auto"),
+            "the project tier must actually have spoken:\n{after}"
+        );
+
+        // …and setting it again is idempotent rather than appending a second
+        // stanza (which would make the file unparseable).
+        set_backlog_mode(dir.path(), "auto").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(config_path(dir.path())).unwrap(),
+            after
+        );
+    }
+
+    #[test]
+    fn set_backlog_mode_creates_the_starter_config_when_none_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".drover")).unwrap();
+        set_backlog_mode(dir.path(), "manual").unwrap();
+        let after = std::fs::read_to_string(config_path(dir.path())).unwrap();
+        assert!(after.starts_with("# drover main config."), "{after}");
+        assert_eq!(declared_backlog_mode(dir.path()).as_deref(), Some("manual"));
+    }
+
+    #[test]
+    fn set_backlog_mode_refuses_a_config_it_cannot_parse() {
+        // `load` is infallible — it answers a broken file with the DEFAULTS.
+        // A read-modify-write built on it would therefore replace the
+        // operator's whole configuration with drover's defaults while claiming
+        // to have set one field. Refuse instead.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".drover")).unwrap();
+        let broken = "host: herdr\ngit:\n  isolation: auto\n isolation: off\n";
+        std::fs::write(config_path(dir.path()), broken).unwrap();
+
+        let err = set_backlog_mode(dir.path(), "manual").unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("drover.yml"), "{text}");
+        assert!(
+            text.contains("refusing to overwrite"),
+            "the error must say the file was left alone: {text}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(config_path(dir.path())).unwrap(),
+            broken,
+            "a config drover cannot parse must survive untouched"
+        );
+    }
+
+    #[test]
+    fn set_backlog_mode_refuses_rather_than_write_a_file_it_could_not_verify() {
+        // A flow-style stanza is valid YAML that the line splice cannot edit.
+        // The post-splice re-parse catches it, so the operator gets a refusal
+        // instead of a corrupted config.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".drover")).unwrap();
+        let flow = "host: herdr\nbacklog: { }\n";
+        std::fs::write(config_path(dir.path()), flow).unwrap();
+        let err = set_backlog_mode(dir.path(), "manual").unwrap_err();
+        assert!(format!("{err:#}").contains("by hand"), "{err:#}");
+        assert_eq!(
+            std::fs::read_to_string(config_path(dir.path())).unwrap(),
+            flow
+        );
     }
 }

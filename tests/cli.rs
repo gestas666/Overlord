@@ -1062,6 +1062,87 @@ fn backlog_mode_resolves_meta_then_config_then_default() {
 }
 
 #[test]
+fn backlog_mode_project_edits_drover_yml_without_destroying_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    let cfg = tmp.path().join(".drover").join("drover.yml");
+
+    // A config the operator has hand-edited, as `drover init`'s own header
+    // invites ("delete a line to fall back to the default").
+    let hand_edited = "\
+# our settings — keep the comments
+host: herdr
+git:
+  isolation: off      # this repo is not a git repo
+  integration: merge
+telemetry:
+  enabled: true
+  endpoint: http://otel.internal:5080
+";
+    std::fs::write(&cfg, hand_edited).unwrap();
+
+    drover(tmp.path())
+        .args(["backlog", "mode", "manual", "--project"])
+        .assert()
+        .success();
+
+    let after = std::fs::read_to_string(&cfg).unwrap();
+    // The mode landed…
+    assert_eq!(drover::config::load(tmp.path()).backlog.mode, "manual");
+    // …and NOTHING else moved: comments, unmodelled-by-default settings and
+    // key order are all still there. A `load`/`save` round trip would have
+    // replaced every one of these with a default.
+    assert!(after.starts_with(hand_edited), "{after}");
+    assert!(
+        after.contains("# our settings — keep the comments"),
+        "{after}"
+    );
+    assert!(
+        after.contains("isolation: off      # this repo is not a git repo"),
+        "{after}"
+    );
+    assert!(after.contains("integration: merge"), "{after}");
+    assert!(
+        after.contains("endpoint: http://otel.internal:5080"),
+        "{after}"
+    );
+
+    // `auto` must WRITE the declaration, not silently drop the stanza: the
+    // project tier has to actually speak for `backlog status` to name it.
+    drover(tmp.path())
+        .args(["backlog", "mode", "auto", "--project"])
+        .assert()
+        .success();
+    let after = std::fs::read_to_string(&cfg).unwrap();
+    assert!(
+        after.contains("backlog:"),
+        "auto must still declare: {after}"
+    );
+    assert!(after.contains("mode: auto"), "{after}");
+    assert!(
+        after.contains("endpoint: http://otel.internal:5080"),
+        "{after}"
+    );
+    drover(tmp.path())
+        .args(["backlog", "status"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("auto (project config)"));
+
+    // A drover.yml drover cannot parse is REFUSED, not overwritten from
+    // defaults — the operator's whole configuration is at stake.
+    let broken = format!("{hand_edited}policy:\n  stale_after_s: not-a-number\n");
+    std::fs::write(&cfg, &broken).unwrap();
+    drover(tmp.path())
+        .args(["backlog", "mode", "manual", "--project"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("drover.yml"))
+        .stderr(predicate::str::contains("refusing to overwrite"));
+    assert_eq!(std::fs::read_to_string(&cfg).unwrap(), broken);
+}
+
+#[test]
 fn backlog_status_reports_the_active_item_and_counts() {
     let tmp = tempfile::tempdir().unwrap();
     init_workspace(tmp.path());

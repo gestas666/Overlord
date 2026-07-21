@@ -1610,9 +1610,15 @@ fn cmd_backlog(cmd: BacklogCommand) -> Result<()> {
                 bail!("mode must be auto or manual (got '{mode}')");
             }
             if project {
-                let mut config = drover::config::load(&workspace);
-                config.backlog.mode = mode.clone();
-                drover::config::save(&workspace, &config)?;
+                // A SURGICAL edit of `drover.yml`, not a load/mutate/save round
+                // trip: `config::load` is infallible and answers a malformed
+                // file with the defaults, and `config::save` re-emits from the
+                // struct — together they would replace the operator's whole
+                // config with defaults, destroy every comment in a file drover
+                // itself ships as a commented template, and (because the
+                // stanza is `skip_serializing_if` default) write nothing at all
+                // for `auto`. See `config::set_backlog_mode`.
+                drover::config::set_backlog_mode(&workspace, &mode)?;
                 println!(
                     "Backlog mode set to {mode} for this project ({}).",
                     drover::config::config_path(&workspace).display()
