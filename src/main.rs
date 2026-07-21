@@ -1386,15 +1386,21 @@ fn cmd_backlog(cmd: BacklogCommand) -> Result<()> {
                 bail!("--mode must be plan or create (got '{mode}')");
             }
             // Opened BEFORE anything is written: D8 requires creation to be
-            // logged either way, so an unusable store must fail the command
-            // rather than leave a silently unlogged item on disk.
+            // logged either way, so an unusable store fails the command rather
+            // than leaving a silently unlogged item on disk. That is a
+            // narrowing, NOT a guarantee — the log is written after the item is
+            // durable (below, inside the guard), so a store that dies between
+            // the two still leaves a queued, unlogged item. The alternative —
+            // logging first — trades that for logging items that were never
+            // created, which is the worse lie in a chronicle. The residual
+            // window is named here so no reader mistakes it for closed.
             let store = drover::open_store(&workspace)?;
             // With neither flag the body IS the title: drover never reads
             // stdin implicitly, so the interactive form cannot block on a
             // terminal read. `--file -` is the explicit stdin sentinel.
             let body = match (body, file) {
                 (Some(text), _) => text,
-                (None, Some(path)) => read_send_content(&path)?,
+                (None, Some(path)) => read_file_arg(&path, "--file", "item body")?,
                 (None, None) => title.clone(),
             };
             let created_by = as_agent.unwrap_or_else(|| drover::herd::SUPERVISOR_ID.to_string());
@@ -1420,12 +1426,16 @@ fn cmd_backlog(cmd: BacklogCommand) -> Result<()> {
             };
             let id = item.id.clone();
             let guard = backlog::lock(&workspace)?;
+            warn_if_broke_stale(&guard);
             let mut backlog = backlog::load(&guard)?;
             backlog.push(item);
             let position = backlog.items.len() - 1;
             backlog::save(&guard, &backlog)?;
-            drop(guard);
+            // Inside the guard: the save and the chronicle entry are one
+            // transition, so no other lock-taker can observe the item queued
+            // while the chronicle has no record of where it came from.
             store.log_event("backlog_item_added", Some(&created_by), None, Some(&title))?;
+            drop(guard);
             println!("Added {id} ({status}) at position {position} — {title}");
             if status == Status::Held {
                 println!(
@@ -1435,6 +1445,11 @@ fn cmd_backlog(cmd: BacklogCommand) -> Result<()> {
             Ok(())
         }
         BacklogCommand::List { json, all } => {
+            // READ-ONLY: a broken stale lock is deliberately NOT reported here
+            // or in `show`/`status`. Nothing this verb does is at risk from a
+            // crashed writer, `--json` is scripted against, and an advisory on
+            // a pure read would fire on every list until someone mutates. The
+            // mutating verbs all report it — see `warn_if_broke_stale`.
             let guard = backlog::lock(&workspace)?;
             let backlog = backlog::load(&guard)?;
             drop(guard);
@@ -1471,6 +1486,7 @@ fn cmd_backlog(cmd: BacklogCommand) -> Result<()> {
             Ok(())
         }
         BacklogCommand::Show { id } => {
+            // Read-only — silent about a broken stale lock, see `List`.
             let guard = backlog::lock(&workspace)?;
             let backlog = backlog::load(&guard)?;
             drop(guard);
@@ -1503,6 +1519,7 @@ fn cmd_backlog(cmd: BacklogCommand) -> Result<()> {
         }
         BacklogCommand::Rm { id } => {
             let guard = backlog::lock(&workspace)?;
+            warn_if_broke_stale(&guard);
             let mut backlog = backlog::load(&guard)?;
             // `Backlog::remove` already refuses the active item and already
             // names the three exits — duplicating that guard here would mean
@@ -1515,11 +1532,21 @@ fn cmd_backlog(cmd: BacklogCommand) -> Result<()> {
         }
         BacklogCommand::Move { id, position } => {
             let guard = backlog::lock(&workspace)?;
+            warn_if_broke_stale(&guard);
             let mut backlog = backlog::load(&guard)?;
             backlog.move_to(&id, position)?;
+            // Where the item ACTUALLY is, not what was asked for: `move_to`
+            // clamps a past-the-end position to the back on purpose
+            // (BACK-F06), so echoing `position` would report an index that does
+            // not exist and that no follow-up `move` would reproduce.
+            let landed = backlog
+                .items
+                .iter()
+                .position(|i| i.id == id)
+                .expect("move_to just placed it");
             backlog::save(&guard, &backlog)?;
             drop(guard);
-            println!("Moved {id} to position {position}.");
+            println!("Moved {id} to position {landed}.");
             Ok(())
         }
         BacklogCommand::Hold { id } => set_backlog_status(&workspace, &id, Status::Held),
@@ -1533,6 +1560,7 @@ fn cmd_backlog(cmd: BacklogCommand) -> Result<()> {
             // between the read and the write, and release would yank out an
             // item that legitimately owns the live goal.
             let guard = backlog::lock(&workspace)?;
+            warn_if_broke_stale(&guard);
             let mut backlog = backlog::load(&guard)?;
             let (status, stamp) = {
                 let item = backlog
@@ -1553,20 +1581,21 @@ fn cmd_backlog(cmd: BacklogCommand) -> Result<()> {
             // non-active item is rejected by `release` itself.
             backlog.release(&id)?;
             backlog::save(&guard, &backlog)?;
-            drop(guard);
             // BACK-F18 + the cross-phase invariant: `release` is the one exit
             // from `active` that does not go through `advance_backlog`, so it
             // owns clearing the meta cache the settle prod scopes itself by.
-            // Best-effort (BACK-N04): a meta write must never fail the release.
-            let _ = store.delete_meta(drover::herd::META_ACTIVE_ITEM);
-            let _ = store.delete_meta(drover::herd::META_ACTIVE_ITEM_SINCE);
-            let _ = store.delete_meta(drover::herd::META_SETTLE_PRODDED_FOR);
+            // STILL UNDER THE GUARD: the file write and these meta writes are
+            // one transition. Done after `drop(guard)`, the next lock-taker
+            // could observe the item pending while META_ACTIVE_ITEM still names
+            // it as active — precisely the desync the cache must never show.
+            clear_active_item_meta(&guard, &store);
             store.log_event(
                 "backlog_item_released",
                 Some(drover::herd::SUPERVISOR_ID),
                 None,
                 Some(&id),
             )?;
+            drop(guard);
             println!("Released {id} back to pending — its goal stamp no longer matched.");
             Ok(())
         }
@@ -1576,6 +1605,7 @@ fn cmd_backlog(cmd: BacklogCommand) -> Result<()> {
             // drover.yml → "auto". Asking a second reader which tier spoke
             // would let the printed mode and the printed source disagree.
             let (mode, source) = drover::herd::resolve_mode(&store, &workspace);
+            // Read-only — silent about a broken stale lock, see `List`.
             let guard = backlog::lock(&workspace)?;
             let backlog = backlog::load(&guard)?;
             drop(guard);
@@ -1636,6 +1666,40 @@ fn cmd_backlog(cmd: BacklogCommand) -> Result<()> {
     }
 }
 
+/// Surface a broken stale lock. `BacklogGuard::broke_stale` is documented
+/// "Callers should report it rather than swallow it" (backlog.rs:379), and the
+/// backlog CLI is its entire population of callers outside `advance_backlog`,
+/// which logs a `backlog_lock_broken` chronicle event instead.
+///
+/// THE MUTATING VERBS ONLY. `list`, `show` and `status` deliberately stay
+/// silent: they take the lock purely to read, `list --json` is scripted
+/// against, and a read cannot clear the condition — so the advisory would
+/// repeat on every read until somebody happened to write.
+///
+/// stderr, not stdout: `backlog add`'s stdout is a one-line machine-readable
+/// result and this is an aside about the workspace, not about the item.
+fn warn_if_broke_stale(guard: &backlog::BacklogGuard) {
+    if guard.broke_stale() {
+        eprintln!(
+            "warning: broke a stale backlog lock — another drover process may have crashed \
+             mid-write. Check `drover backlog list` before trusting the queue."
+        );
+    }
+}
+
+/// Clear the active-item meta cache that `advance_backlog` writes.
+///
+/// The `&BacklogGuard` is unused at runtime and load-bearing at compile time —
+/// `backlog::save`'s idiom (backlog.rs:840): it is the borrow checker's proof
+/// that the backlog lock is STILL held, so these writes cannot drift back out
+/// of the transition that released the item. Best-effort (BACK-N04): a meta
+/// write must never fail the release.
+fn clear_active_item_meta(_guard: &backlog::BacklogGuard, store: &drover::store::Store) {
+    let _ = store.delete_meta(drover::herd::META_ACTIVE_ITEM);
+    let _ = store.delete_meta(drover::herd::META_ACTIVE_ITEM_SINCE);
+    let _ = store.delete_meta(drover::herd::META_SETTLE_PRODDED_FOR);
+}
+
 /// The refusal text for a verb that must not touch the active item, naming all
 /// three legitimate exits.
 ///
@@ -1659,6 +1723,7 @@ fn refuse_active(id: &str) -> anyhow::Error {
 /// `hold` and `resume` differ only in the status they write.
 fn set_backlog_status(workspace: &Path, id: &str, status: Status) -> Result<()> {
     let guard = backlog::lock(workspace)?;
+    warn_if_broke_stale(&guard);
     let mut backlog = backlog::load(&guard)?;
     let current = backlog
         .find(id)
@@ -2136,16 +2201,26 @@ fn check_session_token(
 }
 
 fn read_send_content(path: &str) -> Result<String> {
+    read_file_arg(path, "--file", "message body")
+}
+
+/// Read a `<path|->` flag argument. `flag` and `noun` are the caller's, not
+/// `send`'s: `backlog add --file` reads an item body, and inheriting a
+/// "message file" error would send the operator hunting for a message they
+/// never sent.
+fn read_file_arg(path: &str, flag: &str, noun: &str) -> Result<String> {
     let content = if path == "-" {
         let mut content = String::new();
-        std::io::stdin().read_to_string(&mut content)?;
+        std::io::stdin()
+            .read_to_string(&mut content)
+            .with_context(|| format!("failed to read the {noun} from stdin ({flag} -)"))?;
         content
     } else {
         std::fs::read_to_string(path)
-            .with_context(|| format!("failed to read message file: {path}"))?
+            .with_context(|| format!("failed to read the {noun} from {flag} {path}"))?
     };
     if content.is_empty() {
-        bail!("message content is empty");
+        bail!("the {noun} given by {flag} is empty");
     }
     Ok(content)
 }

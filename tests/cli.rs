@@ -691,6 +691,27 @@ fn backlog_add_takes_its_body_from_flag_file_or_stdin() {
         .failure()
         .stderr(predicate::str::contains("not both"));
     assert_eq!(backlog_json(tmp.path(), true).len(), 5);
+
+    // `--file` failures name THIS flag and THIS content. The reader is shared
+    // with `drover send`, and inheriting its "message file" / "message content"
+    // wording sends the operator looking for a message they never sent.
+    drover(tmp.path())
+        .args(["backlog", "add", "Missing", "--file", "no-such-file.md"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--file"))
+        .stderr(predicate::str::contains("no-such-file.md"))
+        .stderr(predicate::str::contains("item body"))
+        .stderr(predicate::str::contains("message").not());
+    drover(tmp.path())
+        .args(["backlog", "add", "Empty", "--file", "-"])
+        .write_stdin("")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--file"))
+        .stderr(predicate::str::contains("item body"))
+        .stderr(predicate::str::contains("message").not());
+    assert_eq!(backlog_json(tmp.path(), true).len(), 5);
 }
 
 #[test]
@@ -811,11 +832,16 @@ fn backlog_move_hold_resume_and_rm_reorder_the_queue() {
         .collect();
     assert_eq!(ids, vec![c.clone(), a.clone(), b.clone()]);
 
-    // A position past the end moves to the back rather than erroring.
+    // A position past the end moves to the back rather than erroring — and the
+    // success line reports the position the item is AT, not the one that was
+    // asked for. `move_to` clamps deliberately (BACK-F06), so echoing the
+    // request would name an index that does not exist.
     drover(tmp.path())
         .args(["backlog", "move", c.as_str(), "99"])
         .assert()
-        .success();
+        .success()
+        .stdout(predicate::str::contains("position 2."))
+        .stdout(predicate::str::contains("99").not());
     let ids: Vec<String> = backlog_json(tmp.path(), true)
         .iter()
         .map(|i| i["id"].as_str().unwrap().to_string())
@@ -914,11 +940,13 @@ fn backlog_release_frees_a_stamp_mismatched_item() {
         .unwrap();
     drop(store);
 
+    plant_stale_lock(tmp.path());
     drover(tmp.path())
         .args(["backlog", "release", "b-live01"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("b-live01"));
+        .stdout(predicate::str::contains("b-live01"))
+        .stderr(predicate::str::contains("stale backlog lock"));
 
     let items = backlog_json(tmp.path(), true);
     assert_eq!(items[0]["status"], "pending");
@@ -1059,6 +1087,67 @@ fn backlog_mode_resolves_meta_then_config_then_default() {
         store.get_meta("backlog_mode").unwrap().as_deref(),
         Some("auto")
     );
+}
+
+/// Plant a lockfile older than `backlog::LOCK_STALE_MS`, exactly as a drover
+/// killed mid-write leaves behind. Staleness is judged from the ms stamp on
+/// line 1 (`backlog.rs:650`), so this needs no mtime games.
+fn plant_stale_lock(dir: &Path) {
+    let locks = dir.join(".drover").join("locks");
+    std::fs::create_dir_all(&locks).unwrap();
+    std::fs::write(locks.join("backlog.lock"), "1\n999999\ndead-token\n").unwrap();
+}
+
+#[test]
+fn mutating_backlog_verbs_report_a_broken_stale_lock() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+
+    // `add` breaks the corpse and SAYS so — spec §9's "broken and reported".
+    plant_stale_lock(tmp.path());
+    drover(tmp.path())
+        .args(["backlog", "add", "First"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("stale backlog lock"))
+        .stderr(predicate::str::contains("crashed mid-write"))
+        // …on stderr, so `backlog add`'s stdout stays machine-readable.
+        .stdout(predicate::str::contains("stale").not());
+    let id = backlog_json(tmp.path(), true)[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Every other mutating verb reports it too — one helper, not six.
+    for args in [
+        vec!["backlog", "move", id.as_str(), "0"],
+        vec!["backlog", "hold", id.as_str()],
+        vec!["backlog", "resume", id.as_str()],
+        vec!["backlog", "rm", id.as_str()],
+    ] {
+        plant_stale_lock(tmp.path());
+        drover(tmp.path())
+            .args(&args)
+            .assert()
+            .success()
+            .stderr(predicate::str::contains("stale backlog lock"));
+    }
+
+    // A clean acquisition says nothing at all.
+    drover(tmp.path())
+        .args(["backlog", "add", "Second"])
+        .assert()
+        .success()
+        .stderr(predicate::str::is_empty());
+
+    // Read-only verbs stay silent by design: nothing they do is at risk from a
+    // crashed writer, and `backlog list` is scripted against.
+    plant_stale_lock(tmp.path());
+    drover(tmp.path())
+        .args(["backlog", "list"])
+        .assert()
+        .success()
+        .stderr(predicate::str::is_empty());
 }
 
 #[test]
