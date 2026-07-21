@@ -48,6 +48,26 @@ pub const META_ACTIVE_ITEM: &str = "backlog_active_item";
 /// counts over an empty `tasks` table, which cannot fire.
 pub const META_ACTIVE_ITEM_SINCE: &str = "backlog_active_since";
 
+/// Meta key latching the LAST backlog-pass error the tick reported, so a
+/// permanent condition is reported once instead of every 5-15s (BACK-N04).
+///
+/// Every condition that makes `advance_backlog` return `Err` is permanent, not
+/// transient: a malformed `backlog.yml`, a duplicate id, a two-`active` hand
+/// edit, a `version` newer than this drover, an unwritable `.drover/`. None of
+/// them clear on their own, so an unlatched report floods both the action lines
+/// and the chronicle indefinitely. The value is the rendered error chain, not a
+/// bare flag, so a DIFFERENT failure is still a new report; a pass that
+/// succeeds clears it, so the next breakage is reported afresh.
+pub const META_BACKLOG_ERROR: &str = "backlog_error_reported";
+
+/// Meta key latching the id whose `StampMismatch` advisory the tick last
+/// reported. Same shape and same reason as [`META_BACKLOG_ERROR`] — and here
+/// the spec asserts it outright (BACK-F09: the line "is not re-emitted on every
+/// 5-15s tick"). Only `drover backlog release` clears the underlying state, so
+/// without the latch the advisory repeats until a human intervenes. Re-arms
+/// when a DIFFERENT item mismatches, or when any pass gets past the arm.
+pub const META_BACKLOG_MISMATCH: &str = "backlog_mismatch_reported";
+
 /// Which tier answered the mode question. `drover backlog status` names it
 /// (BACK-F07), which is the only reason the source is returned at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -261,6 +281,27 @@ pub fn send_prompt_directive(store: &Store, text: &str) -> Result<String> {
     store.send_message(SUPERVISOR_ID, &orch, &directive, KIND_SYSTEM, None, None)?;
     store.log_event("prompt", Some(&orch), None, Some(text))?;
     Ok(orch)
+}
+
+/// Meta-backed "have I already said this?" for a repeat-suppressed signal.
+///
+/// Returns `true` when `value` is exactly what the latch already holds — i.e.
+/// the caller should stay quiet. Otherwise it stores `value` and returns
+/// `false`, so the caller speaks once and every subsequent identical tick is
+/// silent until the value CHANGES or the latch is deleted.
+///
+/// Meta rather than a `Herder` field for the same reason
+/// [`META_SETTLE_PRODDED_FOR`] is: `drover up` runs a dash pane beside the herd
+/// loop, so two `Herder`s tick concurrently, and a process field would let each
+/// of them report the same permanent condition. Best-effort throughout
+/// (BACK-N04): if the store cannot be read the signal is emitted, which is the
+/// safe direction — noisy, never silent.
+fn latch(store: &Store, key: &str, value: &str) -> bool {
+    if store.get_meta(key).ok().flatten().as_deref() == Some(value) {
+        return true;
+    }
+    let _ = store.set_meta(key, value);
+    false
 }
 
 /// What one `advance_backlog` pass actually did — rendered as an action line
@@ -986,11 +1027,31 @@ impl Herder {
         if effective_mode(store, &self.workspace) != "auto" {
             return Vec::new();
         }
-        match advance_backlog(&self.workspace, store) {
+        let outcome = advance_backlog(&self.workspace, store);
+
+        // Both repeat-suppressed signals re-arm the moment the pass gets past
+        // their arm — a condition that cleared once must be reported if it
+        // comes back. Done before the match so every non-latching arm re-arms
+        // exactly once, in one place.
+        if outcome.is_ok() {
+            let _ = store.delete_meta(META_BACKLOG_ERROR);
+        }
+        if !matches!(outcome, Ok(AdvanceOutcome::StampMismatch { .. })) {
+            let _ = store.delete_meta(META_BACKLOG_MISMATCH);
+        }
+
+        match outcome {
             Ok(AdvanceOutcome::Idle) => Vec::new(),
-            Ok(AdvanceOutcome::StampMismatch { id }) => vec![format!(
-                "%DROVER-4-BACKLOG: {id} is active but the goal was retargeted by hand; not settled — `drover backlog release {id}` to requeue it"
-            )],
+            Ok(AdvanceOutcome::StampMismatch { id }) => {
+                // Latched on the ITEM id: a different item stuck the same way
+                // is a new problem and is reported (BACK-F09).
+                if latch(store, META_BACKLOG_MISMATCH, &id) {
+                    return Vec::new();
+                }
+                vec![format!(
+                    "%DROVER-4-BACKLOG: {id} is active but the goal was retargeted by hand; not settled — `drover backlog release {id}` to requeue it"
+                )]
+            }
             Ok(AdvanceOutcome::Settled { settled }) => vec![format!(
                 "%DROVER-5-BACKLOG: recorded {settled} done; nothing pending to start"
             )],
@@ -1001,8 +1062,19 @@ impl Herder {
                 "%DROVER-5-BACKLOG: recorded {settled} done; started {id} — {title}"
             )],
             Err(e) => {
-                let _ = store.log_event("backlog_error", None, None, Some(&e.to_string()));
-                vec![format!("%DROVER-4-BACKLOG: pass skipped ({e})")]
+                // `{e:#}` not `{e}`: the outermost context is "failed to parse
+                // backlog: <path>", and the two things that tell the operator
+                // WHAT to fix — the YAML line/column and the OS errno — live in
+                // the cause chain, which `{e}` throws away.
+                let chain = format!("{e:#}");
+                // Latched on the rendered chain, so a different failure re-arms.
+                if latch(store, META_BACKLOG_ERROR, &chain) {
+                    return Vec::new();
+                }
+                let _ = store.log_event("backlog_error", None, None, Some(&chain));
+                vec![format!(
+                    "%DROVER-4-BACKLOG: pass skipped ({chain}) — fix that file (or `drover backlog release <id>`), then the next tick picks it up"
+                )]
             }
         }
     }
@@ -2427,6 +2499,16 @@ mod backlog_pass_tests {
         crate::backlog::load(&guard).unwrap()
     }
 
+    fn event_details(store: &Store, kind: &str) -> Vec<String> {
+        store
+            .recent_events(200)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == kind)
+            .map(|e| e.detail.unwrap_or_default())
+            .collect()
+    }
+
     /// T-10 / D4: `manual` steering advances only on `drover backlog next`.
     #[test]
     fn backlog_pass_starts_nothing_in_manual_mode() {
@@ -2474,24 +2556,164 @@ mod backlog_pass_tests {
         assert!(store.goal().unwrap().is_none());
     }
 
+    /// A hand-edited `backlog.yml` that cannot be parsed.
+    fn write_malformed(dir: &Path) {
+        std::fs::write(
+            dir.join(".drover").join(crate::backlog::BACKLOG_FILE),
+            "version: 1\nitems: [ this is not: valid: yaml\n",
+        )
+        .unwrap();
+    }
+
     /// BACK-N04: a malformed hand edit degrades to one action line — the tick
     /// must never fail because of the backlog.
+    ///
+    /// The assertions are deliberately specific. `contains("BACKLOG")` alone
+    /// holds for EVERY arm of the pass including the success ones, so it cannot
+    /// tell the error path from a start; the line must name the error path, the
+    /// full `anyhow` chain (the parse location lives in the CAUSE — `{e}` drops
+    /// it) and a next step the operator can act on.
     #[test]
     fn backlog_pass_degrades_a_malformed_file_to_an_action_line() {
         let dir = ws();
         let store = crate::open_store(dir.path()).unwrap();
-        std::fs::write(
-            dir.path()
-                .join(".drover")
-                .join(crate::backlog::BACKLOG_FILE),
-            "version: 1\nitems: [ this is not: valid: yaml\n",
-        )
-        .unwrap();
+        write_malformed(dir.path());
 
         let herder = Herder::new(dir.path(), None);
         let actions = herder.backlog_pass(&store);
         assert_eq!(actions.len(), 1, "{actions:?}");
-        assert!(actions[0].contains("BACKLOG"), "{actions:?}");
+        let line = &actions[0];
+        assert!(
+            line.starts_with("%DROVER-4-BACKLOG: pass skipped"),
+            "the error arm must be distinguishable from a successful pass: {line}"
+        );
+        assert!(
+            line.contains("failed to parse backlog"),
+            "the outer context must survive: {line}"
+        );
+        assert!(
+            line.contains("line 2") || line.contains("column"),
+            "the cause chain carries the parse location — render it with {{:#}}: {line}"
+        );
+        assert!(
+            line.contains("backlog.yml"),
+            "the operator needs the next step, i.e. which file to fix: {line}"
+        );
+
+        // The chronicle detail carries the same full chain, for the same reason.
+        let detail = event_details(&store, "backlog_error")
+            .pop()
+            .expect("the error must reach the chronicle");
+        assert!(
+            detail.contains("failed to parse backlog") && detail.contains("line 2"),
+            "the chronicle detail must carry the cause chain too: {detail}"
+        );
+    }
+
+    /// The conditions that make `advance_backlog` return `Err` are PERMANENT —
+    /// a malformed file, a duplicate id, a two-`active` hand edit, a `version`
+    /// this drover does not understand. Only a human edit clears them, so a
+    /// per-tick action line plus a per-tick chronicle event floods both surfaces
+    /// indefinitely at 5-15s a tick. Report once, then stay quiet until the
+    /// condition CHANGES.
+    #[test]
+    fn backlog_pass_reports_a_permanent_error_once_not_every_tick() {
+        let dir = ws();
+        let store = crate::open_store(dir.path()).unwrap();
+        write_malformed(dir.path());
+
+        let herder = Herder::new(dir.path(), None);
+        assert_eq!(herder.backlog_pass(&store).len(), 1);
+        for tick in 2..=5 {
+            assert!(
+                herder.backlog_pass(&store).is_empty(),
+                "tick {tick} re-reported a condition only a hand edit can clear"
+            );
+        }
+        assert_eq!(
+            event_details(&store, "backlog_error").len(),
+            1,
+            "the chronicle must not be flooded either"
+        );
+
+        // A DIFFERENT error is a new problem and must still be reported.
+        std::fs::write(
+            dir.path()
+                .join(".drover")
+                .join(crate::backlog::BACKLOG_FILE),
+            "version: 99\nitems: []\n",
+        )
+        .unwrap();
+        let actions = herder.backlog_pass(&store);
+        assert_eq!(actions.len(), 1, "a new error must re-arm: {actions:?}");
+        assert!(actions[0].contains("upgrade drover"), "{actions:?}");
+        assert_eq!(event_details(&store, "backlog_error").len(), 2);
+
+        // And once the operator fixes the file the latch clears, so the NEXT
+        // breakage is reported again rather than swallowed as a repeat.
+        std::fs::write(
+            dir.path()
+                .join(".drover")
+                .join(crate::backlog::BACKLOG_FILE),
+            "version: 1\nitems: []\n",
+        )
+        .unwrap();
+        assert!(herder.backlog_pass(&store).is_empty());
+        write_malformed(dir.path());
+        assert_eq!(
+            herder.backlog_pass(&store).len(),
+            1,
+            "a breakage after a clean pass is a new report"
+        );
+    }
+
+    /// The same shape for the `StampMismatch` advisory — and this one the spec
+    /// asserts outright (BACK-F09: "the line is not re-emitted on every 5-15s
+    /// tick"). Once the retargeted goal is stamped done the pass reaches the
+    /// mismatch arm on EVERY tick, and only `backlog release` can clear it.
+    #[test]
+    fn backlog_pass_reports_a_stamp_mismatch_once_not_every_tick() {
+        let dir = ws();
+        let store = crate::open_store(dir.path()).unwrap();
+        store.set_goal(SUPERVISOR_ID, "first title").unwrap();
+        let mut first = pending("b-000007", "first title");
+        first.status = Status::Active;
+        first.started_goal_at = store.meta_timestamp("goal_set_at").unwrap();
+        seed(dir.path(), vec![first]);
+
+        // Retargeted by hand, then closed out — the mismatch arm is now live.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        store.set_goal("human", "something else").unwrap();
+        store
+            .set_meta("goal_done_at", &now_ms().to_string())
+            .unwrap();
+
+        let herder = Herder::new(dir.path(), None);
+        let first_tick = herder.backlog_pass(&store);
+        assert_eq!(first_tick.len(), 1, "{first_tick:?}");
+        assert!(first_tick[0].contains("b-000007"), "{first_tick:?}");
+        for tick in 2..=5 {
+            assert!(
+                herder.backlog_pass(&store).is_empty(),
+                "tick {tick} repeated the advisory the spec says is not repeated"
+            );
+        }
+
+        // `backlog release` requeues it and a second item takes its place; a
+        // mismatch on THAT item is a different problem and must be reported.
+        {
+            let guard = crate::backlog::lock(dir.path()).unwrap();
+            let mut backlog = crate::backlog::load(&guard).unwrap();
+            backlog.release("b-000007").unwrap();
+            let mut second = pending("b-000008", "second title");
+            second.status = Status::Active;
+            second.started_goal_at = Some(1);
+            backlog.push(second);
+            crate::backlog::save(&guard, &backlog).unwrap();
+        }
+        let actions = herder.backlog_pass(&store);
+        assert_eq!(actions.len(), 1, "a new item's mismatch must re-arm");
+        assert!(actions[0].contains("b-000008"), "{actions:?}");
     }
 }
 

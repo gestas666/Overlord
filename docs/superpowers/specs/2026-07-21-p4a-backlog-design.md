@@ -168,8 +168,12 @@ Each is testable and traced to a `T-##` in §11.
   set, marks that item `done` with `completed_at` and `result` = `meta["goal_summary"]`, and logs
   `backlog_item_done`. If the item is `active` but the stamps differ, the goal was retargeted by hand:
   the item **shall** be left `active`, **shall not** be settled or advanced past, and the pass **shall**
-  emit an action line saying so once the item's goal is stamped done (the line is not re-emitted on every
-  5-15s tick while the retargeted work is still running). Then (b) if no item is `active` **and no goal is
+  emit an action line saying so once the item's goal is stamped done. That line **shall not** be
+  re-emitted on every 5-15s tick — neither while the retargeted work is still running (the pass is `Idle`
+  until `goal_done_at` is set) nor after it is stamped done (the tick **shall** latch the id it reported in
+  `meta["backlog_mismatch_reported"]`, re-arming when a **different** item mismatches or when any pass gets
+  past the mismatch arm). The latch lives in meta, not in a `Herder` field, because two supervisors tick
+  concurrently by design (§9) and only `drover backlog release` clears the underlying state. Then (b) if no item is `active` **and no goal is
   live-and-unfinished** (a goal exists whose `goal_done_at` is unset — the D5 / BACK-N03 guard), starts the
   first `pending` item — marking it `active`, logging `backlog_item_start`, and calling
   `herd::set_goal_and_brief(store, workspace, &item.title, &item.mode, Some(&item.body), Some(&item.id))`, so the **title**
@@ -485,7 +489,8 @@ Security-relevant properties, all of which follow existing precedent:
 | Failure | Behaviour |
 |---|---|
 | `backlog.yml` absent | Read as an empty backlog. Pass is a no-op. Today's drover, exactly (BACK-N02). |
-| `backlog.yml` malformed | Load errors naming the file and the parse location — or, for a duplicate-id, two-`active` or out-of-phase-field file, the offending ids and fields. CLI verbs fail loudly; the tick logs one action string and continues. The file is **never** rewritten from a failed parse (BACK-N06). |
+| `backlog.yml` malformed | Load errors naming the file and the parse location — or, for a duplicate-id, two-`active` or out-of-phase-field file, the offending ids and fields. CLI verbs fail loudly; the tick logs **one** action string and continues. The file is **never** rewritten from a failed parse (BACK-N06). |
+| A pass error that only a hand edit can clear (any of the rows above) | Reported **once**, not once per tick. The tick renders the FULL `anyhow` chain (`{:#}` — the parse location and the OS errno are in the cause, and `{}` drops them), names the next step, and latches the rendered chain in `meta["backlog_error_reported"]`. A **different** error re-arms the report; so does the first pass that succeeds. Same rationale as the `StampMismatch` latch (BACK-F09): the condition is permanent, the tick is every 5-15s, and the chronicle is a human-read surface. |
 | Duplicate ids in the file | Load error (BACK-N10); `save` refuses to write one. |
 | Two `active` items in the file | Load error naming both ids (BACK-N11); `save` refuses to write one. Only a hand edit can clear it — every verb loads first (BACK-N13). |
 | A field outside its phase in the file (`started_goal_at` on a non-`active` item; `completed_at`/`result` on a non-`done` item) | Load error naming the item and the field (BACK-N12); `save` refuses to write one. Only a hand edit can clear it (BACK-N13). |
