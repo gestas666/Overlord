@@ -1538,6 +1538,71 @@ mod deck_tests {
         assert_eq!(args, vec!["status".to_string()]);
     }
 
+    /// LIVE AUDIO SMOKE (T-21). `#[ignore]`d: every run is a PAID ElevenLabs
+    /// call, so a normal `cargo test` / `./gate.sh` must never trigger it.
+    /// Run deliberately:
+    ///   cd gui/src-tauri && cargo test live_audio_smoke -- --ignored --nocapture
+    ///
+    /// This is the one claim no stub can settle: that a real utterance,
+    /// composed by the real `compose` from a real `Candidate`, reaches a real
+    /// speaker — and that `speak_blocking` genuinely blocks for the DURATION
+    /// OF THE AUDIO rather than returning at spawn. The whole SPEAKING-state
+    /// design (VOX-F06, `announce_done` on process exit rather than a timer)
+    /// rests on that second property.
+    #[test]
+    #[ignore = "PAID ElevenLabs call — run explicitly with --ignored"]
+    fn live_audio_smoke() {
+        use announcer::{compose, Candidate};
+
+        let bin =
+            resolve_agent_voice_bin_at(std::path::Path::new(&std::env::var("HOME").expect("HOME")))
+                .expect("agent-voice must be resolvable for the live smoke");
+        eprintln!("resolved agent-voice: {}", bin.display());
+        match probe_agent_voice(&bin) {
+            Availability::Ready => eprintln!("probe: Ready"),
+            other => panic!("probe is not Ready ({other:?}) — nothing would be spoken"),
+        }
+
+        // Real production composition, not a hand-written string: an alert
+        // onset candidate and a feed candidate, exactly as the announcer
+        // builds them.
+        let cands = vec![
+            Candidate {
+                agent_id: "coder-1".into(),
+                agent_name: "Coder".into(),
+                verb: "Lease expiring".into(),
+                task_title: None,
+                severity: "warn".into(),
+            },
+            Candidate {
+                agent_id: "worker-2".into(),
+                agent_name: "Worker".into(),
+                verb: "Agent down".into(),
+                task_title: None,
+                severity: "danger".into(),
+            },
+        ];
+
+        for c in &cands {
+            let utterance = compose(c);
+            eprintln!("speaking: {utterance:?}");
+            let t0 = std::time::Instant::now();
+            let res = speak_blocking(&bin, &utterance);
+            let elapsed = t0.elapsed();
+            eprintln!("  -> {res:?} after {elapsed:?}");
+            assert!(res.is_ok(), "live speak failed: {res:?}");
+            // Synthesis + playback of a short line cannot plausibly complete
+            // in under 300ms; if it does, speak_blocking returned at spawn
+            // and the SPEAKING state would clear while audio still played.
+            assert!(
+                elapsed >= std::time::Duration::from_millis(300),
+                "speak_blocking returned in {elapsed:?} — it is not blocking \
+                 until playback finishes, which breaks the announce_done \
+                 contract"
+            );
+        }
+    }
+
     #[test]
     #[cfg(unix)]
     fn speak_blocking_reports_ok_when_the_stub_actually_speaks() {
