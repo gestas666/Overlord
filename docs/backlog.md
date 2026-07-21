@@ -121,7 +121,9 @@ The backlog never touches a goal it did not set, in either direction.
   (the dash's log pane, or `drover herd`'s stdout), not as an event, so it does
   not appear in `drover tail`; and it is reported at most once per stuck item
   rather than on every tick. What `drover backlog status` shows afterwards is the
-  item still `active`, with nothing advancing behind it.
+  item still `active`, with nothing advancing behind it. (With one exception,
+  in a millisecond-wide window at the moment the item starts — see *Known
+  limitations*.)
 
 ### The release escape
 
@@ -209,3 +211,12 @@ event, and the tick continues.
 - `drover goal done` is the sole completion signal. A premature declaration
   advances the queue, with `result` recording what was claimed. Risk-tiered
   verification is P4b.
+- The ownership rule has one gap, and it is the mirror image of the case it
+  protects: the pass publishes the item's goal and then reads `goal_set_at`
+  back to stamp the item, as two separate writes. A `drover goal` / palette /
+  GUI retarget that lands in between is stamped **onto the item**, so the item
+  looks owned by a mission it did not set, and a later `drover goal done`
+  settles it — `result` and all — on the operator's summary. The window is
+  milliseconds wide at the instant an item starts, and closing it needs the
+  write and the reads to be one store snapshot (P4b). Retargeting at any other
+  moment behaves exactly as described above: the item is left `active`.
