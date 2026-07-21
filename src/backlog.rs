@@ -905,9 +905,13 @@ impl Backlog {
     ///
     /// Refuses EVERY transition away from `active` (BACK-F06/BACK-F18), not
     /// just `hold`: `backlog resume` is `set_status(id, Pending)`, and letting
-    /// it run on the active item would produce a `pending` item still carrying
-    /// `started_goal_at` — a state BACK-F02 says exists only while `active`,
-    /// reached by the exact route BACK-F18 reserves for `release`. Settling is
+    /// it run on the active item would take the work out from under a goal the
+    /// orchestrator is still briefed on, by a route BACK-F18 reserves for
+    /// `release` — the one exit that the caller pairs with the D5a stamp check
+    /// it alone can make. (The resulting row would be well FORMED: since the
+    /// seam landed, `clear_fields_foreign_to(item, Pending)` drops the stamp on
+    /// the way out. Well formed and wrong is precisely the case a file-shape
+    /// check cannot catch, which is why the refusal lives here.) Settling is
     /// [`Backlog::settle_active`]'s job, which clears the stamp itself.
     ///
     /// Refuses a transition INTO `active` while a DIFFERENT item is active.
