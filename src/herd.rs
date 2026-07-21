@@ -49,15 +49,28 @@ pub const META_ACTIVE_ITEM: &str = "backlog_active_item";
 pub const META_ACTIVE_ITEM_SINCE: &str = "backlog_active_since";
 
 /// Meta key latching the LAST backlog-pass error the tick reported, so a
-/// permanent condition is reported once instead of every 5-15s (BACK-N04).
+/// condition still in force is reported once instead of every 5-15s (BACK-N04).
 ///
-/// Every condition that makes `advance_backlog` return `Err` is permanent, not
-/// transient: a malformed `backlog.yml`, a duplicate id, a two-`active` hand
-/// edit, a `version` newer than this drover, an unwritable `.drover/`. None of
-/// them clear on their own, so an unlatched report floods both the action lines
-/// and the chronicle indefinitely. The value is the rendered error chain, not a
-/// bare flag, so a DIFFERENT failure is still a new report; a pass that
-/// succeeds clears it, so the next breakage is reported afresh.
+/// MOST conditions that make `advance_backlog` return `Err` are permanent: a
+/// malformed `backlog.yml`, a duplicate id, a two-`active` hand edit, a
+/// `version` newer than this drover, an unwritable `.drover/`. None of them
+/// clear on their own, so an unlatched report floods both the action lines and
+/// the chronicle indefinitely.
+///
+/// SOME are transient, and the latch covers those too: lock contention past
+/// the retry budget ([`crate::backlog::lock`] says "retry in a moment"), a
+/// guard displaced as stale mid-pass, a store write that fails once. Latching
+/// them is still correct, because the latch suppresses only the second through
+/// Nth IDENTICAL report of a condition that is still in force — a transient
+/// fault that repeats verbatim tick after tick is an ongoing fault, and one
+/// that actually clears is followed by a successful pass, which clears the
+/// latch, so its next occurrence is reported afresh.
+///
+/// The value is the rendered error chain, not a bare flag, so a DIFFERENT
+/// failure is still a new report. That is why [`crate::backlog::save`]'s write
+/// failures name the stable destination rather than the per-acquisition temp
+/// path: a chain that differs every tick can never match, and the latch would
+/// silently do nothing for the whole write-failure class.
 pub const META_BACKLOG_ERROR: &str = "backlog_error_reported";
 
 /// Meta key latching the id whose `StampMismatch` advisory the tick last
@@ -1199,8 +1212,15 @@ impl Herder {
                     return Vec::new();
                 }
                 let _ = store.log_event("backlog_error", None, None, Some(&chain));
+                // NOT "or `drover backlog release <id>`". `release` starts with
+                // `backlog::load` — the call that just failed for every parse
+                // error, and the same directory for every write error — so it
+                // cannot clear any of these conditions; it exits 1 with the
+                // identical message. The cause chain above already names the
+                // file, the line/column or the errno, which is the whole of
+                // what the operator can act on.
                 vec![format!(
-                    "%DROVER-4-BACKLOG: pass skipped ({chain}) — fix that file (or `drover backlog release <id>`), then the next tick picks it up"
+                    "%DROVER-4-BACKLOG: pass skipped ({chain}) — nothing was changed; fix the cause above by hand (every drover verb loads the same file, so none of them can clear it), and the next tick retries"
                 )]
             }
         }
@@ -3065,6 +3085,19 @@ mod backlog_pass_tests {
             line.contains("backlog.yml"),
             "the operator needs the next step, i.e. which file to fix: {line}"
         );
+        // And the next step must be one that WORKS. The line used to offer
+        // "(or `drover backlog release <id>`)"; `release` begins with the same
+        // `backlog::load` that just failed, so following that advice exits 1
+        // with the identical error. Verified by hand against the built binary
+        // for all four load errors before this assertion was added.
+        assert!(
+            !line.contains("backlog release"),
+            "no remedy that routes back through the failed load: {line}"
+        );
+        assert!(
+            line.contains("fix the cause above by hand"),
+            "the line must still name an action: {line}"
+        );
 
         // The chronicle detail carries the same full chain, for the same reason.
         let detail = event_details(&store, "backlog_error")
@@ -3130,6 +3163,65 @@ mod backlog_pass_tests {
             herder.backlog_pass(&store).len(),
             1,
             "a breakage after a clean pass is a new report"
+        );
+    }
+
+    /// The residual of the latch fix: the latch keys on the RENDERED error
+    /// chain, and every `backlog::save` write failure used to be contexted with
+    /// the temp path — `backlog.yml.<pid>-<acquired_ms>-<counter>.tmp`, built
+    /// from the per-acquisition lock token, so it is a different string on
+    /// every tick. The latch could never match for the one error class that is
+    /// an ongoing IO fault (an unwritable `.drover/`, a read-only mount, a full
+    /// disk), and that class flooded both surfaces exactly as before — ~6000
+    /// chronicle rows a day for a condition only an operator can clear.
+    ///
+    /// `save`'s failure text now names the STABLE destination, so the chain is
+    /// identical tick over tick and the latch does its job.
+    #[test]
+    fn backlog_pass_reports_a_persistent_save_failure_once_not_every_tick() {
+        let dir = ws();
+        let store = crate::open_store(dir.path()).unwrap();
+        store.set_goal(SUPERVISOR_ID, "only title").unwrap();
+        let mut only = pending("b-000001", "only title");
+        only.status = Status::Active;
+        only.started_goal_at = store.meta_timestamp("goal_set_at").unwrap();
+        seed(dir.path(), vec![only]);
+        store
+            .set_meta("goal_done_at", &now_ms().to_string())
+            .unwrap();
+        store.set_meta("goal_summary", "wrapped up").unwrap();
+
+        // Same fixture as `a_failed_save_does_not_publish_the_item_as_done`:
+        // `.drover/` unwritable, `.drover/locks/` untouched, so the lock is
+        // still takeable and only the save fails.
+        let drover_dir = dir.path().join(".drover");
+        let original = std::fs::metadata(&drover_dir).unwrap().permissions();
+        let mut locked = original.clone();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            locked.set_mode(0o555);
+        }
+        std::fs::set_permissions(&drover_dir, locked).unwrap();
+
+        let herder = Herder::new(dir.path(), None);
+        let first = herder.backlog_pass(&store);
+        let mut repeats = Vec::new();
+        for _ in 2..=10 {
+            repeats.extend(herder.backlog_pass(&store));
+        }
+        std::fs::set_permissions(&drover_dir, original).unwrap();
+
+        assert_eq!(first.len(), 1, "the fault is reported: {first:?}");
+        assert!(first[0].contains("pass skipped"), "{first:?}");
+        assert!(
+            repeats.is_empty(),
+            "an ONGOING io fault must be reported once, not on every 5-15s tick: {repeats:?}"
+        );
+        assert_eq!(
+            event_details(&store, "backlog_error").len(),
+            1,
+            "and the chronicle must not be flooded either"
         );
     }
 

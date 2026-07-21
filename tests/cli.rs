@@ -1052,6 +1052,41 @@ fn backlog_release_frees_a_stamp_mismatched_item() {
         .stdout(predicate::str::contains("backlog_item_released"));
 }
 
+/// The other half of the tick's error advice (Phase C residual 4): `release`
+/// is NOT a remedy for a backlog the pass could not load. It begins with
+/// `backlog::load` — the very call that failed — so it exits 1 with the
+/// identical message, for every one of the load errors §9 enumerates. The tick
+/// used to advise it in as many words; `Herder::backlog_pass`'s line no longer
+/// mentions `release` at all, and this is why.
+#[test]
+fn backlog_release_cannot_clear_a_backlog_the_pass_could_not_load() {
+    for (label, body) in [
+        ("malformed", "version: 1\nitems: [ this is not: valid: yaml\n"),
+        (
+            "duplicate id",
+            "version: 1\nitems:\n  - id: b-dupdup\n    title: One\n    body: x\n    mode: plan\n    \
+             status: pending\n    created_by: drover\n    created_at: 1753000000000\n  \
+             - id: b-dupdup\n    title: Two\n    body: x\n    mode: plan\n    status: pending\n    \
+             created_by: drover\n    created_at: 1753000000000\n",
+        ),
+        ("future version", "version: 99\nitems: []\n"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        init_workspace(tmp.path());
+        std::fs::write(tmp.path().join(".drover").join("backlog.yml"), body).unwrap();
+        drover(tmp.path())
+            .args(["backlog", "release", "b-dupdup"])
+            .assert()
+            .failure()
+            .stderr(
+                predicate::str::contains("failed to parse backlog")
+                    .or(predicate::str::contains("duplicate backlog id"))
+                    .or(predicate::str::contains("upgrade drover")),
+            );
+        let _ = label;
+    }
+}
+
 #[test]
 fn backlog_release_says_which_reason_actually_applied() {
     // The guard only bails on `active && stamp.is_some() && stamp == live`, so

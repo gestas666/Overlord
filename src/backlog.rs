@@ -846,17 +846,31 @@ pub fn save(guard: &BacklogGuard, backlog: &Backlog) -> Result<()> {
 
     let yaml = serde_yaml::to_string(backlog).context("failed to serialize backlog")?;
     let tmp = save_tmp_path(guard);
+    // These two failures name `path`, NOT `tmp`, and that is load-bearing, not
+    // cosmetic. `save_tmp_path` embeds the per-acquisition lock token
+    // (`<pid>-<acquired_ms>-<counter>`), so the temp name is a different string
+    // on every pass. `Herder::backlog_pass` latches `META_BACKLOG_ERROR` on the
+    // RENDERED error chain so a permanent condition is reported once rather
+    // than every 5-15s (BACK-N04); a chain carrying the temp name can never
+    // match its predecessor, so the whole write-failure class — an unwritable
+    // `.drover/`, a read-only mount, ENOSPC, a quota — flooded the action feed
+    // and the chronicle indefinitely. The operator has nothing to do with the
+    // temp file anyway: the file they must make writable is `path` and the
+    // directory holding it. The rename failure below already names `path` and
+    // has always latched correctly. Pinned by
+    // `backlog_pass_reports_a_persistent_save_failure_once_not_every_tick`.
     {
         use std::io::Write;
         let mut file = std::fs::File::create(&tmp)
-            .with_context(|| format!("failed to write {}", tmp.display()))?;
+            .with_context(|| format!("failed to write {} (via a temp file)", path.display()))?;
         if let Err(e) = file
             .write_all(yaml.as_bytes())
             .and_then(|()| file.sync_all())
         {
             drop(file);
             let _ = std::fs::remove_file(&tmp);
-            return Err(e).with_context(|| format!("failed to write {}", tmp.display()));
+            return Err(e)
+                .with_context(|| format!("failed to write {} (via a temp file)", path.display()));
         }
     }
 
