@@ -132,6 +132,27 @@ fn check_unique_ids(items: &[Item], path: &Path, verb: &str) -> Result<()> {
     Ok(())
 }
 
+/// The at-most-one-`active` invariant [`Backlog::active`] documents, checked
+/// where it can actually be broken: `backlog.yml` is an explicitly supported
+/// hand-edit surface, and D9 concedes the advisory lock can be displaced and
+/// leave two items `active`. Every lifecycle method (`settle_active`,
+/// `stamp_active`, `release`) operates on the FIRST active item in file order,
+/// so a second one does not fail — it silently settles one item on another's
+/// summary. Refused at the boundary instead, like a duplicate id.
+fn check_single_active(items: &[Item], path: &Path, verb: &str) -> Result<()> {
+    let mut active = items.iter().filter(|i| i.status == Status::Active);
+    let (Some(first), Some(second)) = (active.next(), active.next()) else {
+        return Ok(());
+    };
+    bail!(
+        "two active backlog items ({}, {}) in {} — at most one item may be active; \
+         settle or release one of them ({verb})",
+        first.id,
+        second.id,
+        path.display()
+    )
+}
+
 /// Everything [`parse`] would refuse, checked on the way out. `parse` rejects a
 /// document whose `version` is newer than this drover understands, so a `save`
 /// that serialised one would produce a file the very next `load` refuses —
@@ -146,12 +167,14 @@ fn check_writable(backlog: &Backlog, path: &Path) -> Result<()> {
             backlog.version
         );
     }
-    check_unique_ids(&backlog.items, path, "save")
+    check_unique_ids(&backlog.items, path, "save")?;
+    check_single_active(&backlog.items, path, "save")
 }
 
 /// Parse a backlog document. Blank content is an empty backlog; anything that
-/// does not parse, that carries duplicate ids, or that was written by a newer
-/// drover is an error naming `path` (BACK-N06 / BACK-N10). Never repairs,
+/// does not parse, that carries duplicate ids, that carries more than one
+/// `active` item, or that was written by a newer drover is an error naming
+/// `path` (BACK-N06 / BACK-N10). Never repairs,
 /// never drops items silently.
 fn parse(content: &str, path: &Path) -> Result<Backlog> {
     if content.trim().is_empty() {
@@ -170,6 +193,7 @@ fn parse(content: &str, path: &Path) -> Result<Backlog> {
         );
     }
     check_unique_ids(&backlog.items, path, "load")?;
+    check_single_active(&backlog.items, path, "load")?;
     Ok(backlog)
 }
 
@@ -704,9 +728,21 @@ fn active_item_error(id: &str) -> anyhow::Error {
     )
 }
 
+/// Refusing a SECOND `active` item. Names both ids: the operator has to know
+/// which item is holding the slot to clear it.
+fn second_active_error(id: &str, active: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "cannot make {id} active — {active} is already the active item; close it with \
+         `drover goal done` or return it to the queue with `drover backlog release {active}`"
+    )
+}
+
 impl Backlog {
     /// The item currently briefed to the orchestrator, if any. At most one
-    /// item is ever `active`; this returns the first.
+    /// item is ever `active` — enforced by `parse` and `check_writable` at the
+    /// file boundary and by [`Backlog::set_status`] /
+    /// [`Backlog::start_next_pending`] in memory — so the `first` this returns
+    /// is the only one.
     pub fn active(&self) -> Option<&Item> {
         self.items.iter().find(|i| i.status == Status::Active)
     }
@@ -760,16 +796,34 @@ impl Backlog {
     /// `started_goal_at` — a state BACK-F02 says exists only while `active`,
     /// reached by the exact route BACK-F18 reserves for `release`. Settling is
     /// [`Backlog::settle_active`]'s job, which clears the stamp itself.
+    ///
+    /// Refuses a transition INTO `active` while a DIFFERENT item is active,
+    /// which is what makes [`Backlog::active`]'s at-most-one invariant true in
+    /// memory rather than merely asserted. Re-asserting `active` on the item
+    /// that already holds the slot stays a harmless no-op.
+    ///
+    /// Symmetrically to the stamp: an item LEAVING `done` drops `completed_at`
+    /// and `result`, which BACK-F02 pins to the completed phase. `backlog
+    /// resume <a-done-item>` is this method with no source-status precondition,
+    /// and a re-queued item must not advertise the previous run's summary.
     pub fn set_status(&mut self, id: &str, status: Status) -> Result<()> {
-        let Some(current) = self.find(id).map(|i| i.status) else {
+        let other_active = self.active().map(|i| i.id.clone());
+        let Some(item) = self.find_mut(id) else {
             bail!("no backlog item with id {id}");
         };
-        if current == Status::Active && status != Status::Active {
+        if item.status == Status::Active && status != Status::Active {
             return Err(active_item_error(id));
         }
-        if let Some(item) = self.find_mut(id) {
-            item.status = status;
+        if status == Status::Active {
+            if let Some(other) = other_active.filter(|other| other != id) {
+                return Err(second_active_error(id, &other));
+            }
         }
+        if item.status == Status::Done && status != Status::Done {
+            item.completed_at = None;
+            item.result = None;
+        }
+        item.status = status;
         Ok(())
     }
 
@@ -816,13 +870,25 @@ impl Backlog {
     /// `held` items are skipped — a herd never starts work it wrote for
     /// itself (D8). The returned clone carries `started_goal_at: None`; the
     /// stamp is written by [`Backlog::stamp_active`] once the goal is set.
+    ///
+    /// `None` when an item is ALREADY active, upholding
+    /// [`Backlog::active`]'s at-most-one invariant: the pass settles (or
+    /// releases) before it starts, and the D5a-mismatch branch that leaves the
+    /// active item standing must not promote behind it. The settle-only fields
+    /// are cleared alongside the stamp so every route into `active` is
+    /// self-healing against a hand-edited row (BACK-F02).
     pub fn start_next_pending(&mut self) -> Option<Item> {
+        if self.active().is_some() {
+            return None;
+        }
         let item = self
             .items
             .iter_mut()
             .find(|i| i.status == Status::Pending)?;
         item.status = Status::Active;
         item.started_goal_at = None;
+        item.completed_at = None;
+        item.result = None;
         Some(item.clone())
     }
 
@@ -981,6 +1047,41 @@ items:
     }
 
     #[test]
+    fn two_active_items_are_a_load_error() {
+        // `backlog.yml` is hand-editable, so a file carrying two `active`
+        // items is reachable without drover ever writing one. It must fail
+        // loudly at load rather than silently mis-drive the pass: every
+        // lifecycle method operates on the FIRST active item in file order.
+        let yaml = "\
+version: 1
+items:
+  - id: b-act001
+    title: one
+    body: first
+    mode: plan
+    status: active
+    created_by: drover
+    created_at: 1
+  - id: b-act002
+    title: two
+    body: second
+    mode: plan
+    status: active
+    created_by: drover
+    created_at: 2
+";
+        let err = parse(yaml, Path::new("/ws/.drover/backlog.yml")).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("b-act001"), "must name both ids, got: {msg}");
+        assert!(msg.contains("b-act002"), "must name both ids, got: {msg}");
+        assert!(
+            msg.contains("/ws/.drover/backlog.yml"),
+            "must name the file, got: {msg}"
+        );
+        assert!(msg.contains("active"), "got: {msg}");
+    }
+
+    #[test]
     fn malformed_yaml_names_the_file_and_the_parse_location() {
         // A schema violation: the document is valid YAML, serde rejects it.
         let err = parse(
@@ -1108,6 +1209,26 @@ items:
         };
         let err = save(&guard, &backlog).unwrap_err().to_string();
         assert!(err.contains("b-same01"), "got {err}");
+        assert!(
+            !backlog_path(ws.path()).exists(),
+            "a refused save must not write anything"
+        );
+    }
+
+    #[test]
+    fn save_refuses_two_active_items() {
+        let ws = tmp_workspace();
+        let guard = lock(ws.path()).unwrap();
+        let backlog = Backlog {
+            version: SCHEMA_VERSION,
+            items: vec![
+                item("b-act001", Status::Active),
+                item("b-act002", Status::Active),
+            ],
+        };
+        let err = save(&guard, &backlog).unwrap_err().to_string();
+        assert!(err.contains("b-act001"), "got {err}");
+        assert!(err.contains("b-act002"), "got {err}");
         assert!(
             !backlog_path(ws.path()).exists(),
             "a refused save must not write anything"
@@ -1999,6 +2120,123 @@ items:
         assert_eq!(
             backlog.find("b-act001").unwrap().started_goal_at,
             Some(1_753_000_105_000)
+        );
+    }
+
+    #[test]
+    fn set_status_refuses_a_second_active_item() {
+        // `active()` documents "at most one item is ever active" and every
+        // lifecycle method takes the FIRST active item, so a second one is
+        // silent corruption: settle/stamp would land on the wrong row.
+        let mut backlog =
+            backlog_of(&[("b-act001", Status::Active), ("b-pen001", Status::Pending)]);
+        backlog.find_mut("b-act001").unwrap().started_goal_at = Some(1_753_000_105_000);
+
+        let err = backlog
+            .set_status("b-pen001", Status::Active)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("b-pen001"), "must name the refused id: {err}");
+        assert!(
+            err.contains("b-act001"),
+            "must name the item already active: {err}"
+        );
+        assert_eq!(backlog.find("b-pen001").unwrap().status, Status::Pending);
+        assert_eq!(backlog.active().unwrap().id, "b-act001");
+
+        // With nothing active the same call succeeds.
+        backlog.release("b-act001").unwrap();
+        backlog.set_status("b-pen001", Status::Active).unwrap();
+        assert_eq!(backlog.active().unwrap().id, "b-pen001");
+    }
+
+    #[test]
+    fn set_status_off_done_drops_the_settlement_fields() {
+        // `backlog resume <a-done-item>` is set_status(id, Pending) with no
+        // source-status precondition: the re-queued item must not carry the
+        // previous run's completion stamp or summary (BACK-F02).
+        let mut backlog = backlog_of(&[("b-done01", Status::Done), ("b-pen001", Status::Pending)]);
+        {
+            let done = backlog.find_mut("b-done01").unwrap();
+            done.completed_at = Some(1_753_003_600_000);
+            done.result = Some("shipped the parser".to_string());
+        }
+
+        backlog.set_status("b-done01", Status::Pending).unwrap();
+        let resumed = backlog.find("b-done01").unwrap();
+        assert_eq!(resumed.status, Status::Pending);
+        assert_eq!(
+            resumed.completed_at, None,
+            "completed_at belongs to a settled item only (BACK-F02)"
+        );
+        assert_eq!(
+            resumed.result, None,
+            "a re-queued item must not advertise the previous run's summary"
+        );
+
+        // Done -> Held drops them too, and start_next_pending is self-healing
+        // for a hand-edited pending row that kept them.
+        let mut backlog = backlog_of(&[("b-done01", Status::Done)]);
+        {
+            let done = backlog.find_mut("b-done01").unwrap();
+            done.completed_at = Some(1_753_003_600_000);
+            done.result = Some("shipped the parser".to_string());
+        }
+        backlog.set_status("b-done01", Status::Held).unwrap();
+        assert_eq!(backlog.find("b-done01").unwrap().completed_at, None);
+        assert_eq!(backlog.find("b-done01").unwrap().result, None);
+
+        let mut backlog = backlog_of(&[("b-pen001", Status::Pending)]);
+        {
+            let pending = backlog.find_mut("b-pen001").unwrap();
+            pending.completed_at = Some(1_753_003_600_000);
+            pending.result = Some("a previous run".to_string());
+        }
+        let started = backlog.start_next_pending().expect("a pending item");
+        assert_eq!(started.completed_at, None, "returned clone: {started:?}");
+        assert_eq!(started.result, None, "returned clone: {started:?}");
+        let active = backlog.active().unwrap();
+        assert_eq!(active.completed_at, None);
+        assert_eq!(active.result, None);
+
+        // Done -> Done is not a departure and keeps the fields.
+        let mut backlog = backlog_of(&[("b-done01", Status::Done)]);
+        {
+            let done = backlog.find_mut("b-done01").unwrap();
+            done.completed_at = Some(1_753_003_600_000);
+            done.result = Some("shipped the parser".to_string());
+        }
+        backlog.set_status("b-done01", Status::Done).unwrap();
+        let unchanged = backlog.find("b-done01").unwrap();
+        assert_eq!(unchanged.completed_at, Some(1_753_003_600_000));
+        assert_eq!(unchanged.result.as_deref(), Some("shipped the parser"));
+    }
+
+    #[test]
+    fn start_next_pending_refuses_while_an_item_is_active() {
+        // Task 10's D5a-mismatch branch leaves the active item unsettled;
+        // promoting behind it would produce two active items.
+        let mut backlog =
+            backlog_of(&[("b-act001", Status::Active), ("b-pen001", Status::Pending)]);
+        backlog.find_mut("b-act001").unwrap().started_goal_at = Some(1_753_000_105_000);
+
+        assert!(
+            backlog.start_next_pending().is_none(),
+            "an already-active backlog has nothing to start"
+        );
+        assert_eq!(backlog.find("b-pen001").unwrap().status, Status::Pending);
+        assert_eq!(backlog.active().unwrap().id, "b-act001");
+        assert_eq!(
+            backlog.active().unwrap().started_goal_at,
+            Some(1_753_000_105_000),
+            "the refusal must not touch the live item"
+        );
+
+        // Settling first is what unblocks the start (the pass sequence).
+        backlog.settle_active(Some("shipped the parser"), 1_753_003_600_000);
+        assert_eq!(
+            backlog.start_next_pending().map(|i| i.id).as_deref(),
+            Some("b-pen001")
         );
     }
 
