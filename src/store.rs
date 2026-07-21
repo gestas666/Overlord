@@ -87,6 +87,12 @@ pub struct EventRecord {
 #[derive(Debug)]
 pub struct Store {
     conn: Connection,
+    /// Whether `messages.answered_at` (BACK-F13a) exists in THIS file.
+    /// Always true through `Store::open`, which migrates it in. False for a
+    /// herd.db last written by a pre-0.9.0 drover and opened through
+    /// `open_read_only`, which never migrates (GUI-N01) — see
+    /// `answered_at_projection`.
+    messages_have_answered_at: bool,
 }
 
 /// BEGIN IMMEDIATE transaction guard: takes the write lock up front so
@@ -144,14 +150,20 @@ pub fn validate_name(kind: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Additive column migration: adds `column` to `table` if not already present,
-/// so existing databases upgrade in place without a destructive rebuild.
-fn ensure_column(conn: &Connection, table: &str, column: &str, ddl: &str) -> Result<()> {
+/// The column names of `table`, in declaration order.
+fn table_columns(conn: &Connection, table: &str) -> Result<Vec<String>> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
     let cols: Vec<String> = stmt
         .query_map([], |row| row.get::<_, String>(1))?
         .filter_map(|r| r.ok())
         .collect();
+    Ok(cols)
+}
+
+/// Additive column migration: adds `column` to `table` if not already present,
+/// so existing databases upgrade in place without a destructive rebuild.
+fn ensure_column(conn: &Connection, table: &str, column: &str, ddl: &str) -> Result<()> {
+    let cols = table_columns(conn, table)?;
     if !cols.iter().any(|c| c == column) {
         conn.execute(
             &format!("ALTER TABLE {table} ADD COLUMN {column} {ddl}"),
@@ -233,7 +245,10 @@ impl Store {
         // "not answered", which is the honest state for a question and inert
         // for every other kind.
         ensure_column(&conn, "messages", "answered_at", "INTEGER")?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            messages_have_answered_at: true,
+        })
     }
 
     /// Open an existing herd DB as a pure observer (the GUI path, GUI-N01).
@@ -257,7 +272,40 @@ impl Store {
                 .with_context(|| format!("failed to open database: {}", path.display()))?,
         };
         conn.execute_batch("PRAGMA query_only=ON; PRAGMA busy_timeout=5000;")?;
-        Ok(Self { conn })
+        // Detected, never repaired: this handle must not write the operator's
+        // database, so a file that predates `messages.answered_at` is READ as
+        // it is (see `answered_at_projection`).
+        let messages_have_answered_at = table_columns(&conn, "messages")?
+            .iter()
+            .any(|c| c == "answered_at");
+        Ok(Self {
+            conn,
+            messages_have_answered_at,
+        })
+    }
+
+    /// The last item of the `messages` projection `map_message_row` expects.
+    ///
+    /// `answered_at` is the one column a herd.db in the wild can lack: 0.9.0
+    /// added it, `Store::open` migrates it in additively, and `open_read_only`
+    /// deliberately does neither (GUI-N01 — a GUI must never write the
+    /// operator's database). Against a file last written by 0.8.0 the literal
+    /// column name therefore failed the query outright, and the GUI could not
+    /// open the workspace at all. Selecting `NULL` instead yields exactly what
+    /// the migration itself produces for rows written before the column
+    /// existed — "not answered" — so the read-only snapshot degrades in the
+    /// one field rather than in whole.
+    ///
+    /// Only `recent_messages` needs this: it is the only message read a
+    /// read-only `Store` can reach (`Snapshot::load`, which is the GUI's and
+    /// the watcher's single entry point). Every other message `SELECT` runs
+    /// behind a write path whose `Store::open` has already migrated the file.
+    fn answered_at_projection(&self) -> &'static str {
+        if self.messages_have_answered_at {
+            "answered_at"
+        } else {
+            "NULL AS answered_at"
+        }
     }
 
     /// SQLite's data_version changes whenever another connection commits.
@@ -954,11 +1002,15 @@ impl Store {
         Ok(messages)
     }
 
+    /// The snapshot's message tail — the one message read reachable from a
+    /// read-only `Store`, hence the only one whose projection is built rather
+    /// than literal (`answered_at_projection`).
     pub fn recent_messages(&self, limit: i64) -> Result<Vec<MessageRecord>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to, answered_at
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT id, from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to, {}
              FROM messages ORDER BY id DESC LIMIT ?1",
-        )?;
+            self.answered_at_projection()
+        ))?;
         let mut messages = stmt
             .query_map([limit], map_message_row)?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1867,5 +1919,86 @@ mod store_p4a_tests {
         s.mark_read(&[id]).unwrap();
         assert!(s.get_message(id).unwrap().unwrap().read_at.is_some());
         assert!(s.get_message(id + 9_999).unwrap().is_none());
+    }
+
+    /// The `messages` table exactly as drover 0.8.0's `Store::open` created it
+    /// — nine columns, no `answered_at`. Copied verbatim from the v0.8.0 tag
+    /// and verified against a herd.db built by a real 0.8.0 binary.
+    fn legacy_0_8_0_db() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("drover-legacy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("herd.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                from_agent TEXT NOT NULL,
+                to_agent TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                read_at INTEGER,
+                kind TEXT NOT NULL DEFAULT 'note',
+                task_id TEXT,
+                reply_to INTEGER
+             );
+             INSERT INTO messages (from_agent, to_agent, content, created_at, kind)
+                VALUES ('worker-1', 'worker-2', 'hello from 0.8.0', 1, 'note');",
+        )
+        .unwrap();
+        path
+    }
+
+    /// A GUI pointed at a herd.db written by 0.8.0 must still open it.
+    /// `open_read_only` never migrates (GUI-N01), so the read-only message
+    /// projection has to tolerate a `messages` table without `answered_at`
+    /// instead of failing the whole snapshot with `no such column`.
+    #[test]
+    fn read_only_reads_messages_from_a_db_that_predates_answered_at() {
+        let path = legacy_0_8_0_db();
+        let ro = Store::open_read_only(&path).unwrap();
+
+        let messages = ro.recent_messages(200).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].content, "hello from 0.8.0");
+        // NULL is what the migration itself would have produced for a row
+        // written before the column existed: "not answered".
+        assert!(messages[0].answered_at.is_none());
+
+        // …and the column is not silently invented in the operator's file.
+        let cols = table_columns(&Connection::open(&path).unwrap(), "messages").unwrap();
+        assert!(
+            !cols.iter().any(|c| c == "answered_at"),
+            "the read-only path must never migrate the operator's database"
+        );
+    }
+
+    /// The forward case: once a writing drover has opened the same file, the
+    /// real column is selected and a stamped `answered_at` reads back.
+    #[test]
+    fn the_migrated_db_still_reports_a_real_answered_at() {
+        let path = legacy_0_8_0_db();
+        let w = Store::open(&path).unwrap(); // migrates in place
+        w.register_agent_unique(SUPERVISOR_ID, Some("drover"), None, None)
+            .unwrap();
+        w.register_agent_unique("coder-1", Some("coder"), None, None)
+            .unwrap();
+        let id = w
+            .send_message("coder-1", SUPERVISOR_ID, "flag?", KIND_QUESTION, None, None)
+            .unwrap();
+        let q = w.get_message(id).unwrap().unwrap();
+        assert!(w.answer_question(&q, "flag it").unwrap());
+
+        let ro = Store::open_read_only(&path).unwrap();
+        let answered = ro
+            .recent_messages(200)
+            .unwrap()
+            .into_iter()
+            .find(|m| m.id == id)
+            .expect("the question is in the snapshot");
+        assert!(
+            answered.answered_at.is_some(),
+            "a migrated db must report the real column, not a NULL placeholder"
+        );
     }
 }
