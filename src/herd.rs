@@ -216,14 +216,29 @@ pub fn set_goal_and_brief(
 /// item, so step 3 would keep reading `already_prodded == true` forever. Before
 /// P4a a supervisor restart healed this, because the latch was a process field.
 ///
-/// `META_ACTIVE_ITEM`/`META_ACTIVE_ITEM_SINCE` are deliberately left alone: the
-/// item is still `active` in `backlog.yml` (D5a puts it in the stamp-mismatch
-/// branch until `drover backlog release`), and its older `since` stamp only
-/// WIDENS the settle window, which can never prod early.
+/// `META_ACTIVE_ITEM`/`META_ACTIVE_ITEM_SINCE` go with it. They are the prod's
+/// cache of "which item's tasks am I counting", and a goal the backlog did not
+/// set has no item — leaving them behind would point the settle window at the
+/// PREVIOUS item's tasks, which are typically all terminal, so
+/// `total > 0 && queued == claimed == review == 0` holds the instant the new
+/// objective starts and before it has a single task of its own: a premature
+/// prod (T-07e), which then re-latches `settle_prodded_for` to the OLD item id
+/// so the new objective's genuine settle is never prodded at all. With the keys
+/// gone step 3 correctly falls back to global counts plus the process latch —
+/// exactly pre-P4a behaviour, which is what BACK-N02 requires of any goal the
+/// backlog does not own. The item stays `active` in `backlog.yml`; D5a parks it
+/// on the stamp-mismatch branch until `drover backlog release`.
+///
+/// Safe for the backlog's own path: `advance_backlog` writes both keys AFTER
+/// `set_goal_and_brief` returns (see the `set_meta` pair at the end of that
+/// function), so they are immediately restored, and `apply_resume` rebuilds
+/// them itself.
 ///
 /// Best-effort (BACK-N04): a failure here must never fail a goal write.
 pub fn rearm_settle_prod(store: &Store) {
     let _ = store.delete_meta(META_SETTLE_PRODDED_FOR);
+    let _ = store.delete_meta(META_ACTIVE_ITEM);
+    let _ = store.delete_meta(META_ACTIVE_ITEM_SINCE);
 }
 
 /// Send a scoped directive straight to the online orchestrator — no goal
@@ -2884,10 +2899,15 @@ mod backlog_prod_resume_tests {
             store.get_meta(META_SETTLE_PRODDED_FOR).unwrap().is_none(),
             "the latch must not survive a goal the backlog did not set"
         );
-        assert_eq!(
-            store.get_meta(META_ACTIVE_ITEM).unwrap().as_deref(),
-            Some("b-000001"),
-            "the item is still active; only the latch is cleared"
+        assert!(
+            store.get_meta(META_ACTIVE_ITEM).unwrap().is_none(),
+            "the prod's item cache must go with the latch: a goal the backlog \
+             did not set has no item, and a stale `since` points the settle \
+             window at the PREVIOUS item's terminal tasks"
+        );
+        assert!(
+            store.get_meta(META_ACTIVE_ITEM_SINCE).unwrap().is_none(),
+            "the since stamp must go with the id"
         );
 
         settled_task(&store, "the new objective's work");
@@ -2895,6 +2915,50 @@ mod backlog_prod_resume_tests {
         assert!(
             again.iter().any(|a| a.contains("SETTLED")),
             "the new objective must still get its prod: {again:?}"
+        );
+    }
+
+    /// T-07e / BACK-N02: a hand-typed goal must revert the prod to pre-P4a
+    /// semantics — global counts and the PROCESS latch. If the item cache
+    /// survives the retarget, the latch stays `meta[settle_prodded_for] =
+    /// b-000001` instead, which no restart can clear, so a restarted supervisor
+    /// never re-prods the hand-typed objective.
+    #[test]
+    fn a_hand_typed_goal_reverts_the_prod_to_the_process_latch() {
+        let dir = ws();
+        let store = crate::open_store(dir.path()).unwrap();
+        crew(&store);
+        seed(
+            dir.path(),
+            vec![item(
+                "b-000001",
+                "first title",
+                "first body",
+                Status::Pending,
+            )],
+        );
+
+        let mut herder = Herder::new(dir.path(), None);
+        herder.tick(&store);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        settled_task(&store, "item one's work");
+        assert!(herder.tick(&store).iter().any(|a| a.contains("SETTLED")));
+
+        // Retarget by hand, then let the prod fire for the new objective.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        set_goal_and_brief(&store, dir.path(), "something else", "create", None, None).unwrap();
+        settled_task(&store, "the new objective's work");
+        assert!(herder.tick(&store).iter().any(|a| a.contains("SETTLED")));
+        assert!(
+            store.get_meta(META_SETTLE_PRODDED_FOR).unwrap().is_none(),
+            "with no active item the meta latch must never be written"
+        );
+
+        // A fresh supervisor process re-prods, exactly as pre-P4a (BACK-N02).
+        let mut restarted = Herder::new(dir.path(), None);
+        assert!(
+            restarted.tick(&store).iter().any(|a| a.contains("SETTLED")),
+            "a restarted supervisor must re-prod a hand-typed goal"
         );
     }
 }
