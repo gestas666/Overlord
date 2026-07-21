@@ -1847,7 +1847,7 @@ fn inbox_lists_only_unread_questions_for_the_supervisor() {
 }
 
 #[test]
-fn reply_threads_marks_read_and_refuses_everything_else() {
+fn reply_threads_answers_and_refuses_everything_else() {
     let tmp = tempfile::tempdir().unwrap();
     init_workspace(tmp.path());
     join(tmp.path(), "coder-1", "coder");
@@ -1927,8 +1927,8 @@ fn reply_threads_marks_read_and_refuses_everything_else() {
         "the answer must thread via reply_to"
     );
     assert!(
-        store.get_message(1).unwrap().unwrap().read_at.is_some(),
-        "answering must mark the question read"
+        store.get_message(1).unwrap().unwrap().answered_at.is_some(),
+        "answering must stamp the question answered"
     );
     drop(store);
 
@@ -1951,8 +1951,68 @@ fn reply_threads_marks_read_and_refuses_everything_else() {
         .stderr(predicate::str::contains("already answered"));
 }
 
+/// BACK-F13a — a question is closed by being ANSWERED, not by being read.
+///
+/// `drover` is a fully registered agent, so `drover receive drover` is a legal
+/// command that marks every message addressed to the supervisor read. While
+/// the inbox was scoped on `read_at IS NULL`, one such call silently destroyed
+/// every open question: they vanished from `drover inbox`, unanswered and
+/// unrecoverable, and `reply` then refused them as "already answered".
 #[test]
-fn reply_fails_naming_an_archived_asker_and_leaves_the_question_unread() {
+fn receiving_as_the_supervisor_does_not_close_open_questions() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "coder-1", "coder");
+
+    drover(tmp.path())
+        .args(["ask", "flag or block?", "--as", "coder-1"])
+        .assert()
+        .success();
+
+    // The one command that reproduces it. It is not exotic: `drover` is in
+    // `drover agents`, and reading the supervisor's mail is the obvious way
+    // for an operator to look at what the herd has sent it.
+    drover(tmp.path())
+        .args(["receive", "drover"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("flag or block?"));
+
+    // Delivery is not an answer.
+    drover(tmp.path())
+        .args(["inbox"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("flag or block?"));
+
+    // …and it is still answerable, which is the half that cannot be recovered
+    // once the question has been consumed.
+    drover(tmp.path())
+        .args(["reply", "1", "behind a flag"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("coder-1"));
+
+    drover(tmp.path())
+        .args(["inbox"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("No open questions."));
+
+    let store = drover::open_store(tmp.path()).unwrap();
+    let question = store.get_message(1).unwrap().unwrap();
+    assert!(
+        question.answered_at.is_some(),
+        "answering stamps the terminal column"
+    );
+    assert!(
+        question.read_at.is_some(),
+        "delivery still marks the row read — the two lifecycles are separate"
+    );
+}
+
+#[test]
+fn reply_fails_naming_an_archived_asker_and_leaves_the_question_open() {
     let tmp = tempfile::tempdir().unwrap();
     init_workspace(tmp.path());
     join(tmp.path(), "coder-1", "coder");
@@ -1982,7 +2042,7 @@ fn reply_fails_naming_an_archived_asker_and_leaves_the_question_unread() {
 
     let store = drover::open_store(tmp.path()).unwrap();
     assert!(
-        store.get_message(1).unwrap().unwrap().read_at.is_none(),
+        store.get_message(1).unwrap().unwrap().answered_at.is_none(),
         "a failed delivery must not consume the question"
     );
 }

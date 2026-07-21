@@ -880,6 +880,7 @@ mod tests {
                     kind: "send".into(),
                     task_id: Some("t-c00001".into()),
                     reply_to: None,
+                    answered_at: None,
                 },
                 MessageRecord {
                     id: 2,
@@ -891,6 +892,7 @@ mod tests {
                     kind: "send".into(),
                     task_id: None,
                     reply_to: Some(1),
+                    answered_at: None,
                 },
                 MessageRecord {
                     id: 3,
@@ -902,6 +904,7 @@ mod tests {
                     kind: "send".into(),
                     task_id: None,
                     reply_to: None,
+                    answered_at: None,
                 },
             ],
             events: vec![

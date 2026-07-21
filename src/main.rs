@@ -2224,8 +2224,9 @@ fn cmd_inbox(json: bool) -> Result<()> {
 }
 
 /// Answer one open question. Scope-checked hard: it may only ever answer an
-/// unread `question` addressed to the supervisor, so it cannot be turned into
-/// a way to forge a message from `drover` to an arbitrary agent (BACK-F14).
+/// UNANSWERED `question` addressed to the supervisor, so it cannot be turned
+/// into a way to forge a message from `drover` to an arbitrary agent
+/// (BACK-F14).
 fn cmd_reply(message_id: i64, text: &str) -> Result<()> {
     if text.trim().is_empty() {
         bail!("empty reply. Usage: drover reply <message_id> \"<text>\"");
@@ -2250,12 +2251,15 @@ fn cmd_reply(message_id: i64, text: &str) -> Result<()> {
             question.kind
         );
     }
-    if question.read_at.is_some() {
+    // `answered_at`, NOT `read_at`: `drover receive drover` marks the
+    // supervisor's mail read like any other agent's, and a delivered question
+    // is still an open one.
+    if question.answered_at.is_some() {
         bail!("question #{message_id} was already answered. Open questions: `drover inbox`.");
     }
     drover::herd::ensure_supervisor_registered(&store)?;
     // require_active_agent fires here if the asker left; the question stays
-    // unread because mark_read is strictly after this (BACK-F14).
+    // OPEN because mark_answered is strictly after this (BACK-F14).
     store
         .send_message(
             supervisor,
@@ -2272,7 +2276,7 @@ fn cmd_reply(message_id: i64, text: &str) -> Result<()> {
                 question.from_agent
             )
         })?;
-    store.mark_read(&[message_id])?;
+    store.mark_answered(message_id)?;
     store.log_event(
         "question_answered",
         Some(question.from_agent.as_str()),

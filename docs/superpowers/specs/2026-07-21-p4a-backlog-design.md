@@ -225,18 +225,29 @@ Each is testable and traced to a `T-##` in §11.
   `roles::canonical_role` (`roles.rs:7-13` is a pure string mapper, and `Herder::find_by_role` is private),
   exactly as `brief_orchestrator` does at `herd.rs:45-49` — and **shall** error if none is online rather than silently attributing the question to `drover` (which would make BACK-F14's reply go
   `drover → drover`).
-- **BACK-F13** — `drover inbox [--json]` **shall** list unread messages **of kind `question`** addressed to
-  `SUPERVISOR_ID`, newest last, showing message id, sender, age and full content. Kind-scoping is required,
-  not cosmetic: `drover` is a permanently active registered agent (`herd.rs:26-38`, touched every tick at
-  `:198`), `broadcast_message` excludes only the sender (`store.rs:643-648`), and the shipped orchestrator
-  doctrine mandates a broadcast at every goal completion (`roles/orchestrator.md:50-51`). Nothing drains
-  the supervisor's mailbox — `mark_read` has exactly one caller (`main.rs:932`, via `receive`) — so an
-  unscoped inbox would accumulate one permanently-unread `@all` note per completed item.
+- **BACK-F13** — `drover inbox [--json]` **shall** list **unanswered** messages **of kind `question`**
+  addressed to `SUPERVISOR_ID`, newest last, showing message id, sender, age and full content. Kind-scoping
+  is required, not cosmetic: `drover` is a permanently active registered agent (`herd.rs:26-38`, touched
+  every tick at `:198`), `broadcast_message` excludes only the sender (`store.rs:643-648`), and the shipped
+  orchestrator doctrine mandates a broadcast at every goal completion (`roles/orchestrator.md:50-51`), so an
+  unscoped inbox would accumulate one `@all` note per completed item until somebody read the supervisor's
+  mail.
+- **BACK-F13a** — **A question is closed by being answered, not by being read.** The message row **shall**
+  carry a separate terminal column, `messages.answered_at`, added with the additive `ensure_column` pattern
+  (`store.rs`) so existing databases upgrade in place. `inbox` **shall** scope on
+  `kind = 'question' AND answered_at IS NULL`; `reply` **shall** stamp `answered_at` and **shall** refuse a
+  question that already carries one. `read_at` keeps its single meaning — *delivered to the recipient* — and
+  ordinary delivery **shall not** close a question. This is not hypothetical: `drover` is a fully registered
+  agent, so `drover receive drover` is a legal command, and `deliver_messages` (`main.rs`) calls `mark_read`
+  on every unread row addressed to it. While the inbox was scoped on `read_at`, that one command silently
+  destroyed every open question — they vanished from `drover inbox`, unanswered and unrecoverable, and
+  `reply` then refused them as already answered. The earlier claim that "nothing drains the supervisor's
+  mailbox" was false and is withdrawn.
 - **BACK-F14** — `drover reply <message_id> "<text>"` **shall** send the text from `SUPERVISOR_ID` to the
-  original sender with `reply_to` set to that message id, mark the question read, and log
-  `question_answered`. It **shall** refuse any id that is not an unread message **of kind `question`**
-  addressed to the supervisor. If the original asker is no longer active, `reply` **shall** fail naming that
-  agent and **shall not** mark the question read — `send_message` calls `require_active_agent(to)`
+  original sender with `reply_to` set to that message id, mark the question **answered** (BACK-F13a), and log
+  `question_answered`. It **shall** refuse any id that is not an **unanswered** message **of kind
+  `question`** addressed to the supervisor. If the original asker is no longer active, `reply` **shall** fail
+  naming that agent and **shall not** mark the question answered — `send_message` calls `require_active_agent(to)`
   (`store.rs:614`), so the return leg hits the same guard `ask` does.
 - **BACK-F17** — Starting a backlog item **shall** re-arm the settle prod. The existing prod (`herd.rs:331`)
   is latched by `all_done_notified`, a **process** field set once and never reset (its only four
@@ -410,9 +421,10 @@ orchestrator, and the queue behind it is unchanged.
  human ↔ orchestrator channel (D6)
    drover ask "<q>" --as <agent>
                        → messages(kind=question, to=drover)  + events(question_asked)
-   drover inbox        → unread messages where to_agent = drover AND kind = question
+   drover inbox        → messages where to_agent = drover AND kind = question
+                         AND answered_at IS NULL
    drover reply <id>   → messages(to=asker, reply_to=<id>)   + events(question_answered)
-                         + mark <id> read
+                         + stamp <id> answered_at
 ```
 
 **Placement.** A new `src/backlog.rs` owns the file model, load/save, and the pure ordering/status
@@ -490,7 +502,7 @@ Security-relevant properties, all of which follow existing precedent:
 - **`require_active_agent`.** `store.send_message` already refuses an inactive recipient
   (`store.rs:614`), so `drover ask` must call `ensure_supervisor_registered` first — the same guard
   `send_prompt_directive` uses (`herd.rs:93`).
-- **`reply` is scope-checked.** It refuses any id that is not an unread message addressed to the
+- **`reply` is scope-checked.** It refuses any id that is not an unanswered `question` addressed to the
   supervisor, so it cannot be used to forge a message from `drover` to an arbitrary agent (BACK-F14).
 - **`.drover/` remains gitignored** (`init.rs:55`), so the backlog is local and unversioned by default.
   Making it versioned is an operator choice, not a drover behaviour — see §13.
@@ -578,8 +590,9 @@ explicit task. Whichever the plan picks, it must say so rather than assume a sha
 | T-15 | BACK-N05, D9 | Two **guard-holding** writers (each `lock → load → mutate → save → release`) leave a parseable file containing both writers' items; `save` called without a guard does not compile; a simulated mid-write abort leaves the prior file intact; a lockfile older than the 60s stale window is broken and reported. |
 | T-15b | BACK-N05, D9 | **Two concurrent backlog passes** over one workspace produce exactly **one** `backlog_item_start` and exactly **one** brief message — the losing pass observes the `active` item and no-ops. Additionally, a guard whose lock was broken as stale mid-pass **fails its `save` loudly** and leaves the successor's committed `backlog.yml` byte-identical. |
 | T-16 | BACK-F12, D7 | `ask --as coder-1` registers the supervisor if needed, writes a `question`-kind message to `drover`, and logs `question_asked` whose agent is **`coder-1`**; with `--as` omitted it attributes to the online orchestrator, and errors when none is online. |
-| T-17 | BACK-F13 | `inbox` lists only unread **`question`-kind** messages addressed to the supervisor; a `@all` broadcast that reached `drover` is **excluded**; `--json` parses. |
-| T-18 | BACK-F14 | `reply` threads via `reply_to`, marks the question read, logs `question_answered`, and refuses (a) an unknown id, (b) a message not addressed to the supervisor, (c) an already-read one, (d) **a non-`question`-kind message addressed to the supervisor**; and (e) when the asker is no longer active, fails naming that agent and leaves the question **unread**. |
+| T-17 | BACK-F13 | `inbox` lists only unanswered **`question`-kind** messages addressed to the supervisor; a `@all` broadcast that reached `drover` is **excluded**; `--json` parses. |
+| T-17a | BACK-F13a | `drover ask`, then `drover receive drover` (a legal command — `drover` is a registered agent), then `drover inbox`: the question is still listed and still answerable, and the answered row carries `answered_at` while `read_at` is set independently by the delivery. |
+| T-18 | BACK-F14 | `reply` threads via `reply_to`, marks the question answered, logs `question_answered`, and refuses (a) an unknown id, (b) a message not addressed to the supervisor, (c) an already-answered one, (d) **a non-`question`-kind message addressed to the supervisor**; and (e) when the asker is no longer active, fails naming that agent and leaves the question **unread**. |
 | T-19 | BACK-F15 | Asserted on the **`(None, None)`** brief: it contains the two unconditional lines — `drover ask --as` and the `--as <agent>` backlog instruction — and **no** item line. With `item_id = Some(id)`: the conditional line carries that id and the `drover backlog show <id>` pointer. Separately, `cmd_join` prints the active item's id and pointer beneath `GOAL:`. |
 | T-20 | BACK-N08, D9 | `cargo build --no-default-features --features cli,tui` links, **and `cargo build --no-default-features` (lib alone, no `fs2`) links** — the configuration D9's std-only lock rationale actually rests on, and safe to assert since the bin is `required-features = ["cli", "tui"]` (`Cargo.toml:9-12`). `Cargo.toml`'s dependency list is unchanged. |
 | T-21 | BACK-F01, N09, F11 | End-to-end: seed a backlog with an `active` item, run `clean`, assert `backlog.yml` is byte-identical and still loads; then resume and assert the item's `started_goal_at` was re-stamped and the item **settles normally** on the next `goal done` — the regression this whole D5a/F11 interaction exists to prevent. |
@@ -591,7 +604,7 @@ explicit task. Whichever the plan picks, it must say so rather than assume a sha
 |---|---|
 | `src/backlog.rs` | **New.** `Item`, `Status`, `Backlog`; `lock(workspace) -> BacklogGuard` (RAII; removes the lockfile on drop; breaks a lock older than 60s and reports it); `load(&guard)` / `save(&guard, ..)` — **atomic temp+rename only, never self-locking** (D9); `add`, `remove`, `move_to`, `set_status`, `release`, `next_pending`, `active`, `settle_active`. Pure model + IO; knows nothing about `Store` or `Herder`. |
 | `src/herd.rs` | `backlog_pass` (tick step 5), `effective_mode`, the re-armed per-item settle prod (BACK-F17), `resume_goal` (returning `Option<(id, title, mode, body)>`) + its call site in `up`, **including the `started_goal_at` re-stamp** (BACK-F11/T-12), the `detail: Option<&str>` and `item_id: Option<&str>` parameters threaded through `brief_orchestrator`/`set_goal_and_brief` (BACK-F16, existing callers pass `None, None`), and the standing brief lines (BACK-F15). Removes the `all_done_notified` field (BACK-F17). |
-| `src/store.rs` | `KIND_QUESTION`, `questions_for_supervisor()` (kind-scoped, BACK-F13), and a way to count tasks created since a timestamp for BACK-F17 — `task_counts` (`store.rs:1126`) is global and cannot serve it. `mark_read` already exists (`store.rs:682`, `&[i64]`). |
+| `src/store.rs` | `KIND_QUESTION`, `questions_for_supervisor()` (kind- and `answered_at`-scoped, BACK-F13/F13a), `messages.answered_at` + `mark_answered` (BACK-F13a), and a way to count tasks created since a timestamp for BACK-F17 — `task_counts` (`store.rs:1126`) is global and cannot serve it. `mark_read` already exists (`store.rs:682`, `&[i64]`). |
 | `src/config.rs` | `BacklogConfig { mode }` + a `backlog` field on `MainConfig`, defaulted and documented in the starter `drover.yml`. |
 | `src/main.rs` | `Backlog` subcommand group (incl. `release`, BACK-F18) + `Ask`/`Inbox`/`Reply` verbs and their `cmd_*` impls, plus the active-item id + `backlog show` pointer under `cmd_join`'s `GOAL:` line (`main.rs:538-541`, BACK-F15). |
 | `src/lib.rs` | `pub mod backlog;` |

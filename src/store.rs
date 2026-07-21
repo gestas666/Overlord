@@ -48,6 +48,12 @@ pub struct MessageRecord {
     pub kind: String,
     pub task_id: Option<String>,
     pub reply_to: Option<i64>,
+    /// When the OPERATOR answered this `question` — its terminal state, and
+    /// deliberately not `read_at`. Delivery and resolution are different
+    /// lifecycles: `drover receive drover` marks the supervisor's mail read
+    /// (as it does for every agent), and that must not close a question
+    /// nobody has answered. `None` on every other kind of message.
+    pub answered_at: Option<i64>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -222,6 +228,11 @@ impl Store {
         )?;
         ensure_column(&conn, "agents", "branch", "TEXT")?;
         ensure_column(&conn, "agents", "worktree", "TEXT")?;
+        // A question's terminal column. Additive so a herd.db written by an
+        // older drover upgrades in place: every existing row reads NULL, i.e.
+        // "not answered", which is the honest state for a question and inert
+        // for every other kind.
+        ensure_column(&conn, "messages", "answered_at", "INTEGER")?;
         Ok(Self { conn })
     }
 
@@ -675,7 +686,7 @@ impl Store {
     pub fn peek_unread(&self, agent_id: &str) -> Result<Vec<MessageRecord>> {
         self.require_active_agent(agent_id)?;
         let mut stmt = self.conn.prepare(
-            "SELECT id, from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to
+            "SELECT id, from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to, answered_at
              FROM messages WHERE to_agent = ?1 AND read_at IS NULL ORDER BY created_at, id",
         )?;
         let messages = stmt
@@ -699,13 +710,25 @@ impl Store {
         Ok(())
     }
 
+    /// Stamp a question answered — its terminal state, independent of
+    /// `read_at`. Returns the number of rows it moved, so a caller can tell an
+    /// answer it actually recorded from one that lost a race: the `WHERE
+    /// answered_at IS NULL` clause makes a second stamp a no-op, not an error.
+    pub fn mark_answered(&self, id: i64) -> Result<usize> {
+        let moved = self.conn.execute(
+            "UPDATE messages SET answered_at = ?1 WHERE id = ?2 AND answered_at IS NULL",
+            params![now_ms(), id],
+        )?;
+        Ok(moved)
+    }
+
     /// Atomically read and mark messages as read (peek + mark in one write
     /// transaction). Use `peek_unread`/`mark_read` when delivery can fail.
     pub fn receive_messages(&self, agent_id: &str) -> Result<Vec<MessageRecord>> {
         self.require_active_agent(agent_id)?;
         let tx = ImmediateTx::begin(&self.conn)?;
         let mut stmt = self.conn.prepare(
-            "SELECT id, from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to
+            "SELECT id, from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to, answered_at
              FROM messages WHERE to_agent = ?1 AND read_at IS NULL ORDER BY created_at, id",
         )?;
         let messages: Vec<MessageRecord> = stmt
@@ -749,7 +772,7 @@ impl Store {
 
     pub fn pending_messages(&self) -> Result<Vec<MessageRecord>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to
+            "SELECT id, from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to, answered_at
              FROM messages WHERE read_at IS NULL ORDER BY created_at, id",
         )?;
         let messages = stmt
@@ -758,20 +781,27 @@ impl Store {
         Ok(messages)
     }
 
-    /// Unread `question`-kind messages addressed to the supervisor, oldest
-    /// first — the operator's inbox.
+    /// UNANSWERED `question`-kind messages addressed to the supervisor,
+    /// oldest first — the operator's inbox.
     ///
     /// The kind scoping is load-bearing, not cosmetic: `drover` is a
     /// permanently active registered agent, `broadcast_message` excludes only
     /// the sender, and the shipped orchestrator doctrine broadcasts at every
-    /// goal completion. Nothing drains the supervisor's mailbox, so an
-    /// unscoped inbox would accumulate one permanently-unread `@all` note per
-    /// completed item.
+    /// goal completion — so an unscoped inbox would accumulate one `@all` note
+    /// per completed item until somebody read the supervisor's mail.
+    ///
+    /// The `answered_at` scoping is load-bearing for a different reason.
+    /// `read_at` means "delivered", and the supervisor's mailbox CAN be
+    /// drained: `drover` is a registered agent, so `drover receive drover` is
+    /// a legal command and `mark_read` closes every unread row addressed to
+    /// it. Scoping the inbox on `read_at` therefore let one ordinary delivery
+    /// silently destroy every open question. A question is closed by being
+    /// ANSWERED (`cmd_reply` stamps `answered_at`), never by being read.
     pub fn questions_for_supervisor(&self) -> Result<Vec<MessageRecord>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to
+            "SELECT id, from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to, answered_at
              FROM messages
-             WHERE read_at IS NULL AND to_agent = ?1 AND kind = ?2
+             WHERE answered_at IS NULL AND to_agent = ?1 AND kind = ?2
              ORDER BY created_at, id",
         )?;
         let messages = stmt
@@ -792,7 +822,7 @@ impl Store {
         let message = self
             .conn
             .query_row(
-                "SELECT id, from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to
+                "SELECT id, from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to, answered_at
                  FROM messages WHERE id = ?1",
                 [id],
                 map_message_row,
@@ -805,7 +835,7 @@ impl Store {
         let messages = match agent_id {
             Some(id) => {
                 let mut stmt = self.conn.prepare(
-                    "SELECT id, from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to
+                    "SELECT id, from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to, answered_at
                      FROM messages WHERE from_agent = ?1 OR to_agent = ?1 ORDER BY created_at, id",
                 )?;
                 let rows = stmt
@@ -815,7 +845,7 @@ impl Store {
             }
             None => {
                 let mut stmt = self.conn.prepare(
-                    "SELECT id, from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to
+                    "SELECT id, from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to, answered_at
                      FROM messages ORDER BY created_at, id",
                 )?;
                 let rows = stmt
@@ -829,7 +859,7 @@ impl Store {
 
     pub fn recent_messages(&self, limit: i64) -> Result<Vec<MessageRecord>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to
+            "SELECT id, from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to, answered_at
              FROM messages ORDER BY id DESC LIMIT ?1",
         )?;
         let mut messages = stmt
@@ -1284,6 +1314,7 @@ fn map_message_row(row: &rusqlite::Row) -> rusqlite::Result<MessageRecord> {
         kind: row.get(6)?,
         task_id: row.get(7)?,
         reply_to: row.get(8)?,
+        answered_at: row.get(9)?,
     })
 }
 
@@ -1465,7 +1496,7 @@ mod store_p4a_tests {
     }
 
     #[test]
-    fn questions_for_supervisor_is_unread_kind_scoped_and_addressed_to_drover() {
+    fn questions_for_supervisor_is_unanswered_kind_scoped_and_addressed_to_drover() {
         let s = open_tmp();
         s.register_agent_unique(SUPERVISOR_ID, Some("drover"), None, None)
             .unwrap();
@@ -1494,7 +1525,11 @@ mod store_p4a_tests {
                 None,
             )
             .unwrap();
-        s.mark_read(&[answered]).unwrap();
+        s.mark_answered(answered).unwrap();
+        // Merely DELIVERED, not answered → still in the inbox. `drover` is a
+        // registered agent, so `drover receive drover` marks its mail read;
+        // that must not close a question nobody answered.
+        s.mark_read(&[open_q]).unwrap();
         // A plain note to the supervisor → excluded.
         s.send_message(
             "coder-1",
@@ -1529,7 +1564,11 @@ mod store_p4a_tests {
         // The wire value, not the constant: a rename of KIND_QUESTION that
         // changed the stored string would break every already-written row.
         assert_eq!(questions[0].kind, "question");
-        assert!(questions[0].read_at.is_none());
+        assert!(
+            questions[0].read_at.is_some(),
+            "delivered — and still open: read_at is not the terminal state"
+        );
+        assert!(questions[0].answered_at.is_none());
     }
 
     #[test]
