@@ -626,15 +626,26 @@ fn cmd_join(id: &str, role: Option<&str>, client: Option<&str>) -> Result<()> {
     // re-briefs (herd.rs:505-604 injects only the join command), so without
     // this line a respawned orchestrator has no route back to the item's
     // body (BACK-F15).
-    let item_id = active_backlog_id(&workspace);
-    if goal.is_some() || item_id.is_some() {
+    let pointer = active_item_pointer(&workspace, &store);
+    if goal.is_some() || !matches!(pointer, ItemPointer::None) {
         println!();
     }
     if let Some(goal) = &goal {
         println!("GOAL: {goal}");
     }
-    if let Some(item_id) = &item_id {
-        println!("BACKLOG ITEM: {item_id} — full plan: `drover backlog show {item_id}`");
+    match &pointer {
+        ItemPointer::Owns(item_id) => {
+            println!("BACKLOG ITEM: {item_id} — full plan: `drover backlog show {item_id}`")
+        }
+        // Named, but explicitly not offered as the joiner's work: an
+        // orchestrator that goes and reads this body would roadmap the wrong
+        // item. The id is still printed because a stranded `active` item is
+        // something the operator has to resolve (`drover backlog release`).
+        ItemPointer::Disowned(item_id) => println!(
+            "BACKLOG ITEM: none — backlog item {item_id} is active but does not own the live goal; \
+             work from GOAL above, not from that item (operator: `drover backlog release {item_id}`)"
+        ),
+        ItemPointer::None => {}
     }
 
     // The loadout may point at a different doctrine (role prompt).
@@ -2169,26 +2180,64 @@ fn cmd_pending() -> Result<()> {
     Ok(())
 }
 
-/// The id of the active backlog item, or `None` when there is no backlog, no
-/// active item, or the file cannot be parsed.
+/// What `drover join` may say about the backlog's active item.
+enum ItemPointer {
+    /// The active item owns the live goal (D5a) — its `started_goal_at` is
+    /// the store's `meta["goal_set_at"]` — so it IS what the joiner is
+    /// working on and its body is worth reading.
+    Owns(String),
+    /// There is an active item, but it does not own the live goal: it is
+    /// stamped for a goal that has since been replaced, or for no goal at
+    /// all. Naming it as the joiner's work would be a lie.
+    Disowned(String),
+    /// No backlog, no active item, or an unreadable file.
+    None,
+}
+
+/// The active backlog item and whether it owns the live goal.
+///
+/// The D5a ownership check is the same `started_goal_at == meta["goal_set_at"]`
+/// comparison `backlog release` and the feed pass make, and it is required
+/// here for the same reason it is required there: `active` alone does not mean
+/// "this item is the live goal". `Herder::respawn` never re-briefs, so this
+/// line is a respawned orchestrator's only source of truth about which item it
+/// is on — pointing it at the wrong body is worse than printing nothing.
 ///
 /// Deliberately lock-free: `backlog::save` commits by atomic rename
 /// (BACK-N05), so a reader never sees a torn file, and taking the D9 guard
 /// here would make every `drover join` contend with the herder's
 /// `backlog_pass` — losing that race would silently drop the one line a
-/// respawned orchestrator needs (BACK-F15). Never fails a join either way: a
-/// broken backlog must not stop an agent from coming online — but it degrades
-/// *visibly*, warning on stderr, so an unreadable file is diagnosable instead
-/// of being indistinguishable from "no active item". stdout is untouched.
-fn active_backlog_id(workspace: &Path) -> Option<String> {
+/// respawned orchestrator needs (BACK-F15). `peek` may therefore be one `save`
+/// stale, and that is acceptable *because of* the stamp comparison: a stale
+/// read can only lose the pointer, never falsify it. If the herder has just
+/// started a newer item, the stale item's stamp cannot match the new
+/// `goal_set_at`, so this returns `Disowned` — a missing pointer, which the
+/// next join or brief repairs. The converse cannot happen: a stale item whose
+/// stamp still equals the live `goal_set_at` is an item that still legitimately
+/// owns that goal, because a new item's start rewrites both.
+///
+/// Never fails a join: a broken backlog must not stop an agent from coming
+/// online — but it degrades *visibly*, warning on stderr, so an unreadable file
+/// is diagnosable instead of being indistinguishable from "no active item".
+/// stdout is untouched.
+fn active_item_pointer(workspace: &Path, store: &Store) -> ItemPointer {
     let backlog = match drover::backlog::peek(workspace) {
         Ok(backlog) => backlog,
         Err(e) => {
             eprintln!("warning: could not read backlog ({e:#}); no item pointer");
-            return None;
+            return ItemPointer::None;
         }
     };
-    backlog.active().map(|item| item.id.clone())
+    let Some(item) = backlog.active() else {
+        return ItemPointer::None;
+    };
+    // A store read that fails is treated as "no live goal": it cannot prove
+    // ownership, and this line may only be printed on proof.
+    let live = store.meta_timestamp("goal_set_at").ok().flatten();
+    match (item.started_goal_at, live) {
+        (Some(stamp), Some(live)) if stamp == live => ItemPointer::Owns(item.id.clone()),
+        _ => ItemPointer::Disowned(item.id.clone()),
+    }
 }
 
 /// The operator's inbox: unanswered questions from the herd, oldest first.

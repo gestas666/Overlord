@@ -2048,10 +2048,25 @@ fn reply_fails_naming_an_archived_asker_and_leaves_the_question_open() {
 }
 
 /// Exactly the shipped file format (spec §7), hand-written so the join tests
-/// do not depend on the herder tick. Item one is active; item two must never
-/// appear in a pointer.
+/// do not depend on the herder tick.
+///
+/// The active item is deliberately **second**: with it first, a pointer that
+/// simply printed `items[0]` — ignoring status entirely — would satisfy every
+/// assertion below. That matters more now that the pointer also has to check
+/// which item owns the live goal (D5a).
+///
+/// `STARTED_GOAL_AT` is substituted by the writer, because the D5a ownership
+/// link is a comparison against the store's `meta["goal_set_at"]` and a
+/// hard-coded stamp can never match a goal set at test time.
 const ACTIVE_BACKLOG_YML: &str = r#"version: 1
 items:
+  - id: b-a91m4c
+    title: Later work
+    body: later
+    mode: plan
+    status: pending
+    created_by: drover
+    created_at: 1753000100000
   - id: b-x22p0d
     title: Wire the review loop
     body: |
@@ -2060,18 +2075,31 @@ items:
     status: active
     created_by: drover
     created_at: 1753000000000
-    started_goal_at: 1753000005000
-  - id: b-a91m4c
-    title: Later work
-    body: later
-    mode: plan
-    status: pending
-    created_by: drover
-    created_at: 1753000100000
+    started_goal_at: STARTED_GOAL_AT
 "#;
 
+/// The store's live `goal_set_at`, set by `drover goal set`.
+fn live_goal_stamp(dir: &Path) -> i64 {
+    let store = drover::open_store(dir).unwrap();
+    store.meta_timestamp("goal_set_at").unwrap().unwrap()
+}
+
+/// A backlog whose active item OWNS the live goal: its `started_goal_at` is
+/// the store's `meta["goal_set_at"]`, exactly as `stamp_active` writes it.
 fn write_active_backlog(dir: &Path) {
-    std::fs::write(dir.join(".drover").join("backlog.yml"), ACTIVE_BACKLOG_YML).unwrap();
+    drover(dir)
+        .args(["goal", "set", "Wire the review loop"])
+        .assert()
+        .success();
+    write_backlog_stamped(dir, live_goal_stamp(dir));
+}
+
+fn write_backlog_stamped(dir: &Path, stamp: i64) {
+    std::fs::write(
+        dir.join(".drover").join("backlog.yml"),
+        ACTIVE_BACKLOG_YML.replace("STARTED_GOAL_AT", &stamp.to_string()),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -2098,6 +2126,47 @@ fn join_prints_the_active_backlog_item_pointer() {
         .assert()
         .success()
         .stdout(predicate::str::contains("BACKLOG ITEM").not());
+}
+
+/// D5a — the pointer is the ONLY thing a respawned orchestrator gets (respawn
+/// never re-briefs), so pointing it at an item that does not own the live goal
+/// is worse than printing nothing at all.
+#[test]
+fn join_does_not_point_at_an_item_that_does_not_own_the_live_goal() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    // The item carries a stamp from a goal that has since been replaced —
+    // exactly the state `drover backlog release` exists to clean up.
+    write_active_backlog(tmp.path());
+    drover(tmp.path())
+        .args(["goal", "set", "something else entirely"])
+        .assert()
+        .success();
+
+    drover(tmp.path())
+        .args(["join", "orchestrator-1", "--role", "orchestrator"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("GOAL: something else entirely"))
+        .stdout(predicate::str::contains("does not own the live goal"))
+        .stdout(predicate::str::contains("b-x22p0d"))
+        .stdout(predicate::str::contains("drover backlog show b-x22p0d").not());
+}
+
+/// The other half of the same check: an item stamped for a goal that no longer
+/// exists at all. Nothing to compare against is not ownership.
+#[test]
+fn join_does_not_point_at_a_stamped_item_when_there_is_no_live_goal() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    write_backlog_stamped(tmp.path(), 1_753_000_005_000);
+
+    drover(tmp.path())
+        .args(["join", "orchestrator-1", "--role", "orchestrator"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("does not own the live goal"))
+        .stdout(predicate::str::contains("drover backlog show b-x22p0d").not());
 }
 
 #[test]

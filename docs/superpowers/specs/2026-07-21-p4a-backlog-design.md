@@ -277,6 +277,11 @@ Each is testable and traced to a `T-##` in §11.
   pointer beneath the `GOAL:` line it already prints (`main.rs:538-541`) — this is the **only** thing that
   covers respawn, because `Herder::respawn` never briefs (`herd.rs:505-604`; it injects only the join
   command at `:568`), so a respawned orchestrator would otherwise see the title and nothing else.
+  It **shall** offer that pointer only when the active item **owns the live goal** — the same
+  `started_goal_at == meta["goal_set_at"]` comparison D5a defines and `backlog release` makes. When an item
+  is `active` but does not own the live goal, `cmd_join` **shall** say so instead of pointing at it: the
+  pointer is a respawned orchestrator's only source of truth, so naming the wrong item's body is worse than
+  naming none.
 
 ### Non-functional
 
@@ -593,7 +598,7 @@ explicit task. Whichever the plan picks, it must say so rather than assume a sha
 | T-17 | BACK-F13 | `inbox` lists only unanswered **`question`-kind** messages addressed to the supervisor; a `@all` broadcast that reached `drover` is **excluded**; `--json` parses. |
 | T-17a | BACK-F13a | `drover ask`, then `drover receive drover` (a legal command — `drover` is a registered agent), then `drover inbox`: the question is still listed and still answerable, and the answered row carries `answered_at` while `read_at` is set independently by the delivery. |
 | T-18 | BACK-F14 | `reply` threads via `reply_to`, marks the question answered, logs `question_answered`, and refuses (a) an unknown id, (b) a message not addressed to the supervisor, (c) an already-answered one, (d) **a non-`question`-kind message addressed to the supervisor**; and (e) when the asker is no longer active, fails naming that agent and leaves the question **unread**. |
-| T-19 | BACK-F15 | Asserted on the **`(None, None)`** brief: it contains the two unconditional lines — `drover ask --as` and the `--as <agent>` backlog instruction — and **no** item line. With `item_id = Some(id)`: the conditional line carries that id and the `drover backlog show <id>` pointer. Separately, `cmd_join` prints the active item's id and pointer beneath `GOAL:`. |
+| T-19 | BACK-F15 | Asserted on the **`(None, None)`** brief: it contains the two unconditional lines — `drover ask --as` and the `--as <agent>` backlog instruction — and **no** item line. With `item_id = Some(id)`: the conditional line carries that id and the `drover backlog show <id>` pointer. Separately, `cmd_join` prints the active item's id and pointer beneath `GOAL:` **only while that item owns the live goal**; with a stamp that does not match `meta["goal_set_at"]` — including when there is no live goal — it says so and emits no `drover backlog show` pointer. |
 | T-20 | BACK-N08, D9 | `cargo build --no-default-features --features cli,tui` links, **and `cargo build --no-default-features` (lib alone, no `fs2`) links** — the configuration D9's std-only lock rationale actually rests on, and safe to assert since the bin is `required-features = ["cli", "tui"]` (`Cargo.toml:9-12`). `Cargo.toml`'s dependency list is unchanged. |
 | T-21 | BACK-F01, N09, F11 | End-to-end: seed a backlog with an `active` item, run `clean`, assert `backlog.yml` is byte-identical and still loads; then resume and assert the item's `started_goal_at` was re-stamped and the item **settles normally** on the next `goal done` — the regression this whole D5a/F11 interaction exists to prevent. |
 | T-22 | — | Joined gate: `cargo test`, `clippy --all-targets -D warnings`, `cargo fmt --check`, lean build — all green, plus `./gate.sh`. |
