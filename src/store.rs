@@ -9,6 +9,11 @@ pub const KIND_NOTE: &str = "note";
 pub const KIND_TASK_ASSIGNED: &str = "task_assigned";
 pub const KIND_NUDGE: &str = "nudge";
 pub const KIND_SYSTEM: &str = "system";
+/// A message the herd is asking the *operator* — the return leg of the
+/// human↔orchestrator channel. Kind-scoped queries depend on this being
+/// distinct from `KIND_NOTE`: `drover` is a permanently registered agent and
+/// every `@all` broadcast lands unread in its mailbox.
+pub const KIND_QUESTION: &str = "question";
 
 pub const TASK_QUEUED: &str = "queued";
 pub const TASK_CLAIMED: &str = "claimed";
@@ -753,6 +758,49 @@ impl Store {
         Ok(messages)
     }
 
+    /// Unread `question`-kind messages addressed to the supervisor, oldest
+    /// first — the operator's inbox.
+    ///
+    /// The kind scoping is load-bearing, not cosmetic: `drover` is a
+    /// permanently active registered agent, `broadcast_message` excludes only
+    /// the sender, and the shipped orchestrator doctrine broadcasts at every
+    /// goal completion. Nothing drains the supervisor's mailbox, so an
+    /// unscoped inbox would accumulate one permanently-unread `@all` note per
+    /// completed item.
+    pub fn questions_for_supervisor(&self) -> Result<Vec<MessageRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to
+             FROM messages
+             WHERE read_at IS NULL AND to_agent = ?1 AND kind = ?2
+             ORDER BY created_at, id",
+        )?;
+        let messages = stmt
+            .query_map(
+                params![crate::herd::SUPERVISOR_ID, KIND_QUESTION],
+                map_message_row,
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(messages)
+    }
+
+    /// One message by row id, or `None` when there is no such row.
+    ///
+    /// Deliberately NOT kind-scoped or recipient-scoped: `drover reply` has to
+    /// be able to see a note, or a message addressed to somebody else, in
+    /// order to refuse it with an accurate reason (BACK-F14).
+    pub fn get_message(&self, id: i64) -> Result<Option<MessageRecord>> {
+        let message = self
+            .conn
+            .query_row(
+                "SELECT id, from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to
+                 FROM messages WHERE id = ?1",
+                [id],
+                map_message_row,
+            )
+            .optional()?;
+        Ok(message)
+    }
+
     pub fn all_messages(&self, agent_id: Option<&str>) -> Result<Vec<MessageRecord>> {
         let messages = match agent_id {
             Some(id) => {
@@ -1400,5 +1448,160 @@ mod store_backlog_scope_tests {
         // A cutoff in the future scopes to nothing at all.
         let empty = s.tasks_created_since(now_ms() + 60_000).unwrap();
         assert_eq!(empty.total, 0);
+    }
+}
+
+#[cfg(test)]
+mod store_p4a_tests {
+    use super::*;
+    use crate::herd::SUPERVISOR_ID;
+
+    fn open_tmp() -> Store {
+        // uuid, not now_ms(): cargo runs tests in parallel and two tests
+        // landing in the same millisecond would collide on one db file.
+        let dir = std::env::temp_dir().join(format!("drover-store-p4a-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Store::open(&dir.join("herd.db")).unwrap()
+    }
+
+    #[test]
+    fn questions_for_supervisor_is_unread_kind_scoped_and_addressed_to_drover() {
+        let s = open_tmp();
+        s.register_agent_unique(SUPERVISOR_ID, Some("drover"), None, None)
+            .unwrap();
+        s.register_agent_unique("coder-1", Some("coder"), None, None)
+            .unwrap();
+
+        // The one thing the inbox must show.
+        let open_q = s
+            .send_message(
+                "coder-1",
+                SUPERVISOR_ID,
+                "flag or block?",
+                KIND_QUESTION,
+                None,
+                None,
+            )
+            .unwrap();
+        // Already answered → excluded.
+        let answered = s
+            .send_message(
+                "coder-1",
+                SUPERVISOR_ID,
+                "old question",
+                KIND_QUESTION,
+                None,
+                None,
+            )
+            .unwrap();
+        s.mark_read(&[answered]).unwrap();
+        // A plain note to the supervisor → excluded.
+        s.send_message(
+            "coder-1",
+            SUPERVISOR_ID,
+            "just a note",
+            KIND_NOTE,
+            None,
+            None,
+        )
+        .unwrap();
+        // An @all broadcast lands on `drover` as a note → excluded (BACK-F13:
+        // the orchestrator doctrine broadcasts at every goal completion and
+        // nothing ever drains the supervisor mailbox).
+        s.broadcast_message("coder-1", "goal complete").unwrap();
+        // A question addressed to somebody else → excluded.
+        s.send_message(
+            SUPERVISOR_ID,
+            "coder-1",
+            "not for the operator",
+            KIND_QUESTION,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let questions = s.questions_for_supervisor().unwrap();
+        assert_eq!(questions.len(), 1, "got: {questions:?}");
+        assert_eq!(questions[0].id, open_q);
+        assert_eq!(questions[0].content, "flag or block?");
+        assert_eq!(questions[0].from_agent, "coder-1");
+        assert_eq!(questions[0].to_agent, SUPERVISOR_ID);
+        // The wire value, not the constant: a rename of KIND_QUESTION that
+        // changed the stored string would break every already-written row.
+        assert_eq!(questions[0].kind, "question");
+        assert!(questions[0].read_at.is_none());
+    }
+
+    #[test]
+    fn questions_for_supervisor_orders_oldest_first() {
+        let s = open_tmp();
+        s.register_agent_unique(SUPERVISOR_ID, Some("drover"), None, None)
+            .unwrap();
+        s.register_agent_unique("coder-1", Some("coder"), None, None)
+            .unwrap();
+        let first = s
+            .send_message("coder-1", SUPERVISOR_ID, "first", KIND_QUESTION, None, None)
+            .unwrap();
+        let second = s
+            .send_message(
+                "coder-1",
+                SUPERVISOR_ID,
+                "second",
+                KIND_QUESTION,
+                None,
+                None,
+            )
+            .unwrap();
+        let ids: Vec<i64> = s
+            .questions_for_supervisor()
+            .unwrap()
+            .iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(ids, vec![first, second]);
+    }
+
+    #[test]
+    fn get_message_returns_the_row_or_none() {
+        let s = open_tmp();
+        s.register_agent_unique(SUPERVISOR_ID, Some("drover"), None, None)
+            .unwrap();
+        s.register_agent_unique("coder-1", Some("coder"), None, None)
+            .unwrap();
+        let id = s
+            .send_message(
+                "coder-1",
+                SUPERVISOR_ID,
+                "flag or block?",
+                KIND_QUESTION,
+                None,
+                None,
+            )
+            .unwrap();
+        let note = s
+            .send_message(
+                "coder-1",
+                SUPERVISOR_ID,
+                "just a note",
+                KIND_NOTE,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let got = s.get_message(id).unwrap().expect("the message exists");
+        assert_eq!(got.id, id);
+        assert_eq!(got.from_agent, "coder-1");
+        assert_eq!(got.to_agent, SUPERVISOR_ID);
+        assert_eq!(got.kind, "question");
+        assert!(got.read_at.is_none());
+
+        // get_message is NOT kind-scoped — `reply` needs to see a non-question
+        // in order to refuse it by kind (BACK-F14 refusal (d)).
+        assert_eq!(s.get_message(note).unwrap().unwrap().kind, "note");
+
+        s.mark_read(&[id]).unwrap();
+        assert!(s.get_message(id).unwrap().unwrap().read_at.is_some());
+        assert!(s.get_message(id + 9_999).unwrap().is_none());
     }
 }
