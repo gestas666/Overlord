@@ -167,10 +167,10 @@ fn check_unique_ids(items: &[Item], path: &Path, verb: &str) -> Result<()> {
 /// The at-most-one-`active` invariant [`Backlog::active`] documents, checked
 /// where it can actually be broken: `backlog.yml` is an explicitly supported
 /// hand-edit surface, and D9 concedes the advisory lock can be displaced and
-/// leave two items `active`. Every lifecycle method (`settle_active`,
-/// `stamp_active`, `release`) operates on the FIRST active item in file order,
-/// so a second one does not fail — it silently settles one item on another's
-/// summary. Refused at the boundary instead, like a duplicate id.
+/// leave two items `active`. `settle_active` and `stamp_active` operate on the
+/// FIRST active item in file order, so a second one does not fail — it silently
+/// settles one item on another's summary (`release` takes an id and is
+/// unaffected). Refused at the boundary instead, like a duplicate id.
 fn check_single_active(items: &[Item], path: &Path, verb: &str) -> Result<()> {
     let mut active = items.iter().filter(|i| i.status == Status::Active);
     let (Some(first), Some(second)) = (active.next(), active.next()) else {
@@ -352,8 +352,9 @@ impl BacklogGuard {
     /// live property of the file, not a fact the guard remembers: a guard that
     /// held the lock for longer than [`LOCK_STALE_MS`] can legitimately have
     /// been broken by a successor while it was still running. [`save`] checks
-    /// this immediately before its rename, which is what makes "at most one
-    /// writer's bytes ever reach `backlog.yml`" true.
+    /// this immediately before its rename, which is what shrinks the window in
+    /// which a displaced writer's bytes can reach `backlog.yml` from the whole
+    /// pass to one scheduling gap — see [`save`]; it does not close it.
     pub fn owns_lock(&self) -> bool {
         lock_token(&self.path).as_deref() == Some(self.token.as_str())
     }
@@ -818,11 +819,20 @@ fn second_active_error(id: &str, active: &str) -> anyhow::Error {
 }
 
 impl Backlog {
-    /// The item currently briefed to the orchestrator, if any. At most one
-    /// item is ever `active` — enforced by `parse` and `check_writable` at the
-    /// file boundary and by [`Backlog::set_status`] /
-    /// [`Backlog::start_next_pending`] in memory — so the `first` this returns
-    /// is the only one.
+    /// The item currently briefed to the orchestrator, if any.
+    ///
+    /// At most one item can be `active` in any document drover loads or saves
+    /// (`parse` / `check_writable`), and neither [`Backlog::set_status`] nor
+    /// [`Backlog::start_next_pending`] will create a second — so in practice
+    /// the `first` this returns is the only one.
+    ///
+    /// That is a FILE-boundary guarantee plus two guarded methods, not a
+    /// type-level invariant: `items` and `Item::status` are `pub`,
+    /// [`Backlog::find_mut`] hands out an unguarded `&mut Item`, and
+    /// [`Backlog::push`] appends whatever it is given. Direct mutation through
+    /// those three is deliberately unguarded — the file boundary is the gate —
+    /// and a backlog so mutated is refused at `save`, after `active()` has
+    /// already reported only the first of them.
     pub fn active(&self) -> Option<&Item> {
         self.items.iter().find(|i| i.status == Status::Active)
     }
@@ -1147,8 +1157,9 @@ items:
     fn two_active_items_are_a_load_error() {
         // `backlog.yml` is hand-editable, so a file carrying two `active`
         // items is reachable without drover ever writing one. It must fail
-        // loudly at load rather than silently mis-drive the pass: every
-        // lifecycle method operates on the FIRST active item in file order.
+        // loudly at load rather than silently mis-drive the pass:
+        // `settle_active` and `stamp_active` take the FIRST active item in
+        // file order (`release` takes an id and is unaffected).
         let yaml = "\
 version: 1
 items:
@@ -2215,9 +2226,10 @@ items:
     }
 
     /// `check_unique_ids`'s doc claims drover can never write a file its own
-    /// loader refuses. `parse` refuses two things, so `save` must check both:
-    /// a future schema version round-trips into a `load` failure that wedges
-    /// the workspace with a file drover itself produced.
+    /// loader refuses, so `save` must mirror every one of `parse`'s refusals
+    /// (`check_writable` is the list). This covers the schema version: writing
+    /// a future one round-trips into a `load` failure that wedges the
+    /// workspace with a file drover itself produced.
     #[test]
     fn save_refuses_a_schema_version_its_own_loader_would_refuse() {
         let ws = tmp_workspace();
@@ -2379,9 +2391,9 @@ items:
 
     #[test]
     fn set_status_refuses_a_second_active_item() {
-        // `active()` documents "at most one item is ever active" and every
-        // lifecycle method takes the FIRST active item, so a second one is
-        // silent corruption: settle/stamp would land on the wrong row.
+        // `active()` documents at most one active item, and `settle_active` /
+        // `stamp_active` take the FIRST one, so a second is silent corruption:
+        // settle/stamp would land on the wrong row.
         let mut backlog =
             backlog_of(&[("b-act001", Status::Active), ("b-pen001", Status::Pending)]);
         backlog.find_mut("b-act001").unwrap().started_goal_at = Some(1_753_000_105_000);
