@@ -287,12 +287,16 @@ pub struct Announcer {
     next_verdict_id: u64,
     pub muted: bool,
     pub availability: Availability,
-    /// The `agent-voice` binary path paired with `availability` — always
-    /// updated in the SAME place `availability` is (`main.rs`'s `seed_voice`,
-    /// the only fn that assigns either field; its callers are setup,
-    /// `open_workspace`, `announcer_status_for`, and `reprobe_if_stale`'s
-    /// blocking-pool probe), so a "speaking" verdict can never be produced
-    /// without a bin to actually speak it with. Kept here rather than as a
+    /// The `agent-voice` binary path paired with `availability` whenever a
+    /// PROBE lands — both are written together by `main.rs`'s `seed_voice`
+    /// (called from setup, `open_workspace`, `announcer_status_for`, and
+    /// `reprobe_if_stale`'s blocking-pool probe), so a "speaking" verdict
+    /// can never be produced without a bin to actually speak it with.
+    /// `main.rs`'s `finish_speech` is the one other writer of
+    /// `availability`: on a failed `say` it downgrades availability alone
+    /// and leaves this field intact, which is safe in that direction — a
+    /// non-Ready announcer produces no speaking verdict, so a stale-but-
+    /// present bin is never acted on. Kept here rather than as a
     /// second, independently-resolved field on `TauriSink` (review finding:
     /// `TauriSink.voice_bin` and `Announcer.availability` were two
     /// independent sources of truth for "can we speak?").

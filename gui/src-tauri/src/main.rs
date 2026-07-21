@@ -116,10 +116,10 @@ fn gate_and_resolve(
 /// watcher thread sat blocked for the whole child lifetime on every
 /// eligible batch, forever when availability is `Disabled` — agent-voice's
 /// documented default, so this was the COMMON case, not an edge. That is
-/// exactly the class of defect Phase C fixed for the *other* two call
-/// sites (`.setup()`, `open_workspace`) by moving the spawn out of the
-/// mutex; this call site never got the equivalent fix because it did not
-/// exist yet.
+/// exactly the class of defect Phase C fixed for the *other* three call
+/// sites (`.setup()`, `open_workspace`, `announcer_status_for`) by moving
+/// the spawn out of the mutex; this call site never got the equivalent fix
+/// because it did not exist yet.
 ///
 /// The fix: the two lock acquisitions in the body below (reading
 /// `availability` to decide `stale`, and `probe_in_flight`'s
@@ -230,10 +230,13 @@ impl TauriSink {
     fn announce(&self, cands: Vec<announcer::Candidate>) {
         // MUST-FIX 1: give a latched Availability a recovery path. This
         // SCHEDULES an off-thread re-probe when stale and returns
-        // immediately — it does not block THIS thread on the subprocess,
-        // and it does NOT change what `gate_and_resolve` sees below for
-        // THIS batch (recovery, if the probe finds a working binary,
-        // lands for a later batch once the blocking-pool task finishes).
+        // immediately — it does not block THIS thread on the subprocess.
+        // Recovery normally lands for a LATER batch, but that is a
+        // likelihood, not a guarantee: if this thread is preempted for
+        // longer than the probe's child lifetime, the pool thread's
+        // `seed_voice` can land before `gate_and_resolve` acquires the
+        // lock below, and this batch is gated against the fresh state.
+        // Benign either way — no correctness here depends on which.
         // See `reprobe_if_stale`'s doc comment for the full threading
         // account and why gating on a non-empty batch is what keeps this
         // off the ~25ms empty-tick hot path.
@@ -736,7 +739,12 @@ fn probe_voice_at(data_dir: &Path) -> (Availability, Option<PathBuf>) {
 
 /// Write a `probe_voice`/`probe_voice_at` result into an already-locked
 /// `Announcer`, keeping `availability` and `voice_bin` paired (see
-/// `voice_bin`'s doc comment) — the ONLY place either field is assigned.
+/// `voice_bin`'s doc comment) — the only place a PROBE RESULT is written.
+/// (`finish_speech` also assigns `availability`, on its own, when a
+/// `say` fails: it downgrades to `Disabled`/`Unavailable` and deliberately
+/// leaves `voice_bin` alone, since the binary it just ran is still the one
+/// to retry. So the pairing invariant this fn upholds is "a probe result
+/// never lands half-applied", not "nothing else ever touches availability".)
 /// Originally centralized because three call sites (`main()`'s `.setup()`,
 /// `open_workspace`, `announcer_status_for`) used to do so independently via
 /// the old combined `probe_and_seed_voice` — review finding: with three
@@ -747,7 +755,7 @@ fn probe_voice_at(data_dir: &Path) -> (Availability, Option<PathBuf>) {
 /// reopened the split-brain. Centralizing makes that structurally
 /// impossible instead. A fourth caller was added later: `reprobe_if_stale`'s
 /// `spawn_blocking` closure, on the blocking-pool thread — same contract,
-/// still the only four places `availability`/`voice_bin` are ever written.
+/// so those four are the only places a probe result reaches the announcer.
 fn seed_voice(v: &mut announcer::Announcer, probed: (Availability, Option<PathBuf>)) {
     v.availability = probed.0;
     v.voice_bin = probed.1;

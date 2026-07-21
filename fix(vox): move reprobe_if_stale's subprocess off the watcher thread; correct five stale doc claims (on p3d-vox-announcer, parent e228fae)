@@ -1,0 +1,919 @@
+# Review package: e228fae..2e7a47f
+
+## Commits
+2e7a47f fix(vox): move reprobe_if_stale's subprocess off the watcher thread; correct five stale doc claims
+
+## Files changed
+ .../specs/2026-07-20-p3d-vox-announcer-design.md   |  27 +-
+ gui/src-tauri/src/announcer.rs                     |   6 +-
+ gui/src-tauri/src/main.rs                          | 357 ++++++++++++++++++---
+ gui/ui/src/components/VoxStrip.tsx                 |  17 +-
+ gui/ui/src/theme.css                               |  10 +-
+ 5 files changed, 358 insertions(+), 59 deletions(-)
+
+## Diff
+diff --git a/docs/superpowers/specs/2026-07-20-p3d-vox-announcer-design.md b/docs/superpowers/specs/2026-07-20-p3d-vox-announcer-design.md
+index 2f99c64..97fb1ef 100644
+--- a/docs/superpowers/specs/2026-07-20-p3d-vox-announcer-design.md
++++ b/docs/superpowers/specs/2026-07-20-p3d-vox-announcer-design.md
+@@ -67,21 +67,21 @@ data-URL IPC; P3d extends the same mechanism to the announcer's own art and reti
+ ## 3. Locked decisions (Albert-approved — do NOT relitigate)
+ 
+ | # | Decision | Rationale |
+ |---|----------|-----------|
+ | **D1** | **Single narrator, sparse, via the central `agent-voice` CLI.** drover shells out to `agent-voice say "<text>"` through an allow-listed runner in the P3c pattern. **No** voice IDs, templates, generated audio, scanner assets or ElevenLabs keys enter this repo. | Honors the operator's central-voice mandate and the standing "keep voice sparse" rule. `say` is an ElevenLabs network call — paid and ~1s latent — so a chatty announcer is both costly and against policy. Shelling out inherits profile/enable state and key handling with zero drift, exactly as P3c's `herd_action` inherits CLI validation. |
+ | **D2** | **Two trigger sources, both gated:** (1) **alert onset** — a newly-appearing `AlertDto`, deduped by a synthetic `agent + kind` key; (2) **allow-listed feed kinds** — `task_fail`, `lease_expired`, `loop_break`, plus objective-complete. Everything else is silent. A **global cooldown** plus **burst coalescing** sits on top. | Covers both "something is wrong right now" (standing conditions produce no new feed item, so feed-only would never mention a ten-minute-old outage) and "we finished". `AlertDto` has no id and is recomputed per snapshot, so an onset key is mandatory or the same warning re-fires at watcher frequency. Coalescing stops the announcer talking over itself during a cascade.<br><br>**Amended after execution (2026-07-20):** "coalescing" turned out to need a **persistent queue across calls**, not a per-batch one — the plan's original per-batch design lost events. See the VOX-F04 amendment. |
+ | **D3** | **Rust-owned end to end.** The backend detects eligibility, composes the utterance from DTO fields, and invokes `agent-voice say` (which plays through the OS). The webview receives an `announce` event and renders state + log only — it holds **no** audio element, **no** composition logic, and never invokes `agent-voice` itself. | A spoken sentence is user-visible content; deriving it client-side would break the dumb-renderer doctrine that the golden-fixture test exists to enforce. Keeping playback in Rust also keeps the eligibility state (onset set, cooldown clock) beside the watcher that produces the events.<br><br>**Amended after execution (2026-07-20):** "beside the watcher" turned out to mean beside `TauriSink` (`main.rs`'s `EventSink` impl), not inside `watcher.rs` itself — see §6. `watcher.rs` stays completely unmodified; it only knows the generic `EventSink` trait, and `TauriSink` is the one call site that already receives both the `ArenaDto` and the `FeedItemDto` batch each tick and holds the `AppHandle` needed to `emit`. Also, playback completion is now signalled by a **second** IPC event, `announce_done`, carrying a monotonic correlation id — see the VOX-F06 amendment and §10. |
+ | **D4** | **UI surface = a global chrome strip** in `.head`, present in all four views: hexagon face · `VOX` + state · last utterance · animated level meter · mute button. Clicking it opens the **Voice Log**. | Mute must be reachable the instant something speaks that the operator did not want spoken. A HUD- or Deck-owned panel cannot be muted from the view they are actually watching. |
+ | **D5** | **Persona polish = speaking state + dead-field cleanup.** The VOX face lights on speaking (eye-bloom + rim glow + meter, pure CSS over one asset). **`Persona::voice` is deleted** — D1 makes it permanently unreachable. **`Persona::alt_image` is retained but documented**, and the orphaned `security` entry is resolved (§8). | The announcer gives the roster a voice, so audio and art ship as one coherent feature. `voice` has been declared-and-unread since P3a and D1 forecloses any consumer; carrying it invites a future slice to trip over it. The CSS speaking treatment removes the need for a paired "speaking" art variant entirely. |
+ | **D6** | **The announcer's face is a square crop of Albert's booth art**, not a roster persona. Assets: `assets/announcer/vox-source.png` (source), `vox-avatar.png` (330² crop, the strip), `vox-booth.jpg` (full 3:2, the Voice Log backdrop). Served over the existing `persona_image` data-URL mechanism, extended with an announcer key. The strip uses the **brand sigil's hexagon clip**, never the roster's card shape. | The art is literally a broadcast booth full of waveform monitors — the announcer archetype. The hexagon reads as chrome furniture: the operator must never mistake the narrator for a squad member. Reusing `persona_image` closes context-map Q8 with no new asset pathway. |
+-| **D7** | **Utterance shape = terse callsign + fact.** `"<Agent name>. <Verb>. <Task title>."` — e.g. `"Coder. Lease expiring."` Every token maps to one DTO field. **No connective prose, no editorial clause.** The task reference is the **title**, not the id: ids are base36 randoms (`t-a7x9k2`, `util.rs::short_task_id`) and are unintelligible aloud. Titles are truncated for speech (§7). | ~2s of speech: cheapest per ElevenLabs call, lowest latency, trivially auditable. Flavour text ("operator attention required") asserts something no field says — precisely what the honesty doctrine forbids. Speaking an id would be honest but useless; the title is both.<br><br>**Amended after execution (2026-07-20):** the original example — `"Coder. Lease expired. Refactor the parser."` — is wrong on two counts and has been replaced above. First, the wording: it was illustrating an *alert* onset, but the `lease` alert fires while time still remains (`dto.rs::LEASE_WARN_MS`) and speaks *"Lease expiring"*; *"Lease expired"* is the wording of the separate `lease_expired` **feed** kind, which fires later. Second, the task clause: in the shipped code `Candidate.task_title` is **always `None`** at every production call site — the only available title source (the roster's cached `AgentCardDto.task`) was found to reliably name the *wrong* task for every spoken kind (the task has already moved off the agent by the time `task_fail`/`lease_expired` is logged; see the VOX-F05 amendment), so attaching it would itself violate the honesty doctrine this row's rationale invokes. Every shipped utterance is therefore the shorter `"<Agent name>. <Verb>."` form; the task-clause code path is implemented and unit-tested but never exercised by a real event. |
++| **D7** | **Utterance shape = terse callsign + fact.** `"<Agent name>. <Verb>. <Task title>."` — e.g. `"Coder. Lease expiring."` Every token maps to one DTO field. **No connective prose, no editorial clause.** The task reference is the **title**, not the id: ids are base36 randoms (`t-a7x9k2`, `util.rs::short_task_id`) and are unintelligible aloud. Titles are truncated for speech (§7). | ~2s of speech: cheapest per ElevenLabs call, lowest latency, trivially auditable. Flavour text ("operator attention required") asserts something no field says — precisely what the honesty doctrine forbids. Speaking an id would be honest but useless; the title is both.<br><br>**Amended after execution (2026-07-20):** the original example — `"Coder. Lease expired. Refactor the parser."` — is wrong on two counts and has been replaced above. First, the wording: it was illustrating an *alert* onset, but the `lease` alert fires while time still remains (`dto.rs::LEASE_WARN_MS`) and speaks *"Lease expiring"*; *"Lease expired"* is the wording of the separate `lease_expired` **feed** kind, which fires later. Second, the task clause: in the shipped code `Candidate.task_title` is **always `None`** at every production call site — the only available title source (the roster's cached `AgentCardDto.task`) was found to reliably name the *wrong* task for every spoken kind (the task has already moved off the agent by the time `task_fail`/`lease_expired` is logged; see the VOX-F05 amendment), so attaching it would itself violate the honesty doctrine this row's rationale invokes. Every shipped utterance is therefore the shorter `"<Agent name>. <Verb>."` form — except the objective-complete edge on a roster with no orchestrator-class agent, where `Candidate.agent_name` is itself empty and the composer correctly omits the callsign clause too (round-2 fix), leaving the verb-only `"<Verb>."` form, e.g. `"Mission complete."` (see the VOX-F05 amendment and §7's Objective-complete row). The task-clause code path is implemented and unit-tested but never exercised by a real event. |
+ | **D8** | **Version → v0.8.0.** Requirement prefix → **`VOX-`** (F## functional / N## non-functional). | P3a v0.5.0 → P3b v0.6.0 → P3c v0.7.0 → P3d v0.8.0; per-slice prefix like `HUD-`/`DECK-`. |
+ | **D9** | **Default unmuted**, with mute persisted GUI-locally in `prefs.json` alongside the hero selection — never in `herd.db`. | An announcer muted by default is an announcer nobody discovers. `prefs.json` is the established GUI-local pathway (`GUI-N03`). |
+ | **D10** | **All text always fits its box** — graceful truncation/ellipsis, zero overflow — at 1440×900 and narrower. | Carried from `DECK-D11`; Albert's standing approval condition. |
+ 
+ ## 4. Requirements
+ 
+ Each is testable and traced to a `T-##` in §11.
+ 
+ ### Functional
+ 
+@@ -135,21 +135,25 @@ Each is testable and traced to a `T-##` in §11.
+   reviewer who ran the review-gate verb), not the worker whose task failed — the task is already requeued
+   to its live assignee before the event is even logged. The composer instead resolves the agent through a
+   `task_id → assignee` map built from each snapshot's board, which is why `FeedItemDto` gained
+   `task_id: Option<String>` (§10); it **stays silent** if the assignee cannot be resolved, rather than ever
+   speaking the reviewer as the failing party. **(2)** In the shipped code, `Candidate.task_title` is
+   **always `None`** for every allow-listed feed kind and every alert — the only available task-title
+   source (the roster's cached `AgentCardDto.task`) was found to name the *wrong* task in exactly this
+   situation, since a lease/failure event fires only after the task has already moved off the agent, so
+   attaching it would itself be a VOX-N03 violation. The task clause therefore correctly omits per the
+   requirement above, but no live event currently supplies a title to include — every shipped utterance is
+-  `"<Agent name>. <Verb>."` only. A real per-event task title needs the task id threaded through `AlertDto`
++  `"<Agent name>. <Verb>."` only — with one further reduction: the objective-complete edge on a roster
++  with no orchestrator-class agent resolves an empty `agent_name` too (§7's Objective-complete row), and
++  the composer correctly omits an empty callsign clause the same way it omits an absent task clause
++  (round-2 fix), so that one case ships the verb-only `"<Verb>."` form, e.g. `"Mission complete."`. A real
++  per-event task title needs the task id threaded through `AlertDto`
+   too; tracked as backlog, out of this slice's scope.
+ - **VOX-F06** — The backend **shall** speak by invoking the resolved `agent-voice` binary as
+   `agent-voice say <text>` with an **argv array**, on a blocking-pool task, and **shall** transition the
+   strip SPEAKING → READY when the child exits. A non-zero exit or spawn failure **shall** mark the announcer
+   OFFLINE and log the reason, never retry in a loop.
+   **Amended after execution (2026-07-20):** the SPEAKING → READY transition is carried by **two separate
+   IPC events**, not one DTO. `announce` (emitted synchronously when a verdict is decided) carries the
+   initial `speaking` state; a second event, **`announce_done { id, error }`**, is emitted from the
+   blocking-pool task once the child actually exits (or immediately, if no binary could be resolved at
+   all). Because these are emitted from different threads with no ordering guarantee against a newer
+@@ -206,24 +210,31 @@ Each is testable and traced to a `T-##` in §11.
+ - **VOX-N08** — **Accessibility & motion.** The utterance line **shall** be an `aria-live="polite"` region
+   so the announcer is usable with sound off; the mute button **shall** be a labeled `aria-pressed` control.
+   Under `prefers-reduced-motion` the meter and eye-bloom **shall not** animate while state stays legible.
+ - **VOX-N09** — **Cost ceiling.** The announcer **shall** enforce a hard ceiling of utterances per rolling
+   minute (`VOX_MAX_PER_MIN`, default 12); events beyond it are logged as suppressed, never spoken.
+ - **VOX-N10** — **Text fit (D10).** Long agent names, task titles and utterances **shall** truncate with
+   ellipsis in the strip and wrap cleanly in the Voice Log; no overflow or clipping at 1440×900 or narrower.
+   **Amended after execution (2026-07-20):** truncation alone was insufficient. At 1440px wide the strip's
+   fixed-width `.txt` block — driven by the `VOX <state>` label's own floor, not the truncated utterance
+   line — pushed `.head`'s floor past the viewport, silently clipped by `body{overflow:hidden}`. The fix is
+-  a **narrow-window collapse**, not further truncation: below **1400px** the strip drops its `.txt` block
+-  entirely (face, the mute button, and the now-focusable log-opening button remain — the log button is the
+-  keyboard/AT path to state and last utterance once the text is hidden); below **1300px** the strip
+-  additionally tightens its own internal gap. Both breakpoints are scoped to `.vox` only — no other chrome
++  a **narrow-window collapse**, not further truncation: below **1400px** the strip visually hides its
++  `.txt` block (face, the mute button, and the focusable log-opening button remain visible). **Amended
++  after execution, round 2 (2026-07-20):** the collapse is a `clip` technique (`position:absolute` +
++  1×1px + `clip:rect(0,0,0,0)`), not `display:none` — `display:none` would remove `.txt`'s `aria-live`
++  utterance line (VOX-N08) from the accessibility tree entirely, silently regressing the sound-off/
++  screen-reader path this same requirement exists to protect (MUST-FIX 4, whole-branch review); the clip
++  idiom keeps that region announcing while costing `.head`'s row the same zero width `display:none` did.
++  The log-opening button is an *additional* keyboard/AT path to the full Voice Log, not the only route to
++  the state/last-utterance information once the text is visually hidden, since the aria-live region is
++  still present. Below **1300px** the strip additionally tightens its own internal gap. Both breakpoints
++  are scoped to `.vox` only — no other chrome
+   element is touched (a first attempt that reached into the shared header was reverted on review). Measured
+   through same-origin iframes (jsdom has no `matchMedia`) at seven real viewport widths, 1600 down to 1200;
+   a native-Tauri-window pass was not yet possible in this environment (no bundled `.app`, no `tauri` CLI)
+   and remains outstanding, tracked as backlog. See the CSS comment above
+   `@media (max-width:1400px){ .vox ... }` in `gui/ui/src/theme.css`.
+ 
+ ## 5. Use cases (black-box)
+ 
+ 1. **A lease is about to expire while the operator is reading the Deck.** The watcher observes the alert
+    (kind `lease`, which fires while time still remains — `dto.rs::LEASE_WARN_MS`); its `coder-1+lease` key
+@@ -321,23 +332,23 @@ outbound spawn — it introduces no new read path and no DB write.
+   listener + wrapper (now for both `announce` and `announce_done`); additive store slice (`announcer`
+   state, log ring buffer, muted, in-flight correlation id). `TopNav.tsx` mounts the strip. No component
+   composes utterance text (N03).
+ 
+ ## 7. Data mapping — honest derivations
+ 
+ | Spoken / displayed token | Source |
+ |---|---|
+ | Callsign (`"Coder"`) | `AgentCardDto.name` — the same name the roster renders. **Amended after execution:** for `task_fail` specifically, the callsign is resolved via a `task_id → assignee` map built from the board (`FeedItemDto.task_id` → `TaskNodeDto.assignee`), not from the event's own `agent` field (the reviewer who called `drover task fail` — VOX-F05). **Known limitation (Albert-accepted, Phase B):** `AgentCardDto.name` resolves per **role**, not per agent instance, so two agents sharing a role (the default teams' two `worker`s) share one spoken callsign — speech stays WYSIWYG with the roster cards, which have the same limitation; the real fix is per-instance personas, tracked as backlog |
+ | Verb (`"Lease expired"`) | `verb_of(kind)` in `dto.rs` — the **same map** the chronicle renders, lower-cased to sentence case for speech. **Amended after execution:** the two lease-related kinds resolve to different wording from the same map family — the `lease` **alert** (fires with time still left) speaks *"Lease expiring"*; the `lease_expired` **feed** kind (fires once the lease has actually lapsed) speaks *"Lease expired"* |
+-| Task clause (`"Refactor the parser"`) | `AgentTaskDto.title` of the actor's active task, truncated to `VOX_TITLE_WORDS` on a word boundary; omitted when there is no task. The **id is never spoken** (base36 random, unintelligible aloud) though the Voice Log may display it. **Amended after execution:** in the shipped code this clause is **never populated** — `Candidate.task_title` is hardcoded `None` at every production call site. The roster's cached `AgentCardDto.task` (the only title source that exists today) was found to reliably name the wrong task for every spoken kind, since the task has already moved off the agent by the time the event is logged, so using it would itself violate honesty. Every shipped utterance is therefore the shorter `<Agent name>. <Verb>.` form; the composer's task-clause code path is implemented and unit-tested but never exercised by a real event |
++| Task clause (`"Refactor the parser"`) | `AgentTaskDto.title` of the actor's active task, truncated to `VOX_TITLE_WORDS` on a word boundary; omitted when there is no task. The **id is never spoken** (base36 random, unintelligible aloud) though the Voice Log may display it. **Amended after execution:** in the shipped code this clause is **never populated** — `Candidate.task_title` is hardcoded `None` at every production call site. The roster's cached `AgentCardDto.task` (the only title source that exists today) was found to reliably name the wrong task for every spoken kind, since the task has already moved off the agent by the time the event is logged, so using it would itself violate honesty. Every shipped utterance is therefore the shorter `<Agent name>. <Verb>.` form — except the objective-complete edge with no orchestrator-class agent in the roster (see the Objective-complete row below), where the callsign clause is *also* correctly omitted, leaving the verb-only `<Verb>.` form, e.g. `Mission complete.` (round-2 fix). The composer's task-clause code path is implemented and unit-tested but never exercised by a real event |
+ | Alert utterance | `AlertDto.severity` selects the log's severity stripe only — it is **not** spoken as a word |
+-| Objective-complete utterance | `ObjectiveDto.done == total && total > 0` edge; agent = the orchestrator from the roster |
++| Objective-complete utterance | `ObjectiveDto.done == total && total > 0` edge; agent = the orchestrator from the roster. **Amended after execution (round-2 fix):** the roster lookup (`class == "orchestrator"`) is `Option`-typed — a herd composed with no orchestrator bay (P3c's Compose deck does not require one) resolves an empty `(agent_id, agent_name)` rather than inventing a herd-wide name (VOX-N03). `compose` correctly omits the callsign clause for an empty `agent_name` the same way it omits an absent task clause, so this case speaks/logs the verb-only `"Mission complete."`, not a malformed `". Mission complete."`. See the D7 and VOX-F05 amendments above. |
+ | Onset key | `AlertDto.agent + ":" + AlertDto.kind` — synthetic, because `AlertDto` has no id (F03). **Amended after execution:** release of a held key is gated by `VOX_ONSET_HYSTERESIS_MS` (45s of continuous absence), not the first missing tick — see the VOX-F03 amendment |
+ | Strip state | announcer state machine (F01), not inferred client-side |
+ | Suppressed reason | the branch that rejected the event (F08) — a real cause, never a generic "skipped" |
+ | Announcer face / booth art | `assets/announcer/*` via `persona_image` (D6) |
+ 
+ **Not derivable, therefore not spoken:** urgency adjectives, counts the DTO does not carry, elapsed-time
+ prose beyond the DTO's own `ago` strings, and any assessment of severity beyond the `severity` field.
+ 
+ ## 8. Config & security
+ 
+diff --git a/gui/src-tauri/src/announcer.rs b/gui/src-tauri/src/announcer.rs
+index 6150fd3..3e8dbff 100644
+--- a/gui/src-tauri/src/announcer.rs
++++ b/gui/src-tauri/src/announcer.rs
+@@ -281,22 +281,24 @@ pub struct Announcer {
+     /// overlapping `agent-voice say` — the moment the cooldown clock alone
+     /// ran out, while the first was still audibly playing (Important review
+     /// finding: no in-flight guard).
+     speaking: bool,
+     /// Counter behind `Verdict::id` (see its doc comment). Never reset by
+     /// `reset()` — same reasoning as `speaking` surviving a workspace swap.
+     next_verdict_id: u64,
+     pub muted: bool,
+     pub availability: Availability,
+     /// The `agent-voice` binary path paired with `availability` — always
+-    /// updated in the SAME place `availability` is (setup, `open_workspace`,
+-    /// `announcer_status`), so a "speaking" verdict can never be produced
++    /// updated in the SAME place `availability` is (`main.rs`'s `seed_voice`,
++    /// the only fn that assigns either field; its callers are setup,
++    /// `open_workspace`, `announcer_status_for`, and `reprobe_if_stale`'s
++    /// blocking-pool probe), so a "speaking" verdict can never be produced
+     /// without a bin to actually speak it with. Kept here rather than as a
+     /// second, independently-resolved field on `TauriSink` (review finding:
+     /// `TauriSink.voice_bin` and `Announcer.availability` were two
+     /// independent sources of truth for "can we speak?").
+     pub voice_bin: Option<PathBuf>,
+ }
+ 
+ impl Default for Announcer {
+     fn default() -> Self {
+         Self::new()
+diff --git a/gui/src-tauri/src/main.rs b/gui/src-tauri/src/main.rs
+index ce67fd1..cb232d6 100644
+--- a/gui/src-tauri/src/main.rs
++++ b/gui/src-tauri/src/main.rs
+@@ -11,28 +11,35 @@ mod watcher;
+ 
+ use announcer::Availability;
+ use appstate::{load_prefs, push_recent, save_prefs, AppPrefs};
+ use drover::util::fmt_ago;
+ use dto::{
+     build_arena_dto, feed_item, AnnounceDto as ArenaAnnounce, ArenaDto, FeedItemDto, BACKFILL_CAP,
+ };
+ use serde::{Deserialize, Serialize};
+ use std::ffi::OsStr;
+ use std::path::{Path, PathBuf};
++use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::{Arc, Mutex};
+ use tauri::{AppHandle, Emitter, Manager, State};
+ use watcher::{spawn_watcher, EventSink, WatcherHandle};
+ 
+ struct Gui {
+     watcher: Mutex<Option<WatcherHandle>>,
+     data_dir: PathBuf,
+     pub vox: Arc<Mutex<announcer::Announcer>>,
++    /// Guards against overlapping `agent-voice status` probes piling up on
++    /// Tauri's blocking pool (see `reprobe_if_stale`). `Arc<AtomicBool>`
++    /// rather than a plain field behind `vox`'s lock: the spawned probe
++    /// task must be able to clear it from a different thread, after the
++    /// subprocess exits, without re-taking the announcer lock for that.
++    probe_in_flight: Arc<AtomicBool>,
+ }
+ 
+ /// Map an announcer verdict to the wire DTO. `ts` is wall-clock millis so the
+ /// Voice Log can stamp rows without deriving anything itself.
+ fn announce_dto(v: &announcer::Verdict) -> ArenaAnnounce {
+     let now = std::time::SystemTime::now()
+         .duration_since(std::time::UNIX_EPOCH)
+         .map(|d| d.as_millis() as i64)
+         .unwrap_or(0);
+     ArenaAnnounce {
+@@ -89,46 +96,114 @@ fn gate_and_resolve(
+ /// single transient `agent-voice say` failure — or a startup probe that
+ /// happened to miss a not-yet-mounted binary — used to latch
+ /// `Availability` one-way; nothing ever re-probed, so VOX stayed silent
+ /// for the rest of the session with no in-app recovery beyond quitting).
+ ///
+ /// Gated on `cands` being non-empty rather than run unconditionally is
+ /// what makes this "a re-probe on the next eligible utterance, not a
+ /// timer" (VOX-N05 forbids polling): `TauriSink::snapshot`/`events` call
+ /// `announce` on every ~25ms watcher tick, almost all of them with an
+ /// EMPTY candidate batch, so gating here means this does not run on those
+-/// ticks and cannot reintroduce the Phase C problem of stalling the poll
+-/// loop on a subprocess spawn. `probe_voice` itself already runs outside
+-/// any lock (see its own doc comment), so even on an eligible tick this
+-/// never blocks the watcher thread for longer than the two short lock
+-/// acquisitions below.
++/// ticks at all.
++///
++/// THREADING (round-2 independent-verifier finding: this doc comment used
++/// to claim the probe "never blocks the watcher thread for longer than
++/// the two short lock acquisitions below" — false. `probe_voice` spawns
++/// `agent-voice status` SYNCHRONOUSLY (measured ~67ms on the verifier's
++/// machine, ~2.7 poll ticks) and this function used to call it INLINE.
++/// The caller is `TauriSink::announce`, which is called from
++/// `EventSink::snapshot`/`events` — both run on the `drover-gui-watcher`
++/// poll thread (see `watcher.rs::run`'s `emit_all` closure). So the
++/// watcher thread sat blocked for the whole child lifetime on every
++/// eligible batch, forever when availability is `Disabled` — agent-voice's
++/// documented default, so this was the COMMON case, not an edge. That is
++/// exactly the class of defect Phase C fixed for the *other* two call
++/// sites (`.setup()`, `open_workspace`) by moving the spawn out of the
++/// mutex; this call site never got the equivalent fix because it did not
++/// exist yet.
++///
++/// The fix: the two lock acquisitions in the body below (reading
++/// `availability` to decide `stale`, and `probe_in_flight`'s
++/// `compare_exchange`) still run on the CALLER's thread, but they are
++/// only a mutex lock and an atomic op — never a subprocess wait. The
++/// `agent-voice status` spawn itself, and the `seed_voice` write of its
++/// result, run inside a `tauri::async_runtime::spawn_blocking` closure —
++/// i.e. on Tauri's blocking-pool thread, never on this function's caller.
++/// `reprobe_if_stale` returns as soon as the closure is scheduled, without
++/// waiting for it, so an eligible-but-stale tick now costs this function
++/// two lock/atomic ops, not a child-process lifetime. The probed result
++/// lands whenever the pool thread finishes — usually within a tick or two
++/// of the watcher's ~25ms cadence — so recovery costs at most a small,
++/// bounded amount of latency instead of zero (there is no promise it
++/// lands before the CURRENT batch is gated; see the call site's comment
++/// in `TauriSink::announce`).
++///
++/// `probe_in_flight` (an `Arc<AtomicBool>` on `Gui`, not a bool behind
++/// `vox`'s lock) guards against ticks piling up overlapping probes while
++/// one is already in flight: watcher ticks arrive every ~25ms, much
++/// faster than a subprocess spawn resolves, so without this guard every
++/// stale tick between the first spawn and its completion would schedule
++/// its own redundant `agent-voice status` child. `compare_exchange` lets
++/// exactly one tick claim the right to probe; every other stale tick in
++/// between is a no-op that falls through to `gate_and_resolve` against
++/// whatever availability was already latched, same as before this fix.
++/// The spawned closure clears the flag after `seed_voice` writes the
++/// result, from the blocking-pool thread, which is why it is an `Arc`
++/// rather than a plain field guarded by the SAME lock `reprobe_if_stale`
++/// already had to take for `stale` — using that lock instead would have
++/// meant either holding it across the whole spawn (defeating the point)
++/// or a second, separate critical section with the same race the atomic
++/// avoids for free.
+ ///
+ /// Re-probing a `Disabled` availability too, not just `Unavailable`, is
+ /// safe under spec §8: `agent-voice status` is read-only, so the only
+ /// thing this can ever discover is that the operator re-enabled the
+ /// central voice themselves — drover still never flips that state itself.
+ fn reprobe_if_stale(gui: &Gui, cands: &[announcer::Candidate]) {
+     if cands.is_empty() {
+         return;
+     }
+     let stale = {
+         let v = gui.vox.lock().unwrap_or_else(|e| e.into_inner());
+         matches!(
+             v.availability,
+             Availability::Unavailable(_) | Availability::Disabled
+         )
+     };
+-    if stale {
+-        let probed = probe_voice(gui);
+-        let mut v = gui.vox.lock().unwrap_or_else(|e| e.into_inner());
+-        seed_voice(&mut v, probed);
++    if !stale {
++        return;
++    }
++    // Claim the right to probe. If another tick already claimed it and
++    // hasn't finished yet, this tick is a no-op — it falls through to
++    // `gate_and_resolve` against the still-stale availability, same as
++    // any tick before a probe has ever landed.
++    if gui
++        .probe_in_flight
++        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
++        .is_err()
++    {
++        return;
+     }
++    let data_dir = gui.data_dir.clone();
++    let vox = gui.vox.clone();
++    let in_flight = gui.probe_in_flight.clone();
++    // Runs on Tauri's blocking pool (VOX-N02), never on this function's
++    // caller — `reprobe_if_stale` returns immediately without waiting for
++    // this closure.
++    tauri::async_runtime::spawn_blocking(move || {
++        let probed = probe_voice_at(&data_dir);
++        {
++            let mut v = vox.lock().unwrap_or_else(|e| e.into_inner());
++            seed_voice(&mut v, probed);
++        }
++        in_flight.store(false, Ordering::Release);
++    });
+ }
+ 
+ /// The production sink: pushes DTOs to the webview AND drives the announcer.
+ ///
+ /// The announcer hooks here rather than inside `watcher.rs` because this is the
+ /// one place that already receives both halves of a tick (the ArenaDto and the
+ /// FeedItemDto batch) and holds the AppHandle needed to emit. `watcher.rs` stays
+ /// untouched.
+ struct TauriSink {
+     app: AppHandle,
+@@ -146,23 +221,28 @@ struct TauriSink {
+ struct AnnounceDoneDto {
+     id: u64,
+     error: Option<String>,
+ }
+ 
+ impl TauriSink {
+     /// Gate a batch of candidates, emit one `announce` per verdict, and speak
+     /// the one that survived — on the blocking pool, never on this thread
+     /// (VOX-N02: the watcher poll must not wait on ElevenLabs).
+     fn announce(&self, cands: Vec<announcer::Candidate>) {
+-        // MUST-FIX 1: give a latched Availability a recovery path before it
+-        // is used to gate this very batch — see `reprobe_if_stale`'s doc
+-        // comment for why gating on a non-empty batch is what keeps this
++        // MUST-FIX 1: give a latched Availability a recovery path. This
++        // SCHEDULES an off-thread re-probe when stale and returns
++        // immediately — it does not block THIS thread on the subprocess,
++        // and it does NOT change what `gate_and_resolve` sees below for
++        // THIS batch (recovery, if the probe finds a working binary,
++        // lands for a later batch once the blocking-pool task finishes).
++        // See `reprobe_if_stale`'s doc comment for the full threading
++        // account and why gating on a non-empty batch is what keeps this
+         // off the ~25ms empty-tick hot path.
+         reprobe_if_stale(&self.app.state::<Gui>(), &cands);
+         let (verdicts, bin) = gate_and_resolve(&self.vox, cands);
+         for v in &verdicts {
+             let _ = self.app.emit("announce", announce_dto(v));
+         }
+         let Some(spoken) = verdicts.into_iter().find(|v| v.suppressed.is_none()) else {
+             return;
+         };
+         let spoken_id = spoken.id;
+@@ -538,23 +618,30 @@ const AGENT_VOICE_ALLOWED: &[&str] = &["say"];
+ 
+ /// Build the argv for an `agent-voice` invocation. The utterance is ONE
+ /// discrete element — never interpolated into a shell string (VOX-N07).
+ fn agent_voice_argv(verb: &str, text: &str) -> Result<Vec<String>, String> {
+     if !AGENT_VOICE_ALLOWED.contains(&verb) {
+         return Err(format!("agent-voice verb not allowed: {verb}"));
+     }
+     Ok(vec![verb.to_string(), text.to_string()])
+ }
+ 
+-/// Locate `agent-voice` (VOX-N06).
+-fn resolve_agent_voice_bin(gui: &Gui) -> Result<PathBuf, String> {
+-    let prefs = load_prefs(&gui.data_dir);
++/// Locate `agent-voice` (VOX-N06). Takes `data_dir` rather than `&Gui`
++/// (the one field this actually reads) because `reprobe_if_stale`'s
++/// `spawn_blocking` closure must be `'static` and so cannot borrow `&Gui`
++/// across the pool-thread boundary — it owns a cloned `PathBuf` instead
++/// (`Gui` itself is not `Clone`: `watcher: Mutex<Option<WatcherHandle>>`
++/// isn't, and shouldn't be — a watcher handle is a live thread join, not
++/// data). `probe_voice` (the `&Gui`-taking convenience wrapper the three
++/// synchronous call sites use) forwards here.
++fn resolve_agent_voice_bin_at(data_dir: &Path) -> Result<PathBuf, String> {
++    let prefs = load_prefs(data_dir);
+     resolve_bin(
+         "agent-voice",
+         prefs.agent_voice_path.as_deref(),
+         std::env::var_os("PATH").as_deref(),
+         std::env::var_os("HOME").as_deref(),
+     )
+ }
+ 
+ /// The only verb `probe_agent_voice` may invoke, named so any OTHER verb
+ /// added there is a deliberate, reviewable one-line change (Minor review
+@@ -613,40 +700,61 @@ fn probe_agent_voice(bin: &Path) -> Availability {
+ 
+ /// Resolve + probe `agent-voice` WITHOUT touching the announcer lock
+ /// (Important review finding: the combined resolve+probe+assign used to run
+ /// entirely inside the `Arc<Mutex<Announcer>>` lock, including the blocking
+ /// `agent-voice status` subprocess spawn — stalling every watcher tick
+ /// (`TauriSink::snapshot`/`events`, which also lock `vox` on every ~25ms
+ /// poll) for the life of the subprocess, and blocking `.setup()` itself at
+ /// startup the same way). The subprocess call happens here, entirely
+ /// outside any lock; the caller takes the lock only to assign the paired
+ /// result (see `seed_voice`).
++///
++/// NOT touching any lock is necessary but not sufficient for a caller that
++/// must never block on the subprocess itself — that is a property of WHERE
++/// this runs, not just what it holds. `.setup()`, `open_workspace` and
++/// `announcer_status_for` call this directly and synchronously because
++/// blocking their own callers (app startup, a `#[tauri::command]` handler)
++/// for one subprocess is the accepted cost at those three sites. The
++/// `drover-gui-watcher` poll thread is different — it must never wait on a
++/// subprocess at all (VOX-N02) — which is why `reprobe_if_stale` does not
++/// call this directly; see `probe_voice_at` and that function's own doc
++/// comment.
+ fn probe_voice(gui: &Gui) -> (Availability, Option<PathBuf>) {
+-    let bin = resolve_agent_voice_bin(gui);
++    probe_voice_at(&gui.data_dir)
++}
++
++/// Same as `probe_voice`, taking just `data_dir` so it can run inside a
++/// `'static` `spawn_blocking` closure (`reprobe_if_stale`'s fix for MUST-FIX
++/// 1's threading follow-up) instead of borrowing `&Gui`.
++fn probe_voice_at(data_dir: &Path) -> (Availability, Option<PathBuf>) {
++    let bin = resolve_agent_voice_bin_at(data_dir);
+     let availability = match &bin {
+         Ok(b) => probe_agent_voice(b),
+         Err(e) => Availability::Unavailable(e.clone()),
+     };
+     (availability, bin.ok())
+ }
+ 
+-/// Write a `probe_voice` result into an already-locked `Announcer`, keeping
+-/// `availability` and `voice_bin` paired (see `voice_bin`'s doc comment) —
+-/// the ONLY place either field is assigned, from the three call sites
+-/// (`main()`'s `.setup()`, `open_workspace`, `announcer_status`) that used
+-/// to do so independently via the old combined `probe_and_seed_voice` —
+-/// review finding: with three separate call sites doing the same two
+-/// assignments, the pairing `gate_and_resolve` depends on ("a `speaking`
+-/// verdict always has a bin") was only a convention, unpinned by any test at
+-/// the sites themselves; dropping one field's write at any ONE of the three
+-/// would have silently reopened the split-brain. Centralizing makes that
+-/// structurally impossible instead.
++/// Write a `probe_voice`/`probe_voice_at` result into an already-locked
++/// `Announcer`, keeping `availability` and `voice_bin` paired (see
++/// `voice_bin`'s doc comment) — the ONLY place either field is assigned.
++/// Originally centralized because three call sites (`main()`'s `.setup()`,
++/// `open_workspace`, `announcer_status_for`) used to do so independently via
++/// the old combined `probe_and_seed_voice` — review finding: with three
++/// separate call sites doing the same two assignments, the pairing
++/// `gate_and_resolve` depends on ("a `speaking` verdict always has a bin")
++/// was only a convention, unpinned by any test at the sites themselves;
++/// dropping one field's write at any ONE of the three would have silently
++/// reopened the split-brain. Centralizing makes that structurally
++/// impossible instead. A fourth caller was added later: `reprobe_if_stale`'s
++/// `spawn_blocking` closure, on the blocking-pool thread — same contract,
++/// still the only four places `availability`/`voice_bin` are ever written.
+ fn seed_voice(v: &mut announcer::Announcer, probed: (Availability, Option<PathBuf>)) {
+     v.availability = probed.0;
+     v.voice_bin = probed.1;
+ }
+ 
+ /// Why `speak_blocking` did not result in audible speech (Important review
+ /// finding: a durable "central voice disabled" state and a genuinely
+ /// transient failure used to travel through the SAME `Result<(), String>`
+ /// channel, so the `spawn_blocking` closure mapped BOTH to
+ /// `Availability::Unavailable` — contradicting `Availability::Disabled`'s
+@@ -903,20 +1011,21 @@ fn main() {
+         .plugin(tauri_plugin_window_state::Builder::default().build())
+         .setup(|app| {
+             let data_dir = app
+                 .path()
+                 .app_data_dir()
+                 .expect("no app-data dir on this platform");
+             let gui = Gui {
+                 watcher: Mutex::new(None),
+                 data_dir,
+                 vox: Arc::new(Mutex::new(announcer::Announcer::new())),
++                probe_in_flight: Arc::new(AtomicBool::new(false)),
+             };
+             // Seed the announcer's mute flag and probe agent-voice once at
+             // startup — never a startup DEPENDENCY (VOX-N05): a missing or
+             // broken binary degrades to an honest Unavailable, not a failure
+             // to launch. `announcer_status` re-probes later, on mount. The
+             // subprocess probe runs BEFORE the lock is taken (Important
+             // review finding: it used to run inside `.setup()` while
+             // holding `gui.vox`'s lock, needlessly delaying the window
+             // paint for the life of the subprocess).
+             let probed = probe_voice(&gui);
+@@ -1362,20 +1471,21 @@ mod deck_tests {
+             &data_dir,
+             &AppPrefs {
+                 agent_voice_path: Some(bin.to_string_lossy().to_string()),
+                 ..Default::default()
+             },
+         );
+         let gui = Gui {
+             watcher: Mutex::new(None),
+             data_dir,
+             vox: Arc::new(Mutex::new(announcer::Announcer::new())),
++            probe_in_flight: Arc::new(AtomicBool::new(false)),
+         };
+         let vox = gui.vox.clone();
+         let stop = Arc::new(AtomicBool::new(false));
+         let count = Arc::new(AtomicUsize::new(0));
+         let (stop2, count2) = (stop.clone(), count.clone());
+         let watcher_stand_in = std::thread::spawn(move || {
+             while !stop2.load(Ordering::Relaxed) {
+                 if let Ok(_g) = vox.try_lock() {
+                     count2.fetch_add(1, Ordering::Relaxed);
+                 }
+@@ -1641,46 +1751,45 @@ mod deck_tests {
+             AnnouncerStatus {
+                 available: false,
+                 reason: Some("no binary found".into()),
+                 muted: false,
+             }
+         );
+     }
+ 
+     #[test]
+     fn resolve_agent_voice_bin_reads_the_agent_voice_prefs_field_not_drover_path() {
+-        // resolve_agent_voice_bin's body is a copy of resolve_drover_bin
++        // resolve_agent_voice_bin_at's body is a copy of resolve_drover_bin
+         // differing only by name/prefs-field; neither had a test, so a
+         // copy-paste that read prefs.drover_path instead would be invisible
+-        // (review finding: resolve_agent_voice_bin has zero test coverage).
++        // (review finding: resolve_agent_voice_bin had zero test coverage).
++        // Calls `_at` directly (data_dir only) rather than building a whole
++        // `Gui` — `probe_voice`'s `&Gui` wrapper exists for the three
++        // production call sites that already have one; it has nothing left
++        // to test at this function once `probe_voice_at` is pinned too.
+         let tmp = tempfile::tempdir().unwrap();
+         let data_dir = tmp.path().join("data");
+         let bin_dir = tmp.path().join("bin");
+         std::fs::create_dir_all(&bin_dir).unwrap();
+         let bin = bin_dir.join("agent-voice");
+         std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+ 
+         save_prefs(
+             &data_dir,
+             &AppPrefs {
+                 agent_voice_path: Some(bin.to_string_lossy().to_string()),
+                 drover_path: Some("/definitely/not/agent-voice".to_string()),
+                 ..Default::default()
+             },
+         );
+ 
+-        let gui = Gui {
+-            watcher: Mutex::new(None),
+-            data_dir,
+-            vox: Arc::new(Mutex::new(announcer::Announcer::new())),
+-        };
+-        assert_eq!(resolve_agent_voice_bin(&gui).unwrap(), bin);
++        assert_eq!(resolve_agent_voice_bin_at(&data_dir).unwrap(), bin);
+     }
+ 
+     #[test]
+     #[cfg(unix)]
+     fn probe_voice_and_seed_voice_together_write_availability_and_voice_bin() {
+         // Minor finding: `availability`/`voice_bin` were previously set
+         // together by convention at THREE independent call sites (main()'s
+         // `.setup()`, `open_workspace`, `announcer_status`) with no test
+         // pinning the pairing at any of them — dropping one field's write at
+         // any single site would have silently reopened the split-brain
+@@ -1698,20 +1807,21 @@ mod deck_tests {
+             &data_dir,
+             &AppPrefs {
+                 agent_voice_path: Some(bin.to_string_lossy().to_string()),
+                 ..Default::default()
+             },
+         );
+         let gui = Gui {
+             watcher: Mutex::new(None),
+             data_dir,
+             vox: Arc::new(Mutex::new(announcer::Announcer::new())),
++            probe_in_flight: Arc::new(AtomicBool::new(false)),
+         };
+ 
+         let mut v = announcer::Announcer::new();
+         let probed = probe_voice(&gui);
+         seed_voice(&mut v, probed);
+         assert_eq!(
+             v.voice_bin,
+             Some(bin),
+             "a resolvable, working bin must be recorded"
+         );
+@@ -1719,59 +1829,86 @@ mod deck_tests {
+     }
+ 
+     #[test]
+     #[cfg(unix)]
+     fn reprobe_if_stale_recovers_availability_once_a_working_binary_is_findable_again() {
+         // MUST-FIX 1 (whole-branch review): Availability::Unavailable used to
+         // be a one-way latch — nothing ever re-probed once set, so a single
+         // transient `agent-voice say` failure silenced VOX for the rest of
+         // the session with no in-app recovery. reprobe_if_stale must clear a
+         // stale latch the next time there is an eligible candidate to speak.
++        //
++        // Round-2 threading fix: the probe now runs on Tauri's blocking pool
++        // and the result lands asynchronously (see reprobe_if_stale's doc
++        // comment), so this test polls with a generous timeout instead of
++        // asserting the moment `reprobe_if_stale` returns.
+         let tmp = tempfile::tempdir().unwrap();
+         let data_dir = tmp.path().join("data");
+         let bin = write_fake_agent_voice(
+             tmp.path(),
+             "#!/bin/sh\necho active=default\necho enabled=true\nexit 0\n",
+         );
+         save_prefs(
+             &data_dir,
+             &AppPrefs {
+                 agent_voice_path: Some(bin.to_string_lossy().to_string()),
+                 ..Default::default()
+             },
+         );
+         let gui = Gui {
+             watcher: Mutex::new(None),
+             data_dir,
+             vox: Arc::new(Mutex::new(announcer::Announcer::new())),
++            probe_in_flight: Arc::new(AtomicBool::new(false)),
+         };
+         {
+             let mut v = gui.vox.lock().unwrap();
+             v.availability = Availability::Unavailable("agent-voice unavailable: boom".into());
+         }
+         let cand = announcer::Candidate {
+             agent_id: "coder-1".into(),
+             agent_name: "Coder".into(),
+             verb: "Lease expiring".into(),
+             task_title: None,
+             severity: "warn".into(),
+         };
+ 
++        let start = std::time::Instant::now();
+         reprobe_if_stale(&gui, std::slice::from_ref(&cand));
+-
+-        let v = gui.vox.lock().unwrap();
+-        assert_eq!(
+-            v.availability,
+-            Availability::Ready,
+-            "a working binary must clear the latch on the next eligible candidate"
++        assert!(
++            start.elapsed() < std::time::Duration::from_millis(100),
++            "reprobe_if_stale must not block waiting for the probe"
+         );
+-        assert_eq!(v.voice_bin, Some(bin));
++
++        // A generous cap: this is polling for an async blocking-pool task to
++        // land, not timing a fast path, and the full suite's default
++        // parallelism forks many concurrent subprocesses across the other
++        // tests in this module — observed to occasionally push a single
++        // `/bin/sh` probe's actual completion past 2s on a loaded/throttled
++        // CPU quota, with no logic bug involved (verified serially and in
++        // isolation, both 100% reliable; only full-parallelism runs showed
++        // the delay).
++        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
++        loop {
++            let v = gui.vox.lock().unwrap();
++            if v.availability == Availability::Ready {
++                assert_eq!(v.voice_bin, Some(bin));
++                break;
++            }
++            drop(v);
++            assert!(
++                std::time::Instant::now() < deadline,
++                "a working binary must clear the latch, once the async probe lands, \
++                 for the next eligible candidate"
++            );
++            std::thread::sleep(std::time::Duration::from_millis(10));
++        }
+     }
+ 
+     #[test]
+     #[cfg(unix)]
+     fn reprobe_if_stale_does_not_probe_on_an_empty_batch() {
+         // VOX-N05 forbids polling: gating on a non-empty candidate batch is
+         // what makes this "re-probe on the next eligible utterance", not a
+         // timer. `TauriSink::announce` runs on every ~25ms watcher tick,
+         // almost all of them with an empty batch, so a probe here would
+         // reintroduce the Phase C subprocess-under-lock problem. Use a fake
+@@ -1788,25 +1925,161 @@ mod deck_tests {
+             &data_dir,
+             &AppPrefs {
+                 agent_voice_path: Some(bin.to_string_lossy().to_string()),
+                 ..Default::default()
+             },
+         );
+         let gui = Gui {
+             watcher: Mutex::new(None),
+             data_dir,
+             vox: Arc::new(Mutex::new(announcer::Announcer::new())),
++            probe_in_flight: Arc::new(AtomicBool::new(false)),
+         };
+         {
+             let mut v = gui.vox.lock().unwrap();
+             v.availability = Availability::Unavailable("boom".into());
+         }
+ 
+         reprobe_if_stale(&gui, &[]);
+ 
+         assert_eq!(
+             gui.vox.lock().unwrap().availability,
+             Availability::Unavailable("boom".into()),
+             "an empty batch must not trigger a re-probe"
+         );
+     }
++
++    #[test]
++    #[cfg(unix)]
++    fn reprobe_if_stale_never_blocks_its_caller_on_the_subprocess() {
++        // Round-2 independent-verifier finding 1: `reprobe_if_stale` used to
++        // call `probe_voice` INLINE, so the caller — `TauriSink::announce`,
++        // itself called from `EventSink::snapshot`/`events` on the
++        // `drover-gui-watcher` poll thread — sat blocked for the entire
++        // `agent-voice status` child lifetime on every eligible batch
++        // (measured ~67ms on the verifier's machine; forever, i.e. every
++        // single eligible batch, when availability is `Disabled`, which is
++        // agent-voice's documented default). Pin the fix directly: even
++        // with a probe binary that is deliberately much slower than one
++        // watcher tick (300ms vs. ~25ms), the call returns almost
++        // instantly. Recovery landing eventually is pinned separately by
++        // `reprobe_if_stale_recovers_availability_once_a_working_binary_is_findable_again`.
++        let tmp = tempfile::tempdir().unwrap();
++        let data_dir = tmp.path().join("data");
++        let bin = write_fake_agent_voice(
++            tmp.path(),
++            "#!/bin/sh\nsleep 0.3\necho enabled=true\nexit 0\n",
++        );
++        save_prefs(
++            &data_dir,
++            &AppPrefs {
++                agent_voice_path: Some(bin.to_string_lossy().to_string()),
++                ..Default::default()
++            },
++        );
++        let gui = Gui {
++            watcher: Mutex::new(None),
++            data_dir,
++            vox: Arc::new(Mutex::new(announcer::Announcer::new())),
++            probe_in_flight: Arc::new(AtomicBool::new(false)),
++        };
++        {
++            let mut v = gui.vox.lock().unwrap();
++            v.availability = Availability::Unavailable("boom".into());
++        }
++        let cand = announcer::Candidate {
++            agent_id: "coder-1".into(),
++            agent_name: "Coder".into(),
++            verb: "Lease expiring".into(),
++            task_title: None,
++            severity: "warn".into(),
++        };
++
++        let start = std::time::Instant::now();
++        reprobe_if_stale(&gui, std::slice::from_ref(&cand));
++        let elapsed = start.elapsed();
++
++        assert!(
++            elapsed < std::time::Duration::from_millis(100),
++            "reprobe_if_stale must return without waiting on the probe \
++             subprocess (took {elapsed:?}; the fake binary sleeps 300ms) — \
++             the watcher thread must never block on `agent-voice status`"
++        );
++    }
++
++    #[test]
++    #[cfg(unix)]
++    fn reprobe_if_stale_does_not_pile_up_overlapping_probes() {
++        // Ticks arrive every ~25ms. If several land while availability is
++        // stale and a probe from an earlier tick is still running on the
++        // blocking pool, only the FIRST may actually spawn `agent-voice
++        // status` — otherwise a burst of eligible batches during an outage
++        // (or just the normal steady state while `Disabled`) piles up one
++        // concurrent subprocess per tick, unboundedly. `probe_in_flight`
++        // (an `Arc<AtomicBool>`, not a plain field behind `vox`'s lock, so
++        // the spawned task can clear it from off-thread) is the guard.
++        let tmp = tempfile::tempdir().unwrap();
++        let data_dir = tmp.path().join("data");
++        let calls = tmp.path().join("calls"); // one line appended per invocation
++        let bin = write_fake_agent_voice(
++            tmp.path(),
++            &format!(
++                "#!/bin/sh\necho x >> {}\nsleep 0.3\necho enabled=true\nexit 0\n",
++                calls.display()
++            ),
++        );
++        save_prefs(
++            &data_dir,
++            &AppPrefs {
++                agent_voice_path: Some(bin.to_string_lossy().to_string()),
++                ..Default::default()
++            },
++        );
++        let gui = Gui {
++            watcher: Mutex::new(None),
++            data_dir,
++            vox: Arc::new(Mutex::new(announcer::Announcer::new())),
++            probe_in_flight: Arc::new(AtomicBool::new(false)),
++        };
++        {
++            let mut v = gui.vox.lock().unwrap();
++            v.availability = Availability::Unavailable("boom".into());
++        }
++        let cand = announcer::Candidate {
++            agent_id: "coder-1".into(),
++            agent_name: "Coder".into(),
++            verb: "Lease expiring".into(),
++            task_title: None,
++            severity: "warn".into(),
++        };
++
++        // Five ticks back-to-back, all well inside the 300ms the fake
++        // binary takes to answer the first probe.
++        for _ in 0..5 {
++            reprobe_if_stale(&gui, std::slice::from_ref(&cand));
++        }
++
++        // A generous cap: this is polling for an async blocking-pool task to
++        // land, not timing a fast path, and the full suite's default
++        // parallelism forks many concurrent subprocesses across the other
++        // tests in this module — observed to occasionally push a single
++        // `/bin/sh` probe's actual completion past 2s on a loaded/throttled
++        // CPU quota, with no logic bug involved (verified serially and in
++        // isolation, both 100% reliable; only full-parallelism runs showed
++        // the delay).
++        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
++        while gui.probe_in_flight.load(Ordering::Acquire) {
++            assert!(
++                std::time::Instant::now() < deadline,
++                "the in-flight probe never finished"
++            );
++            std::thread::sleep(std::time::Duration::from_millis(10));
++        }
++        let invocations = std::fs::read_to_string(&calls).unwrap_or_default();
++        assert_eq!(
++            invocations.lines().count(),
++            1,
++            "overlapping stale ticks must not pile up concurrent agent-voice \
++             status spawns, got: {invocations:?}"
++        );
++    }
+ }
+diff --git a/gui/ui/src/components/VoxStrip.tsx b/gui/ui/src/components/VoxStrip.tsx
+index 8148075..7277b6f 100644
+--- a/gui/ui/src/components/VoxStrip.tsx
++++ b/gui/ui/src/components/VoxStrip.tsx
+@@ -44,25 +44,34 @@ export default function VoxStrip({ onOpenLog }: { onOpenLog?: () => void }) {
+   useEffect(() => {
+     if (!useGui.getState().personas[VOX_AVATAR_KEY]) {
+       void personaImage(VOX_AVATAR_KEY).catch(() => {});
+     }
+   }, [workspace]);
+ 
+   // MUST-FIX 4 (whole-branch review): below the VOX-N10 narrow-window
+   // breakpoint, `.txt` (the "VOX <state>" label and the aria-live `.line`)
+   // is visually hidden — see theme.css's narrow-window collapse comment for
+   // the accessible-hiding technique that keeps `.line` in the a11y tree.
+-  // This `title` is the OTHER promised fallback at that width: a hover/
+-  // focus tooltip carrying the state word and the last utterance, matching
+-  // what the collapse's own CSS comment claims. It previously always read
+-  // the static "Open the voice log" outside OFFLINE, which was that claim's
++  // This `title` is the OTHER promised fallback at that width: a HOVER-only
++  // tooltip carrying the state word and the last utterance, matching what
++  // the collapse's own CSS comment claims. It previously always read the
++  // static "Open the voice log" outside OFFLINE, which was that claim's
+   // false half — nothing was actually relocated there.
++  //
++  // Round-2 finding: this comment used to say "hover/focus tooltip" — false.
++  // `.vox` is a deliberately non-focusable plain `div` (see the note below
++  // on why it is not `role="button"`): no `tabIndex`, no `role`, so it is
++  // never in the tab order and no focus event can ever fire on it. Even for
++  // a focusable element, browsers surface `title` on hover, not on keyboard
++  // focus — the "focus" half of the old claim was never true for any
++  // element. The keyboard/AT path to the same information is the `.wave`
++  // button below (`aria-label="Open voice log"`), a separate element.
+   const title =
+     state === "offline" && reason
+       ? `VOX offline — ${reason}`
+       : `VOX ${STATE_LABEL[state]} — ${line ?? "standing by"}`;
+ 
+   // Deliberately a plain div, matching the brief and gui/design/vox-strip.html
+   // verbatim: NOT role="button". WAI-ARIA specifies the button role as
+   // "Children Presentational: True", so promoting this element would prune
+   // the nested mute <button> (name, role, aria-pressed) and the aria-live
+   // .line region out of the accessibility tree — the exact regression a prior
+diff --git a/gui/ui/src/theme.css b/gui/ui/src/theme.css
+index 2813696..0292930 100644
+--- a/gui/ui/src/theme.css
++++ b/gui/ui/src/theme.css
+@@ -1383,23 +1383,27 @@ button.es:hover{color:var(--amber)}
+  * element out of normal flow entirely, so — like `display:none` — it is not
+  * sized as a flex item at all and costs `.head`'s row zero width.
+  *
+  * `.wave` deliberately STAYS: it is no longer decoration but the focusable
+  * <button> that opens the Voice Log (the keyboard/AT path added in Task 16's
+  * review fix). Hiding it would delete the only non-mouse route to the log at
+  * exactly the widths where the strip's text is gone and the log matters
+  * most. `.mute` stays for D4 — mute reachable from every view.
+  *
+  * Nothing is lost, only relocated: the state word and the last utterance
+- * remain in the `title` tooltip (`VoxStrip.tsx`'s `title`, which reads
+- * `VOX <STATE> — <last utterance>` outside OFFLINE) and in the Voice Log;
+- * the aria-live `.line` region keeps announcing to a screen reader even
++ * remain in the `title` tooltip OUTSIDE OFFLINE (`VoxStrip.tsx`'s `title`,
++ * which reads `VOX <STATE> — <last utterance>` there — round-2 finding: an
++ * earlier version of this sentence claimed this held in every state; in
++ * OFFLINE the same tooltip instead reads `VOX offline — <failure reason>`,
++ * the reason being the more useful payload at that moment, not the last
++ * utterance) and, in every state including OFFLINE, in the Voice Log; the
++ * aria-live `.line` region keeps announcing to a screen reader even
+  * while visually hidden (see above); and the face still carries state
+  * through the existing `[data-state]` styling (speaking: blue glow +
+  * pulsing eyes; muted: dimmed + warn tint; offline: faded). Above the
+  * threshold the full strip returns on its own — no state, no toggle.
+  *
+  * jsdom has no `matchMedia`, so nothing in the suite can pin this media
+  * query itself or the resulting layout width — `VoxStrip.test.tsx` instead
+  * pins the `title` string's content directly (state + last utterance, not a
+  * static caption), which is the part of this fix that IS reachable from
+  * jsdom. What WAS done for the layout claims above: the shipped CSS was
