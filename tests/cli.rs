@@ -1083,6 +1083,33 @@ fn backlog_release_says_which_reason_actually_applied() {
 }
 
 #[test]
+fn backlog_release_does_not_claim_a_mismatch_when_there_is_no_live_goal() {
+    // The third state that reaches the success line: the item DOES carry a
+    // stamp, but no goal was ever set, so `goal_set_at` is absent. `stamp !=
+    // live_stamp` is true, yet "no longer matched" names a comparison that
+    // never happened — `drover goal show` says "No goal set."
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    seed_active_item(tmp.path(), 4242);
+    // Deliberately NO `goal_set_at` meta.
+
+    drover(tmp.path())
+        .args(["goal", "show"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("No goal set"));
+
+    drover(tmp.path())
+        .args(["backlog", "release", "b-live01"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("no live goal"))
+        .stdout(predicate::str::contains("no longer matched").not())
+        .stdout(predicate::str::contains("carried no goal stamp").not());
+    assert_eq!(backlog_json(tmp.path(), true)[0]["status"], "pending");
+}
+
+#[test]
 fn backlog_release_refuses_an_item_that_still_owns_the_goal() {
     let tmp = tempfile::tempdir().unwrap();
     init_workspace(tmp.path());

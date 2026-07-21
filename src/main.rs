@@ -1597,17 +1597,22 @@ fn cmd_backlog(cmd: BacklogCommand) -> Result<()> {
                 Some(&id),
             )?;
             drop(guard);
-            // Two different states reach this line and the reason is not the
-            // same one. The guard above bails only on `stamp.is_some() &&
-            // stamp == live`, so a stampless active item is released too —
-            // telling that operator their stamp "no longer matched" names a
-            // stamp the item never carried, and sends them hunting a cause
-            // that does not exist.
-            match stamp {
-                Some(_) => {
+            // THREE states reach this line, and the reason differs in each.
+            // The guard above bails only on `status == Status::Active &&
+            // stamp.is_some() && stamp == live_stamp`, so everything else
+            // arrives here — and a line that states a cause has to state the
+            // one that applied, or it sends the operator hunting a cause that
+            // does not exist. A stampless item never had a stamp to mismatch,
+            // and when there is no live goal at all (`drover goal show` says
+            // "No goal set.") nothing was compared against anything.
+            match (stamp, live_stamp) {
+                (Some(_), Some(_)) => {
                     println!("Released {id} back to pending — its goal stamp no longer matched.")
                 }
-                None => println!("Released {id} back to pending — it carried no goal stamp."),
+                (Some(_), None) => {
+                    println!("Released {id} back to pending — there is no live goal.")
+                }
+                (None, _) => println!("Released {id} back to pending — it carried no goal stamp."),
             }
             Ok(())
         }
