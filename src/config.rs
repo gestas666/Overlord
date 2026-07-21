@@ -214,8 +214,8 @@ pub fn declared_backlog_mode(workspace: &Path) -> Option<String> {
 ///    commented template whose own header invites hand-editing. So the edit is
 ///    textual and surgical: only the value of the stanza's OWN `mode:` key
 ///    changes — not a `mode:` nested under it, not a line ending — and the
-///    result is re-parsed to prove the splice landed before anything is
-///    written.
+///    result is checked against the original as a whole document
+///    ([`only_backlog_mode_changed`]) before anything is written.
 /// 3. `MainConfig::backlog` is `skip_serializing_if = "BacklogConfig::is_default"`,
 ///    so a serializer round trip cannot express `mode: auto` at all — it would
 ///    silently DELETE an existing stanza. A textual splice is immune.
@@ -235,6 +235,17 @@ pub fn set_backlog_mode(workspace: &Path, mode: &str) -> Result<()> {
     }
     let original = std::fs::read_to_string(&path)
         .with_context(|| format!("failed to read {}", path.display()))?;
+    // Named before the parser gets it: serde_yaml answers a BOM with
+    // "deserializing from YAML containing more than one document is not
+    // supported", which points the operator at a second document that does not
+    // exist. The BOM is one editor setting away on Windows.
+    if original.starts_with('\u{feff}') {
+        bail!(
+            "{} starts with a UTF-8 byte-order mark, which YAML does not permit — \
+             re-save it without a BOM, then re-run; the file was left alone",
+            path.display()
+        );
+    }
     // Fallible on purpose — see the doc comment. A parse error names the file
     // and says the file was left alone.
     serde_yaml::from_str::<MainConfig>(&original).map_err(|e| {
@@ -249,19 +260,86 @@ pub fn set_backlog_mode(workspace: &Path, mode: &str) -> Result<()> {
     if updated == original {
         return Ok(());
     }
-    // Prove the splice landed before it reaches disk. This covers the shapes a
-    // line-oriented edit cannot reason about (a flow-style `backlog: {…}`, a
-    // stanza buried in a block scalar) by refusing them rather than by
-    // pretending to have handled them.
-    match serde_yaml::from_str::<MainConfig>(&updated) {
-        Ok(parsed) if parsed.backlog.mode == mode => {}
-        _ => bail!(
+    // Prove the splice landed, and that it landed NOWHERE ELSE, before it
+    // reaches disk. The struct re-parse alone cannot do that: `parsed.backlog
+    // .mode == mode` is satisfied whenever the stanza already said `mode`, no
+    // matter which line the splice actually rewrote. The document comparison
+    // is what makes the check total — see [`only_backlog_mode_changed`].
+    // Two independent properties. `MainConfig` still parses: drover must never
+    // write a file its own infallible `load` would answer with DEFAULTS (a
+    // duplicate key or a mistyped value would do that, and neither is visible
+    // to an untyped document comparison). And nothing but the one path moved.
+    let landed = serde_yaml::from_str::<MainConfig>(&updated).is_ok()
+        && only_backlog_mode_changed(&original, &updated, mode);
+    if !landed {
+        bail!(
             "could not set backlog.mode in {} without disturbing the rest of the file \
              — set the `backlog: mode:` stanza by hand",
             path.display()
-        ),
+        );
     }
     write_atomic(&path, &updated)
+}
+
+/// The splice's TOTAL guard, and the reason the line scanner is allowed to be
+/// approximate: both texts are parsed as whole YAML documents and required to
+/// be identical everywhere except the one path being set. A line-oriented
+/// scanner cannot know which column-0 `backlog:` is a key — one can sit inside
+/// another key's multi-line scalar — so a wrong guess is not prevented here, it
+/// is *caught*, by construction rather than by anticipating the shape. If
+/// anything but `backlog.mode` moved, the caller refuses and the file is left
+/// exactly as the operator wrote it.
+///
+/// A missing `backlog:` key, `backlog:` with no body, and a stanza whose only
+/// key was `mode:` all normalise to the same thing — they are the same
+/// configuration, and adding the stanza is precisely what this edit is for.
+/// Everything else, including every key `MainConfig` does not model, must
+/// compare byte-for-byte in YAML terms.
+fn only_backlog_mode_changed(original: &str, updated: &str, mode: &str) -> bool {
+    let (Ok(before), Ok(after)) = (
+        serde_yaml::from_str::<serde_yaml::Value>(original),
+        serde_yaml::from_str::<serde_yaml::Value>(updated),
+    ) else {
+        return false;
+    };
+    // The intended path must actually hold the requested value afterwards.
+    let landed = after
+        .get("backlog")
+        .and_then(|b| b.get("mode"))
+        .and_then(|m| m.as_str())
+        == Some(mode);
+    landed && without_backlog_mode(before) == without_backlog_mode(after)
+}
+
+/// One document with `backlog.mode` erased, normalised so that "no stanza",
+/// "empty stanza" and "stanza holding only `mode:`" are indistinguishable.
+fn without_backlog_mode(doc: serde_yaml::Value) -> serde_yaml::Value {
+    use serde_yaml::{Mapping, Value};
+    // An all-comments file parses to null; the same file with a stanza appended
+    // parses to a mapping. They must still be comparable.
+    let mut doc = match doc {
+        Value::Null => Value::Mapping(Mapping::new()),
+        other => other,
+    };
+    let Value::Mapping(map) = &mut doc else {
+        return doc;
+    };
+    let rest = match map.remove(Value::from("backlog")) {
+        Some(Value::Mapping(mut inner)) => {
+            inner.remove(Value::from("mode"));
+            if inner.is_empty() {
+                Value::Null
+            } else {
+                Value::Mapping(inner)
+            }
+        }
+        // Not a mapping (`backlog: manual`, a sequence, …): keep it as it is,
+        // so a splice that changed it is seen as a change.
+        Some(other) => other,
+        None => Value::Null,
+    };
+    map.insert(Value::from("backlog"), rest);
+    doc
 }
 
 /// One source line and the terminator it was written with, kept apart so the
@@ -309,9 +387,12 @@ fn indent_of(line: &str) -> &str {
 ///
 /// The key search is pinned to the stanza's OWN key depth. A `mode:` sitting
 /// deeper belongs to a sub-map drover does not model (P4b is slated to add
-/// keys under this very stanza), and rewriting it would destroy an operator's
-/// value while reporting success — the post-splice re-parse cannot catch that,
-/// because `parsed.backlog.mode` reads correct either way.
+/// keys under this very stanza). The struct re-parse cannot tell the two
+/// apart, because `parsed.backlog.mode` reads correct either way; the depth
+/// pin is what makes the ordinary file SUCCEED. Correctness itself does not
+/// rest on it — [`only_backlog_mode_changed`] compares the whole document, so
+/// any wrong guess this function makes becomes a refusal, never a corrupted
+/// config.
 fn splice_backlog_mode(text: &str, mode: &str) -> String {
     let ends_with_newline = text.is_empty() || text.ends_with('\n');
     let mut lines: Vec<Line> = split_lines(text);
@@ -338,10 +419,16 @@ fn splice_backlog_mode(text: &str, mode: &str) -> String {
         return out;
     };
 
-    // The stanza's body is the run of indented (or blank) lines after it.
+    // The stanza's body is the run of indented (or blank) lines after it —
+    // plus comments at ANY column. A comment ends no block in YAML, and this
+    // file ships as a commented, hand-editable template, so an operator note
+    // written flush left sits inside the stanza it annotates. Stopping there
+    // would insert a second `mode:` above the real one.
     let mut end = stanza + 1;
     while end < lines.len()
-        && (lines[end].text.trim().is_empty() || lines[end].text.starts_with([' ', '\t']))
+        && (lines[end].text.trim().is_empty()
+            || lines[end].text.starts_with([' ', '\t'])
+            || lines[end].text.trim_start().starts_with('#'))
     {
         end += 1;
     }
@@ -713,7 +800,14 @@ policy:
         assert_eq!(
             std::fs::read_to_string(config_path(dir.path())).unwrap(),
             NESTED_SUBMAP,
-            "re-asserting the mode the file already declares must be a no-op"
+            // Scoped to THIS fixture, whose `mode: auto` line carries no
+            // trailing comment. Re-asserting the declared mode is not
+            // byte-identical in general: `replace_scalar_value` re-emits the
+            // line with a single space before any `#`, so `HAND_EDITED`'s
+            // `mode: auto       # flip me back` loses its alignment. What must
+            // hold everywhere is the sentence below it — no line but the
+            // stanza's own may move.
+            "re-asserting the mode must not rewrite the nested sub-map's key"
         );
 
         // …and when it differs, the line that moves is the stanza's own.
@@ -775,6 +869,82 @@ policy:
         );
     }
 
+    /// A `backlog:` line at column 0 that is not a key at all — it is a line
+    /// INSIDE another key's multi-line quoted scalar. Valid YAML; `motd` is a
+    /// key `MainConfig` does not model, which is exactly what the textual
+    /// splice exists to protect.
+    const BACKLOG_INSIDE_A_SCALAR: &str = "\
+host: herdr
+motd: \"note
+backlog:
+  mode: 'auto'
+\"
+backlog:
+  mode: auto
+team: dev
+";
+
+    #[test]
+    fn set_backlog_mode_refuses_when_the_splice_moved_anything_but_the_mode() {
+        // The line scanner takes the FIRST column-0 `backlog:` line, which here
+        // sits inside `motd`'s value, so it rewrites the operator's string. The
+        // old guard (`parsed.backlog.mode == mode`) passed anyway: the real
+        // stanza already said `auto`, so it was satisfied for the wrong reason.
+        // Only a whole-document comparison can see this, and it sees every
+        // other shape of the same mistake with it.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".drover")).unwrap();
+        std::fs::write(config_path(dir.path()), BACKLOG_INSIDE_A_SCALAR).unwrap();
+
+        let err = set_backlog_mode(dir.path(), "auto").unwrap_err();
+        assert!(format!("{err:#}").contains("by hand"), "{err:#}");
+        assert_eq!(
+            std::fs::read_to_string(config_path(dir.path())).unwrap(),
+            BACKLOG_INSIDE_A_SCALAR,
+            "an unmodelled key's value is not drover's to rewrite"
+        );
+
+        // The same file, asked for the OTHER mode, must also refuse rather than
+        // half-land: the intended stanza is never reached either way.
+        let err = set_backlog_mode(dir.path(), "manual").unwrap_err();
+        assert!(format!("{err:#}").contains("by hand"), "{err:#}");
+        assert_eq!(
+            std::fs::read_to_string(config_path(dir.path())).unwrap(),
+            BACKLOG_INSIDE_A_SCALAR
+        );
+    }
+
+    /// `drover init` ships this file as a commented, hand-editable template, so
+    /// an operator note at column 0 inside the stanza is an ordinary thing to
+    /// find — and it is still part of the stanza's body.
+    const COLUMN_ZERO_COMMENT: &str = "\
+host: herdr
+backlog:
+# operator note at column 0
+  mode: auto
+team: dev
+";
+
+    #[test]
+    fn set_backlog_mode_reads_past_a_column_zero_comment_inside_the_stanza() {
+        // A comment ends no block in YAML, so the body scan must not stop at
+        // one. Stopping inserted a second `mode:` above the real one and the
+        // duplicate-key re-parse then refused the whole command — fail-safe,
+        // but the feature simply did not work on a legal file.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".drover")).unwrap();
+        std::fs::write(config_path(dir.path()), COLUMN_ZERO_COMMENT).unwrap();
+
+        set_backlog_mode(dir.path(), "manual").unwrap();
+        let after = std::fs::read_to_string(config_path(dir.path())).unwrap();
+        assert_eq!(
+            after,
+            COLUMN_ZERO_COMMENT.replace("mode: auto", "mode: manual"),
+            "only the stanza's own key may move:\n{after}"
+        );
+        assert_eq!(declared_backlog_mode(dir.path()).as_deref(), Some("manual"));
+    }
+
     #[test]
     fn set_backlog_mode_refuses_a_config_it_cannot_parse() {
         // `load` is infallible — it answers a broken file with the DEFAULTS.
@@ -797,6 +967,30 @@ policy:
             std::fs::read_to_string(config_path(dir.path())).unwrap(),
             broken,
             "a config drover cannot parse must survive untouched"
+        );
+    }
+
+    #[test]
+    fn set_backlog_mode_names_a_byte_order_mark_as_the_cause() {
+        // Left to serde_yaml, a BOM reports "more than one document is not
+        // supported" — a cause the operator cannot act on, about a second
+        // document their file does not contain.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".drover")).unwrap();
+        let bom = format!("\u{feff}{HAND_EDITED}");
+        std::fs::write(config_path(dir.path()), &bom).unwrap();
+
+        let err = set_backlog_mode(dir.path(), "manual").unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("byte-order mark"), "{text}");
+        assert!(
+            !text.contains("more than one document"),
+            "the misleading cause must not survive: {text}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(config_path(dir.path())).unwrap(),
+            bom,
+            "the file must be left alone"
         );
     }
 
