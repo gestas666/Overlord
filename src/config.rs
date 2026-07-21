@@ -212,8 +212,10 @@ pub fn declared_backlog_mode(workspace: &Path) -> Option<String> {
 /// 2. Re-emitting from the struct destroys every comment and drops every key
 ///    `MainConfig` does not model — and `drover init` ships this file as a
 ///    commented template whose own header invites hand-editing. So the edit is
-///    textual and surgical: only the `mode:` value changes, and the result is
-///    re-parsed to prove the splice landed before anything is written.
+///    textual and surgical: only the value of the stanza's OWN `mode:` key
+///    changes — not a `mode:` nested under it, not a line ending — and the
+///    result is re-parsed to prove the splice landed before anything is
+///    written.
 /// 3. `MainConfig::backlog` is `skip_serializing_if = "BacklogConfig::is_default"`,
 ///    so a serializer round trip cannot express `mode: auto` at all — it would
 ///    silently DELETE an existing stanza. A textual splice is immune.
@@ -262,57 +264,138 @@ pub fn set_backlog_mode(workspace: &Path, mode: &str) -> Result<()> {
     write_atomic(&path, &updated)
 }
 
+/// One source line and the terminator it was written with, kept apart so the
+/// join can put each line's OWN ending back. `str::lines()` swallows a
+/// trailing `\r`; rejoining with a bare `\n` would rewrite every byte of a
+/// CRLF config while claiming to have set one field.
+struct Line {
+    text: String,
+    term: String,
+}
+
+fn split_lines(text: &str) -> Vec<Line> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    for (i, _) in text.match_indices('\n') {
+        let mut content_end = i;
+        if content_end > start && text.as_bytes()[content_end - 1] == b'\r' {
+            content_end -= 1;
+        }
+        out.push(Line {
+            text: text[start..content_end].to_string(),
+            term: text[content_end..=i].to_string(),
+        });
+        start = i + 1;
+    }
+    if start < text.len() {
+        out.push(Line {
+            text: text[start..].to_string(),
+            term: String::new(),
+        });
+    }
+    out
+}
+
+/// The indent of a line, as the bytes themselves — tabs and spaces are not
+/// interchangeable here, and comparing the strings is what keeps a nested key
+/// out of the match.
+fn indent_of(line: &str) -> &str {
+    &line[..line.len() - line.trim_start().len()]
+}
+
 /// Replace (or add) the `mode:` value under a top-level `backlog:` stanza,
 /// changing nothing else in the text — not one comment, not one key order, not
-/// one key `MainConfig` does not model.
+/// one key `MainConfig` does not model, not one line's ending.
+///
+/// The key search is pinned to the stanza's OWN key depth. A `mode:` sitting
+/// deeper belongs to a sub-map drover does not model (P4b is slated to add
+/// keys under this very stanza), and rewriting it would destroy an operator's
+/// value while reporting success — the post-splice re-parse cannot catch that,
+/// because `parsed.backlog.mode` reads correct either way.
 fn splice_backlog_mode(text: &str, mode: &str) -> String {
     let ends_with_newline = text.is_empty() || text.ends_with('\n');
-    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let mut lines: Vec<Line> = split_lines(text);
+    // What to terminate a line we ADD with: whatever this file already uses.
+    let nl = lines
+        .iter()
+        .find(|l| !l.term.is_empty())
+        .map(|l| l.term.clone())
+        .unwrap_or_else(|| "\n".to_string());
 
     // A top-level stanza only: column 0, not inside a comment.
     let stanza = lines
         .iter()
-        .position(|l| l.starts_with("backlog:") || l.trim_end() == "backlog:");
+        .position(|l| l.text.starts_with("backlog:") || l.text.trim_end() == "backlog:");
     let Some(stanza) = stanza else {
-        let mut out = lines.join("\n");
-        if !out.is_empty() {
-            out.push('\n');
+        let mut out = finish(lines, ends_with_newline, &nl);
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push_str(&nl);
         }
-        out.push_str(&format!("backlog:\n  mode: {mode}\n"));
+        out.push_str(&format!("backlog:{nl}  mode: {mode}"));
+        if ends_with_newline {
+            out.push_str(&nl);
+        }
         return out;
     };
 
     // The stanza's body is the run of indented (or blank) lines after it.
     let mut end = stanza + 1;
-    while end < lines.len() && (lines[end].trim().is_empty() || lines[end].starts_with([' ', '\t']))
+    while end < lines.len()
+        && (lines[end].text.trim().is_empty() || lines[end].text.starts_with([' ', '\t']))
     {
         end += 1;
     }
+    // The body's own key depth: the shallowest indent any real (non-blank,
+    // non-comment) body line sits at. Anything deeper is nested structure.
+    let body_indent: String = lines[stanza + 1..end]
+        .iter()
+        .filter(|l| !l.text.trim().is_empty() && !l.text.trim_start().starts_with('#'))
+        .map(|l| indent_of(&l.text))
+        .min_by_key(|i| i.len())
+        .unwrap_or("  ")
+        .to_string();
+
     for i in stanza + 1..end {
-        let line = lines[i].clone();
+        let line = lines[i].text.clone();
         let trimmed = line.trim_start();
         if trimmed.starts_with('#') || !trimmed.starts_with("mode:") {
             continue;
         }
-        lines[i] = replace_scalar_value(&line, "mode:", mode);
-        return finish(lines, ends_with_newline);
+        // EXACT indent match, not "somewhere in the body": a `mode:` under a
+        // sub-map is a different key that happens to share a name.
+        if indent_of(&line) != body_indent {
+            continue;
+        }
+        lines[i].text = replace_scalar_value(&line, "mode:", mode);
+        return finish(lines, ends_with_newline, &nl);
     }
-    // Stanza present, key absent: insert it at the body's indent.
-    let indent = lines[stanza + 1..end]
-        .iter()
-        .find(|l| !l.trim().is_empty())
-        .map(|l| l[..l.len() - l.trim_start().len()].to_string())
-        .unwrap_or_else(|| "  ".to_string());
-    lines.insert(stanza + 1, format!("{indent}mode: {mode}"));
-    finish(lines, ends_with_newline)
+    // Stanza present, key absent: insert it at the body's own indent.
+    lines.insert(
+        stanza + 1,
+        Line {
+            text: format!("{body_indent}mode: {mode}"),
+            term: nl.clone(),
+        },
+    );
+    finish(lines, ends_with_newline, &nl)
 }
 
-fn finish(lines: Vec<String>, ends_with_newline: bool) -> String {
-    let mut out = lines.join("\n");
-    if ends_with_newline {
-        out.push('\n');
+fn finish(mut lines: Vec<Line>, ends_with_newline: bool, nl: &str) -> String {
+    if let Some(last) = lines.last_mut() {
+        // The file's trailing newline is preserved as it was found: adding one
+        // would show up as a changed final line in `git diff`.
+        if ends_with_newline {
+            if last.term.is_empty() {
+                last.term = nl.to_string();
+            }
+        } else {
+            last.term.clear();
+        }
     }
-    out
+    lines
+        .into_iter()
+        .map(|l| l.text + &l.term)
+        .collect::<String>()
 }
 
 /// Rewrite `key: <value>` in one line, keeping the line's indent and any
@@ -599,6 +682,97 @@ experimental_thing: 7
         let after = std::fs::read_to_string(config_path(dir.path())).unwrap();
         assert!(after.starts_with("# drover main config."), "{after}");
         assert_eq!(declared_backlog_mode(dir.path()).as_deref(), Some("manual"));
+    }
+
+    /// A stanza whose body carries an unmodelled SUB-MAP with its own `mode:`
+    /// key, sitting AHEAD of the stanza's real `mode:`. `MainConfig` does not
+    /// model `backlog.gate`, so nothing but the text itself protects it.
+    const NESTED_SUBMAP: &str = "\
+host: herdr
+backlog:
+  # P4b knobs I pre-seeded by hand
+  gate:
+    mode: review-required
+  mode: auto
+
+policy:
+  stale_after_s: 45
+";
+
+    #[test]
+    fn set_backlog_mode_never_edits_a_mode_key_nested_under_the_stanza() {
+        // Both arms matter, and they fail differently. When the requested mode
+        // EQUALS the stanza's current one the post-splice re-parse cannot see
+        // the damage (`parsed.backlog.mode` is the requested value either
+        // way), so a nested-key rewrite lands on disk reporting success.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".drover")).unwrap();
+        std::fs::write(config_path(dir.path()), NESTED_SUBMAP).unwrap();
+
+        set_backlog_mode(dir.path(), "auto").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(config_path(dir.path())).unwrap(),
+            NESTED_SUBMAP,
+            "re-asserting the mode the file already declares must be a no-op"
+        );
+
+        // …and when it differs, the line that moves is the stanza's own.
+        set_backlog_mode(dir.path(), "manual").unwrap();
+        let after = std::fs::read_to_string(config_path(dir.path())).unwrap();
+        assert_eq!(
+            after,
+            NESTED_SUBMAP.replace("  mode: auto", "  mode: manual"),
+            "only the stanza's own key may move:\n{after}"
+        );
+        assert!(
+            after.contains("    mode: review-required"),
+            "the nested sub-map's mode is not drover's to touch:\n{after}"
+        );
+        assert_eq!(load(dir.path()).backlog.mode, "manual");
+    }
+
+    #[test]
+    fn set_backlog_mode_preserves_crlf_and_a_missing_trailing_newline() {
+        // The splice round-trips the file through a line iterator. If it
+        // rejoins with a bare `\n`, a CRLF checkout has EVERY line's bytes
+        // rewritten by a command that reported setting one field — `git diff`
+        // then shows the whole config as changed.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".drover")).unwrap();
+        let crlf = HAND_EDITED.replace('\n', "\r\n");
+        std::fs::write(config_path(dir.path()), &crlf).unwrap();
+
+        set_backlog_mode(dir.path(), "manual").unwrap();
+        let after = std::fs::read_to_string(config_path(dir.path())).unwrap();
+
+        // Byte-for-byte identical outside the single edited line.
+        let expected: String = crlf
+            .split_inclusive('\n')
+            .map(|l| {
+                if l.trim_start().starts_with("mode:") {
+                    "  mode: manual # flip me back after the cutover\r\n".to_string()
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect();
+        assert_eq!(after, expected, "CRLF must survive the edit");
+        assert_eq!(
+            after.matches('\r').count(),
+            crlf.matches('\r').count(),
+            "not one CR may be dropped"
+        );
+
+        // A file with no trailing newline must not grow one.
+        let bare = dir.path().join("bare");
+        std::fs::create_dir_all(bare.join(".drover")).unwrap();
+        let no_eol = "host: herdr\r\nbacklog:\r\n  mode: auto";
+        std::fs::write(config_path(&bare), no_eol).unwrap();
+        set_backlog_mode(&bare, "manual").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(config_path(&bare)).unwrap(),
+            "host: herdr\r\nbacklog:\r\n  mode: manual"
+        );
     }
 
     #[test]
