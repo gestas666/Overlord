@@ -1597,9 +1597,9 @@ fn cmd_backlog(cmd: BacklogCommand) -> Result<()> {
             backlog.release(&id)?;
             backlog::save(&guard, &backlog)?;
             // BACK-F18 + the cross-phase invariant: `release` is the one exit
-            // from `active` that will not go through Task 10's
-            // `advance_backlog` (not yet written), so it
-            // owns clearing the meta cache the settle prod scopes itself by.
+            // from `active` that does not go through `drover::herd::advance_backlog`
+            // (herd.rs), the other exit — so it owns clearing the meta cache
+            // the settle prod scopes itself by.
             // STILL UNDER THE GUARD: the file write and these meta writes are
             // one transition. Done after `drop(guard)`, the next lock-taker
             // could observe the item pending while META_ACTIVE_ITEM still names
@@ -1748,16 +1748,28 @@ fn cmd_backlog(cmd: BacklogCommand) -> Result<()> {
 
 /// Surface a broken stale lock. `BacklogGuard::broke_stale` is documented
 /// "Callers should report it rather than swallow it" (backlog.rs:379), and the
-/// backlog CLI is its ENTIRE population of callers today. Task 10's
-/// `advance_backlog` will be the second, logging a `backlog_lock_broken`
-/// chronicle event instead of an advisory — neither exists in the tree yet, so
-/// nothing but this function reports the condition (herd.rs:33 labels the same
-/// forward reference the same way).
+/// backlog CLI is one of its two populations of callers.
+/// `drover::herd::advance_backlog` is the other: it reports the same condition
+/// to the chronicle as a `backlog_lock_broken` event rather than as an
+/// advisory, because it returns an `AdvanceOutcome` and renders no strings.
+/// So this function is not the only reporter — it is the only one an operator
+/// sees on stderr.
 ///
-/// THE MUTATING VERBS ONLY. `list`, `show` and `status` deliberately stay
-/// silent: they take the lock purely to read, `list --json` is scripted
-/// against, and a read cannot clear the condition — so the advisory would
-/// repeat on every read until somebody happened to write.
+/// THE MUTATING VERBS THAT TAKE THEIR OWN GUARD. Four verbs are silent, all
+/// deliberately:
+///
+/// - `list`, `show`, `status` take the lock purely to READ. `list --json` is
+///   scripted against, and a read cannot clear the condition, so the advisory
+///   would repeat on every read until somebody happened to write.
+/// - `next` MUTATES and is silent anyway, because it holds no guard of its
+///   own: it delegates straight to `advance_backlog`, which takes the lock
+///   itself and reports the break as the chronicle event above. Surfacing it
+///   here would mean plumbing `broke_stale` out through `AdvanceOutcome`, a
+///   return-type contract the tick, the CLI and the provenance appendix all
+///   pin. Operators see it in `drover tail`, the TUI chronicle and the GUI
+///   feed instead of on `next`'s stderr. Both halves — the empty stderr and
+///   the chronicle event that has to make up for it — are pinned by
+///   `mutating_backlog_verbs_report_a_broken_stale_lock` (tests/cli.rs).
 ///
 /// stderr, not stdout: `backlog add`'s stdout is a one-line machine-readable
 /// result and this is an aside about the workspace, not about the item.
@@ -1770,9 +1782,14 @@ fn warn_if_broke_stale(guard: &backlog::BacklogGuard) {
     }
 }
 
-/// Clear the active-item meta cache that Task 10's `advance_backlog` WILL
-/// write — nothing writes it yet, so today this only ever clears keys a test
-/// or a hand-run seeded.
+/// Clear the active-item meta cache. It is written by
+/// `drover::herd::advance_backlog` (on every start), by
+/// `heal_interrupted_start` (rebuilding what an interrupted start never wrote)
+/// and by `apply_resume` (rebuilding it for the resumed item) — so these
+/// deletes are load-bearing on the live system, not scaffolding: `release` is
+/// the one exit from `active` that does not run through `advance_backlog`, and
+/// without them the settle prod would scope its task counts to a released item
+/// for ever.
 ///
 /// The `&BacklogGuard` is unused at runtime and load-bearing at compile time —
 /// `backlog::save`'s idiom (backlog.rs:840): it is the borrow checker's proof

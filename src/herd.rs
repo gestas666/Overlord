@@ -29,13 +29,14 @@ pub const META_BACKLOG_MODE: &str = "backlog_mode";
 /// Meta key latching the settle prod to the item it last prodded, so the
 /// reminder fires at most once per item and two concurrent supervisors agree
 /// on it (BACK-F17; the momentum cooldowns are meta-backed for the same
-/// reason). Consulted ONLY while an item is active — see Task 12's tick step 3.
-/// Written by Task 10's `advance_backlog` and cleared by Task 7's
-/// `backlog release`; defined here so neither depends on a later task.
+/// reason). Consulted ONLY while an item is active — see tick step 3 in
+/// [`Herder::tick`]. Written by [`advance_backlog`], cleared by
+/// [`rearm_settle_prod`] and by `backlog release` (main.rs
+/// `clear_active_item_meta`).
 pub const META_SETTLE_PRODDED_FOR: &str = "settle_prodded_for";
 
 /// Meta key holding the id of the backlog item the pass most recently marked
-/// `active`, written under the backlog lock by `advance_backlog` (Task 10). It
+/// `active`, written under the backlog lock by [`advance_backlog`]. It
 /// is a CACHE of `backlog.yml`, never a second source of truth (BACK-N01): its
 /// only consumer is the settle prod, which must learn "is an item active, and
 /// since when" on every tick WITHOUT taking the backlog lock every 5-15s.

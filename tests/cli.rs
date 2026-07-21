@@ -1349,6 +1349,25 @@ fn mutating_backlog_verbs_report_a_broken_stale_lock() {
         .success()
         .stderr(predicate::str::is_empty());
 
+    // `backlog next` is the FOURTH silent verb (Phase C residual 6) and the
+    // only mutating one, because it holds no guard: it delegates straight to
+    // `advance_backlog`, which takes the lock itself. It is silent on stderr
+    // BY DESIGN, and the design is only honest if the break still reaches the
+    // operator — so assert both halves, or `warn_if_broke_stale`'s doc is
+    // describing a coverage it does not have.
+    plant_stale_lock(tmp.path());
+    drover(tmp.path())
+        .args(["backlog", "next"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Started"))
+        .stderr(predicate::str::is_empty());
+    drover(tmp.path())
+        .args(["tail"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("backlog_lock_broken"));
+
     // Read-only verbs stay silent by design: nothing they do is at risk from a
     // crashed writer, and `backlog list` is scripted against.
     plant_stale_lock(tmp.path());
