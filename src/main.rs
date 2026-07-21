@@ -1665,11 +1665,23 @@ fn cmd_backlog(cmd: BacklogCommand) -> Result<()> {
                 // itself ships as a commented template, and (because the
                 // stanza is `skip_serializing_if` default) write nothing at all
                 // for `auto`. See `config::set_backlog_mode`.
-                drover::config::set_backlog_mode(&workspace, &mode)?;
-                println!(
-                    "Backlog mode set to {mode} for this project ({}).",
-                    drover::config::config_path(&workspace).display()
-                );
+                // …and a request for the mode the file already declares writes
+                // NOTHING, so the line says so rather than claiming an edit
+                // that never happened: the operator's formatting is left
+                // exactly as they wrote it.
+                let path = drover::config::config_path(&workspace);
+                match drover::config::set_backlog_mode(&workspace, &mode)? {
+                    drover::config::ModeWrite::Wrote => {
+                        println!(
+                            "Backlog mode set to {mode} for this project ({}).",
+                            path.display()
+                        )
+                    }
+                    drover::config::ModeWrite::AlreadyDeclared => println!(
+                        "Backlog mode is already {mode} for this project ({}) — left unchanged.",
+                        path.display()
+                    ),
+                }
             } else {
                 let store = drover::open_store(&workspace)?;
                 store.set_meta(drover::herd::META_BACKLOG_MODE, &mode)?;

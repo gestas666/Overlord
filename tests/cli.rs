@@ -1337,6 +1337,23 @@ telemetry:
         .success()
         .stdout(predicate::str::contains("auto (project config)"));
 
+    // Asking again for the mode the file now DECLARES writes nothing at all,
+    // and says so. Re-splicing a value that is not changing would re-emit that
+    // line — a diff in the operator's config produced by a command that
+    // changed no setting.
+    drover(tmp.path())
+        .args(["backlog", "mode", "auto", "--project"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("already auto"))
+        .stdout(predicate::str::contains("left unchanged"))
+        .stdout(predicate::str::contains("set to").not());
+    assert_eq!(
+        std::fs::read_to_string(&cfg).unwrap(),
+        after,
+        "a no-op must leave the file byte-identical"
+    );
+
     // A drover.yml drover cannot parse is REFUSED, not overwritten from
     // defaults — the operator's whole configuration is at stake.
     let broken = format!("{hand_edited}policy:\n  stale_after_s: not-a-number\n");

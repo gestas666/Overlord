@@ -182,6 +182,16 @@ pub const BACKLOG_MODES: [&str; 2] = ["auto", "manual"];
 /// reader and `herd::resolve_mode` can never disagree about whether the
 /// project tier spoke (BACK-N07: one answer, one place).
 pub fn declared_backlog_mode(workspace: &Path) -> Option<String> {
+    let content = std::fs::read_to_string(config_path(workspace)).ok()?;
+    declared_backlog_mode_in(&content)
+}
+
+/// The same question asked of config TEXT the caller already holds.
+/// [`set_backlog_mode`] has the bytes in hand and must not re-read the file
+/// between its own parse and its own write, but the answer it needs is
+/// literally this one — so there is still exactly one implementation of "did
+/// the project tier speak, and with what" (BACK-N07).
+fn declared_backlog_mode_in(text: &str) -> Option<String> {
     #[derive(Deserialize)]
     struct ModeProbe {
         mode: Option<String>,
@@ -190,10 +200,21 @@ pub fn declared_backlog_mode(workspace: &Path) -> Option<String> {
     struct ConfigProbe {
         backlog: Option<ModeProbe>,
     }
-    let content = std::fs::read_to_string(config_path(workspace)).ok()?;
-    let probe: ConfigProbe = serde_yaml::from_str(&content).ok()?;
+    let probe: ConfigProbe = serde_yaml::from_str(text).ok()?;
     let mode = probe.backlog?.mode?;
     BACKLOG_MODES.contains(&mode.as_str()).then_some(mode)
+}
+
+/// What [`set_backlog_mode`] did to `.drover/drover.yml`. The caller prints a
+/// different sentence for each, because they are different facts about the
+/// operator's file and only one of them touched it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModeWrite {
+    /// The stanza was added, or its value changed. The file was rewritten.
+    Wrote,
+    /// The project tier ALREADY declared the requested mode, so the intended
+    /// edit was nil and nothing was written — see [`set_backlog_mode`].
+    AlreadyDeclared,
 }
 
 /// Set `backlog.mode` in `.drover/drover.yml` — the one read-modify-write of
@@ -212,17 +233,35 @@ pub fn declared_backlog_mode(workspace: &Path) -> Option<String> {
 /// 2. Re-emitting from the struct destroys every comment and drops every key
 ///    `MainConfig` does not model — and `drover init` ships this file as a
 ///    commented template whose own header invites hand-editing. So the edit is
-///    textual and surgical: only the value of the stanza's OWN `mode:` key
-///    changes — not a `mode:` nested under it, not a line ending — and the
-///    result is checked against the original as a whole document
-///    ([`only_backlog_mode_changed`]) before anything is written.
+///    textual and surgical: one line is rewritten — the stanza's OWN `mode:`
+///    key, not a `mode:` nested under it — keeping its trailing comment and its
+///    line ending, and the result is checked against the original as a whole
+///    document ([`only_backlog_mode_changed`], total over everything YAML
+///    models) before anything is written.
 /// 3. `MainConfig::backlog` is `skip_serializing_if = "BacklogConfig::is_default"`,
 ///    so a serializer round trip cannot express `mode: auto` at all — it would
 ///    silently DELETE an existing stanza. A textual splice is immune.
 ///
+/// A request for the mode the project tier ALREADY declares writes nothing at
+/// all (`ModeWrite::AlreadyDeclared`). The intended edit is nil, so the only
+/// honest thing to do with the file is leave it: re-splicing an unchanged value
+/// still re-emits that line, which normalises whatever the operator wrote there
+/// (`mode: auto       # aligned` becomes `mode: auto # aligned`), and it is the
+/// one arm in which a mis-located splice could satisfy both halves of the guard
+/// — the whole document compares equal on anything YAML does not model, and the
+/// stanza already holds the requested value. Skipping it makes that arm
+/// byte-identical by construction rather than by careful formatting.
+///
+/// DECLARED, not resolved. A workspace whose effective mode comes from the
+/// `meta` run override or from the built-in default has said nothing at the
+/// project tier, and `--project` must still write the stanza there — that is
+/// the entire point of the flag ([`declared_backlog_mode`] answers the
+/// narrower question, and a declared-but-unshipped `mode: gated` counts as not
+/// having spoken, so it is overwritten rather than skipped).
+///
 /// The write is temp+rename (`.drover/drover.yml` has concurrent readers:
 /// [`load`] runs on every `Herder` tick), matching `backlog::save`.
-pub fn set_backlog_mode(workspace: &Path, mode: &str) -> Result<()> {
+pub fn set_backlog_mode(workspace: &Path, mode: &str) -> Result<ModeWrite> {
     let path = config_path(workspace);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)
@@ -256,10 +295,20 @@ pub fn set_backlog_mode(workspace: &Path, mode: &str) -> Result<()> {
         )
     })?;
 
-    let updated = splice_backlog_mode(&original, mode);
-    if updated == original {
-        return Ok(());
+    // Nothing to do — and doing nothing is the whole point. See the doc above:
+    // the no-op arm is the only one where a wrongly-placed splice can pass both
+    // halves of the guard, and it is also the arm where the operator's own
+    // formatting has the most to lose and nothing to gain.
+    if declared_backlog_mode_in(&original).as_deref() == Some(mode) {
+        return Ok(ModeWrite::AlreadyDeclared);
     }
+
+    // Deliberately NO `if updated == original { return Ok(()) }` shortcut here.
+    // Now that the genuine no-op is answered above, text that comes back
+    // unchanged means the splice did not land the edit — a decoy line rewritten
+    // to the bytes it already had. That must reach the guard and be refused,
+    // not reported as success.
+    let updated = splice_backlog_mode(&original, mode);
     // Prove the splice landed, and that it landed NOWHERE ELSE, before it
     // reaches disk. The struct re-parse alone cannot do that: `parsed.backlog
     // .mode == mode` is satisfied whenever the stanza already said `mode`, no
@@ -278,10 +327,11 @@ pub fn set_backlog_mode(workspace: &Path, mode: &str) -> Result<()> {
             path.display()
         );
     }
-    write_atomic(&path, &updated)
+    write_atomic(&path, &updated)?;
+    Ok(ModeWrite::Wrote)
 }
 
-/// The splice's TOTAL guard, and the reason the line scanner is allowed to be
+/// The splice's guard, and the reason the line scanner is allowed to be
 /// approximate: both texts are parsed as whole YAML documents and required to
 /// be identical everywhere except the one path being set. A line-oriented
 /// scanner cannot know which column-0 `backlog:` is a key — one can sit inside
@@ -289,6 +339,17 @@ pub fn set_backlog_mode(workspace: &Path, mode: &str) -> Result<()> {
 /// is *caught*, by construction rather than by anticipating the shape. If
 /// anything but `backlog.mode` moved, the caller refuses and the file is left
 /// exactly as the operator wrote it.
+///
+/// It is total over everything `serde_yaml::Value` MODELS: no key, value, order
+/// or key `MainConfig` does not model can move undetected. It is not total over
+/// the text. Comments and non-semantic whitespace are outside the value model —
+/// two documents differing only in a comment, or in whitespace YAML folds away,
+/// compare equal here and always will. What protects those is elsewhere: the
+/// splice rewrites exactly one line, [`set_backlog_mode`] declines to rewrite
+/// any line when the requested mode is the one already declared, and
+/// `replace_scalar_value` keeps the edited line's indent and trailing comment.
+/// Text-level totality would need a round-trip-preserving YAML parser, which
+/// BACK-N08 (no new dependencies) forbids.
 ///
 /// A missing `backlog:` key, `backlog:` with no body, and a stanza whose only
 /// key was `mode:` all normalise to the same thing — they are the same
@@ -303,6 +364,12 @@ fn only_backlog_mode_changed(original: &str, updated: &str, mode: &str) -> bool 
         return false;
     };
     // The intended path must actually hold the requested value afterwards.
+    // Not redundant with the comparison below: a splice that rewrote a DECOY
+    // line the value model cannot see (trailing whitespace inside another key's
+    // multi-line scalar, which YAML folds away) leaves the two documents equal
+    // while the real stanza still holds the OTHER mode. This conjunct is the
+    // only thing that refuses it — see
+    // `set_backlog_mode_refuses_a_splice_that_missed_the_stanza_it_aimed_at`.
     let landed = after
         .get("backlog")
         .and_then(|b| b.get("mode"))
@@ -381,9 +448,20 @@ fn indent_of(line: &str) -> &str {
     &line[..line.len() - line.trim_start().len()]
 }
 
-/// Replace (or add) the `mode:` value under a top-level `backlog:` stanza,
-/// changing nothing else in the text — not one comment, not one key order, not
-/// one key `MainConfig` does not model, not one line's ending.
+/// Replace (or add) the `mode:` value under a top-level `backlog:` stanza.
+/// EXACTLY ONE line of the text is rewritten (or one inserted), keeping its
+/// indent, its trailing comment and its own line ending; every other line is
+/// copied through byte-for-byte, so no key order, no comment on another line
+/// and no key `MainConfig` does not model can move.
+///
+/// That is a claim about how many lines move, not a proof that the right one
+/// moved. [`only_backlog_mode_changed`] is what checks *which* — and it checks
+/// it over the YAML value model, so it can see any key, value or ordering that
+/// shifted, but not a comment or a run of whitespace YAML folds away. The one
+/// line this function rewrites is therefore the one place a comment or an
+/// alignment can be disturbed; when that line is the stanza's own `mode:` line
+/// it is the intended edit, and [`set_backlog_mode`] does not call this at all
+/// when the requested mode is the one already declared.
 ///
 /// The key search is pinned to the stanza's OWN key depth. A `mode:` sitting
 /// deeper belongs to a sub-map drover does not model (P4b is slated to add
@@ -743,7 +821,14 @@ experimental_thing: 7
         std::fs::create_dir_all(dir.path().join(".drover")).unwrap();
         std::fs::write(config_path(dir.path()), "host: herdr\nteam: dev\n").unwrap();
 
-        set_backlog_mode(dir.path(), "auto").unwrap();
+        // `auto` is also the EFFECTIVE mode of this file already (nobody
+        // declared anything, so the built-in default applies). The no-op
+        // short-circuit must not fire on that: the project tier has not
+        // spoken, and making it speak is what `--project` is for.
+        assert_eq!(
+            set_backlog_mode(dir.path(), "auto").unwrap(),
+            ModeWrite::Wrote
+        );
         let after = std::fs::read_to_string(config_path(dir.path())).unwrap();
         assert!(after.starts_with("host: herdr\nteam: dev\n"), "{after}");
         assert_eq!(
@@ -752,9 +837,13 @@ experimental_thing: 7
             "the project tier must actually have spoken:\n{after}"
         );
 
-        // …and setting it again is idempotent rather than appending a second
-        // stanza (which would make the file unparseable).
-        set_backlog_mode(dir.path(), "auto").unwrap();
+        // …and setting it again writes nothing at all, rather than appending a
+        // second stanza (which would make the file unparseable) or re-emitting
+        // the line it already agrees with.
+        assert_eq!(
+            set_backlog_mode(dir.path(), "auto").unwrap(),
+            ModeWrite::AlreadyDeclared
+        );
         assert_eq!(
             std::fs::read_to_string(config_path(dir.path())).unwrap(),
             after
@@ -788,30 +877,35 @@ policy:
 
     #[test]
     fn set_backlog_mode_never_edits_a_mode_key_nested_under_the_stanza() {
-        // Both arms matter, and they fail differently. When the requested mode
-        // EQUALS the stanza's current one the post-splice re-parse cannot see
-        // the damage (`parsed.backlog.mode` is the requested value either
-        // way), so a nested-key rewrite lands on disk reporting success.
+        // Both arms matter. The requested mode EQUALS the stanza's current one
+        // here, which the splice never even sees now — `set_backlog_mode`
+        // answers a request for the declared mode by writing nothing (the arm
+        // where a nested-key rewrite used to land on disk reporting success,
+        // because `parsed.backlog.mode` read correct either way).
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join(".drover")).unwrap();
         std::fs::write(config_path(dir.path()), NESTED_SUBMAP).unwrap();
 
-        set_backlog_mode(dir.path(), "auto").unwrap();
+        assert_eq!(
+            set_backlog_mode(dir.path(), "auto").unwrap(),
+            ModeWrite::AlreadyDeclared
+        );
         assert_eq!(
             std::fs::read_to_string(config_path(dir.path())).unwrap(),
             NESTED_SUBMAP,
-            // Scoped to THIS fixture, whose `mode: auto` line carries no
-            // trailing comment. Re-asserting the declared mode is not
-            // byte-identical in general: `replace_scalar_value` re-emits the
-            // line with a single space before any `#`, so `HAND_EDITED`'s
-            // `mode: auto       # flip me back` loses its alignment. What must
-            // hold everywhere is the sentence below it — no line but the
-            // stanza's own may move.
             "re-asserting the mode must not rewrite the nested sub-map's key"
         );
+        // The depth pin itself, exercised where the no-op arm no longer can:
+        // asked to splice `auto` into this text, the function must still pick
+        // the stanza's own line and produce the text unchanged, not rewrite
+        // `gate.mode`.
+        assert_eq!(splice_backlog_mode(NESTED_SUBMAP, "auto"), NESTED_SUBMAP);
 
         // …and when it differs, the line that moves is the stanza's own.
-        set_backlog_mode(dir.path(), "manual").unwrap();
+        assert_eq!(
+            set_backlog_mode(dir.path(), "manual").unwrap(),
+            ModeWrite::Wrote
+        );
         let after = std::fs::read_to_string(config_path(dir.path())).unwrap();
         assert_eq!(
             after,
@@ -896,21 +990,120 @@ team: dev
         std::fs::create_dir_all(dir.path().join(".drover")).unwrap();
         std::fs::write(config_path(dir.path()), BACKLOG_INSIDE_A_SCALAR).unwrap();
 
-        let err = set_backlog_mode(dir.path(), "auto").unwrap_err();
-        assert!(format!("{err:#}").contains("by hand"), "{err:#}");
+        // Asked for the mode this file already declares, the splice is never
+        // reached at all: nothing is written and the file cannot be disturbed.
+        assert_eq!(
+            set_backlog_mode(dir.path(), "auto").unwrap(),
+            ModeWrite::AlreadyDeclared
+        );
         assert_eq!(
             std::fs::read_to_string(config_path(dir.path())).unwrap(),
             BACKLOG_INSIDE_A_SCALAR,
             "an unmodelled key's value is not drover's to rewrite"
         );
+        // …and the guard still refuses that splice on its own terms, which is
+        // what protects every shape the short-circuit does NOT cover.
+        assert!(!only_backlog_mode_changed(
+            BACKLOG_INSIDE_A_SCALAR,
+            &splice_backlog_mode(BACKLOG_INSIDE_A_SCALAR, "auto"),
+            "auto"
+        ));
 
-        // The same file, asked for the OTHER mode, must also refuse rather than
+        // The same file, asked for the OTHER mode, must refuse rather than
         // half-land: the intended stanza is never reached either way.
         let err = set_backlog_mode(dir.path(), "manual").unwrap_err();
         assert!(format!("{err:#}").contains("by hand"), "{err:#}");
         assert_eq!(
             std::fs::read_to_string(config_path(dir.path())).unwrap(),
             BACKLOG_INSIDE_A_SCALAR
+        );
+    }
+
+    /// The same decoy, one shape further out: the line the splice rewrites
+    /// differs from its original only in TRAILING WHITESPACE, and it sits
+    /// inside a multi-line quoted scalar where YAML folds that whitespace away.
+    /// The two documents therefore compare EQUAL as values — the whole-document
+    /// guard is total over what YAML models, and this difference is not in it.
+    /// The real stanza holds the other mode, which is the only trace left.
+    /// Written with escapes rather than as a block literal because the three
+    /// spaces after `auto` ARE the fixture — a source-formatting pass that
+    /// trimmed them would quietly retire the test.
+    const DECOY_TRAILING_WS: &str = "host: herdr\nmotd: \"note\nbacklog:\n  mode: auto   \n\"\n\
+                                     backlog:\n  mode: manual\nteam: dev\n";
+
+    #[test]
+    fn set_backlog_mode_refuses_a_splice_that_missed_the_stanza_it_aimed_at() {
+        // `only_backlog_mode_changed`'s `landed` conjunct is the whole defence
+        // here: erase-and-compare sees nothing (the folded scalar is
+        // unchanged), so if `landed` is dropped this write lands — stripping
+        // whitespace from inside an unmodelled key's string while leaving
+        // `backlog.mode` on `manual` and reporting that it set `auto`.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".drover")).unwrap();
+        std::fs::write(config_path(dir.path()), DECOY_TRAILING_WS).unwrap();
+
+        // The premise, asserted rather than assumed: the splice really does
+        // move a byte, and the value model really cannot see it.
+        let spliced = splice_backlog_mode(DECOY_TRAILING_WS, "auto");
+        assert_ne!(
+            spliced, DECOY_TRAILING_WS,
+            "the splice must have moved a byte"
+        );
+        assert_eq!(
+            without_backlog_mode(serde_yaml::from_str(DECOY_TRAILING_WS).unwrap()),
+            without_backlog_mode(serde_yaml::from_str(&spliced).unwrap()),
+            "the folded scalar must be invisible to the value comparison"
+        );
+
+        let err = set_backlog_mode(dir.path(), "auto").unwrap_err();
+        assert!(format!("{err:#}").contains("by hand"), "{err:#}");
+        assert_eq!(
+            std::fs::read_to_string(config_path(dir.path())).unwrap(),
+            DECOY_TRAILING_WS,
+            "a splice that never reached the stanza must not reach the disk"
+        );
+        assert_eq!(
+            declared_backlog_mode(dir.path()).as_deref(),
+            Some("manual"),
+            "the declared mode must be untouched by a refused write"
+        );
+    }
+
+    #[test]
+    fn set_backlog_mode_writes_nothing_when_the_file_already_declares_the_mode() {
+        // The intended edit is nil, so the file must be byte-identical — not
+        // "semantically equal". Re-splicing an unchanged value re-emits the
+        // line through `replace_scalar_value`, which normalises the operator's
+        // alignment to a single space before the `#`; that is a diff in their
+        // config produced by a command that changed nothing.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".drover")).unwrap();
+        let aligned = "host: herdr\nbacklog:\n  mode: auto   # aligned\n";
+        std::fs::write(config_path(dir.path()), aligned).unwrap();
+
+        assert_eq!(
+            set_backlog_mode(dir.path(), "auto").unwrap(),
+            ModeWrite::AlreadyDeclared
+        );
+        assert_eq!(
+            std::fs::read_to_string(config_path(dir.path())).unwrap(),
+            aligned,
+            "a no-op edit must leave every byte, including the alignment"
+        );
+
+        // The same holds for the module's own hand-edited fixture, whose
+        // `mode:` line carries a comment the operator aligned by hand.
+        let dir2 = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir2.path().join(".drover")).unwrap();
+        std::fs::write(config_path(dir2.path()), HAND_EDITED).unwrap();
+        assert_eq!(
+            set_backlog_mode(dir2.path(), "auto").unwrap(),
+            ModeWrite::AlreadyDeclared
+        );
+        assert_eq!(
+            std::fs::read_to_string(config_path(dir2.path())).unwrap(),
+            HAND_EDITED,
+            "the operator's alignment survives a no-op"
         );
     }
 
