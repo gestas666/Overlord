@@ -296,6 +296,17 @@ enum BacklogCommand {
     },
     /// Show one item in full, including its complete body
     Show { id: String },
+    /// Delete an item (refuses the active one)
+    Rm { id: String },
+    /// Move an item to a 0-based position in the queue (past the end = back)
+    Move { id: String, position: usize },
+    /// Park an item so it never auto-starts (refuses the active one)
+    Hold { id: String },
+    /// Return a held item to the queue (refuses the active one)
+    Resume { id: String },
+    /// Force a stamp-mismatched ACTIVE item back to pending — the only escape
+    /// from an item whose goal was retargeted by hand
+    Release { id: String },
 }
 
 #[derive(Subcommand)]
@@ -1480,7 +1491,109 @@ fn cmd_backlog(cmd: BacklogCommand) -> Result<()> {
             }
             Ok(())
         }
+        BacklogCommand::Rm { id } => {
+            let guard = backlog::lock(&workspace)?;
+            let mut backlog = backlog::load(&guard)?;
+            // `Backlog::remove` already refuses the active item and already
+            // names the three exits — duplicating that guard here would mean
+            // two texts for one rule, drifting the moment either changes.
+            backlog.remove(&id)?;
+            backlog::save(&guard, &backlog)?;
+            drop(guard);
+            println!("Removed {id}.");
+            Ok(())
+        }
+        BacklogCommand::Move { id, position } => {
+            let guard = backlog::lock(&workspace)?;
+            let mut backlog = backlog::load(&guard)?;
+            backlog.move_to(&id, position)?;
+            backlog::save(&guard, &backlog)?;
+            drop(guard);
+            println!("Moved {id} to position {position}.");
+            Ok(())
+        }
+        BacklogCommand::Hold { id } => set_backlog_status(&workspace, &id, Status::Held),
+        BacklogCommand::Resume { id } => set_backlog_status(&workspace, &id, Status::Pending),
+        BacklogCommand::Release { id } => {
+            // The guard comes FIRST: the stamp comparison is the load-bearing
+            // half of BACK-F18, so it must be sampled inside the same guard
+            // that will write the release (D9/BACK-N05). Read outside it, a
+            // concurrent `set_goal` — CLI, TUI palette, or either of the two
+            // normally-ticking supervisors — could re-legitimize the item
+            // between the read and the write, and release would yank out an
+            // item that legitimately owns the live goal.
+            let guard = backlog::lock(&workspace)?;
+            let mut backlog = backlog::load(&guard)?;
+            let (status, stamp) = {
+                let item = backlog
+                    .find(&id)
+                    .with_context(|| format!("no backlog item with id {id}"))?;
+                (item.status, item.started_goal_at)
+            };
+            let store = drover::open_store(&workspace)?;
+            let live_stamp = store.meta_timestamp("goal_set_at")?;
+            if status == Status::Active && stamp.is_some() && stamp == live_stamp {
+                bail!(
+                    "{id} still owns the live goal — close it with `drover goal done \"<summary>\"` \
+                     or advance the queue with `drover backlog next`"
+                );
+            }
+            // No result is written: settling an item on a foreign goal_summary
+            // is exactly what the ownership rule exists to prevent. A
+            // non-active item is rejected by `release` itself.
+            backlog.release(&id)?;
+            backlog::save(&guard, &backlog)?;
+            drop(guard);
+            // BACK-F18 + the cross-phase invariant: `release` is the one exit
+            // from `active` that does not go through `advance_backlog`, so it
+            // owns clearing the meta cache the settle prod scopes itself by.
+            // Best-effort (BACK-N04): a meta write must never fail the release.
+            let _ = store.delete_meta(drover::herd::META_ACTIVE_ITEM);
+            let _ = store.delete_meta(drover::herd::META_ACTIVE_ITEM_SINCE);
+            let _ = store.delete_meta(drover::herd::META_SETTLE_PRODDED_FOR);
+            store.log_event(
+                "backlog_item_released",
+                Some(drover::herd::SUPERVISOR_ID),
+                None,
+                Some(&id),
+            )?;
+            println!("Released {id} back to pending — its goal stamp no longer matched.");
+            Ok(())
+        }
     }
+}
+
+/// The refusal text for a verb that must not touch the active item, naming all
+/// three legitimate exits. `Backlog::remove` and `Backlog::set_status` carry
+/// their own copy of this rule for `rm`/`hold`; `set_status` already refuses
+/// this, and the CLI keeps its own message so `resume` names `release` in the
+/// operator's vocabulary.
+fn refuse_active(id: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{id} is the active item — close it with `drover goal done \"<summary>\"`, \
+         advance the queue with `drover backlog next`, or free a stamp-mismatched \
+         item with `drover backlog release {id}`"
+    )
+}
+
+/// `hold` and `resume` differ only in the status they write.
+fn set_backlog_status(workspace: &Path, id: &str, status: Status) -> Result<()> {
+    let guard = backlog::lock(workspace)?;
+    let mut backlog = backlog::load(&guard)?;
+    let current = backlog
+        .find(id)
+        .with_context(|| format!("no backlog item with id {id}"))?
+        .status;
+    // `Backlog::set_status` already refuses this; this guard exists only to
+    // word the `resume` case, naming `release` in the operator's vocabulary.
+    if current == Status::Active && status == Status::Pending {
+        return Err(refuse_active(id));
+    }
+    backlog.set_status(id, status)?;
+    backlog::save(&guard, &backlog)?;
+    drop(guard);
+    println!("{id} is now {status}.");
+    Ok(())
 }
 
 /// Send a scoped directive straight to the online orchestrator — no goal

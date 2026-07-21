@@ -784,3 +784,212 @@ fn backlog_list_hides_done_and_show_prints_the_full_body() {
         .failure()
         .stderr(predicate::str::contains("no backlog item with id b-nope00"));
 }
+
+#[test]
+fn backlog_move_hold_resume_and_rm_reorder_the_queue() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    for title in ["First", "Second", "Third"] {
+        drover(tmp.path())
+            .args(["backlog", "add", title])
+            .assert()
+            .success();
+    }
+    let items = backlog_json(tmp.path(), true);
+    let a = items[0]["id"].as_str().unwrap().to_string();
+    let b = items[1]["id"].as_str().unwrap().to_string();
+    let c = items[2]["id"].as_str().unwrap().to_string();
+
+    // Positions are a 0-based index into `items`: 0 means the front.
+    drover(tmp.path())
+        .args(["backlog", "move", c.as_str(), "0"])
+        .assert()
+        .success();
+    let ids: Vec<String> = backlog_json(tmp.path(), true)
+        .iter()
+        .map(|i| i["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(ids, vec![c.clone(), a.clone(), b.clone()]);
+
+    // A position past the end moves to the back rather than erroring.
+    drover(tmp.path())
+        .args(["backlog", "move", c.as_str(), "99"])
+        .assert()
+        .success();
+    let ids: Vec<String> = backlog_json(tmp.path(), true)
+        .iter()
+        .map(|i| i["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(ids, vec![a.clone(), b.clone(), c.clone()]);
+
+    drover(tmp.path())
+        .args(["backlog", "hold", a.as_str()])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("held"));
+    assert_eq!(backlog_json(tmp.path(), true)[0]["status"], "held");
+
+    drover(tmp.path())
+        .args(["backlog", "resume", a.as_str()])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("pending"));
+    assert_eq!(backlog_json(tmp.path(), true)[0]["status"], "pending");
+
+    drover(tmp.path())
+        .args(["backlog", "rm", b.as_str()])
+        .assert()
+        .success();
+    let ids: Vec<String> = backlog_json(tmp.path(), true)
+        .iter()
+        .map(|i| i["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(ids, vec![a, c]);
+
+    drover(tmp.path())
+        .args(["backlog", "rm", "b-nope00"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no backlog item with id b-nope00"));
+    drover(tmp.path())
+        .args(["backlog", "move", "b-nope00", "0"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no backlog item with id b-nope00"));
+}
+
+/// Seed an `active` item — Phase B has no verb that can produce one, and
+/// hand-editing `backlog.yml` is a supported operator action anyway.
+fn seed_active_item(dir: &Path, started_goal_at: i64) {
+    std::fs::write(
+        dir.join(".drover").join("backlog.yml"),
+        format!(
+            "version: 1\nitems:\n  - id: b-live01\n    title: Running item\n    body: the plan\n    mode: plan\n    status: active\n    created_by: drover\n    created_at: 1753000000000\n    started_goal_at: {started_goal_at}\n  - id: b-wait01\n    title: Waiting item\n    body: later\n    mode: plan\n    status: pending\n    created_by: drover\n    created_at: 1753000100000\n"
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn backlog_rm_hold_and_resume_refuse_the_active_item() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    seed_active_item(tmp.path(), 4242);
+
+    // `rm` and `hold` are refused inside backlog.rs; `resume` is refused by the
+    // CLI. All three name the item and point at `release` (BACK-F18).
+    for verb in ["rm", "hold", "resume"] {
+        drover(tmp.path())
+            .args(["backlog", verb, "b-live01"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("active item"))
+            .stderr(predicate::str::contains("drover backlog release b-live01"));
+    }
+    // Nothing was mutated.
+    let items = backlog_json(tmp.path(), true);
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["status"], "active");
+    assert_eq!(items[1]["status"], "pending");
+}
+
+#[test]
+fn backlog_release_frees_a_stamp_mismatched_item() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    seed_active_item(tmp.path(), 4242);
+    // The goal was retargeted by hand: a fresh stamp that can never be 4242.
+    let store = drover::open_store(tmp.path()).unwrap();
+    store.set_meta("goal_set_at", "9999").unwrap();
+    // Seed the meta cache `advance_backlog` would have written, so the release
+    // has something real to clear (the cross-phase invariant above).
+    store
+        .set_meta(drover::herd::META_ACTIVE_ITEM, "b-live01")
+        .unwrap();
+    store
+        .set_meta(drover::herd::META_ACTIVE_ITEM_SINCE, "4242")
+        .unwrap();
+    store
+        .set_meta(drover::herd::META_SETTLE_PRODDED_FOR, "b-live01")
+        .unwrap();
+    drop(store);
+
+    drover(tmp.path())
+        .args(["backlog", "release", "b-live01"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("b-live01"));
+
+    let items = backlog_json(tmp.path(), true);
+    assert_eq!(items[0]["status"], "pending");
+    assert!(items[0].get("started_goal_at").is_none());
+    assert!(
+        items[0].get("result").is_none(),
+        "release must never write a result"
+    );
+    assert!(items[0].get("completed_at").is_none());
+
+    // The active-item meta cache is cleared, or the settle prod would keep
+    // scoping itself to a released item's stamp forever.
+    let store = drover::open_store(tmp.path()).unwrap();
+    assert!(
+        store
+            .get_meta(drover::herd::META_ACTIVE_ITEM)
+            .unwrap()
+            .is_none(),
+        "release must clear META_ACTIVE_ITEM"
+    );
+    assert!(
+        store
+            .get_meta(drover::herd::META_ACTIVE_ITEM_SINCE)
+            .unwrap()
+            .is_none(),
+        "release must clear META_ACTIVE_ITEM_SINCE"
+    );
+    assert!(
+        store
+            .get_meta(drover::herd::META_SETTLE_PRODDED_FOR)
+            .unwrap()
+            .is_none(),
+        "release must clear META_SETTLE_PRODDED_FOR"
+    );
+    drop(store);
+
+    drover(tmp.path())
+        .args(["tail"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("backlog_item_released"));
+}
+
+#[test]
+fn backlog_release_refuses_an_item_that_still_owns_the_goal() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    seed_active_item(tmp.path(), 4242);
+    let store = drover::open_store(tmp.path()).unwrap();
+    store.set_meta("goal_set_at", "4242").unwrap();
+    drop(store);
+
+    drover(tmp.path())
+        .args(["backlog", "release", "b-live01"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("goal done"))
+        .stderr(predicate::str::contains("backlog next"));
+    assert_eq!(backlog_json(tmp.path(), true)[0]["status"], "active");
+
+    // A non-active item is not releasable at all.
+    drover(tmp.path())
+        .args(["backlog", "release", "b-wait01"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "only an active item can be released",
+        ));
+    drover(tmp.path())
+        .args(["backlog", "release", "b-nope00"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no backlog item with id b-nope00"));
+}

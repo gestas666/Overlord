@@ -134,9 +134,13 @@ Each is testable and traced to a `T-##` in §11.
 - **BACK-F05** — `drover backlog show <id>` **shall** print one item in full, including the complete body
   and, when done, its `result`.
 - **BACK-F06** — `drover backlog rm <id>`, `backlog move <id> <position>`, `backlog hold <id>` and
-  `backlog resume <id>` **shall** mutate order and status. `rm` and `hold` **shall** refuse to act on the
-  `active` item, directing the operator to `drover goal done`, `drover backlog next`, or — when the item's
-  stamp no longer matches — `drover backlog release <id>` (BACK-F18).
+  `backlog resume <id>` **shall** mutate order and status. `position` **is a 0-based index into `items`**,
+  and a position past the end **shall** move the item to the back rather than erroring. `rm`, `hold` **and
+  `resume`** **shall** refuse to act on the `active` item, directing the operator to `drover goal done`,
+  `drover backlog next`, or — when the item's stamp no longer matches — `drover backlog release <id>`
+  (BACK-F18). `resume` refuses for the same reason the other two do: an unguarded `resume` would be a
+  second escape from an `active` item that never compares the `goal_set_at` stamp, and BACK-F18's "only
+  escape" guarantee would be false.
 - **BACK-F18** — `drover backlog release <id>` **shall** return an `active` item to `pending` and clear its
   `started_goal_at`, and **shall** refuse an item whose `started_goal_at` still matches
   `meta["goal_set_at"]` (that item is legitimately running; use `goal done` or `backlog next`). It is the
@@ -146,6 +150,7 @@ Each is testable and traced to a `T-##` in §11.
   re-converge. That state is reachable by one `drover plan` typed mid-mission, so leaving it escapable only
   by hand-editing `backlog.yml` would be a trap. Release **shall not** write a `result` — settling on a
   foreign `goal_summary` is exactly what D5 exists to prevent.
+  A successful release **shall** be logged as a `backlog_item_released` event.
 - **BACK-F07** — `drover backlog status` **shall** report the effective mode, its source (`run override`,
   `project config`, or `default`), the active item if any, and counts by status.
 - **BACK-F08** — `drover backlog mode <auto|manual>` **shall** set `meta["backlog_mode"]` for the running
