@@ -105,6 +105,12 @@ Each is testable and traced to a `T-##` in §11.
   `created_at`. While `active` it **shall** additionally carry `started_goal_at` — the store's
   `meta["goal_set_at"]` value at the moment the pass set this item's goal, which is the item↔goal link
   required by D5a. On completion it **shall** additionally carry `completed_at` and `result`.
+  Each of those three fields is pinned to its phase in **both** directions: a transition out of `active`
+  (including `release`) **shall** clear `started_goal_at`, a transition out of `done` (including `backlog
+  resume <a-done-item>`) **shall** clear `completed_at` and `result`, and a transition **into** `active`
+  **shall** clear all three — the stamp belongs to the goal the pass is about to set, not the previous one.
+  `completed_at` and `result` are written by the settle step alone, which is the only caller that has a
+  completion time to record; no other status write may mint a `done` item.
 - **BACK-F03** — `drover backlog add "<title>"` **shall** append an item. The body **shall** come from
   `--body <text>` or `--file <path>`, where **`--file -` means stdin** — following the sole existing
   precedent, `read_send_content` (`main.rs:1763-1776`), whose `-` sentinel is documented at `main.rs:98`.
@@ -272,6 +278,19 @@ Each is testable and traced to a `T-##` in §11.
   `drover up` then resumes (BACK-F11).
 - **BACK-N10** — **Item ids are unique within a file.** Loading a file with duplicate ids **shall** be an
   error (BACK-N06), not a silent last-wins.
+- **BACK-N11** — **At most one item is `active` in a file.** Loading a `backlog.yml` carrying two `active`
+  items **shall** be an error (BACK-N06) naming both ids, not a silent first-wins; `save` **shall** refuse
+  to write one. `backlog.yml` is hand-editable, and the settle and stamp steps operate on the first
+  `active` item in file order, so a second one is settled on another item's summary rather than rejected.
+- **BACK-N12** — **Fields sit in their phase, in the file too.** Loading or saving a `backlog.yml` in
+  which a non-`active` item carries `started_goal_at`, or a non-`done` item carries `completed_at` or
+  `result`, **shall** be an error (BACK-N06) naming the item and the field. The in-memory mutations all
+  self-heal (BACK-F02), but a hand edit is the one route that reaches drover unhealed, and an unchecked
+  stale `started_goal_at` mis-drives the D5a ownership comparison while a stale `result` renders a
+  completed run's summary on a queued item.
+- **BACK-N13** — **A refusal names a remedy that exists.** BACK-N10/N11/N12 are raised by the loader, and
+  every drover verb loads the backlog before doing anything, so no verb can clear them. Those messages
+  **shall** direct the operator to edit the file by hand rather than to a verb that cannot run.
 
 ## 5. Use cases (black-box)
 
@@ -399,7 +418,8 @@ items:
 
 Timestamps are epoch milliseconds from `util::now_ms` (`util.rs:4`), the convention every table already
 uses. `started_goal_at` is present only while an item is `active`; `result` and `completed_at` are absent
-until completion. There is deliberately **no file-level `mode` key** — mode resolution is
+until completion, and a transition off `done` removes them again — the absence is re-established on the
+way out of a phase, not only before it is first entered (BACK-F02/BACK-N12). There is deliberately **no file-level `mode` key** — mode resolution is
 `meta["backlog_mode"]` → `config.backlog.mode` → `"auto"` (D4), and a third tier readable here but
 specified nowhere would be a dead field of exactly the kind D2's rationale rejects. Ordering in `items`
 **is** the queue order; `status` is orthogonal to it, so `move` and `hold` compose without a separate
@@ -433,8 +453,10 @@ Security-relevant properties, all of which follow existing precedent:
 | Failure | Behaviour |
 |---|---|
 | `backlog.yml` absent | Read as an empty backlog. Pass is a no-op. Today's drover, exactly (BACK-N02). |
-| `backlog.yml` malformed | Load errors naming file and parse location. CLI verbs fail loudly; the tick logs one action string and continues. The file is **never** rewritten from a failed parse (BACK-N06). |
-| Duplicate ids in the file | Load error (BACK-N10). |
+| `backlog.yml` malformed | Load errors naming the file and the parse location — or, for a duplicate-id, two-`active` or out-of-phase-field file, the offending ids and fields. CLI verbs fail loudly; the tick logs one action string and continues. The file is **never** rewritten from a failed parse (BACK-N06). |
+| Duplicate ids in the file | Load error (BACK-N10); `save` refuses to write one. |
+| Two `active` items in the file | Load error naming both ids (BACK-N11); `save` refuses to write one. Only a hand edit can clear it — every verb loads first (BACK-N13). |
+| A field outside its phase in the file (`started_goal_at` on a non-`active` item; `completed_at`/`result` on a non-`done` item) | Load error naming the item and the field (BACK-N12); `save` refuses to write one. Only a hand edit can clear it (BACK-N13). |
 | Lock held by another writer | Retry briefly, then fail with a clear message. A stale lock older than the timeout is broken and reported. |
 | Writer killed mid-write | Temp file is orphaned; the real file is either the old or the new one, never partial (BACK-N05). |
 | Item `active` but herd has no goal (post-`clean`, post-crash) | `drover up` re-briefs it **and re-stamps its `started_goal_at`** (BACK-F11) — mandatory, since `clean` deletes the DB and the old stamp could never match again. The tick does not silently restart it, so a mission is never re-briefed twice by two different paths. |
@@ -480,6 +502,9 @@ explicit task. Whichever the plan picks, it must say so rather than assume a sha
 |---|---|---|
 | T-01 | BACK-F01, N01 | Round-trip a backlog through `save`/`load`; assert the file exists at `.drover/backlog.yml` and that no backlog row appears in any `herd.db` table. |
 | T-02 | BACK-F02, N10 | Item id shape (`b-` + 6 base36); a file with duplicate ids fails to load. |
+| T-02b | BACK-N11, N13 | A file with two `active` items fails to load and fails to `save`, naming both ids and the file, saying which side refused, and directing the operator to edit the file rather than to a verb that would itself have to load it. |
+| T-02c | BACK-F02, N12 | A file with `completed_at`/`result` on a non-`done` item, or `started_goal_at` on a non-`active` item, fails to load and fails to `save`, naming the item and the field; the legal shapes (`done` with settlement fields, `active` with a stamp) still load. |
+| T-02d | BACK-F02 | Every mutation route normalises the pinned fields: `release` and `set_status` off `done` drop `completed_at`/`result`, `set_status` and `start_next_pending` into `active` drop a stale `started_goal_at`, and `set_status` refuses `done` outright since it has no `completed_at` to supply. |
 | T-03 | BACK-F03 | `add` with `--body`; with `--file <path>`; with `--file -` and piped stdin (`assert_cmd`'s `.write_stdin`); and with neither flag, where the body becomes the title **and the command returns without reading stdin**. `--mode` honoured; item appends at the end. |
 | T-03b | BACK-F03, D8, D8a | `add` with no `--as` → `created_by == "drover"` and status `pending`; `add --as orchestrator-1` → `created_by` recorded and status **`held`**. |
 | T-04 | BACK-F04, F05 | `list` hides `done` without `--all`; `--json` parses and carries every field; `show` prints the full body and the result when done. |
