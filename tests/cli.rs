@@ -1052,6 +1052,61 @@ fn backlog_release_frees_a_stamp_mismatched_item() {
         .stdout(predicate::str::contains("backlog_item_released"));
 }
 
+/// BACK-F17 at the ORIGINAL site, and the primary operator goal-write path:
+/// `drover goal set`. The call was present and correct and pinned by nothing —
+/// deleting it left the whole suite green (Phase C residual 3).
+///
+/// What silently disappears without it: with `b-live01` active and all three
+/// prod keys naming it, `drover goal set "something else"` leaves the cache
+/// pointing at the abandoned item, so the next `Herder` tick counts b-live01's
+/// already-terminal tasks, fires a premature `%DROVER-5-SETTLED` for an
+/// objective with no tasks of its own, and re-latches `settle_prodded_for` to
+/// the old id — after which the new objective's genuine settle is never
+/// prodded at all. Byte for byte the palette defect this phase fixed.
+#[test]
+fn goal_set_re_arms_the_settle_prod_over_an_active_item() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    seed_active_item(tmp.path(), 4242);
+    let store = drover::open_store(tmp.path()).unwrap();
+    store.set_goal("human", "Running item").unwrap();
+    store
+        .set_meta(drover::herd::META_ACTIVE_ITEM, "b-live01")
+        .unwrap();
+    store
+        .set_meta(drover::herd::META_ACTIVE_ITEM_SINCE, "4242")
+        .unwrap();
+    store
+        .set_meta(drover::herd::META_SETTLE_PRODDED_FOR, "b-live01")
+        .unwrap();
+    store
+        .set_meta(drover::herd::META_STARTING_ITEM, "b-live01")
+        .unwrap();
+    drop(store);
+
+    drover(tmp.path())
+        .args(["goal", "set", "something", "else"])
+        .assert()
+        .success();
+
+    let store = drover::open_store(tmp.path()).unwrap();
+    assert_eq!(store.goal().unwrap().as_deref(), Some("something else"));
+    for key in [
+        drover::herd::META_SETTLE_PRODDED_FOR,
+        drover::herd::META_ACTIVE_ITEM,
+        drover::herd::META_ACTIVE_ITEM_SINCE,
+        drover::herd::META_STARTING_ITEM,
+    ] {
+        assert!(
+            store.get_meta(key).unwrap().is_none(),
+            "a hand-typed goal must re-arm the prod: {key} survived"
+        );
+    }
+    // The item itself is untouched — D5a parks it on the mismatch branch until
+    // `drover backlog release`, which is a different mechanism entirely.
+    assert_eq!(backlog_json(tmp.path(), true)[0]["status"], "active");
+}
+
 /// The other half of the tick's error advice (Phase C residual 4): `release`
 /// is NOT a remedy for a backlog the pass could not load. It begins with
 /// `backlog::load` — the very call that failed — so it exits 1 with the

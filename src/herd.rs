@@ -249,10 +249,11 @@ pub fn brief_orchestrator(
 ///
 /// | writer | re-arm |
 /// |---|---|
-/// | `set_goal_and_brief` (here) — `drover plan`/`create`, the palette's `plan`/`create`, the backlog pass | calls `rearm_settle_prod` below |
-/// | `main.rs` `GoalCommand::Set` (`drover goal set`) | calls `rearm_settle_prod` |
+/// | `set_goal_and_brief` (here) — `drover plan`/`create`, the palette's `plan`/`create`, the backlog pass | calls `rearm_settle_prod` via [`publish_goal`] |
+/// | `heal_interrupted_start`'s re-drive | the same [`publish_goal`], with or without the brief |
+/// | `main.rs` `GoalCommand::Set` (`drover goal set`) | calls `rearm_settle_prod`; pinned by `goal_set_re_arms_the_settle_prod_over_an_active_item` (tests/cli.rs) |
 /// | `tui/palette.rs` `"goal set"` | calls `rearm_settle_prod` |
-/// | `herd.rs` `up`'s `--goal` arm | calls `rearm_settle_prod` |
+/// | `herd.rs` `up`'s `--goal` arm | delegates to [`retarget_goal`], which is [`publish_goal`]; pinned by `up_with_an_explicit_goal_re_arms_the_settle_prod_over_an_active_item` |
 /// | `herd.rs` `apply_resume`'s write closure | does NOT route through the helper, on purpose: it is the one writer that HAS an item, and it rebuilds `META_ACTIVE_ITEM`/`_SINCE` for the resumed item and deletes `META_SETTLE_PRODDED_FOR` itself, immediately after re-stamping. Routing through the helper would delete the two cache keys and then write them straight back — the same end state by a longer path, and it would have to happen after the re-stamp anyway, so the helper cannot own the sequence. |
 /// | `digest.rs` / `herd.rs` test fixtures | tests; no prod to re-arm |
 pub fn set_goal_and_brief(
@@ -350,6 +351,28 @@ pub fn rearm_settle_prod(store: &Store) {
     let _ = store.delete_meta(META_ACTIVE_ITEM);
     let _ = store.delete_meta(META_ACTIVE_ITEM_SINCE);
     let _ = store.delete_meta(META_STARTING_ITEM);
+}
+
+/// `drover up --goal`'s goal write, extracted to a named seam so it can be
+/// unit-tested: `up` resolves a real pane host, spawns tmux panes and real
+/// agent CLIs, so it cannot be driven in process, and the arm's four inlined
+/// writes were pinned by nothing at all — deleting the `rearm_settle_prod`
+/// among them left the FULL suite green (Phase C residual 3).
+///
+/// It is [`publish_goal`] with `mode = "create"` and no item, which is exactly
+/// what the arm always did by hand: the same two clears first (a concurrently
+/// ticking pass must never see a new goal beside the previous mission's
+/// `goal_done_at`), the same `set_goal` as the supervisor, the same
+/// `set_goal_mode("create")`, and the same re-arm — because a hand-typed goal
+/// retargets the mission and the prod must re-arm for it even if a backlog
+/// item is still active (BACK-F17).
+///
+/// The seam has one honest limit: the test drives this function, not `up`, so
+/// it catches a refactor that guts the write sequence and NOT one that deletes
+/// the call site. The call site is one line and says what it does; there is no
+/// way to reach it from a test without a tmux server.
+pub(crate) fn retarget_goal(store: &Store, goal: &str) -> Result<()> {
+    publish_goal(store, goal, "create", None)
 }
 
 /// Send a scoped directive straight to the online orchestrator — no goal
@@ -1674,16 +1697,7 @@ pub fn up(workspace: &Path, opts: UpOptions) -> Result<()> {
     // An explicit --goal wins; otherwise resume the item that was active when
     // the last mission was interrupted (BACK-F11).
     let resumed: Option<(String, String)> = if let Some(goal) = &opts.goal {
-        // Clears first, goal second — same reason as `set_goal_and_brief`: a
-        // concurrently ticking pass must never see a new goal beside the
-        // previous mission's `goal_done_at`.
-        store.delete_meta("goal_done_at")?;
-        store.delete_meta("goal_summary")?;
-        store.set_goal(SUPERVISOR_ID, goal)?;
-        store.set_goal_mode("create")?;
-        // A hand-typed goal retargets the mission; the prod must re-arm for it
-        // even if a backlog item is still active (BACK-F17).
-        rearm_settle_prod(&store);
+        retarget_goal(&store, goal)?;
         None
     } else {
         // `None` rather than `opts.goal.as_deref()`: this arm IS the no-goal
@@ -4092,6 +4106,76 @@ mod backlog_prod_resume_tests {
         assert!(
             again.iter().any(|a| a.contains("SETTLED")),
             "the new objective must still get its prod: {again:?}"
+        );
+    }
+
+    /// The same guarantee at `drover up --goal`, the other unpinned BACK-F17
+    /// site (Phase C residual 3): restarting with an explicit objective while
+    /// `backlog.yml` still shows an item `active` and `herd.db` still carries
+    /// that item's prod cache must re-arm, or the restarted herd fires the
+    /// premature settle for an objective with no tasks of its own and then
+    /// never prods its real one. Driven through [`retarget_goal`], the seam
+    /// `up`'s `--goal` arm delegates to — `up` itself needs a tmux server.
+    #[test]
+    fn up_with_an_explicit_goal_re_arms_the_settle_prod_over_an_active_item() {
+        let dir = ws();
+        let store = crate::open_store(dir.path()).unwrap();
+        crew(&store);
+        seed(
+            dir.path(),
+            vec![item(
+                "b-000001",
+                "first title",
+                "first body",
+                Status::Pending,
+            )],
+        );
+        let mut herder = Herder::new(dir.path(), None);
+        herder.tick(&store);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        settled_task(&store, "item one's work");
+        assert!(herder.tick(&store).iter().any(|a| a.contains("SETTLED")));
+        assert_eq!(
+            store.get_meta(META_SETTLE_PRODDED_FOR).unwrap().as_deref(),
+            Some("b-000001")
+        );
+        // The interrupted-start record too: a restart must not leave one
+        // behind for the heal to act on under a goal the operator retargeted.
+        store.set_meta(META_STARTING_ITEM, "b-000001").unwrap();
+        store
+            .set_meta("goal_done_at", &now_ms().to_string())
+            .unwrap();
+        store.set_meta("goal_summary", "half done").unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        retarget_goal(&store, "a restart with a new objective").unwrap();
+
+        assert_eq!(
+            store.goal().unwrap().as_deref(),
+            Some("a restart with a new objective")
+        );
+        assert!(
+            store.meta_timestamp("goal_done_at").unwrap().is_none(),
+            "the clears come first, or a concurrently ticking pass reads \
+             'finished mission' and starts an item straight over the new goal"
+        );
+        assert!(store.get_meta("goal_summary").unwrap().is_none());
+        for key in [
+            META_SETTLE_PRODDED_FOR,
+            META_ACTIVE_ITEM,
+            META_ACTIVE_ITEM_SINCE,
+            META_STARTING_ITEM,
+        ] {
+            assert!(
+                store.get_meta(key).unwrap().is_none(),
+                "`up --goal` must re-arm the prod (BACK-F17): {key} survived"
+            );
+        }
+
+        settled_task(&store, "the new objective's work");
+        assert!(
+            herder.tick(&store).iter().any(|a| a.contains("SETTLED")),
+            "the restarted objective must still get its own prod"
         );
     }
 
