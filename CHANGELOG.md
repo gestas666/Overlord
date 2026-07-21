@@ -1,5 +1,63 @@
 # Changelog
 
+## [0.8.0] — 2026-07-20 — P3d VOX announcer & persona polish
+
+- **VOX announcer** — a sparse spoken announcer over the central `agent-voice`
+  CLI (allow-list: `say` only — never `scanner`/`switch`/`enable`/`disable`,
+  which stay the operator's own to change). Speaks on alert onset (down /
+  bottleneck / lease / loop / idle) and on `task_fail` / `lease_expired` /
+  `loop_break` / objective-complete; everything else stays silent. A global
+  2.5s cooldown, burst coalescing with a truthful `(+N more)` tail, and a
+  12-per-minute ceiling bound both noise and spend.
+- **Persistent pending queue, not a per-batch gate.** Coalescing is tracked
+  across the announcer's full lifetime, not just within one 25ms watcher
+  batch, so a muted/offline/rate-ceilinged stretch never permanently drops a
+  standing condition — it re-announces once the gate lifts. The backlog is
+  bounded on two independent axes so it can never become an unbounded,
+  hours-stale replay: a hard cap (`VOX_PENDING_CAP = 50`, oldest evicted
+  first) and a staleness TTL (`VOX_PENDING_TTL_MS = 60s`) that silently
+  drops anything too old to still be worth narrating — a genuinely standing
+  condition re-arms on its own via onset hysteresis instead.
+- **45s onset hysteresis** (`VOX_ONSET_HYSTERESIS_MS`) on alert release: a
+  presence-derived alert (`idle`/`down`) can blip absent for one heartbeat
+  cycle without the condition having actually cleared; releasing on the
+  first missed tick would re-announce a healthy, regularly-heartbeating
+  agent roughly every 30 seconds. An alert now must be continuously absent
+  for the full window before it can legitimately recur.
+- **`task_fail` speaks the real assignee, not the caller.** `drover task
+  fail` logs the reviewer who rejected the work, not the worker whose task
+  failed — the announcer instead resolves the task's live board assignee
+  and stays silent if it can't, rather than misnaming the reviewer as the
+  one who failed (VOX-N03).
+- **`announce`/`announce_done` correlation id.** `announce_done` fires from
+  a separate blocking-pool thread with no ordering guarantee relative to a
+  newer `announce`; each verdict now carries a monotonic id so a stale
+  `announce_done` from a slow utterance can never drop the strip out of
+  SPEAKING mid-audio for a newer one.
+- **VOX chrome strip** in all four views — announcer face, live state, last
+  utterance, mute. Mute persists GUI-locally and defaults to unmuted; the
+  strip collapses gracefully in narrow windows instead of clipping the
+  header (VOX-N10).
+- **Voice Log** — what was said and what was suppressed, with the reason:
+  one of `muted`, `cooldown coalesced`, `rate ceiling reached`, `previous
+  utterance still playing`, `agent-voice unavailable`, or `agent-voice
+  disabled` — never a generic "skipped".
+- **Honest degradation** — a missing or disabled `agent-voice` renders OFFLINE
+  with a reason; the announcer is never a startup dependency. Availability
+  re-probes automatically the next time there is something eligible to
+  speak (never on a timer, per VOX-N05), so a transient failure does not
+  latch VOX silent for the rest of the session.
+- **Removed** the dead `Persona::voice` field (declared and unread since P3a).
+  Manifests carrying `voice:` still load.
+- **`FeedItemDto` gains `task_id: Option<String>`** (mirrored as `FeedItem.task_id`
+  in the TypeScript types) — the one schema change P3d makes to a shared DTO.
+  Purely additive; it is what lets `task_fail` resolve its real assignee.
+- **Known limitation — spoken callsigns are per ROLE, not per agent.** They come
+  from the persona name, and the default teams carry two `worker` agents, so
+  "Worker. Agent down." does not say *which* worker. Speech stays consistent
+  with what the roster cards show; the real fix is per-instance personas in
+  `personas.rs`/`teams.rs` and is deliberately out of P3d's scope.
+
 ## [0.7.0] — 2026-07-19 — P3c Command Deck (compose · command · re-arm)
 
 - drover-gui: new **Command Deck** view (key `4`) — the GUI now *acts*. Two modes:

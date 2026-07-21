@@ -18,6 +18,8 @@ vi.mock("../api", () => ({
   pickFolder: vi.fn(async () => null),
   personaImage: vi.fn(async () => null),
   setSelectedHero: vi.fn(),
+  announcerStatus: vi.fn(async () => ({ available: true, reason: null, muted: false })),
+  setAnnouncerMuted: vi.fn(async () => {}),
 }));
 
 beforeEach(() => {
@@ -90,7 +92,7 @@ test("a new event flashes the matching target card", async () => {
   fireEvent.keyDown(window, { key: "3" });
   // worker-1 -> reviewer-1 send: append an event and assert reviewer-1 flashes
   useGui.getState().appendEvents([{ id: 999, ts: Date.now(), ago: "now", kind: "send",
-    verb: "COMMS", color_class: "v-dim", agent: "worker-1", detail: "→ reviewer-1" }]);
+    verb: "COMMS", color_class: "v-dim", agent: "worker-1", detail: "→ reviewer-1", task_id: null }]);
   const target = await screen.findByTestId("agent-card-reviewer-1");
   expect(target.className).toMatch(/\bhit\b/);
 });

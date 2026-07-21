@@ -44,6 +44,12 @@ fn verb_of(kind: &str) -> (&'static str, &'static str) {
     }
 }
 
+/// Public accessor for the single chronicle verb map. The announcer speaks the
+/// SAME verbs the chronicle renders — one map, never a second (spec VOX-N03).
+pub fn verb_of_public(kind: &str) -> (&'static str, &'static str) {
+    verb_of(kind)
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AgentCardDto {
     pub id: String,
@@ -140,6 +146,12 @@ pub struct FeedItemDto {
     pub color_class: String,
     pub agent: Option<String>,
     pub detail: Option<String>,
+    /// The task this event concerns, if any (`EventRecord.task_id`). Lets a
+    /// consumer resolve the task's CURRENT assignee independently of
+    /// `agent` — needed because `agent` is the actor who logged the event
+    /// (e.g. `task_fail`'s caller is the reviewer, not the worker whose task
+    /// failed) and is not always the subject a listener would expect.
+    pub task_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -393,6 +405,7 @@ pub fn feed_item(ev: &EventRecord) -> FeedItemDto {
         color_class: color_class.to_string(),
         agent: ev.agent.clone(),
         detail: ev.detail.clone(),
+        task_id: ev.task_id.clone(),
     }
 }
 
@@ -537,6 +550,65 @@ pub fn build_arena_dto(snap: &Snapshot, workspace: &Path) -> ArenaDto {
         roster_max_missions,
         graph,
         alerts,
+    }
+}
+
+/// One announcer decision, pushed to the webview on the `announce` channel.
+/// The webview renders this — it composes nothing (spec D3 / VOX-N03).
+#[derive(Debug, Clone, Serialize)]
+pub struct AnnounceDto {
+    /// Correlation id copied from `announcer::Verdict::id` (Important review
+    /// finding) — lets the webview tell a stale `announce_done` (emitted
+    /// from a slower, earlier utterance, on a separate blocking-pool
+    /// thread, with no cross-thread ordering guarantee against a NEWER
+    /// `announce`) apart from the one it is currently showing.
+    pub id: u64,
+    /// "speaking" | "suppressed"
+    pub state: String,
+    pub utterance: String,
+    pub verb: String,
+    pub agent: String,
+    pub severity: String,
+    pub suppressed_reason: Option<String>,
+    pub ts: i64,
+}
+
+/// Test-only DTO builders shared across modules (announcer tests build minimal
+/// arenas rather than standing up a real workspace).
+#[cfg(test)]
+pub mod test_support {
+    use super::*;
+
+    pub fn empty_arena() -> ArenaDto {
+        ArenaDto {
+            workspace: String::new(),
+            now: 0,
+            idle: false,
+            activity_ago: None,
+            objective: ObjectiveDto {
+                text: None,
+                mode: String::new(),
+                live: false,
+                clock_ms: 0,
+                done: 0,
+                total: 0,
+                counts: Default::default(),
+                tempo: Vec::new(),
+                tempo_peak: 0,
+                reaction_ms: None,
+            },
+            roster: Vec::new(),
+            loadouts: Vec::new(),
+            board: Vec::new(),
+            engines: EngineRosterDto {
+                known: Vec::new(),
+                installed: Vec::new(),
+            },
+            roster_max_level: 0,
+            roster_max_missions: 0,
+            graph: GraphDto { edges: Vec::new() },
+            alerts: Vec::new(),
+        }
     }
 }
 

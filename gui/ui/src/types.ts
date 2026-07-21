@@ -72,6 +72,7 @@ export interface FeedItem {
   color_class: string;
   agent: string | null;
   detail: string | null;
+  task_id: string | null;
 }
 
 /** Mirrors `TaskNodeDto`. */
@@ -191,3 +192,30 @@ export interface SlotDraft {
   role: string;
   runtime: string | null;
 }
+
+/** Mirrors `AnnounceDto` — one announcer decision (spec VOX-F01/F08).
+ *  `id` is a monotonic correlation id (Phase D reconciliation): `announce` is
+ *  emitted from the watcher thread and the matching `announce_done` from a
+ *  blocking-pool thread with no cross-thread ordering guarantee, so the
+ *  webview needs it to tell a stale `announce_done` apart from the
+ *  announcement it is currently showing. */
+export interface Announce {
+  id: number;
+  state: "speaking" | "suppressed";
+  utterance: string;
+  verb: string;
+  agent: string;
+  severity: string;
+  suppressed_reason: string | null;
+  ts: number;
+}
+
+/** Mirrors the Rust `AnnouncerStatus` from `announcer_status`. */
+export interface AnnouncerStatus {
+  available: boolean;
+  reason: string | null;
+  muted: boolean;
+}
+
+/** The four rendered strip states (spec VOX-F01). */
+export type VoxState = "ready" | "speaking" | "muted" | "offline";

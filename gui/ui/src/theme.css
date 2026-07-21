@@ -25,6 +25,8 @@
   --ease:cubic-bezier(.16,1,.3,1);
   --ease-in:cubic-bezier(.4,0,1,1);
   --mx:0; --my:0;
+  /* the announcer's own colour — the mask's eye blue, not a hero accent */
+  --vox:#6cc8ff;
   --disp:"SF Pro Display",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
   /* condensed heavy "poster" face for the big hero names (STRIKE's name treatment) */
   --disp-cond:"Arial Narrow","Roboto Condensed","Saira Condensed","Oswald",var(--disp);
@@ -1245,3 +1247,245 @@ button.es:hover{color:var(--amber)}
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%}
 .loadout-editor .df .ghost{flex:none;padding:13px 18px;font-size:11px;font-weight:700;letter-spacing:.14em;text-transform:uppercase;color:var(--dim);border:1px solid var(--line2)}
 .loadout-editor .df .ghost:hover{color:var(--ink);border-color:var(--accent)}
+
+/* ---- THE VOX STRIP (new in P3d) ----------------------------------- */
+/* `flex:0 1 368px` (shrink only, Task 16 fix): once mounted as permanent
+ * `.head` chrome (D4) the strip competes for row space with `.brand`/`.tabs`/
+ * `.hud` — measured overflow of ~80px at 1440px wide with a non-shrinking
+ * 368px box, silently clipped by `body{overflow:hidden}` (VOX-N10 violation).
+ * `.txt{flex:1;min-width:0}` and `.line`'s `text-overflow:ellipsis` below
+ * degrade gracefully once the class-collision bug above them is fixed (see
+ * `.vox .txt`); only this outer rule was pinning the box rigid. Deliberately
+ * NO flex-grow: grow is resolved before `.tabs`'s auto-margin centering, so
+ * `flex:1 1 368px` (an earlier version of this fix) let `.vox` swallow all
+ * positive free space at wide viewports (736px @1920, 1376px @2560) while
+ * starving `.tabs{margin-left:auto;margin-right:auto}` of any room to
+ * center — `0 1 368px` keeps 368px as the preferred/default size (matching
+ * the mockup) and never grows past it. `VoxStrip.test.tsx`'s standalone
+ * renders (outside a flex container) resolve `flex-basis` as `width:auto`,
+ * not 368px — `flex-basis` only sizes a box once it participates in a flex
+ * layout, so that test file pins `flexBasis:"368px"` on the computed style
+ * directly, not a rendered pixel width. `min-width:220px` keeps the face/wave/mute plus a legible sliver
+ * of label+line even when squeezed. No separate `width` declaration — in a
+ * flex row `flex-basis` (the `368px` in `flex:0 1 368px`) is what actually
+ * sizes the box; a same-value `width` alongside it is dead weight that reads
+ * as authoritative to an editor but has no effect, so it isn't here. */
+.vox{display:flex;align-items:center;gap:9px;padding:4px 4px 4px 5px;
+  border:1px solid var(--line);background:rgba(108,200,255,.045);
+  flex:0 1 368px;min-width:220px;position:relative;transition:.28s var(--ease)}
+.vox:hover{border-color:rgba(108,200,255,.34);background:rgba(108,200,255,.075)}
+
+/* the announcer's face — same hexagon clip as the brand sigil so it reads
+   as chrome furniture, not a roster hero (who use rounded rects) */
+.vox .face{width:34px;height:34px;flex:0 0 34px;position:relative;overflow:hidden;
+  clip-path:polygon(50% 0,100% 25%,100% 75%,50% 100%,0 75%,0 25%);
+  background:#0a0f1a}
+.vox .face img{width:100%;height:100%;object-fit:cover;
+  filter:grayscale(.42) brightness(.86) contrast(1.06);transition:filter .3s var(--ease)}
+/* eye bloom overlay — sits over the mask's eyes, lit only while speaking */
+.vox .face .eyes{position:absolute;inset:0;opacity:0;transition:opacity .18s;
+  background:radial-gradient(ellipse 42% 12% at 50% 44%,rgba(140,220,255,.95),transparent 70%)}
+
+.vox .txt{flex:1;min-width:0}
+.vox .lab{display:flex;align-items:center;gap:6px;font-size:8.5px;letter-spacing:.26em;
+  text-transform:uppercase;color:var(--faint);font-weight:700}
+.vox .lab .state{color:var(--vox)}
+.vox .line{font-family:var(--mono);font-size:11px;color:var(--ink2);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:1px}
+
+/* live waveform — 5 bars, animate only while speaking. Scoped under .vox
+   (unlike the mockup, where the whole document is the strip) so a future
+   component using class="wave" doesn't silently inherit this sizing/color. */
+.vox .wave{display:flex;align-items:flex-end;gap:2px;height:14px;width:22px;flex:0 0 22px}
+.vox .wave i{flex:1;background:var(--vox);height:2px;opacity:.25;border-radius:1px}
+/* `.wave` is a real <button> (review finding, Task 16 — a keyboard/AT path
+ * to open the Voice Log), so it needs the same focus-visible convention as
+ * every other interactive control (`.tab:focus-visible` etc.); the global
+ * `button{...}` reset (theme.css:48) already strips the browser chrome. */
+.vox .wave:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+
+.vox .mute{width:26px;height:26px;flex:0 0 26px;display:grid;place-items:center;
+  color:var(--faint);border:1px solid transparent}
+.vox .mute:hover{color:var(--ink);border-color:var(--line2)}
+.vox .mute:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.vox .mute svg{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:1.7;
+  stroke-linecap:round;stroke-linejoin:round}
+.vox .mute .off{display:none}
+.vox[data-muted="true"] .mute .on{display:none}
+.vox[data-muted="true"] .mute .off{display:block}
+.vox[data-muted="true"] .mute{color:var(--warn)}
+
+/* ---- states ------------------------------------------------------- */
+.vox[data-state="speaking"]{border-color:rgba(108,200,255,.55);
+  background:rgba(108,200,255,.1);box-shadow:0 0 26px -8px var(--vox)}
+.vox[data-state="speaking"] .face img{filter:grayscale(0) brightness(1.05) contrast(1.08)}
+.vox[data-state="speaking"] .face .eyes{opacity:1;animation:vox-eyepulse 1.1s ease-in-out infinite}
+.vox[data-state="speaking"] .line{color:var(--ink)}
+.vox[data-state="speaking"] .wave i{animation:vox-bar .9s ease-in-out infinite;opacity:1}
+.vox[data-state="speaking"] .wave i:nth-child(1){animation-delay:0s}
+.vox[data-state="speaking"] .wave i:nth-child(2){animation-delay:.12s}
+.vox[data-state="speaking"] .wave i:nth-child(3){animation-delay:.24s}
+.vox[data-state="speaking"] .wave i:nth-child(4){animation-delay:.36s}
+.vox[data-state="speaking"] .wave i:nth-child(5){animation-delay:.48s}
+/* Named vox-* rather than the mockup's bare `bar`/`eyepulse` — this is a
+   shared stylesheet (theme.css), and an unscoped `@keyframes bar` is a
+   collision-prone name a later component could redefine, silently retargeting
+   this animation to someone else's curve. Zero visual diff from the mockup. */
+@keyframes vox-bar{0%,100%{height:2px}50%{height:14px}}
+@keyframes vox-eyepulse{0%,100%{opacity:.55}50%{opacity:1}}
+
+.vox[data-state="muted"]{opacity:.62}
+.vox[data-state="muted"] .face img{filter:grayscale(1) brightness(.45)}
+.vox[data-state="muted"] .lab .state{color:var(--warn)}
+.vox[data-state="muted"] .mute{color:var(--warn)}
+
+.vox[data-state="offline"]{opacity:.4}
+.vox[data-state="offline"] .face img{filter:grayscale(1) brightness(.35)}
+.vox[data-state="offline"] .lab .state{color:var(--ghost)}
+
+/* reduced motion: the strip still shows state, nothing animates */
+@media (prefers-reduced-motion:reduce){
+  .vox[data-state="speaking"] .wave i,
+  .vox[data-state="speaking"] .face .eyes{animation:none}
+  .vox[data-state="speaking"] .wave i{height:8px}
+}
+
+/* ---- narrow-window collapse (VOX-N10) -----------------------------
+ * MEASURED live in Chrome at Task 17's smoke, not inferred from a harness:
+ * `.head` is a flex row whose hard floor is
+ *   brand 220 + tabs 627 + vox 220 + hud 220 + 3x22 gap + 44 padding = 1397px.
+ * Above that everything fits (1440 leaves 43px of slack). Below it the row
+ * cannot shrink any further, so the surplus is clipped by `body{overflow:
+ * hidden}` and the right edge — the Mission Clock in `.hud` — is cut off.
+ * Since the pre-VOX floor was 1155px, the strip is what pushed the shell
+ * past 1280.
+ *
+ * The degrade is scoped ENTIRELY to `.vox`. No rule below touches `.brand`,
+ * `.tabs` or `.hud` — chrome VOX does not own, and the exact scope a prior
+ * attempt was reverted for (4e2f83b).
+ *
+ * What collapses is the `.txt` block ENTIRELY — not just the utterance
+ * `.line`. Hiding the line alone frees NOTHING: `.txt`'s own floor (the
+ * "VOX <state>" label) is what pins the strip at 220px in the first place.
+ * Visually collapsing it takes the strip to ~118px (face 34 + wave 22 +
+ * mute 26 + 3x9 gap + 9 padding), so `.head`'s floor falls 1397 -> ~1295 and
+ * a half-screen ~1370px window fits with room to spare.
+ *
+ * `.txt` is visually hidden below with the classic clip technique
+ * (`position:absolute` + 1x1px + `clip:rect(0,0,0,0)`), NOT `display:none`
+ * (MUST-FIX 4, whole-branch review, 2026-07-20): `display:none` removes an
+ * element from the accessibility tree, and `.line` (the utterance) inside
+ * `.txt` is the `aria-live="polite"` region the announcer's sound-off/
+ * screen-reader path (VOX-N08) depends on — hidden that way, an alert onset
+ * below this breakpoint produced audible speech and a Voice Log row but
+ * nothing at all for a screen-reader user, silently regressing VOX-N08. The
+ * layout math above is UNCHANGED by this: `position:absolute` takes an
+ * element out of normal flow entirely, so — like `display:none` — it is not
+ * sized as a flex item at all and costs `.head`'s row zero width.
+ *
+ * `.wave` deliberately STAYS: it is no longer decoration but the focusable
+ * <button> that opens the Voice Log (the keyboard/AT path added in Task 16's
+ * review fix). Hiding it would delete the only non-mouse route to the log at
+ * exactly the widths where the strip's text is gone and the log matters
+ * most. `.mute` stays for D4 — mute reachable from every view.
+ *
+ * Nothing is lost, only relocated: the state word and the last utterance
+ * remain in the `title` tooltip OUTSIDE OFFLINE (`VoxStrip.tsx`'s `title`,
+ * which reads `VOX <STATE> — <last utterance>` there — round-2 finding: an
+ * earlier version of this sentence claimed this held in every state; in
+ * OFFLINE the same tooltip instead reads `VOX offline — <failure reason>`,
+ * the reason being the more useful payload at that moment, not the last
+ * utterance) and, in every state including OFFLINE, in the Voice Log; the
+ * aria-live `.line` region keeps announcing to a screen reader even
+ * while visually hidden (see above); and the face still carries state
+ * through the existing `[data-state]` styling (speaking: blue glow +
+ * pulsing eyes; muted: dimmed + warn tint; offline: faded). Above the
+ * threshold the full strip returns on its own — no state, no toggle.
+ *
+ * jsdom has no `matchMedia`, so nothing in the suite can pin this media
+ * query itself or the resulting layout width — `VoxStrip.test.tsx` instead
+ * pins the `title` string's content directly (state + last utterance, not a
+ * static caption), which is the part of this fix that IS reachable from
+ * jsdom. What WAS done for the layout claims above: the shipped CSS was
+ * measured through same-origin iframes, which give a media query a genuine
+ * viewport, at 1600/1440/1401/1372/1300/1280/1200 — `.head`'s floor drops
+ * 1397 -> 1302 and the Mission Clock stays visible down to 1280 (it clips
+ * again by 1200). A Chrome tab could not be used directly: page zoom
+ * reported `innerWidth` 1725 for a 1372px window, so no viewport media
+ * query fired. The clip-vs-display:none swap was not re-measured live in a
+ * browser after the MUST-FIX 4 change — it is the standard, widely-used
+ * visually-hidden idiom and changes no sized property `.head`'s floor
+ * depends on, but flag it as unverified in a real WKWebView alongside the
+ * NOT-yet-done item below.
+ * NOT yet done: validation in the native Tauri WKWebView. `cargo run` yields
+ * a bare binary rather than a bundled .app, and the tauri CLI is not
+ * installed here, so the native pass is still outstanding — low risk for a
+ * `max-width` query over flexbox, but not zero. */
+@media (max-width:1400px){
+  .vox{flex:0 0 auto;min-width:0}
+  .vox .txt{
+    position:absolute;width:1px;height:1px;padding:0;margin:-1px;
+    overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0
+  }
+}
+/* Second step. Measured: the first step alone lands `.head` at 1288px, which
+ * still overruns a 1280 window by 8px. Tightening the strip's own internal
+ * gap (9px -> 4px, x3) reclaims 15px and clears it — without touching the
+ * face, the log button or mute, and without reaching outside `.vox`. */
+@media (max-width:1300px){
+  .vox{gap:4px}
+}
+
+/* ---- THE VOICE LOG panel (new in P3d, Task 15) --------------------
+ * Ported verbatim from gui/design/vox-strip.html's `.panel`/`.bg`/`.inner`/
+ * `.ph`/`.log`/`.row`, namespaced under `.voicelog` — `.panel` is already used
+ * by the HUD's overview/inspector rail (`.hudview .panel`), so an unscoped
+ * port here would silently retarget that chrome instead of adding new chrome. */
+.voicelog.panel{border:1px solid var(--line);background:var(--panel);position:relative;overflow:hidden}
+.voicelog .bg{position:absolute;inset:0;background-size:cover;background-position:center 38%;
+  opacity:.3;filter:saturate(.75)}
+.voicelog .bg::after{content:"";position:absolute;inset:0;
+  background:linear-gradient(180deg,rgba(5,7,13,.42),rgba(5,7,13,.9))}
+.voicelog .inner{position:relative;padding:16px 18px}
+.voicelog .ph{display:flex;align-items:center;gap:10px;margin-bottom:12px}
+.voicelog .ph h2{font-size:11px;letter-spacing:.28em;text-transform:uppercase;color:var(--ink);font-weight:800}
+.voicelog .ph .cnt{font-family:var(--mono);font-size:10px;color:var(--faint);margin-left:auto}
+
+.voicelog .log{display:flex;flex-direction:column;gap:1px;max-height:330px;overflow:auto}
+.voicelog .row{display:grid;grid-template-columns:56px 108px 1fr;gap:10px;align-items:baseline;
+  padding:6px 8px;border-left:2px solid transparent;font-size:12px}
+.voicelog .row:hover{background:rgba(148,163,184,.05)}
+.voicelog .row .t{font-family:var(--mono);font-size:10px;color:var(--ghost)}
+.voicelog .row .v{font-size:9px;font-weight:800;letter-spacing:.14em;text-transform:uppercase}
+.voicelog .row .u{font-family:var(--mono);color:var(--ink2)}
+.voicelog .row[data-sev="danger"]{border-left-color:var(--danger)}
+.voicelog .row[data-sev="danger"] .v{color:var(--danger)}
+.voicelog .row[data-sev="warn"]{border-left-color:var(--warn)}
+.voicelog .row[data-sev="warn"] .v{color:var(--warn)}
+.voicelog .row[data-sev="ok"]{border-left-color:var(--ok)}
+.voicelog .row[data-sev="ok"] .v{color:var(--ok)}
+.voicelog .row.suppressed{opacity:.42}
+/* `.failed` (Task 16 review fix, VOX-N03): a row logged as spoken whose
+ * matching `announce_done` later reported an error — agent-voice attempted
+ * playback and it failed, so despite the row's timestamp/verb this was never
+ * actually heard. Same dimmed treatment as `.suppressed`, distinct class:
+ * "the gate chose not to speak" and "it tried and failed" are different
+ * facts and neither should read as the other. */
+.voicelog .row.failed{opacity:.42}
+.voicelog .row.suppressed .u,.voicelog .row.failed .u{text-decoration:line-through;
+  text-decoration-color:rgba(148,163,184,.5)}
+.voicelog .row .why{font-family:var(--mono);font-size:9px;color:var(--ghost);letter-spacing:.04em}
+
+/* empty state — same idiom as `.ledger .empty` (theme.css) so an empty Voice
+   Log reads as chrome, not a layout bug. */
+.voicelog .empty{font-size:11px;color:var(--faint);font-style:italic;padding:4px 2px}
+
+/* close affordance — same idiom as `.hudview .iclose` / `.loadout-editor .dh
+   .close` so every dismissible panel in the app closes the same way. */
+.voicelog .close{margin-left:8px;font-family:var(--mono);font-size:11px;color:var(--dim);
+  padding:4px 8px;border:1px solid var(--line2)}
+.voicelog .close:hover{color:var(--ink);border-color:var(--accent)}
+.voicelog .close:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+
+/* Voice Log popover — anchored under the VOX strip in the header chrome. */
+.voxlog-pop{position:absolute;top:100%;right:22px;z-index:40;width:min(560px,calc(100vw - 44px))}

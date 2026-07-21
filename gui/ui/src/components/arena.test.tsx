@@ -48,8 +48,8 @@ describe("arena", () => {
 
   it("chronicle maps kinds to verbs", () => {
     const feed: FeedItem[] = [
-      { id: 1, ts: arena.now - 3000, ago: "3s", kind: "task_done", verb: "MISSION COMPLETE", color_class: "v-green", agent: "worker-1", detail: "wire the watcher → done" },
-      { id: 2, ts: arena.now - 22000, ago: "22s", kind: "task_fail", verb: "FAILED", color_class: "v-red", agent: "coder-1", detail: "cargo test failed" },
+      { id: 1, ts: arena.now - 3000, ago: "3s", kind: "task_done", verb: "MISSION COMPLETE", color_class: "v-green", agent: "worker-1", detail: "wire the watcher → done", task_id: null },
+      { id: 2, ts: arena.now - 22000, ago: "22s", kind: "task_fail", verb: "FAILED", color_class: "v-red", agent: "coder-1", detail: "cargo test failed", task_id: null },
     ];
     useGui.getState().appendEvents(feed);
     render(<Chronicle />);

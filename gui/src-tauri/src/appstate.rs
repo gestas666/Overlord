@@ -18,6 +18,13 @@ pub struct AppPrefs {
     /// Configured path to the `drover` CLI (N06 binary resolver). None = scan PATH.
     #[serde(default)]
     pub drover_path: Option<String>,
+    /// VOX announcer mute (spec VOX-F07 / D9). GUI-local; default unmuted.
+    #[serde(default)]
+    pub announcer_muted: bool,
+    /// Configured path to the `agent-voice` CLI (VOX-N06). None = scan PATH
+    /// then `$HOME/.local/bin`.
+    #[serde(default)]
+    pub agent_voice_path: Option<String>,
 }
 
 fn prefs_path(dir: &Path) -> std::path::PathBuf {
@@ -97,5 +104,39 @@ mod tests {
         assert_eq!(load_prefs(&dir).selected.as_deref(), Some("coder-1"));
         // it lives in the app-data json, never touching a herd db
         assert!(dir.join("prefs.json").exists());
+    }
+
+    #[test]
+    fn announcer_mute_defaults_to_unmuted_and_round_trips() {
+        // VOX-F07 / D9: default unmuted (an announcer muted by default is one
+        // nobody discovers); the value is GUI-local, never herd.db.
+        let dir = tmp();
+        assert!(!load_prefs(&dir).announcer_muted, "default must be unmuted");
+
+        let mut prefs = load_prefs(&dir);
+        prefs.announcer_muted = true;
+        prefs.agent_voice_path = Some("/opt/agent-voice".into());
+        save_prefs(&dir, &prefs);
+
+        let back = load_prefs(&dir);
+        assert!(back.announcer_muted);
+        assert_eq!(back.agent_voice_path.as_deref(), Some("/opt/agent-voice"));
+    }
+
+    #[test]
+    fn prefs_written_before_p3d_still_load() {
+        // Both new fields are #[serde(default)] — an old prefs.json must not
+        // become unreadable and reset the user's recents.
+        let dir = tmp();
+        std::fs::write(
+            dir.join("prefs.json"),
+            r#"{"recents":["/tmp/ws"],"last":"/tmp/ws","selected":"coder-1"}"#,
+        )
+        .unwrap();
+        let p = load_prefs(&dir);
+        assert_eq!(p.recents, vec!["/tmp/ws".to_string()]);
+        assert_eq!(p.selected.as_deref(), Some("coder-1"));
+        assert!(!p.announcer_muted);
+        assert!(p.agent_voice_path.is_none());
     }
 }
