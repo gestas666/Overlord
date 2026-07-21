@@ -75,12 +75,14 @@ may route the operator past him to an individual agent.
 |---|----------|-----------|
 | **D1** | **The backlog is a file — `.drover/backlog.yml` — never a table in `herd.db`.** | `drover clean` removes `herd.db`, `-wal` and `-shm` unconditionally (`main.rs:1721`). A backlog in the DB would evaporate at exactly the moment the operator tidies up, which is the opposite of "outlives a mission". Config files under `.drover/` already survive `clean` and already carry authored intent (`teams/`, `loadouts/`, `roles/`, `drover.yml`). The file is also hand-editable, and a file is what P3c's in-proc config-writer pathway (`teams::save_team`, `loadout::save`) already knows how to write — so P4c's GUI can edit the backlog **without** the observer ever opening a writable DB handle, preserving `DECK-N01`/`VOX-N01`. |
 | **D2** | **An item is `id · title · body · mode · status · created_by · created_at` (+ `result`/`completed_at` on completion).** `body` is the plan text at whatever rigor the operator brought; `mode` is the existing `plan`/`create` goal mode. **No dependencies, no risk tier, no assignee.** | Those three fields are the compiler's output, not the operator's input. Adding them now would mean either fabricating values or carrying dead fields — the P3d `Persona::voice` mistake, which cost a deletion task one slice later. `ensure_column`-style additive growth has been cheap three slices running (P3b/P3c/P3d), so per Albert's standing rule they defer. |
+| **D2a** | **The title becomes the goal; the body becomes the brief.** Starting an item sets `store.goal` to the item's **`title`** and delivers the **`body`** as an extra block in the orchestrator's briefing message — never as the goal string. | `goal` is a **display field**, not merely a prompt: it renders into a single-line TUI `Paragraph` (`tui/mod.rs:447-470`) and into the GUI objective bar (`dto.rs:524`), which carries Albert's standing "all text always fits its box" condition (`DECK-D11`, `VOX-D10`). A several-hundred-line plan body written into `goal` would clip the dash, break the objective bar, and be re-sent verbatim on every re-brief (`up`, respawn). Splitting keeps the display honest at any body length and costs one optional parameter on `set_goal_and_brief`. |
 | **D3** | **The advance trigger is the orchestrator's own `drover goal done`.** When the active item's goal is stamped `goal_done_at`, the item is recorded done — with `goal_summary` as its `result` — and the next pending item is started via the **existing** `herd::set_goal_and_brief`. | It is the only completion signal drover already has, the orchestrator already emits it, the tick already prods for it when work settles (`herd.rs:331-361`), and `set_goal_and_brief` already clears the done markers and re-briefs in one call. It also satisfies Albert's "through the orchestrator" constraint literally: the herd advances because the orchestrator declared the work finished, not because a timer fired. |
 | **D4** | **Two steering modes — `auto` (default) and `manual` — resolved as `meta["backlog_mode"]` → `config.backlog.mode` → `"auto"`, evaluated fresh every tick.** `manual` advances only on an explicit `drover backlog next`. | Albert chose auto-feed as his default but required the stricter mode be *selectable per project or per ad-hoc run*, because some work "may produce mockups to check or just need more overview". Meta-over-config gives a per-run override that dies with the herd (correct: `clean` drops it), matching the established `META_TEAM` precedent. Re-reading per tick means `drover backlog mode` takes effect without a restart. |
 | **D5** | **The backlog never hijacks a goal it did not set.** If a goal is live and not `done`, and no backlog item is `active`, the pass is a no-op. | `drover plan|create` typed by hand must keep working untouched. A backlog that stomped a hand-set objective the moment it was typed would be a bug of exactly the class Albert's steering constraint exists to prevent. |
 | **D6** | **The human is an addressable party, and this comes forward into P4a.** New message kind `question`; `drover ask "<text>"` sends agent→supervisor; `drover inbox` lists unanswered questions; `drover reply <id> "<text>"` answers, threaded through the existing `messages.reply_to` column and marking the question read. | Half already exists — `SUPERVISOR_ID = "drover"` is a genuinely registered agent (`herd.rs:18,26-38`) and `drover prompt` already carries steering *to* the orchestrator (`herd.rs:92-108`). What is missing is the return path: the orchestrator has no way to ask anything and no place for an answer to land. This is the one deferral candidate that failed Albert's "+EV and a nightmare to retrofit" test — P4b's clarification round would otherwise have to rewire every dispatch path P4a just built. The Q&A *experience* still defers; only addressability comes forward. |
 | **D7** | **An asked question is logged as an event (`question_asked`), and an answer as `question_answered`.** | The `events` table is already the GUI's chronicle feed (`FeedItemDto`) and already the telemetry export stream. Logging the event means a question is visible in the shipped HUD with **zero** GUI work in this slice, and is available to VOX and the deck when P4c wires them. A question nobody can see is worse than no question channel at all. |
-| **D8** | **Agents may add backlog items; the verb is the same verb.** Items carry `created_by`, land at the end of the queue, and their creation is logged. | Restricting `backlog add` to the operator would cost *more* code than allowing it, so Albert's defer-unless-nightmare rule does not apply — deferral here is a net addition of work. It also makes his stated "a bunch of research to find, flesh out and build the plan" case work end-to-end inside this slice: an item that says *research X and produce a plan* ends with the orchestrator adding the resulting plan as the next item. Runaway self-feeding is a real risk and is recorded in §13; the gated mode in P4b is its real answer. |
+| **D8** | **Agents may add backlog items — but an item whose `created_by` is not the operator lands `held`, never `pending`.** The verb is the same verb; only the arriving status differs. Creation is logged either way. Promotion is an explicit `drover backlog resume <id>`. | Restricting `backlog add` outright is not implementable today: drover has **no operator-vs-agent identity**. `drover send` takes `--from` as a plain argument (`main.rs:383-390`), and session tokens (`session.rs`) identify agents on selected verbs only — the operator has no identity at all, acting simply as `SUPERVISOR_ID`. So "operator-only" would mean inventing an identity mechanism, while allowing costs nothing. Landing agent-added items `held` gets the value without the hazard: the *research → produce a plan* loop still captures the plan as a real item, but a herd can never start work it wrote for itself while Albert is away. This is the direct application of his steering constraint, and it retires the runaway-self-feeding risk rather than merely documenting it. |
+| **D8a** | **`created_by` is self-declared and NOT verified.** `backlog add --as <agent>` records the caller's claim; with no flag the item is attributed to the operator (`drover`) and therefore lands `pending`. | Stated explicitly so no later slice mistakes provenance for authentication. It follows directly from the absent identity mechanism in D8, and it means D8's `held` rule is an **honest default, not a security boundary** — an agent that omits `--as` is recorded as the operator and its item will auto-start. The orchestrator's brief (BACK-F15) instructs agents to pass `--as`; enforcing it needs the identity work D8 declines, and belongs with P4b's gated mode if it ever matters. |
 | **D9** | **Writes are serialized by a lockfile and committed by atomic rename.** Read-modify-write happens under `.drover/locks/backlog.lock` (`std::fs` `create_new`, with a stale timeout); the file itself is written to a temp path and renamed. | Two writers genuinely exist — the herder tick (long-lived) and short-lived CLI verbs. A lost update would silently drop queued work, which is the single worst failure this feature can have. drover already locks this way for the herd loop (`main.rs:954-959`), but through `fs2`, which is **`cli`-feature-gated** (`Cargo.toml`: `cli = ["dep:clap", "dep:fs2"]`); `backlog.rs` is lib code called from `herd.rs`, so it must compile with no features at all. `create_new` is std, needs no dependency, and satisfies BACK-N08. |
 | **D10** | **Version → v0.9.0. Requirement prefix → `BACK-`** (F## functional / N## non-functional). | P3a v0.5.0 → P3b v0.6.0 → P3c v0.7.0 → P3d v0.8.0 → P4a v0.9.0; per-slice prefix like `HUD-`/`DECK-`/`VOX-`. |
 
@@ -97,9 +99,11 @@ Each is testable and traced to a `T-##` in §11.
   `util::short_task_id`), `title`, `body`, `mode` (`plan`|`create`, default `plan`), `status`
   (`pending`|`active`|`done`|`held`), `created_by` (agent id, or `drover` for the operator), and
   `created_at`. On completion it **shall** additionally carry `completed_at` and `result`.
-- **BACK-F03** — `drover backlog add "<title>"` **shall** append a `pending` item. The body **shall** come
-  from `--body <text>`, `--file <path>`, or stdin when neither is given; an empty body **shall** default to
-  the title. `--mode plan|create` **shall** set the item's goal mode.
+- **BACK-F03** — `drover backlog add "<title>"` **shall** append an item. The body **shall** come from
+  `--body <text>`, `--file <path>`, or stdin when neither is given; an empty body **shall** default to the
+  title. `--mode plan|create` **shall** set the item's goal mode. `--as <agent>` **shall** set
+  `created_by`, defaulting to `drover` (the operator). An item whose `created_by` is **not** `drover`
+  **shall** arrive with status `held`, not `pending` (D8); an operator item **shall** arrive `pending`.
 - **BACK-F04** — `drover backlog list [--json] [--all]` **shall** print the ordered backlog with id,
   status, mode, title and creator. Without `--all` it **shall** omit `done` items. `--json` **shall** emit
   **one JSON object per line**, matching the existing `task list --json` convention (`main.rs:1168-1171`
@@ -118,17 +122,23 @@ Each is testable and traced to a `T-##` in §11.
   `meta["goal_summary"]`, and logs `backlog_item_done`; then (b) if no item is `active` **and no goal is
   live-and-unfinished** (a goal exists whose `goal_done_at` is unset — the D5 / BACK-N03 guard), starts the
   first `pending` item — marking it `active`, logging `backlog_item_start`, and calling
-  `herd::set_goal_and_brief(store, workspace, &item.body, &item.mode)`. A goal that is set **and** already
-  stamped `goal_done_at` does **not** block a start: that is a finished hand-set objective, and taking the
-  next item is the intended behaviour.
+  `herd::set_goal_and_brief(store, workspace, &item.title, &item.mode, Some(&item.body))`, so the **title**
+  becomes the goal and the **body** is briefed (D2a). A goal that is set **and** already stamped
+  `goal_done_at` does **not** block a start: that is a finished hand-set objective, and taking the next
+  item is the intended behaviour. `held` items **shall** be skipped — only `pending` items start.
 - **BACK-F10** — `drover backlog next` **shall** perform exactly the same settle-then-start sequence as
   BACK-F09, once, regardless of mode — and **shall** report which item it started, or that there was
   nothing to start.
 - **BACK-F11** — `drover up` **shall** resume an interrupted mission: if an item is `active` and the store
-  has no goal set, `up` **shall** set the goal and mode from that item **in the same place it already
-  handles `opts.goal`** (`herd.rs:809-814`), so the existing stage-6 `brief_orchestrator` call
-  (`herd.rs:1030-1033`) delivers the brief — **no second brief, no new brief path**. An explicit
-  `up --goal` **shall** win over the resume; the resume **shall not** start a `pending` item.
+  has no goal set, `up` **shall** set the goal to that item's **title** and its mode **in the same place it
+  already handles `opts.goal`** (`herd.rs:809-814`), and stage 6 **shall** brief with that item's **body**
+  as the detail (BACK-F16) — **no second brief, no new brief path**. An explicit `up --goal` **shall** win
+  over the resume; the resume **shall not** start a `pending` item.
+- **BACK-F16** — `herd::brief_orchestrator` and `herd::set_goal_and_brief` **shall** each take an added
+  `detail: Option<&str>` parameter. When `Some`, the brief **shall** carry the detail as a clearly labelled
+  plan block after the existing goal/team/mode lines; when `None`, the composed brief **shall** be
+  **byte-identical to today's** — so `drover plan`, `drover create` and the TUI palette arms, which all
+  pass `None`, change behaviour not at all.
 - **BACK-F12** — `drover ask "<question>"` **shall** send a message of kind `question` from the calling
   agent to `SUPERVISOR_ID`, registering the supervisor first if needed, and **shall** log a
   `question_asked` event naming the asker.
@@ -138,8 +148,9 @@ Each is testable and traced to a `T-##` in §11.
   original sender with `reply_to` set to that message id, mark the question read, and log
   `question_answered`. It **shall** refuse an id that is not an unread message addressed to the supervisor.
 - **BACK-F15** — The orchestrator's brief (`herd::brief_orchestrator`) **shall** gain one line telling it
-  to use `drover ask` when genuinely blocked on something only the operator can decide, and — when the
-  goal came from a backlog item — one line naming that item.
+  to use `drover ask` when genuinely blocked on something only the operator can decide, one line naming
+  the backlog item when the goal came from one, and one line instructing agents to pass `--as <agent>`
+  when adding backlog items (D8a).
 
 ### Non-functional
 
@@ -193,8 +204,9 @@ in the chronicle. Albert runs `drover inbox`, sees the question, and answers wit
 
 **UC-5 — Research that produces the next plan.** An item reads *research the compiler approaches and come
 back with a plan*. The orchestrator does the work and runs
-`drover backlog add "Compiler: dependency extraction" --file plan.md`. The item lands `pending` with
-`created_by` set to the orchestrator. When the research item is closed out, the new plan starts next.
+`drover backlog add "Compiler: dependency extraction" --file plan.md --as orchestrator-1`. Because
+`created_by` is not the operator, the item lands **`held`** (D8) — captured and visible, but it will not
+start itself. Albert reads it with `backlog show`, then `drover backlog resume b-…` to queue it for real.
 
 **UC-6 — Tidy up and resume.** Albert runs `drover clean` (herd DB gone, worktrees pruned) and then
 `drover up`. `backlog.yml` is intact; the previously `active` item is re-briefed to the fresh
@@ -216,13 +228,14 @@ orchestrator, and the queue behind it is unchanged.
    2 stale agents / respawn          ├─ effective_mode(store, workspace)  ← one seam (N07)
    3 all-settled → prod orchestrator │    meta["backlog_mode"] → config.backlog.mode → "auto"
    4 momentum_pass                   ├─ settle: goal_done_at set → item.done, result = goal_summary
- → 5 backlog_pass          NEW       └─ start:  next pending → set_goal_and_brief(body, mode)
+ → 5 backlog_pass          NEW       └─ start:  next PENDING (held skipped)
+                                                → set_goal_and_brief(title, mode, Some(body))
                                                                         │
                                                                         ▼
-                                                        herd::set_goal_and_brief (EXISTING)
-                                                          store.set_goal / set_goal_mode
-                                                          clears goal_done_at + goal_summary
-                                                          brief_orchestrator → messages(system)
+                                                herd::set_goal_and_brief (EXISTING + detail param)
+                                                  store.set_goal(TITLE) / set_goal_mode
+                                                  clears goal_done_at + goal_summary
+                                                  brief_orchestrator(detail = BODY) → messages(system)
                                                                         │
                                                                         ▼
                                                                   ORCHESTRATOR
@@ -239,8 +252,9 @@ orchestrator, and the queue behind it is unchanged.
 ```
 
 **Placement.** A new `src/backlog.rs` owns the file model, load/save, and the pure ordering/status
-transitions. `herd.rs` gains `backlog_pass` (step 5 of `tick`) plus `effective_mode`, and calls into
-`backlog.rs` — the same shape as `momentum_pass` calling into `store`. `main.rs` gains the `backlog`
+transitions. `herd.rs` gains `backlog_pass` (step 5 of `tick`) plus `effective_mode`, the `detail`
+parameter on `brief_orchestrator`/`set_goal_and_brief` (BACK-F16), and the `up` resume branch — calling
+into `backlog.rs` the same way `momentum_pass` calls into `store`. `main.rs` gains the `backlog`
 subcommand group and the three channel verbs. `config.rs` gains a `BacklogConfig` stanza. `store.rs`
 gains `KIND_QUESTION` and a `questions_for_supervisor()` query. **`tasks`, task claiming, leases,
 review and the whole `gui/` crate are untouched.**
@@ -278,7 +292,7 @@ items:
   - id: b-x22p0d
     title: Wire the review→stdin loop
     mode: plan
-    status: pending
+    status: held           # agent-created (D8) — will not start until `backlog resume`
     created_by: orchestrator-1
     created_at: 1753000900000
     body: |
@@ -331,7 +345,7 @@ Security-relevant properties, all of which follow existing precedent:
 ## 10. Command surface (new — additive, backward-compatible)
 
 ```
-drover backlog add "<title>" [--body <text> | --file <path>] [--mode plan|create]
+drover backlog add "<title>" [--body <text> | --file <path>] [--mode plan|create] [--as <agent>]
 drover backlog list [--json] [--all]
 drover backlog show <id>
 drover backlog rm <id>
@@ -360,22 +374,25 @@ Unit tests live beside their modules (`backlog.rs`, `herd.rs`, `store.rs`) using
 | T-01 | BACK-F01, N01 | Round-trip a backlog through `save`/`load`; assert the file exists at `.drover/backlog.yml` and that no backlog row appears in any `herd.db` table. |
 | T-02 | BACK-F02, N10 | Item id shape (`b-` + 6 base36); a file with duplicate ids fails to load. |
 | T-03 | BACK-F03 | `add` with `--body`, with `--file`, and with neither (title becomes body); `--mode` honoured; item appends at the end. |
+| T-03b | BACK-F03, D8, D8a | `add` with no `--as` → `created_by == "drover"` and status `pending`; `add --as orchestrator-1` → `created_by` recorded and status **`held`**. |
 | T-04 | BACK-F04, F05 | `list` hides `done` without `--all`; `--json` parses and carries every field; `show` prints the full body and the result when done. |
 | T-05 | BACK-F06 | `move` reorders; `hold`/`resume` flip status; `rm` deletes; all four refuse the `active` item where specified. |
 | T-06 | BACK-F07, F08, N07 | `effective_mode` resolves meta → config → default, in that order; `backlog mode` writes meta, `--project` writes config; `status` names the source it used. |
-| T-07 | BACK-F09 | Tick with an active item and `goal_done_at` set → item done, `result` == `goal_summary`, next pending becomes active, goal and mode set from its body, `goal_done_at` cleared. |
+| T-07 | BACK-F09, D2a | Tick with an active item and `goal_done_at` set → item done, `result` == `goal_summary`, next pending becomes active, **`store.goal()` equals that item's `title` — never its `body`** — mode set from the item, `goal_done_at` cleared. |
+| T-07b | BACK-F09, D8 | Tick in `auto` mode where the only non-done items are `held` → nothing starts; flipping one to `pending` via `backlog resume` starts it on the next tick. |
+| T-07c | BACK-F16 | `brief_orchestrator(.., None)` composes a brief byte-identical to the pre-P4a text (pinned against a literal); with `Some(body)` the same brief plus a labelled plan block containing the body verbatim. |
 | T-08 | BACK-F09 | Tick with an active item and **no** `goal_done_at` → no change at all. |
 | T-09 | BACK-N03, D5 | Tick with a live non-done goal and **no** active item → pass is a no-op; the goal is not overwritten. |
 | T-10 | BACK-F09, D4 | Tick in `manual` mode with a pending item and an idle herd → nothing starts. |
 | T-11 | BACK-F10 | `backlog next` in `manual` mode settles and starts exactly one item, and reports which. |
-| T-12 | BACK-F11, N09 | Backlog with an `active` item + a store with no goal → `up` sets the goal/mode from that item (not from the next `pending` one), and exactly one brief is sent; with `--goal` also supplied, the explicit goal wins and the active item is left alone. |
+| T-12 | BACK-F11, N09, D2a | Backlog with an `active` item + a store with no goal → `up` sets the goal to that item's **title** (not the next `pending` item's, not the body), and exactly one brief is sent carrying the body; with `--goal` also supplied, the explicit goal wins and the active item is left alone. |
 | T-13 | BACK-N02 | A workspace with no `backlog.yml`: tick returns no backlog actions and the store's goal is unchanged. |
 | T-14 | BACK-N04, N06 | Malformed YAML → `load` errors naming the file; the tick returns an action string, does not panic, and the file is byte-identical afterwards. |
 | T-15 | BACK-N05 | Concurrent save from two threads leaves a parseable file containing both writers' items (lock serializes); a simulated mid-write abort leaves the prior file intact. |
 | T-16 | BACK-F12, D7 | `ask` registers the supervisor if needed, writes a `question`-kind message to `drover`, and logs `question_asked` naming the asker. |
 | T-17 | BACK-F13 | `inbox` lists only unread messages addressed to the supervisor, and `--json` parses. |
 | T-18 | BACK-F14 | `reply` threads via `reply_to`, marks the question read, logs `question_answered`, and refuses (a) an unknown id, (b) a message not addressed to the supervisor, (c) an already-read one. |
-| T-19 | BACK-F15 | `brief_orchestrator` includes the `drover ask` line, and names the backlog item when the goal came from one. |
+| T-19 | BACK-F15 | `brief_orchestrator` includes the `drover ask` line and the `--as <agent>` instruction, and names the backlog item when the goal came from one. |
 | T-20 | BACK-N08 | `cargo build --no-default-features --features cli,tui` links; `Cargo.toml` dependency list is unchanged. |
 | T-21 | BACK-F01, N09 | End-to-end: seed a backlog, run `clean`, assert `backlog.yml` is byte-identical and still loads. |
 | T-22 | — | Joined gate: `cargo test`, `clippy --all-targets -D warnings`, `cargo fmt --check`, lean build — all green, plus `./gate.sh`. |
@@ -385,7 +402,7 @@ Unit tests live beside their modules (`backlog.rs`, `herd.rs`, `store.rs`) using
 | File | Change |
 |---|---|
 | `src/backlog.rs` | **New.** `Item`, `Status`, `Backlog`, `load`, `save` (lock + atomic rename), `add`, `remove`, `move_to`, `set_status`, `next_pending`, `active`, `settle_active`. Pure model + IO; knows nothing about `Store` or `Herder`. |
-| `src/herd.rs` | `backlog_pass` (tick step 5), `effective_mode`, resume branch in `up`, one added line in `brief_orchestrator`. |
+| `src/herd.rs` | `backlog_pass` (tick step 5), `effective_mode`, the `up` resume branch, the `detail: Option<&str>` parameter threaded through `brief_orchestrator`/`set_goal_and_brief` (BACK-F16, existing callers pass `None`), and the added brief lines (BACK-F15). |
 | `src/store.rs` | `KIND_QUESTION`, `questions_for_supervisor()`, `mark_read(id)` if not already present. |
 | `src/config.rs` | `BacklogConfig { mode }` + a `backlog` field on `MainConfig`, defaulted and documented in the starter `drover.yml`. |
 | `src/main.rs` | `Backlog` subcommand group + `Ask`/`Inbox`/`Reply` verbs and their `cmd_*` impls. |
@@ -395,10 +412,12 @@ Unit tests live beside their modules (`backlog.rs`, `herd.rs`, `store.rs`) using
 
 ## 13. Open risks
 
-1. **Runaway self-feeding (D8).** An orchestrator that adds items faster than it completes them turns the
-   backlog into a perpetual-motion machine. P4a's mitigations are visibility (`created_by`, a logged event,
-   `backlog list`) and the operator's `hold`/`rm`. The real answer is P4b's gated mode. If this bites
-   before P4b, the cheapest patch is a cap on `pending` items created by non-operator agents.
+1. **Runaway self-feeding — largely retired by D8, with one honest hole.** Agent-added items land `held`,
+   so a herd cannot start work it wrote for itself. The hole is D8a: `created_by` is self-declared, so an
+   agent that omits `--as` is recorded as the operator and its item lands `pending` and will auto-start.
+   The brief instructs agents to pass the flag (BACK-F15) and every creation is logged, so the failure is
+   visible after the fact — but it is a convention, not a boundary. Closing it needs the operator-vs-agent
+   identity drover lacks; that belongs with P4b's gated mode.
 2. **A question nobody sees.** D7 puts questions in the event feed, which the shipped HUD renders — but
    Albert lives in the GUI, and P4a adds no deck surface. Until P4c, a question is discoverable via
    `drover inbox` and the chronicle, and nothing blocks on it. If that proves too quiet in practice, the
@@ -411,10 +430,12 @@ Unit tests live beside their modules (`backlog.rs`, `herd.rs`, `store.rs`) using
 4. **The backlog is unversioned.** `.drover/` is gitignored, so the work list does not travel with a
    clone and is lost with the working copy. Albert considered versioning it and chose not to for this
    slice. Un-ignoring `.drover/backlog.yml` is a one-line `.gitignore` negation whenever he wants it.
-5. **Body-as-goal is lossy for large plans.** An item body of several hundred lines becomes a goal string
-   and a brief message. Today's goals are one-liners, so long bodies are untested territory — the brief
-   may be unwieldy in an agent's context. P4b's compiler is the structural answer; if it hurts sooner,
-   the interim is to brief a path reference rather than the full text.
+5. **Large bodies still make a large brief** (much reduced by D2a). The display problem is gone — the goal
+   is now the one-line title, so the dash and the objective bar are safe at any body length. What remains
+   is that a several-hundred-line body is delivered as one briefing message and re-delivered on every
+   re-brief (`up`, respawn), which is untested territory for an agent's context. P4b's compiler is the
+   structural answer; the cheap interim, if it hurts sooner, is to brief a path reference instead of the
+   full text.
 6. **`manual` mode and the settle-prod overlap.** In `manual` mode a settled herd will keep being nagged
    by step 3 to close the goal out, then sit idle until `backlog next`. That is correct but may read as
    noise; if so, suppressing the prod once the item is already `done` is a small follow-up.
