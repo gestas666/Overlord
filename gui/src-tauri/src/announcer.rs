@@ -2264,4 +2264,42 @@ mod tests {
             spoken.utterance
         );
     }
+
+    #[test]
+    fn utterances_are_pinned_for_every_spoken_kind() {
+        // VOX-N03: speech is user-visible content, so it is pinned exactly like
+        // every other rendered value. A wording change must be a deliberate
+        // edit here, not a silent drift.
+        //
+        // `primed(&mut a)` first: an unprimed `Announcer::new()` silently
+        // adopts whatever is in the FIRST snapshot it sees as baseline
+        // (VOX-F02c) and returns no candidates for it — see
+        // `the_first_observation_after_construction_primes_silently` above.
+        // Without this, the assertion below would compare against `[]`
+        // regardless of wording, which would falsely look like an
+        // `alert_verb` regression. This is unrelated to the lease
+        // expiring-vs-expired correction — do not read it as one.
+        let mut a = Announcer::new();
+        primed(&mut a);
+        let mut arena = crate::dto::test_support::empty_arena();
+        arena.roster = vec![]; // no roster → callsign falls back to the id
+        arena.alerts = vec![
+            alert("coder-1", "lease", "warn"),
+            alert("worker-2", "down", "danger"),
+            alert("overlord", "loop", "warn"),
+        ];
+        let said: Vec<String> = a
+            .observe_snapshot(&arena, std::time::Instant::now())
+            .iter()
+            .map(compose)
+            .collect();
+        assert_eq!(
+            said,
+            vec![
+                "coder-1. Lease expiring.".to_string(),
+                "worker-2. Agent down.".to_string(),
+                "overlord. Loop guard.".to_string(),
+            ]
+        );
+    }
 }
