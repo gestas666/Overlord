@@ -87,11 +87,18 @@ pub struct EventRecord {
 #[derive(Debug)]
 pub struct Store {
     conn: Connection,
-    /// Whether `messages.answered_at` (BACK-F13a) exists in THIS file.
-    /// Always true through `Store::open`, which migrates it in. False for a
-    /// herd.db last written by a pre-0.9.0 drover and opened through
-    /// `open_read_only`, which never migrates (GUI-N01) — see
+    /// Whether `messages.answered_at` (BACK-F13a) existed in this file **at the
+    /// moment this handle was opened**. Always true through `Store::open`, which
+    /// migrates it in. False for a herd.db last written by a pre-0.9.0 drover and
+    /// opened through `open_read_only`, which never migrates (GUI-N01) — see
     /// `answered_at_projection`.
+    ///
+    /// It is a property of the open, not of the file: a long-lived read-only
+    /// handle (the GUI watcher holds one for a whole session) keeps reporting
+    /// `false` even after a 0.9.0 writer migrates the column underneath it, so
+    /// `answered_at` reads back as `None` until the handle is reopened. Inert
+    /// today — no DTO or UI surface reads the field — but a GUI surface that
+    /// renders it would show a stale "unanswered" for the life of the session.
     messages_have_answered_at: bool,
 }
 

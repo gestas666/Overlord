@@ -113,7 +113,8 @@ The backlog never touches a goal it did not set, in either direction.
   your hand-typed `drover plan` / `drover create` mission is not interrupted, and
   no item is started behind it.
 - An item is settled **only if** the store's current `goal_set_at` still equals
-  the stamp recorded on that item when it set the goal (`started_goal_at`). If
+  the stamp recorded on that item when it set the goal (`started_goal_at`) —
+  with one millisecond-wide exception, in *Known limitations* below. If
   you retarget the goal mid-item — from the CLI, the TUI palette, a GUI verb, or
   `up --goal` — the stamps diverge, and the item is left `active`: not completed,
   not skipped, and never credited with someone else's summary. The pass says so
@@ -121,9 +122,7 @@ The backlog never touches a goal it did not set, in either direction.
   (the dash's log pane, or `drover herd`'s stdout), not as an event, so it does
   not appear in `drover tail`; and it is reported at most once per stuck item
   rather than on every tick. What `drover backlog status` shows afterwards is the
-  item still `active`, with nothing advancing behind it. (With one exception,
-  in a millisecond-wide window at the moment the item starts — see *Known
-  limitations*.)
+  item still `active`, with nothing advancing behind it.
 
 ### The release escape
 
@@ -217,6 +216,8 @@ event, and the tick continues.
   GUI retarget that lands in between is stamped **onto the item**, so the item
   looks owned by a mission it did not set, and a later `drover goal done`
   settles it — `result` and all — on the operator's summary. The window is
-  milliseconds wide at the instant an item starts, and closing it needs the
-  write and the reads to be one store snapshot (P4b). Retargeting at any other
-  moment behaves exactly as described above: the item is left `active`.
+  milliseconds wide and opens at three moments: when an item **starts**, when an
+  interrupted start is **re-driven**, and when a mission is **resumed** after
+  `drover clean`. Closing it needs the write and the reads to be one store
+  snapshot (P4b). Retargeting at any other moment behaves exactly as described
+  above: the item is left `active`.
