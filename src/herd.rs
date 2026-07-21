@@ -2087,4 +2087,55 @@ mod backlog_advance_tests {
             "breaking a stale lock must be reported to the chronicle"
         );
     }
+
+    /// The `Settled` variant: the active item finishes and nothing pending is
+    /// startable. This is the ONLY path that both persists the settled item and
+    /// drops the per-item cache — Task 11/12's settle prod relies on the deletes
+    /// to fall back to today's global semantics, so both are asserted here.
+    #[test]
+    fn advance_settles_the_last_item_and_clears_the_active_cache() {
+        let dir = ws();
+        let store = crate::open_store(dir.path()).unwrap();
+        store.set_goal(SUPERVISOR_ID, "only title").unwrap();
+        let mut only = item("b-000001", "only title", "only body", Status::Active);
+        only.started_goal_at = store.meta_timestamp("goal_set_at").unwrap();
+        seed(dir.path(), vec![only]);
+        store
+            .set_meta("goal_done_at", &now_ms().to_string())
+            .unwrap();
+        store.set_meta("goal_summary", "wrapped up").unwrap();
+
+        // Pre-seed the cache so the deletes can actually fail.
+        store.set_meta(META_ACTIVE_ITEM, "b-000001").unwrap();
+        store
+            .set_meta(META_ACTIVE_ITEM_SINCE, &now_ms().to_string())
+            .unwrap();
+
+        assert_eq!(
+            advance_backlog(dir.path(), &store).unwrap(),
+            AdvanceOutcome::Settled {
+                settled: "b-000001".to_string()
+            }
+        );
+
+        // The settle must be persisted on this path, not just returned.
+        let backlog = read(dir.path());
+        let done = backlog.find("b-000001").unwrap();
+        assert_eq!(done.status, Status::Done);
+        assert_eq!(done.result.as_deref(), Some("wrapped up"));
+        assert!(done.completed_at.is_some());
+        assert!(backlog.active().is_none());
+
+        assert!(
+            store.get_meta(META_ACTIVE_ITEM).unwrap().is_none(),
+            "the per-item cache must be cleared when nothing is active"
+        );
+        assert!(
+            store.get_meta(META_ACTIVE_ITEM_SINCE).unwrap().is_none(),
+            "the per-item stamp must be cleared when nothing is active"
+        );
+
+        assert_eq!(event_details(&store, "backlog_item_done"), vec!["b-000001"]);
+        assert!(event_details(&store, "backlog_item_start").is_empty());
+    }
 }
