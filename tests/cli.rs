@@ -2011,6 +2011,87 @@ fn receiving_as_the_supervisor_does_not_close_open_questions() {
     );
 }
 
+/// BACK-F14 — an answer has to be matchable to its question.
+///
+/// `reply` threads via `reply_to`, but the non-JSON `receive` path rendered
+/// neither the id nor a quote: the answer arrived as a bare
+/// `[from drover] <text>`. With more than one question outstanding — the normal
+/// case for a clarification round — it was unattributable.
+#[test]
+fn a_delivered_answer_quotes_the_question_it_answers() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "coder-1", "coder");
+
+    for question in ["flag or block?", "opus or sonnet for the reviewer?"] {
+        drover(tmp.path())
+            .args(["ask", question, "--as", "coder-1"])
+            .assert()
+            .success();
+    }
+    drover(tmp.path())
+        .args(["reply", "1", "behind a flag"])
+        .assert()
+        .success();
+    drover(tmp.path())
+        .args(["reply", "2", "sonnet"])
+        .assert()
+        .success();
+
+    let out = drover(tmp.path())
+        .args(["receive", "coder-1"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(out.status.success(), "receive failed: {stdout}");
+    assert!(
+        stdout.contains(r#"in reply to #1: "flag or block?""#),
+        "got: {stdout}"
+    );
+    assert!(
+        stdout.contains(r#"in reply to #2: "opus or sonnet for the reviewer?""#),
+        "got: {stdout}"
+    );
+    // The two answers are still distinguishable by their own text.
+    assert!(stdout.contains("behind a flag"), "got: {stdout}");
+    assert!(stdout.contains("sonnet"), "got: {stdout}");
+}
+
+/// A quote is only ever of a message the receiver was party to — `get_message`
+/// is deliberately unscoped (BACK-F14 needs it that way to refuse accurately),
+/// so `receive` does the scoping itself rather than echoing a stranger's text.
+#[test]
+fn a_reply_pointer_never_quotes_a_message_the_receiver_was_not_party_to() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "coder-1", "coder");
+    join(tmp.path(), "coder-2", "coder");
+
+    // #1 is between two other agents; #2 threads it at coder-2 anyway.
+    drover(tmp.path())
+        .args(["send", "coder-1", "coder-1", "private to coder-1"])
+        .assert()
+        .success();
+    drover(tmp.path())
+        .args([
+            "send",
+            "coder-1",
+            "coder-2",
+            "look at this",
+            "--reply-to",
+            "1",
+        ])
+        .assert()
+        .success();
+
+    drover(tmp.path())
+        .args(["receive", "coder-2"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("in reply to #1"))
+        .stdout(predicate::str::contains("private to coder-1").not());
+}
+
 /// BACK-F14 — two operators (or one operator and the dash pane) answering the
 /// same question must not both get through.
 ///

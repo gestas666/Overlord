@@ -1103,6 +1103,30 @@ fn cmd_receive(agent: &str, wait: bool, timeout_secs: u64, json: bool) -> Result
     }
 }
 
+/// A one-line quote of the message `id` threads, for the agent reading it.
+///
+/// Scoped to messages `receiver` was party to on purpose: `get_message` is
+/// deliberately unscoped so `drover reply` can refuse an id with an accurate
+/// reason (BACK-F14), and echoing an arbitrary row here would hand an agent
+/// text from a conversation it is not in. Missing rows and foreign rows both
+/// degrade to the bare id, never to a wrong quote.
+fn quoted_line(store: &Store, id: i64, receiver: &str) -> Option<String> {
+    let quoted = store.get_message(id).ok().flatten()?;
+    if quoted.from_agent != receiver && quoted.to_agent != receiver {
+        return None;
+    }
+    let flat = quoted
+        .content
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut short: String = flat.chars().take(120).collect();
+    if flat.chars().count() > 120 {
+        short.push('…');
+    }
+    Some(short)
+}
+
 fn print_received(
     store: &Store,
     messages: Vec<MessageRecord>,
@@ -1165,6 +1189,17 @@ fn print_received(
             }
             _ => {
                 println!("[from {}] {}", msg.from_agent, msg.content);
+                // A threaded message is unattributable without this. `reply`
+                // sets `reply_to` to the question's id, and a clarification
+                // round normally has several questions outstanding from the
+                // same agent — so `[from drover] behind a flag` alone does not
+                // say which question was answered.
+                if let Some(quoted) = msg.reply_to {
+                    match quoted_line(store, quoted, receiver) {
+                        Some(text) => println!("  ↳ in reply to #{quoted}: \"{text}\""),
+                        None => println!("  ↳ in reply to #{quoted}"),
+                    }
+                }
                 println!(
                     "  → Reply: drover send {receiver} {} \"<response>\"",
                     msg.from_agent
