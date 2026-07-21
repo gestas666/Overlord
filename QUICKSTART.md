@@ -150,11 +150,79 @@ create ──▶ queued ──claim──▶ claimed ──done──▶ review 
 
 Claims carry a 15-minute lease — abandoned work requeues automatically.
 
-## 8. Customize
+## 8. The backlog — queue work and walk away
+
+A goal dies with the mission; `.drover/backlog.yml` doesn't. It's an ordered list
+of work items that survives `drover clean`, and the herd pulls the next one on its
+own the moment the orchestrator declares the current one done.
+
+```bash
+drover backlog add "Add rate limiting" --body "token bucket, 100 rps, tests"
+drover backlog add "Ship the migration" --file plan.md --mode create
+cat plan.md | drover backlog add "Refactor the store" --file -
+drover backlog list                                   # the queue, in order
+drover backlog show b-7fk2xq                          # the full plan body
+drover backlog status                                 # mode + source, active item, counts
+```
+
+Then just start the herd — `drover up` with **no** `--goal`. On the next tick the
+first item goes active, the orchestrator is briefed with its plan, and when it runs
+`drover goal done "…"` the next item starts. Come back later to
+`drover backlog list` and read the results.
+
+| Verb | Does |
+|---|---|
+| `backlog add "<title>" [--body <t>\|--file <p>] [--mode plan\|create] [--as <agent>]` | queue an item (`--file -` reads stdin; no flag = body is the title) |
+| `backlog list [--all] [--json]` | the queue; `--all` includes done, `--json` is one object per line |
+| `backlog show <id>` | the full body, plus the result once done |
+| `backlog rm <id>` · `backlog move <id> <pos>` | delete · reorder (order **is** the priority) |
+| `backlog hold <id>` · `backlog resume <id>` | park an item · put it back in the queue |
+| `backlog release <id>` | un-stick an item whose goal was retargeted by hand |
+| `backlog next` | settle the active item and start exactly one more (works in any mode) |
+| `backlog status` | effective mode + where it came from, active item, counts |
+| `backlog mode auto\|manual [--project]` | this herd (run override) or this project (`drover.yml`) |
+
+Deliberate mode, for work that produces something you want to eyeball:
+
+```bash
+drover backlog mode manual --project   # nothing starts on its own
+drover backlog next                    # you advance the queue, one item at a time
+```
+
+The run override (`drover backlog mode …` without `--project`) beats the project
+setting and lives in the herd DB — set it back explicitly with
+`drover backlog mode auto`, or drop it entirely with `drover clean`. There is no
+separate "unset" verb.
+
+Two rules worth knowing:
+
+- **A hand-typed goal always wins.** `drover plan|create` is never overwritten by
+  the backlog, and an item whose goal you retargeted mid-flight is neither
+  completed nor skipped — `drover backlog status` still shows it `active` with
+  nothing advancing behind it, the herder says so once in its log, and
+  `drover backlog release <id>` puts it back in the queue.
+- **Agent-added items land `held`.** `drover backlog add … --as orchestrator`
+  captures the plan but will not start itself; you promote it with
+  `drover backlog resume <id>`.
+
+### The orchestrator can ask you things
+
+```bash
+drover inbox                        # questions waiting for you
+drover reply 412 "behind a flag"    # threaded answer, delivered on its next receive
+```
+
+The agent side is `drover ask "<question>" --as <agent>`. Both halves land in the
+event log, so `drover tail --follow` shows the whole exchange.
+
+Full reference: `docs/backlog.md`.
+
+## 9. Customize
 
 | File | Controls |
 |---|---|
 | `.drover/drover.yml` | default host & team, herder policy (stale/nudge/restart timing) |
+| `.drover/backlog.yml` | the work queue — items, order, status (`drover backlog …`) |
 | `.drover/loadouts/<class>.yml` | per-class runtime, model, doctrine, perks, gear |
 | `.drover/teams/dev.yaml` | roster: agent ids, roles, per-agent runtime override |
 | `.drover/roles/<role>.md` | the actual role prompts — yours to rewrite |
@@ -171,7 +239,7 @@ drover up --host tmux ...              # legacy escape hatch (no herdr)
 New role = new file: create `.drover/roles/researcher.md`, then
 `drover join r1 --role researcher` — or just `drover cto` to improvise one.
 
-## 9. Troubleshooting
+## 10. Troubleshooting
 
 | Symptom | Fix |
 |---|---|
@@ -180,13 +248,17 @@ New role = new file: create `.drover/roles/researcher.md`, then
 | "Session replaced" in an agent pane | another terminal took that id — rejoin as `<id>-2` |
 | agent ignores everything | select it in the dash, press `n`; the drover escalates to respawn on its own |
 | start over completely | `drover clean` (wipes DB + sessions; roles/teams/loadouts survive) |
+| herd idle with items still queued | `drover backlog status` — `manual` mode waits for `drover backlog next` |
+| an item stuck `active`, nothing advances | you retargeted the goal by hand; `drover backlog release <id>` requeues it |
 | slash command outdated | `drover setup` (also auto-refreshed by `drover up`) |
 
-## 10. Cheat sheet
+## 11. Cheat sheet
 
 ```
 drover up --goal "…"        launch everything        drover dash        mission control
 herdr                       attach to the panes      :  then sh ag      palette: show agents
 a                           armory (loadouts)        drover stats       how fast are we
 drover goal done "…"        declare victory          drover clean       hard reset
+drover backlog add "…"      queue work               drover backlog next   advance one item
+drover inbox                questions for you        drover backlog status mode + active item
 ```
