@@ -115,11 +115,33 @@ pub fn ensure_supervisor_registered(store: &Store) -> Result<()> {
     Ok(())
 }
 
+/// Standing brief line (BACK-F15): the operator return path. Unconditional by
+/// design — an orchestrator briefed through `drover plan` must still know
+/// `drover ask` exists, or D6's return leg is dead for every non-backlog mission.
+const BRIEF_ASK_LINE: &str = "BLOCKED on a decision only the human can make? Ask directly: `drover ask \"<question>\" --as <your agent id>` — the answer lands in your inbox.";
+
+/// Standing brief line (BACK-F15 / D8a): an item added without `--as` is
+/// recorded as the OPERATOR's, lands `pending`, and will auto-start unattended.
+const BRIEF_BACKLOG_LINE: &str = "Adding work to the backlog? Always pass `--as <your agent id>`: `drover backlog add \"<title>\" --file <path> --as <your agent id>`.";
+
 /// Compose the mode-aware brief and send it to the orchestrator if one is
-/// online. Returns whether it was sent. Shared by `drover up` (stage 6) and
-/// the `plan`/`create` goal-mode verbs, so the brief text never drifts
-/// between the two call sites.
-pub fn brief_orchestrator(store: &Store, workspace: &Path) -> Result<bool> {
+/// online. Returns whether it was sent. Shared by `drover up` (stage 6), the
+/// `plan`/`create` goal-mode verbs and the backlog pass, so the brief text
+/// never drifts between call sites.
+///
+/// `detail` is a backlog item's body, delivered as a labelled plan block after
+/// the standing lines — never as the goal itself, which stays the one-line
+/// title so the dash and the objective bar survive a several-hundred-line plan
+/// (D2a). `item_id` is a PARAMETER, never a lookup: this function must not read
+/// `backlog.yml`, which would force it to re-derive which item is active and
+/// duplicate the D5a stamp check (BACK-F16). Both `None` reproduces pre-P4a
+/// drover exactly, plus the two standing lines (BACK-N02).
+pub fn brief_orchestrator(
+    store: &Store,
+    workspace: &Path,
+    detail: Option<&str>,
+    item_id: Option<&str>,
+) -> Result<bool> {
     let Some(orch) = store
         .list_agents(false)?
         .into_iter()
@@ -145,22 +167,42 @@ pub fn brief_orchestrator(store: &Store, workspace: &Path) -> Result<bool> {
         "plan" => "PLAN MODE: materialize the COMPLETE roadmap first — `drover task create` for every step with dependencies noted — BEFORE any dispatch. Then assign it all and drive to completion without stopping.",
         _ => "Decompose the goal into small parallel tasks and assign them now. Keep every agent saturated.",
     };
-    let brief = format!("{goal_line}\nTeam: {}. {mode_brief}", roster.join(", "));
+    let mut brief = format!("{goal_line}\nTeam: {}. {mode_brief}", roster.join(", "));
+    brief.push('\n');
+    brief.push_str(BRIEF_ASK_LINE);
+    brief.push('\n');
+    brief.push_str(BRIEF_BACKLOG_LINE);
+    if let Some(id) = item_id {
+        brief.push_str(&format!(
+            "\nBACKLOG ITEM {id} — re-read its full plan any time with `drover backlog show {id}`."
+        ));
+    }
+    if let Some(detail) = detail {
+        brief.push_str(&format!("\n\n=== PLAN (item body) ===\n{detail}"));
+    }
     store.send_message(SUPERVISOR_ID, &orch, &brief, KIND_SYSTEM, None, None)?;
     let _ = workspace; // reserved for future per-workspace brief additions
     Ok(true)
 }
 
 /// Set the goal (in the given mode) and brief the orchestrator — shared by
-/// `drover plan`/`drover create` and the palette's `plan`/`create` arms,
-/// which differ only in mode. Returns whether the orchestrator was briefed.
-pub fn set_goal_and_brief(store: &Store, workspace: &Path, goal: &str, mode: &str) -> Result<bool> {
+/// `drover plan`/`drover create`, the palette's `plan`/`create` arms, and the
+/// backlog pass, which differ only in mode and in whether they carry an item's
+/// body/id. Returns whether the orchestrator was briefed.
+pub fn set_goal_and_brief(
+    store: &Store,
+    workspace: &Path,
+    goal: &str,
+    mode: &str,
+    detail: Option<&str>,
+    item_id: Option<&str>,
+) -> Result<bool> {
     ensure_supervisor_registered(store)?;
     store.set_goal(SUPERVISOR_ID, goal)?;
     store.set_goal_mode(mode)?;
     store.delete_meta("goal_done_at")?;
     store.delete_meta("goal_summary")?;
-    brief_orchestrator(store, workspace)
+    brief_orchestrator(store, workspace, detail, item_id)
 }
 
 /// Send a scoped directive straight to the online orchestrator — no goal
@@ -1107,7 +1149,7 @@ pub fn up(workspace: &Path, opts: UpOptions) -> Result<()> {
     // 6. Brief the orchestrator.
     {
         let s = Instant::now();
-        if brief_orchestrator(&store, workspace)? {
+        if brief_orchestrator(&store, workspace, None, None)? {
             stage("orchestrator briefed", s);
         } else {
             println!("  \x1b[33m⚠\x1b[0m orchestrator never joined — brief it manually");
@@ -1283,7 +1325,15 @@ mod herder_tests {
     #[test]
     fn set_goal_and_brief_sets_goal_and_logs_goal_set_once() {
         let store = tmp_store();
-        set_goal_and_brief(&store, std::path::Path::new("/tmp"), "ship it", "plan").unwrap();
+        set_goal_and_brief(
+            &store,
+            std::path::Path::new("/tmp"),
+            "ship it",
+            "plan",
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(store.goal().unwrap(), Some("ship it".to_string()));
         assert_eq!(store.goal_mode().unwrap(), "plan");
         let goal_set_count = store
@@ -1293,6 +1343,63 @@ mod herder_tests {
             .filter(|e| e.kind == "goal_set")
             .count();
         assert_eq!(goal_set_count, 1, "goal_set must be logged exactly once");
+    }
+
+    /// The brief is PINNED, not smoke-tested: `drover plan`, `drover create`
+    /// and the palette all render through here, and BACK-N02 allows exactly
+    /// one behavioural difference from pre-P4a drover — the two standing
+    /// lines. Only ONE agent is registered besides the (unregistered)
+    /// supervisor because `list_agents` orders by `joined_at`, and two rows
+    /// written in the same millisecond have no defined order.
+    #[test]
+    fn brief_is_pinned_with_and_without_an_item() {
+        let store = tmp_store();
+        store
+            .register_agent_unique("orchestrator", Some("orchestrator"), None, None)
+            .unwrap();
+        store.set_goal(SUPERVISOR_ID, "ship the thing").unwrap();
+        store.set_goal_mode("plan").unwrap();
+
+        // (None, None): today's goal/team/mode lines unchanged in content and
+        // order, the two unconditional standing lines, NO item line, NO plan block.
+        assert!(brief_orchestrator(&store, std::path::Path::new("/tmp"), None, None).unwrap());
+        let plain = store
+            .all_messages(Some("orchestrator"))
+            .unwrap()
+            .pop()
+            .unwrap()
+            .content;
+        let expected_plain = "GOAL (plan mode): ship the thing\n\
+Team: orchestrator (orchestrator). PLAN MODE: materialize the COMPLETE roadmap first — `drover task create` for every step with dependencies noted — BEFORE any dispatch. Then assign it all and drive to completion without stopping.\n\
+BLOCKED on a decision only the human can make? Ask directly: `drover ask \"<question>\" --as <your agent id>` — the answer lands in your inbox.\n\
+Adding work to the backlog? Always pass `--as <your agent id>`: `drover backlog add \"<title>\" --file <path> --as <your agent id>`.";
+        assert_eq!(plain, expected_plain);
+        assert!(!plain.contains("BACKLOG ITEM"), "{plain}");
+        assert!(!plain.contains("=== PLAN"), "{plain}");
+
+        // (Some(body), Some(id)): the same text, plus the conditional item
+        // line, plus a labelled plan block carrying the body verbatim.
+        assert!(brief_orchestrator(
+            &store,
+            std::path::Path::new("/tmp"),
+            Some("line one\nline two"),
+            Some("b-abc123"),
+        )
+        .unwrap());
+        let rich = store
+            .all_messages(Some("orchestrator"))
+            .unwrap()
+            .pop()
+            .unwrap()
+            .content;
+        let expected_rich = format!(
+            "{expected_plain}\n\
+BACKLOG ITEM b-abc123 — re-read its full plan any time with `drover backlog show b-abc123`.\n\
+\n\
+=== PLAN (item body) ===\n\
+line one\nline two"
+        );
+        assert_eq!(rich, expected_rich);
     }
 
     fn tmp_workspace() -> tempfile::TempDir {

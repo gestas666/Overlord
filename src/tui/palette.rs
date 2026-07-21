@@ -725,8 +725,14 @@ impl Palette {
             }
             "plan" | "create" => {
                 let mode = cmd.path[0];
-                let briefed =
-                    crate::herd::set_goal_and_brief(ctx.store, ctx.workspace, &args[0], mode)?;
+                let briefed = crate::herd::set_goal_and_brief(
+                    ctx.store,
+                    ctx.workspace,
+                    &args[0],
+                    mode,
+                    None,
+                    None,
+                )?;
                 self.say(format!(
                     "  goal set (mode: {mode}){}",
                     if briefed {

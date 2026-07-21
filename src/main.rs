@@ -1354,7 +1354,7 @@ fn cmd_goal(goal: GoalCommand) -> Result<()> {
 fn cmd_goal_mode(goal: &str, mode: &str) -> Result<()> {
     let workspace = drover::find_workspace()?;
     let store = drover::open_store(&workspace)?;
-    let briefed = drover::herd::set_goal_and_brief(&store, &workspace, goal, mode)?;
+    let briefed = drover::herd::set_goal_and_brief(&store, &workspace, goal, mode, None, None)?;
     if briefed {
         println!("goal set (mode: {mode}) — orchestrator briefed");
     } else {
