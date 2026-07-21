@@ -2264,6 +2264,19 @@ items:
         assert!(err.contains("pending"), "must name the status, got {err}");
         assert_eq!(backlog.find("b-pen001").unwrap().status, Status::Pending);
 
+        // The message interpolates `item.status`, so each status is its own
+        // case — `pending` alone would not catch a status-specific regression.
+        let mut backlog = backlog_of(&[("b-hel001", Status::Held), ("b-don001", Status::Done)]);
+        let err = backlog.release("b-hel001").unwrap_err().to_string();
+        assert!(err.contains("b-hel001"), "got {err}");
+        assert!(err.contains("held"), "must name the status, got {err}");
+        assert_eq!(backlog.find("b-hel001").unwrap().status, Status::Held);
+
+        let err = backlog.release("b-don001").unwrap_err().to_string();
+        assert!(err.contains("b-don001"), "got {err}");
+        assert!(err.contains("done"), "must name the status, got {err}");
+        assert_eq!(backlog.find("b-don001").unwrap().status, Status::Done);
+
         let err = backlog.release("b-nope00").unwrap_err().to_string();
         assert!(err.contains("b-nope00"), "got {err}");
     }
@@ -2299,9 +2312,23 @@ items:
     #[test]
     fn settle_active_accepts_no_summary_and_is_none_without_an_active_item() {
         let mut backlog = backlog_of(&[("b-act001", Status::Active)]);
+        // The fixture leaves every optional field `None`, so asserting `None`
+        // after the call would observe the fixture, not the write. Seed the
+        // fields a previous run would have left behind.
+        {
+            let active = backlog.find_mut("b-act001").unwrap();
+            active.started_goal_at = Some(1_753_000_105_000);
+            active.completed_at = Some(1_753_003_600_000);
+            active.result = Some("a previous run".to_string());
+        }
         assert_eq!(backlog.settle_active(None, 42).as_deref(), Some("b-act001"));
-        assert_eq!(backlog.find("b-act001").unwrap().result, None);
+        assert_eq!(
+            backlog.find("b-act001").unwrap().result,
+            None,
+            "no summary must CLEAR a stale result, not leave it standing"
+        );
         assert_eq!(backlog.find("b-act001").unwrap().completed_at, Some(42));
+        assert_eq!(backlog.find("b-act001").unwrap().started_goal_at, None);
 
         // Nothing active any more — a second settle is a no-op.
         assert_eq!(backlog.settle_active(Some("x"), 43), None);
