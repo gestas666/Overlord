@@ -29,7 +29,10 @@ pub enum Status {
     Pending,
     /// Currently briefed to the orchestrator as the live goal.
     Active,
-    /// Settled — carries `completed_at` and, usually, a `result`.
+    /// Settled — carries `completed_at` and, usually, a `result`. Both are
+    /// written by `Backlog::settle_active` alone, which is why
+    /// `Backlog::set_status` refuses this status: it has no `completed_at` to
+    /// supply and would mint a `done` item this doc says cannot exist.
     Done,
     /// Parked. Agent-created items land here (D8); only `resume` promotes them.
     Held,
@@ -113,11 +116,40 @@ pub fn short_backlog_id() -> String {
     out
 }
 
+/// The ONE writer of BACK-F02's field/phase pinning: given the status an item
+/// is transitioning INTO, drop exactly the optional fields that status must not
+/// carry. Every mutation route ([`Backlog::set_status`], [`Backlog::release`],
+/// [`Backlog::start_next_pending`]) goes through here and none of them clears a
+/// field by hand — that is what stops the next route added from forgetting a
+/// different field, which is how this file accumulated three separate versions
+/// of the same rule.
+///
+/// - `started_goal_at` is carried ONLY while `active`, and not even on the way
+///   in: it is the D5a item↔goal ownership link, minted by
+///   [`Backlog::stamp_active`] after the goal is actually set, so an item
+///   entering `active` must not arrive carrying the PREVIOUS goal's stamp.
+/// - `completed_at`/`result` are carried only by a settled item, and are
+///   written exclusively by [`Backlog::settle_active`] — the only method with a
+///   `completed_at` to supply. The `Done` arm here therefore preserves them
+///   rather than writing them.
+///
+/// Every route in is consequently self-healing against a hand-edited row, and
+/// [`check_field_phases`] refuses one at the file boundary in the first place.
+fn clear_fields_foreign_to(item: &mut Item, status: Status) {
+    // Unconditional, and deliberately so: every status other than `active` is
+    // forbidden the stamp, and `active` is entered before the goal exists.
+    item.started_goal_at = None;
+    if status != Status::Done {
+        item.completed_at = None;
+        item.result = None;
+    }
+}
+
 /// BACK-N10: ids are unique within a file. Checked on the way in (`parse`) AND
-/// on the way out (`save`). Duplicate ids are one of the two things `parse`
-/// refuses; the other is a schema version from the future, which `save` checks
-/// beside this one ([`check_writable`]) — between them, drover can never write
-/// a file its own loader refuses.
+/// on the way out (`save`). Duplicate ids are one of several things `parse`
+/// refuses — see [`check_writable`], which is the authoritative mirror of that
+/// list and the reason drover can never write a file its own loader refuses.
+/// Do not enumerate them here; the enumeration went stale twice.
 fn check_unique_ids(items: &[Item], path: &Path, verb: &str) -> Result<()> {
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for item in items {
@@ -144,20 +176,63 @@ fn check_single_active(items: &[Item], path: &Path, verb: &str) -> Result<()> {
     let (Some(first), Some(second)) = (active.next(), active.next()) else {
         return Ok(());
     };
+    // No drover verb can clear the second one: `release`, `next`, `peek` and
+    // the tick's pass all `load` the file first, and `load` is what raises
+    // this. Naming a verb here would loop the operator on advice that cannot
+    // run, so name the hand edit — as `check_unique_ids` does for the same
+    // dead end.
     bail!(
         "two active backlog items ({}, {}) in {} — at most one item may be active; \
-         settle or release one of them ({verb})",
+         edit the file and leave exactly one (no drover verb can fix this, they all \
+         have to load the file first) ({verb})",
         first.id,
         second.id,
         path.display()
     )
 }
 
-/// Everything [`parse`] would refuse, checked on the way out. `parse` rejects a
-/// document whose `version` is newer than this drover understands, so a `save`
-/// that serialised one would produce a file the very next `load` refuses —
-/// wedging the workspace with a file drover itself wrote. Checked before any
-/// filesystem work, so a refused save touches nothing.
+/// BACK-F02's field/phase pinning at the file boundary, in the same shape as
+/// [`check_unique_ids`] / [`check_single_active`] and for the same reason: the
+/// in-memory mutation routes all self-heal through
+/// [`clear_fields_foreign_to`], but `backlog.yml` is hand-editable, so a
+/// `pending` row carrying a previous run's `completed_at`/`result` is
+/// reachable without drover ever writing one. Unchecked, `backlog list`/`show`
+/// render a "completed" line on a queued item and nothing ever heals it; a
+/// stale `started_goal_at` is worse, because it is the D5a ownership link the
+/// feed pass compares against the store's `meta["goal_set_at"]`.
+fn check_field_phases(items: &[Item], path: &Path, verb: &str) -> Result<()> {
+    for item in items {
+        if item.status != Status::Active && item.started_goal_at.is_some() {
+            bail!(
+                "backlog item {} is {} but carries started_goal_at in {} — the goal stamp \
+                 exists only while an item is active (BACK-F02); edit the file and remove it \
+                 (no drover verb can fix this, they all have to load the file first) ({verb})",
+                item.id,
+                item.status,
+                path.display()
+            );
+        }
+        if item.status != Status::Done && (item.completed_at.is_some() || item.result.is_some()) {
+            bail!(
+                "backlog item {} is {} but carries completed_at/result in {} — those exist only \
+                 on a settled item (BACK-F02); edit the file and remove them (no drover verb can \
+                 fix this, they all have to load the file first) ({verb})",
+                item.id,
+                item.status,
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Everything [`parse`] would refuse, checked on the way out — a schema
+/// version newer than this drover understands, duplicate ids, a second
+/// `active` item, and a field sitting outside its lifecycle phase. A `save`
+/// that serialised any of them would produce a file the very next `load`
+/// refuses, wedging the workspace with a file drover itself wrote. This
+/// function and [`parse`] must stay in step; keep them adjacent. Checked before
+/// any filesystem work, so a refused save touches nothing.
 fn check_writable(backlog: &Backlog, path: &Path) -> Result<()> {
     if backlog.version > SCHEMA_VERSION {
         bail!(
@@ -168,14 +243,16 @@ fn check_writable(backlog: &Backlog, path: &Path) -> Result<()> {
         );
     }
     check_unique_ids(&backlog.items, path, "save")?;
-    check_single_active(&backlog.items, path, "save")
+    check_single_active(&backlog.items, path, "save")?;
+    check_field_phases(&backlog.items, path, "save")
 }
 
 /// Parse a backlog document. Blank content is an empty backlog; anything that
 /// does not parse, that carries duplicate ids, that carries more than one
-/// `active` item, or that was written by a newer drover is an error naming
-/// `path` (BACK-N06 / BACK-N10). Never repairs,
-/// never drops items silently.
+/// `active` item, that carries a field outside its lifecycle phase, or that was
+/// written by a newer drover is an error naming `path` (BACK-N06 / BACK-N10 /
+/// BACK-N11 / BACK-N12). Never repairs, never drops items silently — the
+/// mirror of these refusals on the way out is [`check_writable`].
 fn parse(content: &str, path: &Path) -> Result<Backlog> {
     if content.trim().is_empty() {
         return Ok(Backlog {
@@ -194,6 +271,7 @@ fn parse(content: &str, path: &Path) -> Result<Backlog> {
     }
     check_unique_ids(&backlog.items, path, "load")?;
     check_single_active(&backlog.items, path, "load")?;
+    check_field_phases(&backlog.items, path, "load")?;
     Ok(backlog)
 }
 
@@ -640,9 +718,11 @@ fn sweep_stale_temps(dir: &Path) {
 /// release the pass's lock on drop (D9). The `&BacklogGuard` parameter is the
 /// compile-time proof that the caller already holds it.
 ///
-/// Rejects duplicate ids and a schema version its own `load` would refuse
-/// before touching the filesystem (BACK-N10), so drover can never write a file
-/// it cannot read back.
+/// Rejects duplicate ids, a second `active` item, a field sitting outside its
+/// lifecycle phase, and a schema version its own `load` would refuse — all
+/// before touching the filesystem (BACK-N10/N11/N12), so drover can never write
+/// a file it cannot read back, and a refused save leaves the previous
+/// `backlog.yml` intact. [`check_writable`] holds the authoritative list.
 ///
 /// Refuses to commit at all if this guard's lock was broken as stale while the
 /// pass was in flight. That check, not the lockfile, is what keeps a displaced
@@ -802,11 +882,26 @@ impl Backlog {
     /// memory rather than merely asserted. Re-asserting `active` on the item
     /// that already holds the slot stays a harmless no-op.
     ///
-    /// Symmetrically to the stamp: an item LEAVING `done` drops `completed_at`
-    /// and `result`, which BACK-F02 pins to the completed phase. `backlog
-    /// resume <a-done-item>` is this method with no source-status precondition,
-    /// and a re-queued item must not advertise the previous run's summary.
+    /// Refuses `Status::Done` outright. [`Status::Done`] is documented as
+    /// carrying a `completed_at` and this method has none to supply, so setting
+    /// it here would mint a `done` item with no completion time and no summary
+    /// — a state BACK-F02 says does not exist. [`Backlog::settle_active`] is
+    /// the only writer of the settlement fields.
+    ///
+    /// Every field BACK-F02 pins to a phase is dropped by
+    /// [`clear_fields_foreign_to`], not by hand here: a re-queued `done` item
+    /// must not advertise the previous run's summary (`backlog resume
+    /// <a-done-item>` is this method with no source-status precondition), and
+    /// an item entering `active` must not carry the previous goal's stamp.
+    /// Re-asserting a status an item already holds changes nothing at all.
     pub fn set_status(&mut self, id: &str, status: Status) -> Result<()> {
+        if status == Status::Done {
+            bail!(
+                "cannot set {id} to done — settling records a `completed_at` and the \
+                 orchestrator's summary, which only `settle_active` (`drover goal done`) \
+                 can supply"
+            );
+        }
         let other_active = self.active().map(|i| i.id.clone());
         let Some(item) = self.find_mut(id) else {
             bail!("no backlog item with id {id}");
@@ -819,10 +914,10 @@ impl Backlog {
                 return Err(second_active_error(id, &other));
             }
         }
-        if item.status == Status::Done && status != Status::Done {
-            item.completed_at = None;
-            item.result = None;
+        if item.status == status {
+            return Ok(());
         }
+        clear_fields_foreign_to(item, status);
         item.status = status;
         Ok(())
     }
@@ -830,10 +925,12 @@ impl Backlog {
     /// Return an `active` item to `pending` and clear its `started_goal_at`
     /// (BACK-F18) — the only escape from a stamp-mismatched active item.
     ///
-    /// Deliberately writes NO `result`: settling on a `goal_summary` that
-    /// describes different work is exactly what D5 exists to prevent. This
-    /// does NOT compare the stamp — the caller owns that check, because only
-    /// the caller has the `Store`.
+    /// Deliberately writes NO `result`, and drops a stale one (with its
+    /// `completed_at`) through [`clear_fields_foreign_to`]: settling on a
+    /// `goal_summary` that describes different work is exactly what D5 exists
+    /// to prevent, and a re-queued item advertising a previous run's summary is
+    /// the same lie one save later. This does NOT compare the stamp — the
+    /// caller owns that check, because only the caller has the `Store`.
     pub fn release(&mut self, id: &str) -> Result<()> {
         let Some(item) = self.find_mut(id) else {
             bail!("no backlog item with id {id}");
@@ -844,8 +941,8 @@ impl Backlog {
                 item.status
             );
         }
+        clear_fields_foreign_to(item, Status::Pending);
         item.status = Status::Pending;
-        item.started_goal_at = None;
         Ok(())
     }
 
@@ -875,8 +972,9 @@ impl Backlog {
     /// [`Backlog::active`]'s at-most-one invariant: the pass settles (or
     /// releases) before it starts, and the D5a-mismatch branch that leaves the
     /// active item standing must not promote behind it. The settle-only fields
-    /// are cleared alongside the stamp so every route into `active` is
-    /// self-healing against a hand-edited row (BACK-F02).
+    /// are cleared alongside the stamp by [`clear_fields_foreign_to`], the one
+    /// seam both routes into `active` share, so neither can drift from the
+    /// other and both are self-healing against a hand-edited row (BACK-F02).
     pub fn start_next_pending(&mut self) -> Option<Item> {
         if self.active().is_some() {
             return None;
@@ -885,10 +983,8 @@ impl Backlog {
             .items
             .iter_mut()
             .find(|i| i.status == Status::Pending)?;
+        clear_fields_foreign_to(item, Status::Active);
         item.status = Status::Active;
-        item.started_goal_at = None;
-        item.completed_at = None;
-        item.result = None;
         Some(item.clone())
     }
 
@@ -1044,6 +1140,7 @@ items:
             msg.contains("/ws/.drover/backlog.yml"),
             "must name the file, got: {msg}"
         );
+        assert!(msg.contains("(load)"), "must say which side refused: {msg}");
     }
 
     #[test]
@@ -1079,6 +1176,120 @@ items:
             "must name the file, got: {msg}"
         );
         assert!(msg.contains("active"), "got: {msg}");
+        assert!(msg.contains("(load)"), "must say which side refused: {msg}");
+        // The only remedy that exists: every drover verb loads the file first,
+        // so none of them can clear the second active item (#8).
+        assert!(
+            msg.contains("edit the file"),
+            "must name a reachable remedy, got: {msg}"
+        );
+        assert!(
+            !msg.contains("settle or release"),
+            "must not advise a verb that cannot run: {msg}"
+        );
+    }
+
+    /// BACK-F02 pins each optional field to a lifecycle phase, and
+    /// `backlog.yml` is a hand-edit surface: a `pending` row carrying a
+    /// previous run's `completed_at`/`result`, or a non-`active` row carrying
+    /// a `started_goal_at`, must fail loudly at load rather than render a
+    /// "completed" line on a queued item (and, for the stamp, mis-drive the
+    /// D5a ownership check).
+    #[test]
+    fn a_field_out_of_its_phase_is_a_load_error() {
+        let stale_settlement = "\
+version: 1
+items:
+  - id: b-pen001
+    title: one
+    body: first
+    mode: plan
+    status: pending
+    created_by: drover
+    created_at: 1
+    completed_at: 1753003600000
+    result: the previous run
+";
+        let msg = parse(stale_settlement, Path::new("/ws/.drover/backlog.yml"))
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("b-pen001"), "must name the item, got: {msg}");
+        assert!(msg.contains("completed_at"), "must name the field: {msg}");
+        assert!(msg.contains("pending"), "must name the phase: {msg}");
+        assert!(
+            msg.contains("/ws/.drover/backlog.yml"),
+            "must name the file, got: {msg}"
+        );
+        assert!(msg.contains("(load)"), "must say which side refused: {msg}");
+
+        // `result` alone is refused too — the two settlement fields are pinned
+        // together, and only checking `completed_at` would let a summary
+        // through onto a queued item.
+        let stale_result = "\
+version: 1
+items:
+  - id: b-hel001
+    title: one
+    body: first
+    mode: plan
+    status: held
+    created_by: drover
+    created_at: 1
+    result: the previous run
+";
+        let msg = parse(stale_result, Path::new("/ws/.drover/backlog.yml"))
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("b-hel001"), "got: {msg}");
+        assert!(msg.contains("result"), "must name the field: {msg}");
+
+        // The stamp is pinned to `active` in the other direction.
+        let stale_stamp = "\
+version: 1
+items:
+  - id: b-pen002
+    title: one
+    body: first
+    mode: plan
+    status: pending
+    created_by: drover
+    created_at: 1
+    started_goal_at: 1753000105000
+";
+        let msg = parse(stale_stamp, Path::new("/ws/.drover/backlog.yml"))
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("b-pen002"), "got: {msg}");
+        assert!(
+            msg.contains("started_goal_at"),
+            "must name the field: {msg}"
+        );
+
+        // A `done` row carrying its own settlement fields, and an `active` row
+        // carrying its own stamp, are the legal shapes and must still load.
+        let legal = "\
+version: 1
+items:
+  - id: b-don001
+    title: one
+    body: first
+    mode: plan
+    status: done
+    created_by: drover
+    created_at: 1
+    completed_at: 1753003600000
+    result: shipped it
+  - id: b-act001
+    title: two
+    body: second
+    mode: plan
+    status: active
+    created_by: drover
+    created_at: 2
+    started_goal_at: 1753000105000
+";
+        let backlog = parse(legal, Path::new("/ws/.drover/backlog.yml")).unwrap();
+        assert_eq!(backlog.items.len(), 2);
     }
 
     #[test]
@@ -1209,6 +1420,7 @@ items:
         };
         let err = save(&guard, &backlog).unwrap_err().to_string();
         assert!(err.contains("b-same01"), "got {err}");
+        assert!(err.contains("(save)"), "must say which side refused: {err}");
         assert!(
             !backlog_path(ws.path()).exists(),
             "a refused save must not write anything"
@@ -1229,6 +1441,47 @@ items:
         let err = save(&guard, &backlog).unwrap_err().to_string();
         assert!(err.contains("b-act001"), "got {err}");
         assert!(err.contains("b-act002"), "got {err}");
+        assert!(err.contains("(save)"), "must say which side refused: {err}");
+        assert!(
+            !backlog_path(ws.path()).exists(),
+            "a refused save must not write anything"
+        );
+    }
+
+    /// The other half of "drover can never write a file its own loader
+    /// refuses": `check_writable` must mirror `parse`'s field/phase gate too.
+    #[test]
+    fn save_refuses_a_field_out_of_its_phase() {
+        let ws = tmp_workspace();
+        let guard = lock(ws.path()).unwrap();
+        let mut stale = item("b-pen001", Status::Pending);
+        stale.completed_at = Some(1_753_003_600_000);
+        stale.result = Some("the previous run".to_string());
+        let backlog = Backlog {
+            version: SCHEMA_VERSION,
+            items: vec![stale],
+        };
+        let err = save(&guard, &backlog).unwrap_err().to_string();
+        assert!(err.contains("b-pen001"), "got {err}");
+        assert!(err.contains("completed_at"), "must name the field: {err}");
+        assert!(err.contains("(save)"), "must say which side refused: {err}");
+        assert!(
+            !backlog_path(ws.path()).exists(),
+            "a refused save must not write anything"
+        );
+
+        let mut stale = item("b-hel001", Status::Held);
+        stale.started_goal_at = Some(1_753_000_105_000);
+        let backlog = Backlog {
+            version: SCHEMA_VERSION,
+            items: vec![stale],
+        };
+        let err = save(&guard, &backlog).unwrap_err().to_string();
+        assert!(err.contains("b-hel001"), "got {err}");
+        assert!(
+            err.contains("started_goal_at"),
+            "must name the field: {err}"
+        );
         assert!(
             !backlog_path(ws.path()).exists(),
             "a refused save must not write anything"
@@ -2111,7 +2364,8 @@ items:
         assert_eq!(unchanged.status, Status::Active);
         assert_eq!(unchanged.started_goal_at, Some(1_753_000_105_000));
 
-        // Settling is settle_active's job, not set_status's.
+        // Settling is settle_active's job, not set_status's — refused both as
+        // a departure from `active` and as a `Done` target.
         assert!(backlog.set_status("b-act001", Status::Done).is_err());
         assert_eq!(backlog.find("b-act001").unwrap().status, Status::Active);
 
@@ -2189,27 +2443,109 @@ items:
         let mut backlog = backlog_of(&[("b-pen001", Status::Pending)]);
         {
             let pending = backlog.find_mut("b-pen001").unwrap();
+            pending.started_goal_at = Some(1_753_000_105_000);
             pending.completed_at = Some(1_753_003_600_000);
             pending.result = Some("a previous run".to_string());
         }
         let started = backlog.start_next_pending().expect("a pending item");
+        assert_eq!(started.started_goal_at, None, "returned clone: {started:?}");
         assert_eq!(started.completed_at, None, "returned clone: {started:?}");
         assert_eq!(started.result, None, "returned clone: {started:?}");
         let active = backlog.active().unwrap();
+        assert_eq!(
+            active.started_goal_at, None,
+            "the stamp belongs to the goal about to be set, not the last one"
+        );
         assert_eq!(active.completed_at, None);
         assert_eq!(active.result, None);
+    }
 
-        // Done -> Done is not a departure and keeps the fields.
+    /// #15: `set_status` cannot supply a `completed_at`, so it must not mint a
+    /// `done` item — `Status::Done` is documented as carrying one.
+    #[test]
+    fn set_status_refuses_done_outright() {
+        let mut backlog = backlog_of(&[("b-pen001", Status::Pending)]);
+        let err = backlog
+            .set_status("b-pen001", Status::Done)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("b-pen001"), "got {err}");
+        assert!(
+            err.contains("settle_active") || err.contains("goal done"),
+            "must direct the caller to the only method that can settle: {err}"
+        );
+        let untouched = backlog.find("b-pen001").unwrap();
+        assert_eq!(untouched.status, Status::Pending);
+        assert_eq!(untouched.completed_at, None);
+
+        // Even re-asserting `done` on an item that is already `done` is
+        // refused: the settlement fields have exactly one writer.
         let mut backlog = backlog_of(&[("b-done01", Status::Done)]);
         {
             let done = backlog.find_mut("b-done01").unwrap();
             done.completed_at = Some(1_753_003_600_000);
             done.result = Some("shipped the parser".to_string());
         }
-        backlog.set_status("b-done01", Status::Done).unwrap();
+        assert!(backlog.set_status("b-done01", Status::Done).is_err());
         let unchanged = backlog.find("b-done01").unwrap();
+        assert_eq!(unchanged.status, Status::Done);
         assert_eq!(unchanged.completed_at, Some(1_753_003_600_000));
         assert_eq!(unchanged.result.as_deref(), Some("shipped the parser"));
+    }
+
+    /// #3: the two routes into `Active` must agree. `started_goal_at` is the
+    /// D5a ownership link Task 10 compares against `meta["goal_set_at"]`, so an
+    /// item promoted with a previous goal's stamp is a correctness bug in the
+    /// feed pass, not cosmetics.
+    #[test]
+    fn set_status_into_active_clears_a_stale_stamp() {
+        let mut backlog = backlog_of(&[("b-pen001", Status::Pending)]);
+        backlog.find_mut("b-pen001").unwrap().started_goal_at = Some(999);
+
+        backlog.set_status("b-pen001", Status::Active).unwrap();
+        let promoted = backlog.find("b-pen001").unwrap();
+        assert_eq!(promoted.status, Status::Active);
+        assert_eq!(
+            promoted.started_goal_at, None,
+            "the stamp is written by stamp_active once the goal is set"
+        );
+
+        // Side by side with the other route into `active`, which has always
+        // cleared it — the asymmetry is what this pins.
+        let mut other = backlog_of(&[("b-pen001", Status::Pending)]);
+        other.find_mut("b-pen001").unwrap().started_goal_at = Some(999);
+        let started = other.start_next_pending().expect("a pending item");
+        assert_eq!(started.started_goal_at, promoted.started_goal_at);
+    }
+
+    /// The seam's `Done` arm, which no mutation route reaches (`set_status`
+    /// refuses `Done` and `settle_active` writes the settlement fields itself):
+    /// entering `done` keeps them, entering anything else drops them.
+    #[test]
+    fn clearing_for_done_keeps_the_settlement_fields_and_drops_the_stamp() {
+        let mut done = item("b-don001", Status::Done);
+        done.started_goal_at = Some(1_753_000_105_000);
+        done.completed_at = Some(1_753_003_600_000);
+        done.result = Some("shipped it".to_string());
+
+        clear_fields_foreign_to(&mut done, Status::Done);
+        assert_eq!(
+            done.started_goal_at, None,
+            "the stamp is carried only while active (BACK-F02)"
+        );
+        assert_eq!(done.completed_at, Some(1_753_003_600_000));
+        assert_eq!(done.result.as_deref(), Some("shipped it"));
+
+        for status in [Status::Pending, Status::Active, Status::Held] {
+            let mut item = item("b-don001", Status::Done);
+            item.started_goal_at = Some(1_753_000_105_000);
+            item.completed_at = Some(1_753_003_600_000);
+            item.result = Some("shipped it".to_string());
+            clear_fields_foreign_to(&mut item, status);
+            assert_eq!(item.started_goal_at, None, "{status}");
+            assert_eq!(item.completed_at, None, "{status}");
+            assert_eq!(item.result, None, "{status}");
+        }
     }
 
     #[test]
@@ -2243,7 +2579,14 @@ items:
     #[test]
     fn release_returns_active_to_pending_and_clears_the_stamp() {
         let mut backlog = backlog_of(&[("b-act001", Status::Active)]);
-        backlog.find_mut("b-act001").unwrap().started_goal_at = Some(1_753_000_105_000);
+        {
+            // Seeded FIRST: against the all-`None` `item()` fixture the two
+            // assertions below cannot observe a write (#10).
+            let active = backlog.find_mut("b-act001").unwrap();
+            active.started_goal_at = Some(1_753_000_105_000);
+            active.completed_at = Some(1_753_003_600_000);
+            active.result = Some("the previous run".to_string());
+        }
 
         backlog.release("b-act001").unwrap();
         let released = backlog.find("b-act001").unwrap();
