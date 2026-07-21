@@ -227,6 +227,169 @@ pub fn send_prompt_directive(store: &Store, text: &str) -> Result<String> {
     Ok(orch)
 }
 
+/// What one `advance_backlog` pass actually did — rendered as an action line
+/// by the tick and as operator output by `drover backlog next`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AdvanceOutcome {
+    /// Nothing to do: no active item and nothing startable, or the active
+    /// item is still running.
+    Idle,
+    /// The active item's `started_goal_at` no longer matches the live
+    /// `meta["goal_set_at"]` — the goal was retargeted by hand, so the item is
+    /// neither settled nor advanced past (D5a). Escape is `backlog release`.
+    StampMismatch { id: String },
+    /// The active item was recorded done; nothing pending was startable.
+    Settled { settled: String },
+    /// A pending item was started (no item was active before).
+    Started { id: String, title: String },
+    /// The full loop: settled one item and started the next.
+    SettledAndStarted {
+        settled: String,
+        id: String,
+        title: String,
+    },
+}
+
+/// The ONE settle-then-start sequence, shared by the herder tick (gated on
+/// `effective_mode == "auto"`) and by `drover backlog next` (unconditional).
+///
+/// The backlog guard is held across the WHOLE sequence — load → settle →
+/// mark-active → save → brief → stamp → save (D9/BACK-N05). `drover up` spawns
+/// a dash pane beside the herd loop, so two `Herder`s ticking concurrently is
+/// the normal configuration; a save-only lock would let both brief the same
+/// item. Two saves, not one: `started_goal_at` can only be stamped after the
+/// brief returns, and a crash between them must not lose the `active` status.
+///
+/// Every step between the two saves is a local SQLite write — `set_goal_and_brief`
+/// spawns no process and makes no network call — so the critical section stays
+/// milliseconds long, far inside [`crate::backlog::LOCK_STALE_MS`]. That is the
+/// precondition [`crate::backlog::lock`] documents: a pass that finishes inside
+/// the stale window cannot be displaced, which is what makes `save`'s ownership
+/// revalidation a backstop rather than a live failure mode.
+///
+/// Never panics. Returns `Err` only on unrecoverable IO (lock contention,
+/// malformed YAML, an unwritable directory) — the caller degrades it to an
+/// action line (BACK-N04).
+pub fn advance_backlog(workspace: &Path, store: &Store) -> Result<AdvanceOutcome> {
+    let guard = crate::backlog::lock(workspace)?;
+    // Spec §9: a stale lock is broken AND reported. This is the report — a
+    // chronicle event an operator sees in `drover tail`, the TUI chronicle and
+    // the GUI feed. Best-effort (BACK-N04): it must never fail the pass.
+    // No tick action line is emitted for this, and that is a settled decision,
+    // not an oversight: `advance_backlog` returns `AdvanceOutcome` and renders
+    // no strings at all, and plumbing the flag out to `Herder::backlog_pass`
+    // would change a return-type contract that Task 11, Task 12 and the
+    // provenance appendix all pin. The chronicle event is the report.
+    if guard.broke_stale() {
+        let _ = store.log_event("backlog_lock_broken", None, None, None);
+    }
+    let mut backlog = crate::backlog::load(&guard)?;
+
+    // --- settle ---
+    let active = backlog.active().map(|i| (i.id.clone(), i.started_goal_at));
+    let mut settled: Option<String> = None;
+    if let Some((id, stamp)) = active {
+        // Unfinished work first. An item whose goal is not stamped done is
+        // still running whether or not the stamps match, and reporting the
+        // mismatch here would re-emit its action line on EVERY tick (5-15s)
+        // from the moment a `drover plan` is typed mid-item until the
+        // operator runs `backlog release`.
+        if store.meta_timestamp("goal_done_at")?.is_none() {
+            return Ok(AdvanceOutcome::Idle);
+        }
+        let live = store.meta_timestamp("goal_set_at")?;
+        // An item with no stamp cannot prove it owns the live goal either —
+        // treat it exactly like a mismatch rather than settling on someone
+        // else's summary.
+        let owns_the_goal = matches!((stamp, live), (Some(a), Some(b)) if a == b);
+        if !owns_the_goal {
+            return Ok(AdvanceOutcome::StampMismatch { id });
+        }
+        let summary = store.get_meta("goal_summary")?;
+        if let Some(done_id) = backlog.settle_active(summary.as_deref(), now_ms()) {
+            let _ = store.log_event("backlog_item_done", None, None, Some(&done_id));
+            settled = Some(done_id);
+        }
+    }
+
+    // --- start ---
+    // A goal that is set AND already stamped done does not block a start:
+    // that is a finished hand-set objective, and taking the next item is the
+    // intended behaviour. A live, unfinished goal does block it (D5/BACK-N03).
+    let goal_live_unfinished =
+        store.goal()?.is_some() && store.meta_timestamp("goal_done_at")?.is_none();
+    let next = if goal_live_unfinished {
+        None
+    } else {
+        backlog.start_next_pending()
+    };
+    let Some(next) = next else {
+        return match settled {
+            Some(done_id) => {
+                crate::backlog::save(&guard, &backlog)?;
+                // Nothing is active any more: drop the tick's per-item cache so
+                // the settle prod falls back to today's global semantics.
+                let _ = store.delete_meta(META_ACTIVE_ITEM);
+                let _ = store.delete_meta(META_ACTIVE_ITEM_SINCE);
+                Ok(AdvanceOutcome::Settled { settled: done_id })
+            }
+            None => Ok(AdvanceOutcome::Idle),
+        };
+    };
+
+    // First save: the item is `active` on disk before anything can fail.
+    crate::backlog::save(&guard, &backlog)?;
+    let _ = store.log_event("backlog_item_start", None, None, Some(&next.id));
+    // Re-arm the settle prod for the item that is starting (BACK-F17): the
+    // latch holds the id of the last item PRODDED, so deleting it is what
+    // "overwritten whenever the pass marks a new item active" has to mean —
+    // writing the new id would latch a prod that has not happened yet.
+    let _ = store.delete_meta(META_SETTLE_PRODDED_FOR);
+
+    // A hand-edited file could carry any string; `set_goal_mode` accepts only
+    // plan/create/prompt (store.rs:303) and an error here would strand the item
+    // active with no stamp, so normalize to the two modes an item can have.
+    let mode = if next.mode == "create" {
+        "create"
+    } else {
+        "plan"
+    };
+    let briefed = set_goal_and_brief(
+        store,
+        workspace,
+        &next.title,
+        mode,
+        Some(&next.body),
+        Some(&next.id),
+    )?;
+    if !briefed {
+        let _ = store.log_event("backlog_brief_undelivered", None, None, Some(&next.id));
+    }
+
+    // Second save: record the D5a link only after `set_goal` has minted it.
+    let stamp = store.meta_timestamp("goal_set_at")?.unwrap_or_else(now_ms);
+    backlog.stamp_active(stamp);
+    crate::backlog::save(&guard, &backlog)?;
+
+    // Publish the active item so tick step 3 can scope the settle test per
+    // item WITHOUT locking the backlog every tick (A5). Written last, inside
+    // the guard, so no reader can observe an id without its stamp.
+    let _ = store.set_meta(META_ACTIVE_ITEM, &next.id);
+    let _ = store.set_meta(META_ACTIVE_ITEM_SINCE, &stamp.to_string());
+
+    Ok(match settled {
+        Some(done_id) => AdvanceOutcome::SettledAndStarted {
+            settled: done_id,
+            id: next.id,
+            title: next.title,
+        },
+        None => AdvanceOutcome::Started {
+            id: next.id,
+            title: next.title,
+        },
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct Policy {
     /// No heartbeat for this long → agent counts as stale.
@@ -1553,5 +1716,375 @@ line one\nline two"
         assert_eq!(ModeSource::RunOverride.label(), "run override");
         assert_eq!(ModeSource::ProjectConfig.label(), "project config");
         assert_eq!(ModeSource::Default.label(), "default");
+    }
+}
+
+#[cfg(test)]
+mod backlog_advance_tests {
+    use super::*;
+    use crate::backlog::{Item, Status};
+    use crate::util::now_ms;
+    use std::path::Path;
+
+    /// A bare workspace: `backlog::lock` creates `.drover/locks` itself (A2),
+    /// so no `drover init` is needed.
+    fn ws() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".drover")).unwrap();
+        dir
+    }
+
+    fn item(id: &str, title: &str, body: &str, status: Status) -> Item {
+        Item {
+            id: id.to_string(),
+            title: title.to_string(),
+            body: body.to_string(),
+            mode: "plan".to_string(),
+            status,
+            created_by: SUPERVISOR_ID.to_string(),
+            created_at: now_ms(),
+            started_goal_at: None,
+            completed_at: None,
+            result: None,
+        }
+    }
+
+    fn seed(dir: &Path, items: Vec<Item>) {
+        let guard = crate::backlog::lock(dir).unwrap();
+        let mut backlog = crate::backlog::load(&guard).unwrap();
+        for it in items {
+            backlog.push(it);
+        }
+        crate::backlog::save(&guard, &backlog).unwrap();
+    }
+
+    fn read(dir: &Path) -> crate::backlog::Backlog {
+        let guard = crate::backlog::lock(dir).unwrap();
+        crate::backlog::load(&guard).unwrap()
+    }
+
+    fn event_details(store: &Store, kind: &str) -> Vec<String> {
+        store
+            .recent_events(200)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == kind)
+            .map(|e| e.detail.unwrap_or_default())
+            .collect()
+    }
+
+    /// T-07 / D2a: the finished item is recorded with the orchestrator's own
+    /// summary, and the next item's TITLE becomes the goal — never its body.
+    /// The pass also publishes the new active item to meta, which is what lets
+    /// the settle prod scope itself per item without re-locking (A5).
+    #[test]
+    fn advance_settles_the_active_item_then_starts_the_next() {
+        let dir = ws();
+        let store = crate::open_store(dir.path()).unwrap();
+        store
+            .register_agent_unique("orchestrator", Some("orchestrator"), None, None)
+            .unwrap();
+
+        store.set_goal(SUPERVISOR_ID, "first title").unwrap();
+        let mut first = item("b-000001", "first title", "first body", Status::Active);
+        first.started_goal_at = store.meta_timestamp("goal_set_at").unwrap();
+        seed(
+            dir.path(),
+            vec![
+                first,
+                item("b-000002", "second title", "second body", Status::Pending),
+            ],
+        );
+        store
+            .set_meta("goal_done_at", &now_ms().to_string())
+            .unwrap();
+        store.set_meta("goal_summary", "shipped it").unwrap();
+
+        let outcome = advance_backlog(dir.path(), &store).unwrap();
+        assert_eq!(
+            outcome,
+            AdvanceOutcome::SettledAndStarted {
+                settled: "b-000001".to_string(),
+                id: "b-000002".to_string(),
+                title: "second title".to_string(),
+            }
+        );
+
+        let backlog = read(dir.path());
+        let done = backlog.find("b-000001").unwrap();
+        assert_eq!(done.status, Status::Done);
+        assert_eq!(done.result.as_deref(), Some("shipped it"));
+        assert!(done.completed_at.is_some());
+
+        let active = backlog.active().unwrap();
+        assert_eq!(active.id, "b-000002");
+        assert_eq!(
+            active.started_goal_at,
+            store.meta_timestamp("goal_set_at").unwrap(),
+            "the D5a link must be stamped before the lock is released"
+        );
+
+        assert_eq!(store.goal().unwrap(), Some("second title".to_string()));
+        assert_eq!(store.goal_mode().unwrap(), "plan");
+        assert!(store.meta_timestamp("goal_done_at").unwrap().is_none());
+
+        // The lock-free cache the settle prod reads on every tick.
+        assert_eq!(
+            store.get_meta(META_ACTIVE_ITEM).unwrap().as_deref(),
+            Some("b-000002")
+        );
+        assert_eq!(
+            store.meta_timestamp(META_ACTIVE_ITEM_SINCE).unwrap(),
+            store.meta_timestamp("goal_set_at").unwrap()
+        );
+        assert!(
+            store.get_meta(META_SETTLE_PRODDED_FOR).unwrap().is_none(),
+            "starting an item must re-arm the settle prod (BACK-F17)"
+        );
+
+        assert_eq!(event_details(&store, "backlog_item_done"), vec!["b-000001"]);
+        assert_eq!(
+            event_details(&store, "backlog_item_start"),
+            vec!["b-000002"]
+        );
+
+        let briefed = store.all_messages(Some("orchestrator")).unwrap();
+        assert!(
+            briefed.iter().any(|m| m.content.contains("second body")),
+            "the body must be briefed as the plan block: {briefed:?}"
+        );
+    }
+
+    /// T-08: an active item with no `goal_done_at` means the work is still
+    /// running — the pass must change nothing at all.
+    #[test]
+    fn advance_is_idle_while_the_active_item_is_unfinished() {
+        let dir = ws();
+        let store = crate::open_store(dir.path()).unwrap();
+        store.set_goal(SUPERVISOR_ID, "first title").unwrap();
+        let mut first = item("b-000001", "first title", "first body", Status::Active);
+        first.started_goal_at = store.meta_timestamp("goal_set_at").unwrap();
+        seed(
+            dir.path(),
+            vec![
+                first,
+                item("b-000002", "second title", "second body", Status::Pending),
+            ],
+        );
+
+        assert_eq!(
+            advance_backlog(dir.path(), &store).unwrap(),
+            AdvanceOutcome::Idle
+        );
+        let backlog = read(dir.path());
+        assert_eq!(backlog.active().unwrap().id, "b-000001");
+        assert_eq!(backlog.find("b-000002").unwrap().status, Status::Pending);
+        assert_eq!(store.goal().unwrap(), Some("first title".to_string()));
+    }
+
+    /// T-09 / BACK-N03: a hand-typed `drover plan` goal is live and no item
+    /// owns it — the backlog must not touch a goal it did not set.
+    #[test]
+    fn advance_never_overwrites_a_live_hand_set_goal() {
+        let dir = ws();
+        let store = crate::open_store(dir.path()).unwrap();
+        store.set_goal(SUPERVISOR_ID, "typed by hand").unwrap();
+        seed(
+            dir.path(),
+            vec![item(
+                "b-000002",
+                "queued title",
+                "queued body",
+                Status::Pending,
+            )],
+        );
+
+        assert_eq!(
+            advance_backlog(dir.path(), &store).unwrap(),
+            AdvanceOutcome::Idle
+        );
+        assert_eq!(store.goal().unwrap(), Some("typed by hand".to_string()));
+        assert_eq!(
+            read(dir.path()).find("b-000002").unwrap().status,
+            Status::Pending
+        );
+        assert!(event_details(&store, "backlog_item_start").is_empty());
+    }
+
+    /// T-07d / D5a: the goal was retargeted by hand mid-item, so the live
+    /// `goal_set_at` no longer matches the item's stamp. The item is neither
+    /// settled nor advanced past, and gets NO result on someone else's summary.
+    /// Note the mismatch is only reported once the goal is stamped DONE — while
+    /// the retargeted work is still running the pass stays Idle, so the action
+    /// line cannot repeat on every 5-15s tick.
+    #[test]
+    fn advance_refuses_to_settle_a_stamp_mismatched_item() {
+        let dir = ws();
+        let store = crate::open_store(dir.path()).unwrap();
+        store.set_goal(SUPERVISOR_ID, "first title").unwrap();
+        let mut first = item("b-000001", "first title", "first body", Status::Active);
+        first.started_goal_at = store.meta_timestamp("goal_set_at").unwrap();
+        seed(
+            dir.path(),
+            vec![
+                first,
+                item("b-000002", "second title", "second body", Status::Pending),
+            ],
+        );
+
+        // A `drover plan` typed mid-mission mints a fresh stamp.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        store.set_goal(SUPERVISOR_ID, "something else").unwrap();
+
+        // Still running → Idle, NOT a repeating mismatch line.
+        assert_eq!(
+            advance_backlog(dir.path(), &store).unwrap(),
+            AdvanceOutcome::Idle
+        );
+
+        store
+            .set_meta("goal_done_at", &now_ms().to_string())
+            .unwrap();
+        store
+            .set_meta("goal_summary", "not this item's work")
+            .unwrap();
+
+        assert_eq!(
+            advance_backlog(dir.path(), &store).unwrap(),
+            AdvanceOutcome::StampMismatch {
+                id: "b-000001".to_string()
+            }
+        );
+        let backlog = read(dir.path());
+        let stuck = backlog.find("b-000001").unwrap();
+        assert_eq!(stuck.status, Status::Active);
+        assert!(stuck.result.is_none());
+        assert!(stuck.completed_at.is_none());
+        assert_eq!(backlog.find("b-000002").unwrap().status, Status::Pending);
+        assert!(event_details(&store, "backlog_item_done").is_empty());
+        assert!(event_details(&store, "backlog_item_start").is_empty());
+    }
+
+    /// T-07b / D8: agent-created items land `held` and must never start
+    /// themselves; promotion to `pending` is what makes them eligible.
+    #[test]
+    fn advance_skips_held_items_until_they_are_resumed() {
+        let dir = ws();
+        let store = crate::open_store(dir.path()).unwrap();
+        seed(
+            dir.path(),
+            vec![item("b-000003", "held title", "held body", Status::Held)],
+        );
+
+        assert_eq!(
+            advance_backlog(dir.path(), &store).unwrap(),
+            AdvanceOutcome::Idle
+        );
+        assert!(event_details(&store, "backlog_item_start").is_empty());
+        assert!(store.goal().unwrap().is_none());
+
+        {
+            let guard = crate::backlog::lock(dir.path()).unwrap();
+            let mut backlog = crate::backlog::load(&guard).unwrap();
+            backlog.set_status("b-000003", Status::Pending).unwrap();
+            crate::backlog::save(&guard, &backlog).unwrap();
+        }
+        assert_eq!(
+            advance_backlog(dir.path(), &store).unwrap(),
+            AdvanceOutcome::Started {
+                id: "b-000003".to_string(),
+                title: "held title".to_string(),
+            }
+        );
+    }
+
+    /// T-15b: TWO CONCURRENT passes over one workspace — `drover up` spawns a
+    /// dash pane beside the herd loop, so this is the normal configuration.
+    /// The lock must serialize them into exactly one `backlog_item_start` and
+    /// exactly one brief; the loser observes the `active` item and no-ops.
+    /// `rusqlite::Connection` is not `Sync`, so each thread opens its own
+    /// `Store` — which is also what two real supervisor processes do.
+    #[test]
+    fn two_concurrent_passes_start_exactly_one_item() {
+        let dir = ws();
+        let store = crate::open_store(dir.path()).unwrap();
+        store
+            .register_agent_unique("orchestrator", Some("orchestrator"), None, None)
+            .unwrap();
+        seed(
+            dir.path(),
+            vec![item("b-000004", "only title", "only body", Status::Pending)],
+        );
+
+        let outcomes: Vec<AdvanceOutcome> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..2)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let store = crate::open_store(dir.path()).unwrap();
+                        advance_backlog(dir.path(), &store).unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        let started = outcomes
+            .iter()
+            .filter(|o| matches!(o, AdvanceOutcome::Started { .. }))
+            .count();
+        assert_eq!(
+            started, 1,
+            "exactly one pass may start the item: {outcomes:?}"
+        );
+        assert!(
+            outcomes.contains(&AdvanceOutcome::Idle),
+            "the loser must observe the active item and no-op: {outcomes:?}"
+        );
+        assert_eq!(event_details(&store, "backlog_item_start").len(), 1);
+        assert_eq!(read(dir.path()).active().unwrap().id, "b-000004");
+        let briefs = store
+            .all_messages(Some("orchestrator"))
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.content.contains("only body"))
+            .count();
+        assert_eq!(briefs, 1, "exactly one brief per item");
+    }
+
+    /// Spec §9: a stale lock is broken **and reported**. `advance_backlog` is
+    /// the report's only production call site — without this the break is
+    /// silent and `BacklogGuard::broke_stale` has no consumer in the tree.
+    #[test]
+    fn advance_reports_a_broken_stale_lock() {
+        let dir = ws();
+        let store = crate::open_store(dir.path()).unwrap();
+        seed(
+            dir.path(),
+            vec![item(
+                "b-000005",
+                "stale title",
+                "stale body",
+                Status::Pending,
+            )],
+        );
+
+        // A crashed writer's lockfile, aged past the staleness window.
+        std::fs::create_dir_all(crate::locks_dir(dir.path())).unwrap();
+        let lock_file = crate::locks_dir(dir.path()).join("backlog.lock");
+        let old = now_ms() - crate::backlog::LOCK_STALE_MS - 5_000;
+        std::fs::write(&lock_file, format!("{old}\n999999")).unwrap();
+
+        assert_eq!(
+            advance_backlog(dir.path(), &store).unwrap(),
+            AdvanceOutcome::Started {
+                id: "b-000005".to_string(),
+                title: "stale title".to_string(),
+            }
+        );
+        assert_eq!(
+            event_details(&store, "backlog_lock_broken").len(),
+            1,
+            "breaking a stale lock must be reported to the chronicle"
+        );
     }
 }
