@@ -1783,6 +1783,9 @@ fn clear_active_item_meta(_guard: &backlog::BacklogGuard, store: &drover::store:
     let _ = store.delete_meta(drover::herd::META_ACTIVE_ITEM);
     let _ = store.delete_meta(drover::herd::META_ACTIVE_ITEM_SINCE);
     let _ = store.delete_meta(drover::herd::META_SETTLE_PRODDED_FOR);
+    // And the start record, or `heal_interrupted_start` would re-drive the
+    // item the operator just requeued straight back to `active`.
+    let _ = store.delete_meta(drover::herd::META_STARTING_ITEM);
 }
 
 /// The refusal text for a verb that must not touch the active item, naming all

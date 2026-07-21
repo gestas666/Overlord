@@ -48,6 +48,26 @@ pub const META_ACTIVE_ITEM: &str = "backlog_active_item";
 /// counts over an empty `tasks` table, which cannot fire.
 pub const META_ACTIVE_ITEM_SINCE: &str = "backlog_active_since";
 
+/// Meta key recording the item [`advance_backlog`] is in the middle of
+/// STARTING — written under the backlog lock immediately before the first save
+/// that marks the item `active`, and cleared by [`rearm_settle_prod`] the
+/// moment the goal write it was waiting for lands.
+///
+/// It exists because starting an item is not one commit and cannot be made
+/// one: `started_goal_at` IS `meta["goal_set_at"]`, which does not exist until
+/// `set_goal` runs, several operations after the item has to be `active` on
+/// disk so a crash cannot lose the status. Its whole lifetime is exactly the
+/// window in which an interruption leaves an `active` item with no stamp and
+/// no goal to adopt — the window [`heal_interrupted_start`]'s goal-text test
+/// cannot see, because there is no goal yet. Present, it is proof that this
+/// drover put the item into that state and may finish the job; absent, an
+/// unstamped `active` item is a hand edit and stays on the mismatch branch.
+///
+/// It lives in `herd.db`, so `drover clean` drops it: after a clean an
+/// interrupted start is no longer recoverable automatically and the escape is
+/// `drover backlog release <id>`, the same escape as a hand edit's.
+pub const META_STARTING_ITEM: &str = "backlog_starting_item";
+
 /// Meta key latching the LAST backlog-pass error the tick reported, so a
 /// condition still in force is reported once instead of every 5-15s (BACK-N04).
 ///
@@ -243,6 +263,20 @@ pub fn set_goal_and_brief(
     detail: Option<&str>,
     item_id: Option<&str>,
 ) -> Result<bool> {
+    publish_goal(store, goal, mode, item_id)?;
+    brief_orchestrator(store, workspace, detail, item_id)
+}
+
+/// The goal-write half of [`set_goal_and_brief`], without the brief.
+///
+/// Extracted for [`heal_interrupted_start`]'s re-drive, which runs from two
+/// callers with different briefing needs: the tick's pass wants the brief (the
+/// interrupted start never delivered one), and `apply_resume` must NOT brief,
+/// because `drover up` briefs the resumed item itself at stage 6 and its doc
+/// promises "no second brief and no new brief path". Every ordering rule below
+/// is the same one `set_goal_and_brief` has always carried; nothing about the
+/// sequence changed when it moved.
+fn publish_goal(store: &Store, goal: &str, mode: &str, item_id: Option<&str>) -> Result<()> {
     ensure_supervisor_registered(store)?;
     // The two clears come BEFORE the goal is published. `goal_done_at` is the
     // flag a concurrently ticking `advance_backlog` gates its start on, and it
@@ -270,7 +304,7 @@ pub fn set_goal_and_brief(
             let _ = store.set_meta(META_ACTIVE_ITEM_SINCE, &stamp.to_string());
         }
     }
-    brief_orchestrator(store, workspace, detail, item_id)
+    Ok(())
 }
 
 /// Clear the settle prod's persistent latch, which must happen on EVERY goal
@@ -301,11 +335,21 @@ pub fn set_goal_and_brief(
 /// function), so they are immediately restored, and `apply_resume` rebuilds
 /// them itself.
 ///
+/// [`META_STARTING_ITEM`] goes with them, and this is the ONE place it is
+/// cleared. Every goal write reaches here, so the record's lifetime ends
+/// exactly where [`heal_interrupted_start`]'s goal-text test starts working —
+/// the two halves of the interrupted-start window abut with no gap and no
+/// overlap. It also means a hand-typed goal retires a stale record rather than
+/// licensing a re-drive over the operator's new objective: the unstamped item
+/// falls back to the mismatch branch, whose escape is `drover backlog
+/// release`, exactly as this doc's last paragraph already says.
+///
 /// Best-effort (BACK-N04): a failure here must never fail a goal write.
 pub fn rearm_settle_prod(store: &Store) {
     let _ = store.delete_meta(META_SETTLE_PRODDED_FOR);
     let _ = store.delete_meta(META_ACTIVE_ITEM);
     let _ = store.delete_meta(META_ACTIVE_ITEM_SINCE);
+    let _ = store.delete_meta(META_STARTING_ITEM);
 }
 
 /// Send a scoped directive straight to the online orchestrator — no goal
@@ -392,38 +436,103 @@ pub enum AdvanceOutcome {
 /// (finding 1) is: the no-stamp state is SELF-HEALING, here, in one place both
 /// paths pass through.
 ///
-/// The heal is conditional on proof, not optimism: it adopts the live
-/// `goal_set_at` only when `meta["goal"]` is exactly the item's title, which is
-/// what — and all that — an interrupted start writes. An unstamped `active` item
-/// beside any other goal is a hand edit, and adopting that goal would later
-/// settle the item `done` on a stranger's summary; it stays on the mismatch
-/// branch, whose escape is `drover backlog release`.
+/// The heal is conditional on proof, not optimism, and there are two proofs,
+/// because the window has two halves that need different evidence:
+///
+/// - AFTER the goal write, `meta["goal"]` is exactly the item's title. Adopt
+///   the live `goal_set_at`; the mission the interruption cut in half is
+///   already running and only the link is missing. Nothing to re-brief.
+/// - BEFORE the goal write — the earlier and longer half, from the first save
+///   through `ensure_supervisor_registered` and the `goal_done_at`/
+///   `goal_summary` deletes — there is no goal to adopt, and the previous
+///   mission's goal is typically still standing. The proof is
+///   [`META_STARTING_ITEM`], written under the lock before the first save. The
+///   heal RE-DRIVES the start: publish the goal, brief (from the tick; `up`
+///   briefs the resume itself), stamp the result. Nothing is lost by
+///   re-briefing, because an unstamped item was never linked to any goal.
+///
+/// (Phase C residual 2: only the first half existed, and the doc claimed the
+/// whole window. Interruptions in the earlier half left the item stuck —
+/// permanently `StampMismatch` when the previous mission was stamped done,
+/// and permanently, SILENTLY `Idle` when the re-drive's own deletes had
+/// already erased that flag.)
+///
+/// Neither proof licenses touching a hand edit. An unstamped `active` item
+/// beside a foreign goal and with no start record naming it is an operator's
+/// doing: adopting the goal would settle the item on a stranger's summary and
+/// re-driving would overwrite the operator's objective, so it stays on the
+/// mismatch branch, whose escape is `drover backlog release`. That also covers
+/// the post-`drover clean` case, where the start record went with the DB.
+///
+/// Returns the `(id, title)` of an item it RE-DROVE, so the caller can report
+/// it as the start it is rather than as a silent `Idle`.
 fn heal_interrupted_start(
     store: &Store,
+    workspace: &Path,
     guard: &crate::backlog::BacklogGuard,
     backlog: &mut crate::backlog::Backlog,
-) -> Result<()> {
-    let Some((id, title)) = backlog
+    brief: bool,
+) -> Result<Option<(String, String)>> {
+    let Some(item) = backlog
         .active()
         .filter(|i| i.started_goal_at.is_none())
-        .map(|i| (i.id.clone(), i.title.clone()))
+        .cloned()
     else {
-        return Ok(());
+        return Ok(None);
     };
-    if store.goal()?.as_deref() != Some(title.as_str()) {
-        return Ok(());
+
+    // --- the later half: the goal write landed, only the stamp is missing ---
+    if store.goal()?.as_deref() == Some(item.title.as_str()) {
+        let Some(stamp) = store.meta_timestamp("goal_set_at")? else {
+            return Ok(None);
+        };
+        backlog.stamp_active(stamp);
+        crate::backlog::save(guard, backlog)?;
+        let _ = store.log_event("backlog_item_restamped", None, None, Some(&item.id));
+        // The interrupted start never reached its own `set_meta` pair, so the
+        // prod's per-item cache is missing too — rebuild it with the stamp.
+        let _ = store.set_meta(META_ACTIVE_ITEM, &item.id);
+        let _ = store.set_meta(META_ACTIVE_ITEM_SINCE, &stamp.to_string());
+        let _ = store.delete_meta(META_STARTING_ITEM);
+        return Ok(None);
     }
-    let Some(stamp) = store.meta_timestamp("goal_set_at")? else {
-        return Ok(());
+
+    // --- the earlier half: this drover marked it active and got no further ---
+    if store.get_meta(META_STARTING_ITEM)?.as_deref() != Some(item.id.as_str()) {
+        return Ok(None);
+    }
+    // Same normalization as the start path: a hand-edited `mode` that
+    // `set_goal_mode` would reject must not strand the item a second time.
+    let mode = if item.mode == "create" {
+        "create"
+    } else {
+        "plan"
     };
+    if brief {
+        let briefed = set_goal_and_brief(
+            store,
+            workspace,
+            &item.title,
+            mode,
+            Some(&item.body),
+            Some(&item.id),
+        )?;
+        if !briefed {
+            let _ = store.log_event("backlog_brief_undelivered", None, None, Some(&item.id));
+        }
+    } else {
+        publish_goal(store, &item.title, mode, Some(&item.id))?;
+    }
+    let stamp = store.meta_timestamp("goal_set_at")?.unwrap_or_else(now_ms);
     backlog.stamp_active(stamp);
     crate::backlog::save(guard, backlog)?;
-    let _ = store.log_event("backlog_item_restamped", None, None, Some(&id));
-    // The interrupted start never reached its own `set_meta` pair, so the
-    // prod's per-item cache is missing too — rebuild it with the stamp.
-    let _ = store.set_meta(META_ACTIVE_ITEM, &id);
+    let _ = store.log_event("backlog_item_restamped", None, None, Some(&item.id));
+    let _ = store.set_meta(META_ACTIVE_ITEM, &item.id);
     let _ = store.set_meta(META_ACTIVE_ITEM_SINCE, &stamp.to_string());
-    Ok(())
+    // `publish_goal` already retired it via `rearm_settle_prod`; belt and
+    // braces, because leaving it behind would license a second re-drive.
+    let _ = store.delete_meta(META_STARTING_ITEM);
+    Ok(Some((item.id, item.title)))
 }
 
 /// The ONE settle-then-start sequence, shared by the herder tick (gated on
@@ -435,10 +544,19 @@ fn heal_interrupted_start(
 /// the normal configuration; a save-only lock would let both brief the same
 /// item. Two saves, not one: `started_goal_at` can only be stamped after the
 /// brief returns, and a crash between them must not lose the `active` status.
-/// The status survives that crash and so, now, does the ownership link it needs
-/// to be useful — [`heal_interrupted_start`] runs first on every pass and
-/// re-establishes it (finding 1). Before that the window left an item nothing
-/// could settle and `drover up` would not resume.
+/// The status survives that crash and so does the ownership link it needs to be
+/// useful: [`heal_interrupted_start`] runs first on every pass and re-establishes
+/// it across the WHOLE window, adopting the live goal for an interruption after
+/// `set_goal` and re-driving the start for one before it, on the evidence of the
+/// [`META_STARTING_ITEM`] record written just below. Before that the window left
+/// an item nothing could settle and `drover up` would not resume; before the
+/// re-drive its earlier and longer half still did.
+///
+/// The one interruption that does NOT heal is one whose start record went with
+/// the store — `drover clean`, a deleted `herd.db`. That item is
+/// indistinguishable from a hand edit, and its escape is the documented
+/// `drover backlog release <id>`, which returns it to `pending` with its stamp
+/// cleared so the next pass starts it afresh.
 ///
 /// Every step between the two saves is a local SQLite write — `set_goal_and_brief`
 /// spawns no process and makes no network call — so the critical section stays
@@ -464,7 +582,14 @@ pub fn advance_backlog(workspace: &Path, store: &Store) -> Result<AdvanceOutcome
         let _ = store.log_event("backlog_lock_broken", None, None, None);
     }
     let mut backlog = crate::backlog::load(&guard)?;
-    heal_interrupted_start(store, &guard, &mut backlog)?;
+    // A re-drive IS a start — the one the interruption cut in half — so report
+    // it as one and return. Falling through would take the settle step's
+    // "goal_done_at is none → Idle" exit and tell the operator nothing happened
+    // on the pass that restarted their item.
+    if let Some((id, title)) = heal_interrupted_start(store, workspace, &guard, &mut backlog, true)?
+    {
+        return Ok(AdvanceOutcome::Started { id, title });
+    }
 
     // --- settle ---
     let active = backlog.active().map(|i| (i.id.clone(), i.started_goal_at));
@@ -521,6 +646,15 @@ pub fn advance_backlog(workspace: &Path, store: &Store) -> Result<AdvanceOutcome
             None => Ok(AdvanceOutcome::Idle),
         };
     };
+
+    // Record the start INTENT before the save that acts on it. This is the
+    // only evidence that survives an interruption in the stretch between the
+    // first save and `set_goal` — see [`META_STARTING_ITEM`] and
+    // [`heal_interrupted_start`]'s earlier half. Written before the save, not
+    // after, because the state it explains is created BY the save. Best-effort
+    // like every other meta write here: losing it costs the automatic heal,
+    // not the pass.
+    let _ = store.set_meta(META_STARTING_ITEM, &next.id);
 
     // First save: the item is `active` on disk before anything can fail — and
     // it carries the settle above, so that is what makes the settle true too.
@@ -667,7 +801,10 @@ pub(crate) fn apply_resume(
     // step's does. Heal it here too, before the decision, so `drover up` picks
     // up the mission the interruption cut in half instead of leaving the item
     // stuck for the tick to repair 5-15s later with no item brief in between.
-    heal_interrupted_start(store, &guard, &mut backlog).ok()?;
+    // `brief: false` — `up` briefs the resumed item itself at stage 6 from the
+    // `(id, body)` this function returns, and this function's contract is "no
+    // second brief and no new brief path".
+    heal_interrupted_start(store, workspace, &guard, &mut backlog, false).ok()?;
     let (id, title, mode, body) = resume_goal(store, &backlog, opts_goal)?;
     if store.goal().ok().flatten().is_some() {
         // `resume_goal` already proved the item owns this goal, so the D5a link
@@ -2490,6 +2627,169 @@ mod backlog_advance_tests {
             read(dir.path()).find("b-000001").unwrap().result.as_deref(),
             Some("finished after all")
         );
+    }
+
+    /// Phase C residual 2, the EARLIER half of the interrupted-start window.
+    ///
+    /// `heal_interrupted_start` originally adopted the live `goal_set_at` only
+    /// when `store.goal() == item.title`, but the goal is not written until
+    /// `set_goal` runs inside `set_goal_and_brief` — roughly seven SQLite
+    /// operations after `advance_backlog`'s first save. An interruption
+    /// ANYWHERE in that earlier stretch leaves an `active` item with no stamp
+    /// AND no matching goal, so the heal declined and the state was terminal
+    /// again, which is precisely what the heal was added to eliminate.
+    ///
+    /// Variant 1: interrupted straight after the first save. The previous
+    /// mission's goal is still standing with its `goal_done_at`. Before the
+    /// fix this was `StampMismatch` on every pass, for ever.
+    #[test]
+    fn a_start_interrupted_before_the_goal_write_is_re_driven() {
+        let dir = ws();
+        let store = crate::open_store(dir.path()).unwrap();
+        store
+            .register_agent_unique("orchestrator", Some("orchestrator"), None, None)
+            .unwrap();
+        // A just-finished previous mission, exactly as `advance_backlog` finds
+        // it at the top of the pass that starts the next item.
+        store.set_goal("human", "the previous mission").unwrap();
+        store
+            .set_meta("goal_done_at", &now_ms().to_string())
+            .unwrap();
+        store.set_meta("goal_summary", "shipped").unwrap();
+        seed(
+            dir.path(),
+            vec![item(
+                "b-000001",
+                "the new item",
+                "the new body",
+                Status::Active,
+            )],
+        );
+        // The one thing the first save's transition puts on record: the start
+        // INTENT, written before the save so it cannot be lost with it.
+        store.set_meta(META_STARTING_ITEM, "b-000001").unwrap();
+
+        assert_eq!(
+            advance_backlog(dir.path(), &store).unwrap(),
+            AdvanceOutcome::Started {
+                id: "b-000001".to_string(),
+                title: "the new item".to_string()
+            },
+            "the interrupted start must be completed, not declined"
+        );
+        let healed = read(dir.path()).find("b-000001").unwrap().clone();
+        assert_eq!(healed.status, Status::Active);
+        assert_eq!(
+            healed.started_goal_at,
+            store.meta_timestamp("goal_set_at").unwrap(),
+            "the D5a link must be established by the re-drive"
+        );
+        assert_eq!(store.goal().unwrap().as_deref(), Some("the new item"));
+        assert!(
+            store.meta_timestamp("goal_done_at").unwrap().is_none(),
+            "the re-drive reopens the mission, or the next pass settles the \
+             item on the PREVIOUS mission's summary"
+        );
+        assert_eq!(
+            event_details(&store, "backlog_item_restamped"),
+            ["b-000001"]
+        );
+        assert!(
+            store.get_meta(META_STARTING_ITEM).unwrap().is_none(),
+            "the intent record is consumed"
+        );
+        assert_eq!(
+            store.get_meta(META_ACTIVE_ITEM).unwrap().as_deref(),
+            Some("b-000001")
+        );
+
+        // …and it settles normally afterwards, which is the whole point.
+        store
+            .set_meta("goal_done_at", &now_ms().to_string())
+            .unwrap();
+        store.set_meta("goal_summary", "done at last").unwrap();
+        assert_eq!(
+            advance_backlog(dir.path(), &store).unwrap(),
+            AdvanceOutcome::Settled {
+                settled: "b-000001".to_string()
+            }
+        );
+    }
+
+    /// Variant 2: interrupted a few operations later, after
+    /// `set_goal_and_brief`'s two `goal_done_at`/`goal_summary` deletes and
+    /// before its `set_goal`. Strictly worse than variant 1 before the fix:
+    /// the previous mission's completion flag is gone, so the pass returned
+    /// `Idle` — no action line, no chronicle event, no signal of any kind —
+    /// and the herd sat for ever on a mission it could no longer finish.
+    #[test]
+    fn a_start_interrupted_mid_goal_write_is_re_driven_silently_no_more() {
+        let dir = ws();
+        let store = crate::open_store(dir.path()).unwrap();
+        store.set_goal("human", "the previous mission").unwrap();
+        seed(
+            dir.path(),
+            vec![item(
+                "b-000001",
+                "the new item",
+                "the new body",
+                Status::Active,
+            )],
+        );
+        store.set_meta(META_STARTING_ITEM, "b-000001").unwrap();
+
+        assert_eq!(
+            advance_backlog(dir.path(), &store).unwrap(),
+            AdvanceOutcome::Started {
+                id: "b-000001".to_string(),
+                title: "the new item".to_string()
+            }
+        );
+        assert_eq!(store.goal().unwrap().as_deref(), Some("the new item"));
+        assert_eq!(
+            read(dir.path()).find("b-000001").unwrap().started_goal_at,
+            store.meta_timestamp("goal_set_at").unwrap()
+        );
+        assert_eq!(
+            event_details(&store, "backlog_item_restamped"),
+            ["b-000001"]
+        );
+    }
+
+    /// The guard that makes the re-drive safe: the intent record must name
+    /// THIS item. A hand-marked `active` item has no record naming it (nothing
+    /// but `advance_backlog` writes one, and `rearm_settle_prod` and `backlog
+    /// release` both clear it), so it stays on the mismatch branch rather than
+    /// having a goal re-driven over whatever the operator was doing.
+    #[test]
+    fn an_unstamped_item_without_a_start_record_is_not_re_driven() {
+        let dir = ws();
+        let store = crate::open_store(dir.path()).unwrap();
+        store.set_goal("human", "a goal nobody queued").unwrap();
+        seed(
+            dir.path(),
+            vec![item("b-000001", "the item", "the body", Status::Active)],
+        );
+        // A DIFFERENT item's interrupted start must not license this one.
+        store.set_meta(META_STARTING_ITEM, "b-000002").unwrap();
+        store
+            .set_meta("goal_done_at", &now_ms().to_string())
+            .unwrap();
+        store
+            .set_meta("goal_summary", "someone else's work")
+            .unwrap();
+
+        assert_eq!(
+            advance_backlog(dir.path(), &store).unwrap(),
+            AdvanceOutcome::StampMismatch {
+                id: "b-000001".to_string()
+            }
+        );
+        assert_eq!(
+            store.goal().unwrap().as_deref(),
+            Some("a goal nobody queued")
+        );
+        assert!(event_details(&store, "backlog_item_restamped").is_empty());
     }
 
     /// Finding 10 / the other half of finding 1: the `stamp == None` branch is
