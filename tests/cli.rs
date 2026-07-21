@@ -1679,3 +1679,102 @@ fn backlog_next_names_a_remedy_that_can_work_on_a_stamp_mismatch() {
     assert_eq!(items[0]["status"], "active");
     assert!(items[0]["result"].is_null(), "{items:?}");
 }
+
+#[test]
+fn ask_attributes_the_question_to_the_named_agent() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "coder-1", "coder");
+
+    drover(tmp.path())
+        .args([
+            "ask",
+            "ship the migration behind a flag?",
+            "--as",
+            "coder-1",
+        ])
+        .assert()
+        .success();
+
+    // The supervisor is registered on the way in, so the message actually
+    // lands (send_message calls require_active_agent on the recipient).
+    drover(tmp.path())
+        .args(["pending"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "coder-1 → drover: ship the migration behind a flag?",
+        ));
+
+    // The event names the ASKER, not `drover` (BACK-F12/D7).
+    drover(tmp.path())
+        .args(["tail", "--limit", "100"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("question_asked coder-1"));
+
+    // The whole point of BACK-F12 is the KIND, and no CLI surface prints it:
+    // `pending` prints "from → to: content" only. Without this assertion an
+    // implementation that sent KIND_NOTE would be green here and would only
+    // blow up in Task 15.
+    let store = drover::open_store(tmp.path()).unwrap();
+    let question = store
+        .all_messages(Some("coder-1"))
+        .unwrap()
+        .into_iter()
+        .find(|m| m.content == "ship the migration behind a flag?")
+        .expect("the question was stored");
+    assert_eq!(question.kind, "question");
+    assert_eq!(question.from_agent, "coder-1");
+    assert_eq!(question.to_agent, "drover");
+    assert!(question.read_at.is_none(), "a fresh question is unanswered");
+    assert!(question.reply_to.is_none());
+}
+
+#[test]
+fn ask_defaults_to_the_online_orchestrator_and_errors_when_none_is() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+
+    // No orchestrator online: refuse rather than silently attributing the
+    // question to `drover`, which would make the reply go drover → drover.
+    drover(tmp.path())
+        .args(["ask", "who decides this?"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no orchestrator online"));
+
+    // …and refusing must leave the herd untouched: registering the supervisor
+    // on a failing command would add a permanently-active `drover` agent that
+    // then receives every @all broadcast.
+    drover(tmp.path())
+        .args(["agents"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("No agents online"));
+
+    join(tmp.path(), "orchestrator-1", "orchestrator");
+    drover(tmp.path())
+        .args(["ask", "who decides this?"])
+        .assert()
+        .success();
+
+    drover(tmp.path())
+        .args(["pending"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "orchestrator-1 → drover: who decides this?",
+        ));
+
+    let store = drover::open_store(tmp.path()).unwrap();
+    let question = store
+        .all_messages(Some("orchestrator-1"))
+        .unwrap()
+        .into_iter()
+        .find(|m| m.content == "who decides this?")
+        .expect("the question was stored");
+    assert_eq!(question.kind, "question");
+    assert_eq!(question.from_agent, "orchestrator-1");
+    assert_eq!(question.to_agent, "drover");
+}

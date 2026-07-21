@@ -162,6 +162,15 @@ enum Command {
     },
     /// One-screen mission brief: goal, task counts, agents, open tasks
     Digest,
+    /// Ask the operator a question (they answer with `drover reply`)
+    Ask {
+        /// The question — quote it, or pass it as words
+        question: Vec<String>,
+        /// Who is asking; defaults to the online orchestrator. Self-declared
+        /// and unverified, like every other agent-facing verb.
+        #[arg(long = "as")]
+        as_agent: Option<String>,
+    },
     /// All unread messages across the herd
     Pending,
     /// Message history with filters
@@ -499,6 +508,7 @@ fn main() -> Result<()> {
         Command::Stats { remote, since } => cmd_stats(remote, since),
         Command::Export { flush } => cmd_export(flush),
         Command::Digest => cmd_digest(),
+        Command::Ask { question, as_agent } => cmd_ask(&question.join(" "), as_agent.as_deref()),
         Command::Pending => cmd_pending(),
         Command::History {
             agent,
@@ -2049,6 +2059,64 @@ fn cmd_export(_flush: bool) -> Result<()> {
 #[cfg(not(feature = "telemetry"))]
 fn cmd_export(_flush: bool) -> Result<()> {
     println!("This build has no telemetry feature.");
+    Ok(())
+}
+
+/// Ask the operator something only they can decide. The question rides the
+/// existing message bus as a `question`-kind message to the supervisor, and is
+/// logged so it shows up in the chronicle without any GUI work (D7).
+///
+/// `--as` is self-declared and unverified (D8a): drover has no ambient caller
+/// identity, so every agent-facing verb takes the caller explicitly.
+fn cmd_ask(question: &str, as_agent: Option<&str>) -> Result<()> {
+    if question.trim().is_empty() {
+        bail!("empty question. Usage: drover ask \"<question>\" [--as <agent>]");
+    }
+    let workspace = drover::find_workspace()?;
+    let store = drover::open_store(&workspace)?;
+    // Resolve the asker BEFORE touching the herd: a refused `ask` must leave
+    // no trace, and registering the supervisor here would add a permanently
+    // active `drover` agent that then receives every @all broadcast.
+    let asker = match as_agent {
+        Some(agent) => agent.to_string(),
+        None => {
+            // Same resolution brief_orchestrator uses (herd.rs:45-49):
+            // canonical_role is a pure mapper and Herder::find_by_role is
+            // private. canonical_role("drover") == "drover", so the supervisor
+            // can never be picked up here.
+            let orch = store
+                .list_agents(false)?
+                .into_iter()
+                .find(|a| drover::roles::canonical_role(&a.role) == "orchestrator")
+                .map(|a| a.id);
+            match orch {
+                Some(id) => id,
+                None => bail!(
+                    "no orchestrator online to attribute this question to — \
+                     start the herd with `drover up`, or pass `--as <your-agent-id>` \
+                     to say who is asking"
+                ),
+            }
+        }
+    };
+    // Not authentication (`--as` is self-declared, D8a) — but the answer has to
+    // be deliverable, and `reply` hits require_active_agent on the way back.
+    store.require_active_agent(&asker)?;
+    // send_message calls require_active_agent(to), so the supervisor has to
+    // exist before anything can be addressed to it (the same guard
+    // send_prompt_directive uses, herd.rs:93).
+    drover::herd::ensure_supervisor_registered(&store)?;
+    let id = store.send_message(
+        &asker,
+        drover::herd::SUPERVISOR_ID,
+        question,
+        drover::store::KIND_QUESTION,
+        None,
+        None,
+    )?;
+    store.log_event("question_asked", Some(asker.as_str()), None, Some(question))?;
+    println!("Asked the operator (question #{id}, from {asker}).");
+    println!("Keep working — the answer arrives on your next `drover receive {asker}`.");
     Ok(())
 }
 
