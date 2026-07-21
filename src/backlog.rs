@@ -557,10 +557,29 @@ fn break_stale_lock(path: &Path) -> Result<()> {
 
 /// The error [`lock`] returns when its retry budget is spent.
 ///
-/// Three distinct operator stories, and conflating them wastes the operator's
-/// time: a lock we broke that keeps being retaken is not a live holder, and a
-/// live holder can usually be named by the pid on line 2 of its lockfile.
+/// Four distinct operator stories, and conflating them wastes the operator's
+/// time: a lock we broke that keeps being retaken is not a live holder, a live
+/// holder can usually be named by the pid on line 2 of its lockfile, and a
+/// body-less lockfile that outlived the whole retry budget is a corpse.
 fn lock_exhausted(path: &Path, broke_stale: bool) -> anyhow::Error {
+    // The observation path deliberately refuses to judge a body-less lockfile's
+    // clocks: there, an empty file is overwhelmingly a live holder caught
+    // between `create_new` and `write_all`, and that window is microseconds
+    // wide. Here it is not. A file still carrying no bytes after ~1s of retries
+    // outlived that window by four orders of magnitude, so the only reading
+    // left is a writer that died inside it — and a future mtime means
+    // `now - mtime` stays negative, so nothing will ever break it as stale. It
+    // is permanent, and telling the operator to "retry in a moment" is telling
+    // them to retry forever. Judge it at exhaustion, where the evidence is
+    // complete, rather than at observation, where it is not.
+    if !lock_body_written(path) && lock_age(path) == LockAge::FutureDated {
+        return anyhow::anyhow!(
+            "backlog lock {} is still empty after the full retry budget and is timestamped \
+             in the future — a writer that died before writing its body, plus a clock that \
+             has since stepped back; no retry can clear it, so delete it by hand",
+            path.display()
+        );
+    }
     if broke_stale {
         return anyhow::anyhow!(
             "a stale backlog lock was broken but {} was immediately retaken; retry in a moment",
@@ -691,7 +710,10 @@ pub fn lock(workspace: &Path) -> Result<BacklogGuard> {
                 // through to the retry instead, which is what contention is.
                 // (An empty lockfile left by a writer that died in that window
                 // still ages by mtime and is still broken as stale — that path
-                // never reaches `FutureDated`.)
+                // never reaches `FutureDated`.) If it is STILL body-less once
+                // the retry budget is spent, `lock_exhausted` names it a corpse
+                // and says so: by then the mid-write reading is ruled out by
+                // elapsed time, and the evidence is no longer incomplete.
                 if age == LockAge::FutureDated && lock_body_written(&path) {
                     // Neither the holder's stamp nor the mtime is usable, so
                     // staleness cannot be decided and the lock would never be
@@ -2068,6 +2090,15 @@ items:
     ///
     /// The fixture pins the state directly rather than racing for it: an empty
     /// lockfile whose mtime is unambiguously ahead of now.
+    ///
+    /// What this pins is the OBSERVATION path: `lock` must spend its whole
+    /// retry budget on such a file instead of bailing on sight, because on
+    /// sight it cannot tell a corpse from a holder mid-write. The elapsed-time
+    /// assertion is the only witness to that — reinstating the skew bail in the
+    /// observation path returns in microseconds and would otherwise be
+    /// indistinguishable from the corpse verdict this now ends with (see
+    /// [`lock_exhausted`], and `an_empty_future_dated_lockfile_is_a_corpse...`
+    /// for the verdict itself).
     #[test]
     #[cfg(unix)]
     fn a_bodyless_lockfile_is_contention_not_a_skew_bail() {
@@ -2086,17 +2117,34 @@ items:
             "fixture: the holder has not written its body yet"
         );
 
+        let started = std::time::Instant::now();
         let msg = format!(
             "{:#}",
             lock(ws.path()).expect_err("a held lockfile must not be acquired")
         );
+        let elapsed = started.elapsed();
+
+        // 49 sleeps of LOCK_RETRY_MS ≈ 1s; half of that is comfortably above
+        // any bail-on-sight and comfortably below the real budget.
         assert!(
-            !msg.contains("timestamped in the future") && !msg.contains("delete it by hand"),
-            "a body-less lockfile is a live holder mid-write, not clock skew: {msg}"
+            elapsed >= std::time::Duration::from_millis(500),
+            "a body-less lockfile must be retried as contention, not judged on \
+             sight — `lock` returned after only {elapsed:?}"
         );
         assert!(
-            msg.contains("locked by another drover"),
-            "must read as contention the caller can retry, got: {msg}"
+            !msg.contains("clock skew or a restored backup"),
+            "the on-sight skew verdict must not be reached from a body-less \
+             lockfile: {msg}"
+        );
+        assert!(
+            msg.contains("still empty after the full retry budget")
+                && msg.contains("delete it by hand"),
+            "once the budget is spent an empty future-dated lock is a corpse the \
+             operator must remove, got: {msg}"
+        );
+        assert!(
+            !msg.contains("retry in a moment"),
+            "a lock that can never stale-break must not be called transient, got: {msg}"
         );
         assert!(
             path.exists(),
@@ -2104,19 +2152,141 @@ items:
         );
     }
 
-    /// The other half of the same lost race, once the holder's body HAS landed:
-    /// its stamp and its mtime are both written a hair after the contender
-    /// sampled its clock. Sampling `now` before the reads made that read as two
-    /// unusable clocks; a holder one millisecond ahead is not a time traveller.
+    /// The condition the previous fix widened into a permanently wrong message:
+    /// a host crashes leaving a zero-length `backlog.lock` (delayed allocation
+    /// truncates the body on an unclean shutdown) and reboots with its RTC
+    /// behind the pre-crash clock. `now - mtime` stays negative until wall-clock
+    /// catches up, so the lock can never be broken as stale — and "retry in a
+    /// moment", repeated forever, leaves the operator with no way out.
+    ///
+    /// Both halves of the predicate are load-bearing, so both are pinned: a
+    /// body-ful future-dated lockfile is the observation path's business, and a
+    /// body-less back-dated one is ordinary contention that stale-breaking will
+    /// clear on its own.
     #[test]
-    fn a_lockfile_stamped_a_hair_ahead_is_not_clock_skew() {
+    #[cfg(unix)]
+    fn an_empty_future_dated_lockfile_is_a_corpse_not_a_live_holder() {
         let ws = tmp_workspace();
         std::fs::create_dir_all(crate::locks_dir(ws.path())).unwrap();
         let path = lock_path(ws.path());
-        let ahead = crate::util::now_ms() + 5;
+
+        std::fs::write(&path, "").unwrap();
+        future_date(&path);
+        let corpse = lock_exhausted(&path, false).to_string();
+        assert!(
+            corpse.contains("still empty after the full retry budget")
+                && corpse.contains("delete it by hand"),
+            "an empty lock the clock can never age must name the manual fix, got: {corpse}"
+        );
+        assert!(
+            !corpse.contains("retry in a moment") && !corpse.contains("locked by another drover"),
+            "a lock no retry can clear must not be reported as contention, got: {corpse}"
+        );
+
+        // Same verdict however we got here: a break that keeps being retaken
+        // still cannot make an empty future-dated file transient.
+        let broke = lock_exhausted(&path, true).to_string();
+        assert!(
+            broke.contains("delete it by hand") && !broke.contains("retry in a moment"),
+            "the corpse verdict must outrank the retaken-break story, got: {broke}"
+        );
+
+        // A body-less lock whose mtime is in the PAST is ordinary contention:
+        // stale-breaking reaches it, so nothing here is permanent.
+        backdate(&path);
+        let contended = lock_exhausted(&path, false).to_string();
+        assert!(
+            contended.contains("locked by another drover") && !contended.contains("still empty"),
+            "a back-dated empty lock is breakable contention, got: {contended}"
+        );
+
+        // A lock with a body is never a corpse here — the observation path
+        // already judged it, and at exhaustion it is a live holder to name.
+        std::fs::write(&path, "1\n4242\n4242-1-0\n").unwrap();
+        future_date(&path);
+        let held = lock_exhausted(&path, false).to_string();
+        assert!(
+            held.contains("pid 4242") && !held.contains("still empty"),
+            "a future-dated lock WITH a body is the observation path's story, got: {held}"
+        );
+    }
+
+    /// The property that makes [`lock_body_written`] a different question from
+    /// [`lock_token`], and the only fixture that separates them: a COMPLETE
+    /// lockfile — bytes on disk, an unparseable stamp, no third line — as a
+    /// pre-token drover or a hand-written fixture leaves it, future-dated.
+    ///
+    /// `lock_token` says `None` here, exactly as it does for a file with no
+    /// bytes at all. Collapsing the predicate to `lock_token(..).is_some()`
+    /// would therefore file this complete file under "the holder has not
+    /// written its body yet" and hand it to the retry loop, spending the whole
+    /// budget before reporting a corpse — when the evidence to judge it was on
+    /// disk the moment it was first read.
+    #[test]
+    #[cfg(unix)]
+    fn a_tokenless_lockfile_with_a_body_is_not_an_unwritten_one() {
+        let ws = tmp_workspace();
+        std::fs::create_dir_all(crate::locks_dir(ws.path())).unwrap();
+        let path = lock_path(ws.path());
+        std::fs::write(&path, "held by a pre-token drover\n4242\n").unwrap();
+        future_date(&path);
+
+        assert!(
+            lock_token(&path).is_none(),
+            "fixture: no third line, so the file is unattributable"
+        );
+        assert!(
+            lock_body_written(&path),
+            "fixture: a complete body IS on disk — that is the whole distinction"
+        );
+        assert_eq!(
+            lock_age(&path),
+            LockAge::FutureDated,
+            "fixture: an unparseable stamp falls to an mtime that is ahead of now"
+        );
+
+        let started = std::time::Instant::now();
+        let msg = format!(
+            "{:#}",
+            lock(ws.path()).expect_err("an unbreakable lock must not be acquired")
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            msg.contains("clock skew or a restored backup") && msg.contains("delete it by hand"),
+            "a complete future-dated lockfile is the on-sight skew verdict, got: {msg}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "a file whose body is already on disk must be judged at once, not \
+             after the retry budget — `lock` took {elapsed:?}"
+        );
+    }
+
+    /// The other half of the same lost race, once the holder's body HAS landed:
+    /// its stamp and its mtime are both written a hair after the contender
+    /// sampled its clock. Sampling `now` before the reads made that read as two
+    /// unusable clocks; a holder a few milliseconds ahead is not a time
+    /// traveller.
+    ///
+    /// The lead has to outlast the scheduler, not just the syscall. `lock_age`
+    /// samples the clock AFTER its reads, so every millisecond that elapses
+    /// between this fixture and that sample eats into the lead — and under a
+    /// loaded parallel `cargo test` that is easily tens of milliseconds. A lead
+    /// too short is a test that measures the machine: the file stops looking
+    /// ahead at all, `LOCK_FUTURE_TOLERANCE_MS` is never consulted, and the
+    /// assertion below passes for the wrong reason. 200ms survives a loaded run
+    /// while staying an order of magnitude under the tolerance, so the test
+    /// proves the tolerance is applied without pinning its exact value.
+    #[test]
+    fn a_lockfile_stamped_a_hair_ahead_is_not_clock_skew() {
+        const LEAD_MS: u64 = 200;
+        let ws = tmp_workspace();
+        std::fs::create_dir_all(crate::locks_dir(ws.path())).unwrap();
+        let path = lock_path(ws.path());
+        let ahead = crate::util::now_ms() + LEAD_MS as i64;
         std::fs::write(&path, format!("{ahead}\n4242\n4242-1-0\n")).unwrap();
         let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-        file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_millis(5))
+        file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_millis(LEAD_MS))
             .expect("set mtime");
         drop(file);
 
