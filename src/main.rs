@@ -2307,31 +2307,27 @@ fn cmd_reply(message_id: i64, text: &str) -> Result<()> {
         bail!("question #{message_id} was already answered. Open questions: `drover inbox`.");
     }
     drover::herd::ensure_supervisor_registered(&store)?;
-    // require_active_agent fires here if the asker left; the question stays
-    // OPEN because mark_answered is strictly after this (BACK-F14).
-    store
-        .send_message(
-            supervisor,
-            &question.from_agent,
-            text,
-            drover::store::KIND_SYSTEM,
-            None,
-            Some(message_id),
-        )
-        .with_context(|| {
-            format!(
-                "cannot answer question #{message_id}: {} is no longer active \
+    // Stamp-deliver-log is ONE write transaction (`answer_question`). The four
+    // checks above are advisory: `kind` and `to_agent` are immutable, but
+    // `answered_at` is not, so the store re-tests it under the write lock and
+    // says so when another writer got there first. Without that, two operators
+    // answering the same question both delivered an answer and the orchestrator
+    // acted on whichever it read last. `require_active_agent` on the asker runs
+    // inside the same transaction, so a departed asker aborts the whole answer
+    // and the question stays open (BACK-F14).
+    let answered = store.answer_question(&question, text).with_context(|| {
+        format!(
+            "cannot answer question #{message_id}: {} is no longer active \
                  (the question is still open)",
-                question.from_agent
-            )
-        })?;
-    store.mark_answered(message_id)?;
-    store.log_event(
-        "question_answered",
-        Some(question.from_agent.as_str()),
-        None,
-        Some(text),
-    )?;
+            question.from_agent
+        )
+    })?;
+    if !answered {
+        bail!(
+            "question #{message_id} was answered by somebody else just now — \
+             your reply was not sent. Open questions: `drover inbox`."
+        );
+    }
     println!(
         "Answered question #{message_id} — replied to {}.",
         question.from_agent

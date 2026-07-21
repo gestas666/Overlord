@@ -2011,6 +2011,61 @@ fn receiving_as_the_supervisor_does_not_close_open_questions() {
     );
 }
 
+/// BACK-F14 — two operators (or one operator and the dash pane) answering the
+/// same question must not both get through.
+///
+/// `cmd_reply` used to be three unsynchronised statements — read `answered_at`,
+/// insert the answer, stamp the question — so both processes observed the
+/// question open, both delivered an answer, and the loser's stamp was a silent
+/// no-op. The orchestrator then acted on whichever it read last, with nothing
+/// marking either as authoritative.
+#[test]
+fn concurrent_replies_deliver_exactly_one_answer() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "coder-1", "coder");
+    drover(tmp.path())
+        .args(["ask", "flag or block?", "--as", "coder-1"])
+        .assert()
+        .success();
+
+    let bin = assert_cmd::cargo::cargo_bin("drover");
+    let spawn = |text: &str| {
+        std::process::Command::new(&bin)
+            .current_dir(tmp.path())
+            .env("HOME", tmp.path())
+            .args(["reply", "1", text])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    // Both are already running before either can finish: the window between
+    // reading `answered_at` and stamping it is what this test aims at.
+    let a = spawn("ANSWER-A");
+    let b = spawn("ANSWER-B");
+    let ok_a = a.wait_with_output().unwrap().status.success();
+    let ok_b = b.wait_with_output().unwrap().status.success();
+
+    assert!(
+        ok_a ^ ok_b,
+        "exactly one reply may succeed (a={ok_a}, b={ok_b})"
+    );
+    let store = drover::open_store(tmp.path()).unwrap();
+    let answers: Vec<_> = store
+        .all_messages(Some("coder-1"))
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.reply_to == Some(1))
+        .collect();
+    assert_eq!(
+        answers.len(),
+        1,
+        "the asker must receive exactly one answer, got: {answers:?}"
+    );
+    assert!(store.get_message(1).unwrap().unwrap().answered_at.is_some());
+}
+
 #[test]
 fn reply_fails_naming_an_archived_asker_and_leaves_the_question_open() {
     let tmp = tempfile::tempdir().unwrap();

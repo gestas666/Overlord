@@ -710,16 +710,54 @@ impl Store {
         Ok(())
     }
 
-    /// Stamp a question answered — its terminal state, independent of
-    /// `read_at`. Returns the number of rows it moved, so a caller can tell an
-    /// answer it actually recorded from one that lost a race: the `WHERE
-    /// answered_at IS NULL` clause makes a second stamp a no-op, not an error.
-    pub fn mark_answered(&self, id: i64) -> Result<usize> {
-        let moved = self.conn.execute(
+    /// Answer an open question in ONE write transaction: stamp `answered_at`
+    /// if and only if it is still `NULL`, then deliver the threaded answer and
+    /// log the event. Returns `false` when another writer answered it first —
+    /// in which case nothing at all was written.
+    ///
+    /// What the `answered_at IS NULL` clause guards is the whole of it: two
+    /// concurrent `drover reply`s cannot both deliver an answer, and a caller
+    /// that fails partway (`require_active_agent` on a departed asker) leaves
+    /// the question open with no orphaned answer. `BEGIN IMMEDIATE` is
+    /// required, not decorative: a DEFERRED read-then-write under WAL fails
+    /// with SQLITE_BUSY_SNAPSHOT, which the busy handler does not retry.
+    ///
+    /// What it does NOT guard: `kind`, `to_agent` and `from_agent` are read by
+    /// the caller outside this transaction. They are immutable after insert —
+    /// no code path updates them — so re-reading them here would prove nothing.
+    /// Nor does it order two operators answering the same question in any
+    /// particular way; it only guarantees that exactly one of them wins and
+    /// the loser is told so.
+    pub fn answer_question(&self, question: &MessageRecord, text: &str) -> Result<bool> {
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let stamped = tx.execute(
             "UPDATE messages SET answered_at = ?1 WHERE id = ?2 AND answered_at IS NULL",
-            params![now_ms(), id],
+            params![now_ms(), question.id],
         )?;
-        Ok(moved)
+        if stamped == 0 {
+            // Dropping the guard rolls back; nothing was written.
+            return Ok(false);
+        }
+        // Inside the transaction on purpose: an asker that left between the
+        // caller's read and this write must abort the whole answer, leaving the
+        // question open rather than stamped-but-undelivered (BACK-F14).
+        self.require_active_agent(&question.from_agent)?;
+        self.insert_message(
+            crate::herd::SUPERVISOR_ID,
+            &question.from_agent,
+            text,
+            KIND_SYSTEM,
+            None,
+            Some(question.id),
+        )?;
+        self.log_event(
+            "question_answered",
+            Some(question.from_agent.as_str()),
+            None,
+            Some(text),
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Atomically read and mark messages as read (peek + mark in one write
@@ -1525,7 +1563,9 @@ mod store_p4a_tests {
                 None,
             )
             .unwrap();
-        s.mark_answered(answered).unwrap();
+        assert!(s
+            .answer_question(&s.get_message(answered).unwrap().unwrap(), "old answer")
+            .unwrap());
         // Merely DELIVERED, not answered → still in the inbox. `drover` is a
         // registered agent, so `drover receive drover` marks its mail read;
         // that must not close a question nobody answered.
@@ -1569,6 +1609,76 @@ mod store_p4a_tests {
             "delivered — and still open: read_at is not the terminal state"
         );
         assert!(questions[0].answered_at.is_none());
+    }
+
+    #[test]
+    fn answer_question_lets_exactly_one_writer_win() {
+        let s = open_tmp();
+        s.register_agent_unique(SUPERVISOR_ID, Some("drover"), None, None)
+            .unwrap();
+        s.register_agent_unique("coder-1", Some("coder"), None, None)
+            .unwrap();
+        let id = s
+            .send_message(
+                "coder-1",
+                SUPERVISOR_ID,
+                "flag or block?",
+                KIND_QUESTION,
+                None,
+                None,
+            )
+            .unwrap();
+        let question = s.get_message(id).unwrap().unwrap();
+
+        assert!(s.answer_question(&question, "behind a flag").unwrap());
+        // The SAME pre-read record — which is exactly what a second process
+        // holds: it read the row while the question was still open.
+        assert!(
+            !s.answer_question(&question, "block it").unwrap(),
+            "the second writer must lose"
+        );
+
+        let delivered: Vec<_> = s
+            .all_messages(Some("coder-1"))
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.reply_to == Some(id))
+            .collect();
+        assert_eq!(delivered.len(), 1, "got: {delivered:?}");
+        assert_eq!(delivered[0].content, "behind a flag");
+        assert_eq!(delivered[0].kind, "system");
+        assert!(s.get_message(id).unwrap().unwrap().answered_at.is_some());
+    }
+
+    /// A losing/failing answer writes NOTHING: the stamp, the delivery and the
+    /// event are one transaction, so an asker that left rolls the whole thing
+    /// back and the question stays answerable (BACK-F14).
+    #[test]
+    fn answer_question_rolls_back_entirely_when_the_asker_is_gone() {
+        let s = open_tmp();
+        s.register_agent_unique(SUPERVISOR_ID, Some("drover"), None, None)
+            .unwrap();
+        s.register_agent_unique("coder-1", Some("coder"), None, None)
+            .unwrap();
+        let id = s
+            .send_message(
+                "coder-1",
+                SUPERVISOR_ID,
+                "flag or block?",
+                KIND_QUESTION,
+                None,
+                None,
+            )
+            .unwrap();
+        let question = s.get_message(id).unwrap().unwrap();
+        s.unregister_agent("coder-1").unwrap();
+
+        assert!(s.answer_question(&question, "behind a flag").is_err());
+        assert!(
+            s.get_message(id).unwrap().unwrap().answered_at.is_none(),
+            "a failed answer must leave the question open"
+        );
+        assert_eq!(s.questions_for_supervisor().unwrap().len(), 1);
     }
 
     #[test]
