@@ -307,6 +307,16 @@ enum BacklogCommand {
     /// Force a stamp-mismatched ACTIVE item back to pending — the only escape
     /// from an item whose goal was retargeted by hand
     Release { id: String },
+    /// Effective steering mode and its source, the active item, and counts
+    Status,
+    /// Set the steering mode for the running herd (or the project)
+    Mode {
+        /// auto | manual
+        mode: String,
+        /// Write .drover/drover.yml instead of the running herd's meta
+        #[arg(long)]
+        project: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1558,6 +1568,63 @@ fn cmd_backlog(cmd: BacklogCommand) -> Result<()> {
                 Some(&id),
             )?;
             println!("Released {id} back to pending — its goal stamp no longer matched.");
+            Ok(())
+        }
+        BacklogCommand::Status => {
+            let store = drover::open_store(&workspace)?;
+            // ONE call to the one seam (BACK-N07), read fresh: meta →
+            // drover.yml → "auto". Asking a second reader which tier spoke
+            // would let the printed mode and the printed source disagree.
+            let (mode, source) = drover::herd::resolve_mode(&store, &workspace);
+            let guard = backlog::lock(&workspace)?;
+            let backlog = backlog::load(&guard)?;
+            drop(guard);
+            let (mut pending, mut active, mut done, mut held) = (0, 0, 0, 0);
+            for item in &backlog.items {
+                match item.status {
+                    Status::Pending => pending += 1,
+                    Status::Active => active += 1,
+                    Status::Done => done += 1,
+                    Status::Held => held += 1,
+                }
+            }
+            println!("BACKLOG");
+            println!("  mode:    {mode} ({})", source.label());
+            match backlog.active() {
+                Some(item) => println!("  active:  {} — {}", item.id, item.title),
+                None => println!("  active:  none"),
+            }
+            println!("  items:   {pending} pending, {active} active, {done} done, {held} held");
+            if mode == "manual" && active == 0 && pending > 0 {
+                println!("  waiting for `drover backlog next` (manual mode).");
+            }
+            if held > 0 {
+                println!("  {held} held (agent-created or parked) — `drover backlog resume <id>`.");
+            }
+            Ok(())
+        }
+        BacklogCommand::Mode { mode, project } => {
+            // Validated against the same list the seam resolves against, so a
+            // mode this command accepts is always a mode the tick can steer by.
+            if !drover::config::BACKLOG_MODES.contains(&mode.as_str()) {
+                bail!("mode must be auto or manual (got '{mode}')");
+            }
+            if project {
+                let mut config = drover::config::load(&workspace);
+                config.backlog.mode = mode.clone();
+                drover::config::save(&workspace, &config)?;
+                println!(
+                    "Backlog mode set to {mode} for this project ({}).",
+                    drover::config::config_path(&workspace).display()
+                );
+            } else {
+                let store = drover::open_store(&workspace)?;
+                store.set_meta(drover::herd::META_BACKLOG_MODE, &mode)?;
+                println!(
+                    "Backlog mode set to {mode} for the running herd — takes effect on the next \
+                     tick, no restart needed (cleared by `drover clean`)."
+                );
+            }
             Ok(())
         }
     }

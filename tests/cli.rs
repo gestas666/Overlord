@@ -993,3 +993,103 @@ fn backlog_release_refuses_an_item_that_still_owns_the_goal() {
         .failure()
         .stderr(predicate::str::contains("no backlog item with id b-nope00"));
 }
+
+#[test]
+fn backlog_mode_resolves_meta_then_config_then_default() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    let cfg = tmp.path().join(".drover").join("drover.yml");
+
+    // (1) the file carries no backlog stanza at all → the built-in default.
+    // Written explicitly rather than leaned on: `drover init` happens to omit
+    // the default stanza today, so this pins the hand-trimmed shape the config
+    // header invites ("delete a line to fall back to the default") instead of
+    // silently testing whatever `init` last wrote.
+    std::fs::write(&cfg, "host: herdr\nteam: dev\n").unwrap();
+    drover(tmp.path())
+        .args(["backlog", "status"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("auto (default)"));
+
+    // (2) --project writes drover.yml, which beats the default
+    drover(tmp.path())
+        .args(["backlog", "mode", "manual", "--project"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("drover.yml"));
+    assert_eq!(drover::config::load(tmp.path()).backlog.mode, "manual");
+    drover(tmp.path())
+        .args(["backlog", "status"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("manual (project config)"));
+
+    // (3) the per-run override in meta beats the project config
+    drover(tmp.path())
+        .args(["backlog", "mode", "auto"])
+        .assert()
+        .success();
+    let store = drover::open_store(tmp.path()).unwrap();
+    assert_eq!(
+        store.get_meta("backlog_mode").unwrap().as_deref(),
+        Some("auto")
+    );
+    drop(store);
+    drover(tmp.path())
+        .args(["backlog", "status"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("auto (run override)"));
+
+    // (4) only the two shipped modes are accepted, and nothing is written
+    drover(tmp.path())
+        .args(["backlog", "mode", "gated"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("auto or manual"));
+    drover(tmp.path())
+        .args(["backlog", "mode", "gated", "--project"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("auto or manual"));
+    assert_eq!(drover::config::load(tmp.path()).backlog.mode, "manual");
+    let store = drover::open_store(tmp.path()).unwrap();
+    assert_eq!(
+        store.get_meta("backlog_mode").unwrap().as_deref(),
+        Some("auto")
+    );
+}
+
+#[test]
+fn backlog_status_reports_the_active_item_and_counts() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    std::fs::write(
+        tmp.path().join(".drover").join("backlog.yml"),
+        "version: 1\nitems:\n  - id: b-live01\n    title: Running item\n    body: x\n    mode: plan\n    status: active\n    created_by: drover\n    created_at: 1753000000000\n    started_goal_at: 4242\n  - id: b-wait01\n    title: Waiting item\n    body: x\n    mode: plan\n    status: pending\n    created_by: drover\n    created_at: 1753000100000\n  - id: b-done01\n    title: Old item\n    body: x\n    mode: plan\n    status: done\n    created_by: drover\n    created_at: 1753000200000\n  - id: b-held01\n    title: Agent item\n    body: x\n    mode: plan\n    status: held\n    created_by: orchestrator-1\n    created_at: 1753000300000\n",
+    )
+    .unwrap();
+
+    drover(tmp.path())
+        .args(["backlog", "status"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("b-live01"))
+        .stdout(predicate::str::contains("Running item"))
+        .stdout(predicate::str::contains(
+            "1 pending, 1 active, 1 done, 1 held",
+        ));
+
+    // With no backlog file at all, status is still a clean report.
+    let bare = tempfile::tempdir().unwrap();
+    init_workspace(bare.path());
+    drover(bare.path())
+        .args(["backlog", "status"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("active:  none"))
+        .stdout(predicate::str::contains(
+            "0 pending, 0 active, 0 done, 0 held",
+        ));
+}

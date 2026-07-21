@@ -152,7 +152,14 @@ Each is testable and traced to a `T-##` in §11.
   foreign `goal_summary` is exactly what D5 exists to prevent.
   A successful release **shall** be logged as a `backlog_item_released` event.
 - **BACK-F07** — `drover backlog status` **shall** report the effective mode, its source (`run override`,
-  `project config`, or `default`), the active item if any, and counts by status.
+  `project config`, or `default`), the active item if any, and counts by status. `default` means **no tier
+  declared a usable mode**: `config::save` omits a `backlog` stanza that is still exactly the built-in
+  default, so `drover init` writes a `drover.yml` that declares nothing and a freshly initialized workspace
+  honestly reports `default`. `default` is likewise reached when `drover.yml` is absent, when its `backlog`
+  stanza has been trimmed (which the file's own header invites — "delete a line to fall back to the
+  default"), or when a tier declares a mode drover does not ship. The mode and its source **shall** come
+  from the single `effective_mode`/`resolve_mode` seam (BACK-N07), never from a second independent reader,
+  so the two values can never disagree.
 - **BACK-F08** — `drover backlog mode <auto|manual>` **shall** set `meta["backlog_mode"]` for the running
   herd; `--project` **shall** instead write `config.backlog.mode` to `.drover/drover.yml`.
 - **BACK-F09** — The herder tick **shall** run a **backlog pass**, holding `.drover/locks/backlog.lock`
