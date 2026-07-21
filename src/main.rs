@@ -637,13 +637,34 @@ fn cmd_join(id: &str, role: Option<&str>, client: Option<&str>) -> Result<()> {
         ItemPointer::Owns(item_id) => {
             println!("BACKLOG ITEM: {item_id} — full plan: `drover backlog show {item_id}`")
         }
+        // Named, but not offered: the mission is already recorded complete and
+        // the item is only waiting for the next `backlog_pass` to settle it —
+        // which, in manual mode or with the supervisor down, may be never.
+        ItemPointer::Finished(item_id) => println!(
+            "BACKLOG ITEM: none — backlog item {item_id} owns the goal above, but that goal is \
+             already recorded complete (`drover goal show`); the item is awaiting settlement, so \
+             do not start work from it (`drover backlog next` settles it and starts the next item)"
+        ),
         // Named, but explicitly not offered as the joiner's work: an
         // orchestrator that goes and reads this body would roadmap the wrong
         // item. The id is still printed because a stranded `active` item is
         // something the operator has to resolve (`drover backlog release`).
-        ItemPointer::Disowned(item_id) => println!(
+        //
+        // Split on `goal`, not on `goal_set_at`, because what this text may
+        // refer to is what was actually PRINTED above: `cmd_join` prints a
+        // `GOAL:` line only when `store.goal()` is `Some`. `Disowned`'s other
+        // reachable state — stamped for no goal at all, e.g. after a `drover
+        // clean` wipes `herd.db` and leaves `backlog.yml` — has no GOAL line,
+        // and "work from GOAL above" would point a respawned orchestrator at
+        // text it cannot see.
+        ItemPointer::Disowned(item_id) if goal.is_some() => println!(
             "BACKLOG ITEM: none — backlog item {item_id} is active but does not own the live goal; \
              work from GOAL above, not from that item (operator: `drover backlog release {item_id}`)"
+        ),
+        ItemPointer::Disowned(item_id) => println!(
+            "BACKLOG ITEM: none — backlog item {item_id} is active but there is no live goal \
+             (a `drover clean` wipes the goal and leaves the backlog standing); resume the herd \
+             with `drover up`, or requeue the item with `drover backlog release {item_id}`"
         ),
         ItemPointer::None => {}
     }
@@ -1186,6 +1207,17 @@ fn print_received(
             }
             k if k == KIND_NUDGE => {
                 println!("⚡ [nudge from {}] {}", msg.from_agent, msg.content);
+            }
+            // An open question is closed by `drover reply`, which stamps
+            // `answered_at` and threads the answer back (`reply_to`). The
+            // generic arm's `drover send` hint does neither: it would leave the
+            // question open in `drover inbox` forever — answerable a second
+            // time by the next operator who looks — and deliver an answer the
+            // asker cannot attribute to the question it answers.
+            k if k == drover::store::KIND_QUESTION && receiver == drover::herd::SUPERVISOR_ID => {
+                println!("[question from {}] {}", msg.from_agent, msg.content);
+                println!("  → Answer: drover reply {} \"<response>\"", msg.id);
+                println!("  Until then it stays open in `drover inbox`.");
             }
             _ => {
                 println!("[from {}] {}", msg.from_agent, msg.content);
@@ -2170,9 +2202,16 @@ fn cmd_ask(question: &str, as_agent: Option<&str>) -> Result<()> {
             }
         }
     };
+    // The asker-existence guard lives in `touch_agent`, which calls
+    // `require_active_agent` first (store.rs:601) and writes nothing when it
+    // refuses. An explicit `require_active_agent` here would be dead code — no
+    // mutation of it is observable — so the guarantee is stated instead of
+    // duplicated: this call must stay ABOVE `ensure_supervisor_registered`,
+    // because a refused ask that has already registered `drover` leaves a
+    // permanently active supervisor that then absorbs every @all broadcast.
     // Not authentication (`--as` is self-declared, D8a) — but the answer has to
     // be deliverable, and `reply` hits require_active_agent on the way back.
-    store.require_active_agent(&asker)?;
+    //
     // Same heartbeat every other agent-facing verb refreshes (`cmd_send`,
     // `cmd_receive`, all five `task` subcommands). Load-bearing here in
     // particular: the answer is asynchronous by design, so an agent that just
@@ -2230,6 +2269,11 @@ enum ItemPointer {
     /// the store's `meta["goal_set_at"]` — so it IS what the joiner is
     /// working on and its body is worth reading.
     Owns(String),
+    /// The active item owns the live goal, but the goal is stamped
+    /// `goal_done_at` — the mission is closed out and the item is only waiting
+    /// for a `backlog_pass` to settle it. Offering its body as work would send
+    /// a respawned orchestrator to redo finished work.
+    Finished(String),
     /// There is an active item, but it does not own the live goal: it is
     /// stamped for a goal that has since been replaced, or for no goal at
     /// all. Naming it as the joiner's work would be a lie.
@@ -2247,6 +2291,13 @@ enum ItemPointer {
 /// line is a respawned orchestrator's only source of truth about which item it
 /// is on — pointing it at the wrong body is worse than printing nothing.
 ///
+/// `goal_done_at` is the other half of that check, exactly as `resume_goal`
+/// (herd.rs:815) and `heal_interrupted_start` (herd.rs:554) pair it: `drover
+/// goal done` leaves `goal` and `goal_set_at` untouched, so the stamps still
+/// match for a mission already recorded complete. `publish_goal` (herd.rs:298)
+/// and `goal set` both delete `goal_done_at` before publishing, so its presence
+/// unambiguously means the live goal is closed out — `Finished`, not `Owns`.
+///
 /// Deliberately lock-free: `backlog::save` commits by atomic rename
 /// (BACK-N05), so a reader never sees a torn file, and taking the D9 guard
 /// here would make every `drover join` contend with the herder's
@@ -2256,9 +2307,12 @@ enum ItemPointer {
 /// read can only lose the pointer, never falsify it. If the herder has just
 /// started a newer item, the stale item's stamp cannot match the new
 /// `goal_set_at`, so this returns `Disowned` — a missing pointer, which the
-/// next join or brief repairs. The converse cannot happen: a stale item whose
-/// stamp still equals the live `goal_set_at` is an item that still legitimately
-/// owns that goal, because a new item's start rewrites both.
+/// next join or brief repairs. A stale item whose stamp still equals the live
+/// `goal_set_at` is an item that still legitimately owns that goal, because a
+/// new item's start rewrites both — so staleness alone cannot falsify `Owns`.
+/// What can, and what the stamp comparison does not see, is a goal completed
+/// under a stamp that still matches; that is what the `goal_done_at` read
+/// below is for, and it is read from the store, not the stale file.
 ///
 /// Never fails a join: a broken backlog must not stop an agent from coming
 /// online — but it degrades *visibly*, warning on stderr, so an unreadable file
@@ -2278,8 +2332,15 @@ fn active_item_pointer(workspace: &Path, store: &Store) -> ItemPointer {
     // A store read that fails is treated as "no live goal": it cannot prove
     // ownership, and this line may only be printed on proof.
     let live = store.meta_timestamp("goal_set_at").ok().flatten();
+    let done = store.meta_timestamp("goal_done_at").ok().flatten();
     match (item.started_goal_at, live) {
-        (Some(stamp), Some(live)) if stamp == live => ItemPointer::Owns(item.id.clone()),
+        (Some(stamp), Some(live)) if stamp == live => {
+            if done.is_some() {
+                ItemPointer::Finished(item.id.clone())
+            } else {
+                ItemPointer::Owns(item.id.clone())
+            }
+        }
         _ => ItemPointer::Disowned(item.id.clone()),
     }
 }
@@ -2359,13 +2420,13 @@ fn cmd_reply(message_id: i64, text: &str) -> Result<()> {
     // acted on whichever it read last. `require_active_agent` on the asker runs
     // inside the same transaction, so a departed asker aborts the whole answer
     // and the question stays open (BACK-F14).
-    let answered = store.answer_question(&question, text).with_context(|| {
-        format!(
-            "cannot answer question #{message_id}: {} is no longer active \
-                 (the question is still open)",
-            question.from_agent
-        )
-    })?;
+    // Neutral by design: `answer_question` can fail in the write layer as well
+    // as on the asker guard, and the guard attaches its own "<asker> is no
+    // longer active" context where that is the actual reason. Blaming the asker
+    // for every error was a false headline on a busy-timeout or disk failure.
+    let answered = store
+        .answer_question(&question, text)
+        .with_context(|| format!("could not answer question #{message_id} (it is still open)"))?;
     if !answered {
         bail!(
             "question #{message_id} was answered by somebody else just now — \

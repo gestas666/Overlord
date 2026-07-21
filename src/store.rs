@@ -781,7 +781,21 @@ impl Store {
         // Inside the transaction on purpose: an asker that left between the
         // caller's read and this write must abort the whole answer, leaving the
         // question open rather than stamped-but-undelivered (BACK-F14).
-        self.require_active_agent(&question.from_agent)?;
+        //
+        // The "no longer active" wording is attached HERE, to the one check
+        // that establishes it. Wrapping the whole call in it (as `cmd_reply`
+        // used to) told an operator their asker had left whenever any
+        // write-layer failure — busy past the timeout, disk full, an I/O error
+        // — aborted the transaction, and sent them to `drover join <asker>`
+        // for an agent that was online the whole time.
+        self.require_active_agent(&question.from_agent)
+            .with_context(|| {
+                format!(
+                    "cannot answer question #{}: {} is no longer active \
+                     (the question is still open)",
+                    question.id, question.from_agent
+                )
+            })?;
         self.insert_message(
             crate::herd::SUPERVISOR_ID,
             &question.from_agent,
@@ -1719,6 +1733,60 @@ mod store_p4a_tests {
             "a failed answer must leave the question open"
         );
         assert_eq!(s.questions_for_supervisor().unwrap().len(), 1);
+    }
+
+    /// The "asker left" wording belongs to the guard that checked it, and to
+    /// nothing else. `answer_question` can also fail in the write layer
+    /// (SQLITE_BUSY past the timeout, disk full, an I/O error) with the asker
+    /// perfectly active; blaming the asker there sends the operator to `drover
+    /// join <asker>` for an agent that is already online.
+    #[test]
+    fn answer_question_blames_the_asker_only_when_the_asker_is_the_reason() {
+        let s = open_tmp();
+        s.register_agent_unique(SUPERVISOR_ID, Some("drover"), None, None)
+            .unwrap();
+        s.register_agent_unique("coder-1", Some("coder"), None, None)
+            .unwrap();
+        let id = s
+            .send_message(
+                "coder-1",
+                SUPERVISOR_ID,
+                "flag or block?",
+                KIND_QUESTION,
+                None,
+                None,
+            )
+            .unwrap();
+        let question = s.get_message(id).unwrap().unwrap();
+
+        // Stands in for any write-layer failure inside the transaction: the
+        // stamp lands, then the delivery insert fails.
+        s.conn
+            .execute_batch(
+                "CREATE TRIGGER boom BEFORE INSERT ON messages \
+                 BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END;",
+            )
+            .unwrap();
+        let err = s.answer_question(&question, "behind a flag").unwrap_err();
+        let chain = format!("{err:#}");
+        assert!(
+            !chain.contains("no longer active"),
+            "a write-layer failure must not be reported as a departed asker: {chain}"
+        );
+        assert!(
+            chain.contains("simulated write failure"),
+            "the real cause must survive: {chain}"
+        );
+        s.conn.execute_batch("DROP TRIGGER boom;").unwrap();
+
+        // …and when the asker really did leave, that IS what it says.
+        s.unregister_agent("coder-1").unwrap();
+        let err = s.answer_question(&question, "behind a flag").unwrap_err();
+        let chain = format!("{err:#}");
+        assert!(
+            chain.contains("no longer active") && chain.contains("coder-1"),
+            "a departed asker must be named as the reason: {chain}"
+        );
     }
 
     #[test]

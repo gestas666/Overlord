@@ -2107,6 +2107,31 @@ fn concurrent_asks_do_not_leave_phantom_supervisors() {
         .stdout(predicate::str::contains("drover-3").not());
 }
 
+/// The remedy `drover receive drover` prints for a question has to be the one
+/// that closes it. `drover send` writes a plain note with no `reply_to` and
+/// never stamps `answered_at`, so an operator obeying a `drover send` hint
+/// delivers an unattributable answer AND leaves the question open in `drover
+/// inbox` forever — where a second operator can answer it again.
+#[test]
+fn receiving_as_the_supervisor_names_reply_not_send_as_the_remedy() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "coder-1", "coder");
+    drover(tmp.path())
+        .args(["ask", "flag or block?", "--as", "coder-1"])
+        .assert()
+        .success();
+
+    drover(tmp.path())
+        .args(["receive", "drover"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("flag or block?"))
+        .stdout(predicate::str::contains("drover reply 1"))
+        // The hint that does not close the question must not be offered.
+        .stdout(predicate::str::contains("drover send drover coder-1").not());
+}
+
 /// BACK-F13a — a question is closed by being ANSWERED, not by being read.
 ///
 /// `drover` is a fully registered agent, so `drover receive drover` is a legal
@@ -2317,7 +2342,10 @@ fn reply_fails_naming_an_archived_asker_and_leaves_the_question_open() {
         .assert()
         .success();
 
-    // send_message hits require_active_agent on the return leg (BACK-F14).
+    // `Store::answer_question` calls `require_active_agent(asker)` inside the
+    // same transaction as the stamp, so a departed asker rolls the whole answer
+    // back — and that guard, not a blanket wrapper in `cmd_reply`, is what
+    // attaches the "no longer active" wording (BACK-F14).
     drover(tmp.path())
         .args(["reply", "1", "behind a flag"])
         .assert()
@@ -2446,7 +2474,9 @@ fn join_does_not_point_at_an_item_that_does_not_own_the_live_goal() {
 }
 
 /// The other half of the same check: an item stamped for a goal that no longer
-/// exists at all. Nothing to compare against is not ownership.
+/// exists at all. Nothing to compare against is not ownership — and the banner
+/// must not refer the joiner to a `GOAL:` line that `cmd_join` never printed
+/// (it prints one only when `store.goal()` is `Some`).
 #[test]
 fn join_does_not_point_at_a_stamped_item_when_there_is_no_live_goal() {
     let tmp = tempfile::tempdir().unwrap();
@@ -2457,7 +2487,64 @@ fn join_does_not_point_at_a_stamped_item_when_there_is_no_live_goal() {
         .args(["join", "orchestrator-1", "--role", "orchestrator"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("does not own the live goal"))
+        .stdout(predicate::str::contains("there is no live goal"))
+        .stdout(predicate::str::contains("b-x22p0d"))
+        .stdout(predicate::str::contains("drover backlog show b-x22p0d").not())
+        // The only briefing line a respawned orchestrator gets must not point
+        // at text that was never printed.
+        .stdout(predicate::str::contains("GOAL above").not())
+        .stdout(predicate::str::contains("GOAL:").not());
+}
+
+/// The commonest way to reach the no-live-goal state in the field: `drover
+/// clean` wipes `herd.db` (goal and all) and leaves `.drover/backlog.yml`
+/// standing with its `active`, stamped item.
+#[test]
+fn join_after_a_clean_says_there_is_no_live_goal_rather_than_pointing_at_a_goal() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    write_active_backlog(tmp.path());
+    drover(tmp.path())
+        .args(["clean", "--force"])
+        .assert()
+        .success();
+
+    drover(tmp.path())
+        .args(["join", "orchestrator-1", "--role", "orchestrator"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("there is no live goal"))
+        .stdout(predicate::str::contains("drover backlog release b-x22p0d"))
+        .stdout(predicate::str::contains("GOAL above").not());
+}
+
+/// D5a's other boundary, the one `resume_goal` (herd.rs:815) and
+/// `heal_interrupted_start` (herd.rs:554) already pair with the stamp
+/// comparison: `drover goal done` leaves `goal` and `goal_set_at` untouched, so
+/// the stamps still match for a mission that is finished. Until a `backlog_pass`
+/// settles the item — never, in manual mode, and unboundedly long whenever the
+/// supervisor is down, which is precisely the respawn context this line serves —
+/// ownership alone would hand a respawned orchestrator the plan body of work
+/// that is already recorded done.
+#[test]
+fn join_does_not_offer_a_finished_goals_item_as_the_joiners_work() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    write_active_backlog(tmp.path());
+    drover(tmp.path())
+        .args(["goal", "done", "wired it, merged"])
+        .assert()
+        .success();
+
+    drover(tmp.path())
+        .args(["join", "orchestrator-1", "--role", "orchestrator"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("GOAL: Wire the review loop"))
+        .stdout(predicate::str::contains("already recorded complete"))
+        .stdout(predicate::str::contains("b-x22p0d"))
+        // The plan body must not be offered: reading it is how the orchestrator
+        // redoes finished work.
         .stdout(predicate::str::contains("drover backlog show b-x22p0d").not());
 }
 
