@@ -6,6 +6,7 @@ use std::io::Read;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use drover::backlog::{self, Item, Status};
 use drover::store::{MessageRecord, Store, KIND_NUDGE, KIND_TASK_ASSIGNED};
 use drover::util::{fmt_ago, fmt_clock, fmt_duration, fmt_rfc3339, now_ms, parse_since_ms};
 use drover::watch;
@@ -116,6 +117,11 @@ enum Command {
     /// Show or set the mission goal
     #[command(subcommand)]
     Goal(GoalCommand),
+    /// Persistent, ordered work queue at .drover/backlog.yml (survives `drover clean`)
+    Backlog {
+        #[command(subcommand)]
+        cmd: BacklogCommand,
+    },
     /// Set a goal the orchestrator must fully roadmap as tasks BEFORE dispatching (then runs to completion).
     Plan { goal: Vec<String> },
     /// Set a goal the orchestrator decomposes and dispatches as it goes.
@@ -258,6 +264,38 @@ enum TaskCommand {
     },
     /// Show one task in full
     Show { task_id: String },
+}
+
+#[derive(Subcommand)]
+enum BacklogCommand {
+    /// Append an item. The title becomes the goal; the body becomes the brief.
+    Add {
+        /// One-line title — this is what renders as the goal
+        title: Vec<String>,
+        /// The plan text (defaults to the title)
+        #[arg(long)]
+        body: Option<String>,
+        /// Read the body from a file, or - for stdin
+        #[arg(long)]
+        file: Option<String>,
+        /// Goal mode for this item: plan | create
+        #[arg(long, default_value = "plan")]
+        mode: String,
+        /// Self-declared creator; anything but `drover` lands the item held
+        #[arg(long = "as")]
+        as_agent: Option<String>,
+    },
+    /// List the backlog in queue order
+    List {
+        /// One JSON object per line
+        #[arg(long)]
+        json: bool,
+        /// Include done items
+        #[arg(long)]
+        all: bool,
+    },
+    /// Show one item in full, including its complete body
+    Show { id: String },
 }
 
 #[derive(Subcommand)]
@@ -408,6 +446,7 @@ fn main() -> Result<()> {
         } => cmd_receive(&id, wait, timeout, json),
         Command::Task(task) => cmd_task(task),
         Command::Goal(goal) => cmd_goal(goal),
+        Command::Backlog { cmd } => cmd_backlog(cmd),
         Command::Plan { goal } => cmd_goal_mode(&goal.join(" "), "plan"),
         Command::Create { goal } => cmd_goal_mode(&goal.join(" "), "create"),
         Command::Prompt { text } => cmd_prompt(&text.join(" ")),
@@ -1301,6 +1340,147 @@ fn cmd_goal_mode(goal: &str, mode: &str) -> Result<()> {
         println!("goal set (mode: {mode}) — no orchestrator online yet; `drover up` will brief it");
     }
     Ok(())
+}
+
+/// The persistent, ordered work queue at `.drover/backlog.yml` — the one
+/// thing that outlives a mission, since `drover clean` deletes `herd.db`.
+fn cmd_backlog(cmd: BacklogCommand) -> Result<()> {
+    let workspace = drover::find_workspace()?;
+    match cmd {
+        BacklogCommand::Add {
+            title,
+            body,
+            file,
+            mode,
+            as_agent,
+        } => {
+            let title = title.join(" ").trim().to_string();
+            if title.is_empty() {
+                bail!("Usage: drover backlog add \"<title>\" [--body <text> | --file <path|->]");
+            }
+            if body.is_some() && file.is_some() {
+                bail!("pass --body or --file, not both");
+            }
+            if !matches!(mode.as_str(), "plan" | "create") {
+                bail!("--mode must be plan or create (got '{mode}')");
+            }
+            // Opened BEFORE anything is written: D8 requires creation to be
+            // logged either way, so an unusable store must fail the command
+            // rather than leave a silently unlogged item on disk.
+            let store = drover::open_store(&workspace)?;
+            // With neither flag the body IS the title: drover never reads
+            // stdin implicitly, so the interactive form cannot block on a
+            // terminal read. `--file -` is the explicit stdin sentinel.
+            let body = match (body, file) {
+                (Some(text), _) => text,
+                (None, Some(path)) => read_send_content(&path)?,
+                (None, None) => title.clone(),
+            };
+            let created_by = as_agent.unwrap_or_else(|| drover::herd::SUPERVISOR_ID.to_string());
+            // An item the operator did not write lands held, never pending:
+            // a herd can never start work it queued for itself (D8). The
+            // attribution is self-declared and unverified (D8a).
+            let status = if created_by == drover::herd::SUPERVISOR_ID {
+                Status::Pending
+            } else {
+                Status::Held
+            };
+            let item = Item {
+                id: backlog::short_backlog_id(),
+                title: title.clone(),
+                body,
+                mode,
+                status,
+                created_by: created_by.clone(),
+                created_at: now_ms(),
+                started_goal_at: None,
+                completed_at: None,
+                result: None,
+            };
+            let id = item.id.clone();
+            let guard = backlog::lock(&workspace)?;
+            let mut backlog = backlog::load(&guard)?;
+            backlog.push(item);
+            let position = backlog.items.len() - 1;
+            backlog::save(&guard, &backlog)?;
+            drop(guard);
+            store.log_event("backlog_item_added", Some(&created_by), None, Some(&title))?;
+            println!("Added {id} ({status}) at position {position} — {title}");
+            if status == Status::Held {
+                println!(
+                    "  agent-created by {created_by}: run `drover backlog resume {id}` to queue it."
+                );
+            }
+            Ok(())
+        }
+        BacklogCommand::List { json, all } => {
+            let guard = backlog::lock(&workspace)?;
+            let backlog = backlog::load(&guard)?;
+            drop(guard);
+            let items: Vec<&Item> = backlog
+                .items
+                .iter()
+                .filter(|i| all || i.status != Status::Done)
+                .collect();
+            if json {
+                // JSONL, one object per line — the `task list --json`
+                // convention (main.rs:1168), never a wrapping array.
+                for item in &items {
+                    println!("{}", serde_json::to_string(item)?);
+                }
+                return Ok(());
+            }
+            if items.is_empty() {
+                println!("Backlog is empty. Queue work with `drover backlog add \"<title>\"`.");
+                return Ok(());
+            }
+            for item in &items {
+                // `Status::as_str`, not a hand-kept copy: `Display` uses
+                // `write_str`, which ignores the `{:<7}` width, so the padded
+                // column has to go through `as_str`.
+                println!(
+                    "[{}] {:<7} {:<6} {} (by {})",
+                    item.id,
+                    item.status.as_str(),
+                    item.mode,
+                    item.title,
+                    item.created_by
+                );
+            }
+            Ok(())
+        }
+        BacklogCommand::Show { id } => {
+            let guard = backlog::lock(&workspace)?;
+            let backlog = backlog::load(&guard)?;
+            drop(guard);
+            let item = backlog
+                .find(&id)
+                .with_context(|| format!("no backlog item with id {id}"))?;
+            println!("Item {}", item.id);
+            println!("  title:      {}", item.title);
+            println!("  status:     {}", item.status);
+            println!("  mode:       {}", item.mode);
+            println!(
+                "  created_by: {} at {}",
+                item.created_by,
+                fmt_rfc3339(item.created_at)
+            );
+            if let Some(ts) = item.started_goal_at {
+                println!("  goal stamp: {ts}");
+            }
+            if let Some(ts) = item.completed_at {
+                println!("  completed:  {}", fmt_rfc3339(ts));
+            }
+            println!("  body:");
+            for line in item.body.lines() {
+                println!("    {line}");
+            }
+            if let Some(result) = &item.result {
+                println!("  result:     {result}");
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Send a scoped directive straight to the online orchestrator — no goal

@@ -124,6 +124,9 @@ Each is testable and traced to a `T-##` in §11.
   `--mode plan|create` **shall** set the item's goal mode. `--as <agent>` **shall** set
   `created_by`, defaulting to `drover` (the operator). An item whose `created_by` is **not** `drover`
   **shall** arrive with status `held`, not `pending` (D8); an operator item **shall** arrive `pending`.
+  Creation **shall** be logged as a `backlog_item_added` event whose agent is the recorded `created_by`
+  — for operator and agent items alike, since D8 makes the log the only record that a herd queued work
+  for itself.
 - **BACK-F04** — `drover backlog list [--json] [--all]` **shall** print the ordered backlog with id,
   status, mode, title and creator. Without `--all` it **shall** omit `done` items. `--json` **shall** emit
   **one JSON object per line**, matching the existing `task list --json` convention (`main.rs:1168-1171`

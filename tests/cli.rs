@@ -62,6 +62,26 @@ fn create_task(dir: &Path, from: &str, to: &str, title: &str) -> String {
         .to_string()
 }
 
+/// `backlog list --json` is JSONL — one object per line, like `task list --json`.
+fn backlog_json(dir: &Path, all: bool) -> Vec<serde_json::Value> {
+    let mut cmd = drover(dir);
+    cmd.args(["backlog", "list", "--json"]);
+    if all {
+        cmd.arg("--all");
+    }
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "backlog list failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("one JSON object per line"))
+        .collect()
+}
+
 #[test]
 fn init_creates_workspace_layout() {
     let tmp = tempfile::tempdir().unwrap();
@@ -595,4 +615,172 @@ fn loadout_subagent_add_rm_roundtrip() {
         .assert()
         .success()
         .stdout(predicates::str::contains("web-researcher"));
+}
+
+#[test]
+fn backlog_add_takes_its_body_from_flag_file_or_stdin() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+
+    drover(tmp.path())
+        .args(["backlog", "add", "Inline", "--body", "from the flag"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("pending"));
+
+    let plan = tmp.path().join("plan.md");
+    std::fs::write(&plan, "from the file").unwrap();
+    drover(tmp.path())
+        .args(["backlog", "add", "Filed", "--file", plan.to_str().unwrap()])
+        .assert()
+        .success();
+
+    drover(tmp.path())
+        .args(["backlog", "add", "Piped", "--file", "-"])
+        .write_stdin("from stdin")
+        .assert()
+        .success();
+
+    // Neither flag: the body IS the title, and nothing is read from stdin —
+    // the interactive form must never block on a terminal read (BACK-F03).
+    drover(tmp.path())
+        .args(["backlog", "add", "Bare", "--mode", "create"])
+        .assert()
+        .success();
+
+    // An unquoted multi-word title joins, like `drover plan`/`create`/`prompt`.
+    drover(tmp.path())
+        .args(["backlog", "add", "compiler", "dependency", "extraction"])
+        .assert()
+        .success();
+
+    let items = backlog_json(tmp.path(), true);
+    assert_eq!(items.len(), 5);
+    assert_eq!(items[0]["title"], "Inline");
+    assert_eq!(items[0]["body"], "from the flag");
+    assert_eq!(items[0]["mode"], "plan");
+    assert!(items[0]["created_at"].is_i64(), "{:?}", items[0]);
+    assert!(items[0].get("completed_at").is_none());
+    assert!(items[0].get("result").is_none());
+    assert!(items[0].get("started_goal_at").is_none());
+    assert_eq!(items[1]["body"], "from the file");
+    assert_eq!(items[2]["body"], "from stdin");
+    assert_eq!(items[3]["body"], "Bare");
+    assert_eq!(items[3]["mode"], "create");
+    assert_eq!(items[4]["title"], "compiler dependency extraction");
+    assert_eq!(items[4]["body"], "compiler dependency extraction");
+
+    let id = items[0]["id"].as_str().unwrap();
+    assert!(
+        id.starts_with("b-") && id.len() == 8,
+        "id must be b- + 6 base36 chars, got {id}"
+    );
+
+    // Bad mode is rejected before anything is written.
+    drover(tmp.path())
+        .args(["backlog", "add", "Nope", "--mode", "gated"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("plan or create"));
+    assert_eq!(backlog_json(tmp.path(), true).len(), 5);
+
+    // --body and --file together is a usage error, not a silent precedence.
+    drover(tmp.path())
+        .args(["backlog", "add", "Both", "--body", "x", "--file", "-"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("not both"));
+    assert_eq!(backlog_json(tmp.path(), true).len(), 5);
+}
+
+#[test]
+fn backlog_add_holds_agent_created_items() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+
+    drover(tmp.path())
+        .args(["backlog", "add", "Operator item"])
+        .assert()
+        .success();
+    drover(tmp.path())
+        .args(["backlog", "add", "Agent item", "--as", "orchestrator-1"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("held"));
+
+    let items = backlog_json(tmp.path(), true);
+    assert_eq!(items[0]["created_by"], "drover");
+    assert_eq!(items[0]["status"], "pending");
+    assert_eq!(items[1]["created_by"], "orchestrator-1");
+    assert_eq!(items[1]["status"], "held");
+
+    // D8: "Creation is logged either way" — for the operator AND the agent.
+    // A best-effort log that nothing checks would make that claim untestable.
+    drover(tmp.path())
+        .args(["tail"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("backlog_item_added"))
+        .stdout(predicate::str::contains("Operator item"))
+        .stdout(predicate::str::contains("orchestrator-1"));
+}
+
+#[test]
+fn backlog_list_hides_done_and_show_prints_the_full_body() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    std::fs::write(
+        tmp.path().join(".drover").join("backlog.yml"),
+        "version: 1\nitems:\n  - id: b-done01\n    title: Shipped thing\n    body: |\n      line one\n      line two\n    mode: plan\n    status: done\n    created_by: drover\n    created_at: 1753000000000\n    completed_at: 1753003600000\n    result: shipped it\n  - id: b-next01\n    title: Next thing\n    body: do the next thing\n    mode: create\n    status: pending\n    created_by: drover\n    created_at: 1753000100000\n",
+    )
+    .unwrap();
+
+    // BACK-F04: the plain line carries id, status, mode, title AND creator.
+    drover(tmp.path())
+        .args(["backlog", "list"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("b-next01"))
+        .stdout(predicate::str::contains("pending"))
+        .stdout(predicate::str::contains("create"))
+        .stdout(predicate::str::contains("Next thing"))
+        .stdout(predicate::str::contains("drover"))
+        .stdout(predicate::str::contains("b-done01").not());
+    drover(tmp.path())
+        .args(["backlog", "list", "--all"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("b-done01"));
+
+    let open = backlog_json(tmp.path(), false);
+    assert_eq!(open.len(), 1);
+    let all = backlog_json(tmp.path(), true);
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0]["result"], "shipped it");
+    assert!(all[0]["completed_at"].is_i64(), "{:?}", all[0]);
+    assert!(all[0]["created_at"].is_i64(), "{:?}", all[0]);
+
+    // The plain-text status word and the backlog.yml/JSON status word are the
+    // same token, because both come from Status — a rename in backlog.rs can
+    // never desync the human output from the file.
+    let word = open[0]["status"].as_str().unwrap().to_string();
+    drover(tmp.path())
+        .args(["backlog", "list"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(word));
+
+    drover(tmp.path())
+        .args(["backlog", "show", "b-done01"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("line one"))
+        .stdout(predicate::str::contains("line two"))
+        .stdout(predicate::str::contains("shipped it"));
+
+    drover(tmp.path())
+        .args(["backlog", "show", "b-nope00"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no backlog item with id b-nope00"));
 }
