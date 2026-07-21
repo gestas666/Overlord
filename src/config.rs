@@ -25,7 +25,10 @@ pub struct MainConfig {
     #[serde(default)]
     pub telemetry: TelemetryConfig,
     /// Backlog steering: how the next queued item reaches the orchestrator.
-    #[serde(default)]
+    /// Skipped on write while it still holds the built-in default, so a
+    /// starter config drover wrote itself does not fake a project-tier
+    /// declaration that no operator ever made (see `declared_backlog_mode`).
+    #[serde(default, skip_serializing_if = "BacklogConfig::is_default")]
     pub backlog: BacklogConfig,
 }
 
@@ -123,7 +126,7 @@ impl Default for TelemetryConfig {
 /// Steering for the persistent backlog at `.drover/backlog.yml`. This is the
 /// PROJECT tier of the mode resolution — a running herd overrides it with
 /// `drover backlog mode` (meta), and an absent stanza falls through to "auto".
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(default)]
 pub struct BacklogConfig {
     /// "auto" — the next pending item is briefed as soon as the herd settles
@@ -136,6 +139,17 @@ impl Default for BacklogConfig {
         Self {
             mode: "auto".into(),
         }
+    }
+}
+
+impl BacklogConfig {
+    /// Is this still exactly the built-in default? `MainConfig` uses it to
+    /// leave the stanza OUT of a written config, which is what keeps
+    /// [`declared_backlog_mode`] honest: `drover init` calls
+    /// `write_default_if_missing`, so if the default stanza were serialized
+    /// every initialised workspace would claim the project tier spoke.
+    fn is_default(&self) -> bool {
+        self == &Self::default()
     }
 }
 
@@ -304,6 +318,26 @@ mod backlog_config_tests {
         // A malformed stanza is not a tier either.
         std::fs::write(config_path(dir.path()), "backlog: manual\n").unwrap();
         assert_eq!(declared_backlog_mode(dir.path()), None);
+    }
+
+    #[test]
+    fn starter_config_does_not_declare_a_backlog_mode() {
+        // `drover init` → `write_default_if_missing` → `save(MainConfig::default())`.
+        // If that wrote a `backlog:\n  mode: auto` stanza, every initialised
+        // workspace would report the project-config tier for a line nobody
+        // authored, and `ModeSource::Default` would be unreachable.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".drover")).unwrap();
+        write_default_if_missing(dir.path()).unwrap();
+
+        let written = std::fs::read_to_string(config_path(dir.path())).unwrap();
+        assert!(
+            !written.contains("backlog:"),
+            "starter config must not declare a backlog stanza: {written}"
+        );
+        assert_eq!(declared_backlog_mode(dir.path()), None);
+        // …and the stanza is still understood when read back.
+        assert_eq!(load(dir.path()).backlog.mode, "auto");
     }
 
     #[test]
