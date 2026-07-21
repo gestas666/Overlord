@@ -572,8 +572,9 @@ pub fn advance_backlog(workspace: &Path, store: &Store) -> Result<AdvanceOutcome
 ///
 /// Returns the active item's `(id, title, mode, body)`. `None` when the
 /// operator passed an explicit `--goal` (which always wins), when no item is
-/// active, or when a goal is set that the active item does not own. A `pending`
-/// item is never started here — resuming is not advancing.
+/// active, when a goal is set that the active item does not own, or when the
+/// live goal is already stamped `goal_done_at`. A `pending` item is never
+/// started here — resuming is not advancing.
 ///
 /// Two interruptions reach this function, and both must resume. `drover clean`
 /// wipes `herd.db`, so no goal is set at all. The far commoner one — panes or
@@ -581,7 +582,18 @@ pub fn advance_backlog(workspace: &Path, store: &Store) -> Result<AdvanceOutcome
 /// item `active`; declining there would spawn an orchestrator that never hears
 /// which item it is driving. The D5a ownership link tells the two apart from a
 /// hand-typed goal: `started_goal_at == meta["goal_set_at"]` means the backlog
-/// set this goal, and only then is a live goal resumable.
+/// set this goal, and only then is a live goal resumable. That is BROADER than
+/// BACK-F11's original "and the store has no goal set", and deliberately so —
+/// the spec was amended to match, because the narrow reading makes the commonest
+/// interruption unresumable.
+///
+/// `goal_done_at` is the boundary of that broadening (finding 7). `drover goal
+/// done` leaves `goal` and `goal_set_at` untouched, so ownership alone still
+/// reads "resume" for a mission the orchestrator has already closed out and no
+/// tick has settled yet — and `up` would brief the fresh orchestrator with the
+/// FINISHED item's title, id and full plan body, seconds before the first tick
+/// settles it and briefs the next one. A goal stamped done is not an interrupted
+/// mission; the ordinary settle-then-start path takes it on the first tick.
 pub fn resume_goal(
     store: &Store,
     backlog: &crate::backlog::Backlog,
@@ -592,9 +604,19 @@ pub fn resume_goal(
     }
     let item = backlog.active()?;
     if store.goal().ok().flatten().is_some() {
+        if store
+            .meta_timestamp("goal_done_at")
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return None;
+        }
         let live = store.meta_timestamp("goal_set_at").ok().flatten();
         // An unstamped item cannot prove it owns the live goal either — treat
-        // it exactly as `advance_backlog`'s settle step does.
+        // it exactly as `advance_backlog`'s settle step does. (An unstamped item
+        // whose title IS the live goal was already healed by
+        // `heal_interrupted_start` before this decision runs.)
         if !matches!((item.started_goal_at, live), (Some(a), Some(b)) if a == b) {
             return None;
         }
@@ -3405,9 +3427,70 @@ mod backlog_prod_resume_tests {
         // (c) an explicit `up --goal` always wins.
         assert_eq!(resume_goal(&store, &backlog, Some("typed goal")), None);
 
-        // (d) a goal is already set → nothing to resume.
+        // (d) a goal is already set that the item does NOT own → nothing to
+        // resume. The fixture must isolate that: `started_goal_at = Some(1)`
+        // against a freshly minted `goal_set_at` is a stamp MISMATCH, so the
+        // original version of this branch passed for the wrong reason and would
+        // have held against an implementation with no goal check at all.
         store.set_goal(SUPERVISOR_ID, "already running").unwrap();
         assert_eq!(resume_goal(&store, &backlog, None), None);
+    }
+
+    /// Finding 7 / BACK-F11: the resume DOES take an item that owns the live
+    /// goal — that is the "panes killed, herd.db intact" interruption, and
+    /// declining it would spawn an orchestrator that never hears which item it
+    /// is driving. But a goal the orchestrator has already CLOSED OUT is not an
+    /// interrupted mission: `drover goal done` leaves `goal` and `goal_set_at`
+    /// intact, so the ownership test alone still said "resume", and `up` briefed
+    /// the fresh orchestrator with the finished item's title, id and full plan
+    /// body — telling it to decompose work already recorded complete — moments
+    /// before the first tick settled that item and briefed the next one.
+    ///
+    /// `advance_backlog` consults `goal_done_at` twice; this was the one backlog
+    /// decision point that ignored it.
+    #[test]
+    fn resume_declines_a_goal_the_orchestrator_already_closed_out() {
+        let dir = ws();
+        let store = crate::open_store(dir.path()).unwrap();
+        store.set_goal(SUPERVISOR_ID, "the item title").unwrap();
+        let stamp = store.meta_timestamp("goal_set_at").unwrap();
+        let mut active = item(
+            "b-000001",
+            "the item title",
+            "the plan body",
+            Status::Active,
+        );
+        active.started_goal_at = stamp;
+        seed(dir.path(), vec![active]);
+
+        // Owned and unfinished → resumable (the common interruption).
+        assert!(resume_goal(&store, &read(dir.path()), None).is_some());
+
+        // The orchestrator closes it out. Nothing has settled it yet.
+        store.set_meta("goal_summary", "shipped").unwrap();
+        store
+            .set_meta("goal_done_at", &now_ms().to_string())
+            .unwrap();
+
+        assert_eq!(
+            resume_goal(&store, &read(dir.path()), None),
+            None,
+            "a goal already stamped done is not an interrupted mission"
+        );
+        assert_eq!(
+            apply_resume(&store, dir.path(), None),
+            None,
+            "and `up` must not brief the finished item"
+        );
+
+        // The ordinary path still settles it on the very next pass, so nothing
+        // is stranded by declining.
+        assert_eq!(
+            advance_backlog(dir.path(), &store).unwrap(),
+            AdvanceOutcome::Settled {
+                settled: "b-000001".to_string()
+            }
+        );
     }
 
     /// T-12 (fifth branch) / T-21 / BACK-N09: `clean` deletes herd.db, so the

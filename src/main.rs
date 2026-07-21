@@ -1719,7 +1719,17 @@ fn cmd_backlog(cmd: BacklogCommand) -> Result<()> {
                     println!(
                         "{id} is active but the goal was retargeted by hand — it was NOT settled."
                     );
-                    println!("Let the orchestrator finish it with `drover goal done \"<summary>\"`, or requeue it with `drover backlog release {id}`.");
+                    // NOT "let the orchestrator finish it with `goal done`":
+                    // `StampMismatch` is only reachable once `goal_done_at` is
+                    // already set, and the mismatch is on `goal_set_at`, which
+                    // `goal done` never touches — that advice could not work.
+                    // `backlog release` is the only escape that exists (§9).
+                    println!(
+                        "The live goal belongs to something else, so settling {id} on its summary \
+                         would be wrong. Requeue it with `drover backlog release {id}` — that \
+                         returns it to `pending` and clears its stamp, so the next pass starts it \
+                         cleanly."
+                    );
                 }
                 drover::herd::AdvanceOutcome::Settled { settled } => {
                     println!("Recorded {settled} done. Nothing pending to start.");

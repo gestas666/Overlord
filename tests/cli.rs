@@ -1522,3 +1522,51 @@ fn backlog_next_starts_exactly_one_item_in_manual_mode() {
         .success()
         .stdout(predicate::str::contains("GOAL: first item"));
 }
+
+/// Finding 16 / spec §9: the remedy `backlog next` prints on the stamp-mismatch
+/// branch has to be one that can actually work. It used to say "let the
+/// orchestrator finish it with `drover goal done`" — but `StampMismatch` is only
+/// REACHABLE once `goal_done_at` is already set, and the mismatch is on
+/// `goal_set_at`, which `goal done` never touches. `backlog release` is the only
+/// escape that exists, and the file must be left untouched either way.
+#[test]
+fn backlog_next_names_a_remedy_that_can_work_on_a_stamp_mismatch() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    drover(tmp.path())
+        .args(["backlog", "mode", "manual"])
+        .assert()
+        .success();
+    drover(tmp.path())
+        .args(["backlog", "add", "the item", "--body", "the plan"])
+        .assert()
+        .success();
+    drover(tmp.path())
+        .args(["backlog", "next"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Started"));
+
+    // Retarget by hand mid-item, then close the NEW objective out — the only
+    // way to reach the mismatch arm at all.
+    drover(tmp.path())
+        .args(["goal", "set", "something else entirely"])
+        .assert()
+        .success();
+    drover(tmp.path())
+        .args(["goal", "done", "shipped the other thing"])
+        .assert()
+        .success();
+
+    drover(tmp.path())
+        .args(["backlog", "next"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("backlog release b-"))
+        .stdout(predicate::str::contains("goal done").not());
+
+    // Untouched: still active, no result, no foreign summary recorded.
+    let items = backlog_json(tmp.path(), true);
+    assert_eq!(items[0]["status"], "active");
+    assert!(items[0]["result"].is_null(), "{items:?}");
+}

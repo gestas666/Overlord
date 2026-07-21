@@ -184,11 +184,22 @@ Each is testable and traced to a `T-##` in §11.
 - **BACK-F10** — `drover backlog next` **shall** perform exactly the same settle-then-start sequence as
   BACK-F09, once, regardless of mode — and **shall** report which item it started, or that there was
   nothing to start.
-- **BACK-F11** — `drover up` **shall** resume an interrupted mission: if an item is `active` and the store
-  has no goal set, `up` **shall** set the goal to that item's **title** and its mode **in the same place it
+- **BACK-F11** — `drover up` **shall** resume an interrupted mission: if an item is `active` and either the
+  store has **no goal set** *or* the live goal is one **that item owns** (`started_goal_at ==
+  meta["goal_set_at"]`) **and is not stamped `goal_done_at`**, `up` **shall** set the goal to that item's
+  **title** and its mode **in the same place it
   already handles `opts.goal`** (`herd.rs:809-814`), and stage 6 **shall** brief with that item's **body**
   as the detail and its **id** (BACK-F16) — **no second brief, no new brief path**. An explicit
   `up --goal` **shall** win over the resume; the resume **shall not** start a `pending` item.
+  The owned-live-goal case is the commoner interruption by far — panes or the supervisor killed with
+  `herd.db` intact — and scoping the resume to "no goal set" would leave it unresumable, spawning an
+  orchestrator that never hears which item it is driving. It is re-briefed **without** re-writing the goal:
+  a fresh `set_goal` would mint a new `goal_set_at`, forcing a re-stamp and narrowing the settle window for
+  no gain. The `goal_done_at` exclusion is the boundary of that broadening: `drover goal done` leaves `goal`
+  and `goal_set_at` intact, so ownership alone would resume a mission the orchestrator has already **closed
+  out** and brief the fresh orchestrator with the finished item's plan body, seconds before the first tick
+  settles it and starts the next one. A goal stamped done is not an interrupted mission — the ordinary
+  BACK-F09 settle-then-start path takes it on the first tick.
   **The resume shall overwrite that item's `started_goal_at` with the `meta["goal_set_at"]` its own
   `set_goal` produced, under the D9 lock, re-establishing the D5a link.** Without this the resume is a
   permanent breakage, not an edge case: `set_goal` mints a fresh stamp unconditionally (`store.rs:292-293`),
@@ -561,7 +572,7 @@ explicit task. Whichever the plan picks, it must say so rather than assume a sha
 | T-09 | BACK-N03, D5 | Tick with a live non-done goal and **no** active item → pass is a no-op; the goal is not overwritten. |
 | T-10 | BACK-F09, D4 | Tick in `manual` mode with a pending item and an idle herd → nothing starts. |
 | T-11 | BACK-F10 | `backlog next` in `manual` mode settles and starts exactly one item, and reports which. |
-| T-12 | BACK-F11, N09, D2a | **Unit-level, at a named seam** — `herd::up` cannot run in the harness (it takes a host *name*, resolved at `herd.rs:831` by shelling out to real `herdr`/`tmux`, spawns real agent CLIs, and sleeps in `wait_ready`; no test calls it). The plan **shall** extract the resume *decision* — `fn resume_goal(store, backlog, opts_goal) -> Option<(title, mode, body)>` — called from the `opts.goal` site at `herd.rs:809-814`, returning `Option<(id, title, mode, body)>` — and test its **five** branches: active item + no goal → that item's id/title/mode/body; active item + explicit `--goal` → `None` (explicit wins); no active item → `None`; active item + a goal already set → `None`; and **the re-stamp — after the resume, the item's `started_goal_at` equals the new `meta["goal_set_at"]`, so the item settles normally on the next `goal done`**. Extracting a decision function does not breach BACK-F11's "no new brief path", which constrains brief *sends*. `up` itself stays manually verified. |
+| T-12 | BACK-F11, N09, D2a | **Unit-level, at a named seam** — `herd::up` cannot run in the harness (it takes a host *name*, resolved at `herd.rs:831` by shelling out to real `herdr`/`tmux`, spawns real agent CLIs, and sleeps in `wait_ready`; no test calls it). The plan **shall** extract the resume *decision* — `fn resume_goal(store, backlog, opts_goal) -> Option<(title, mode, body)>` — called from the `opts.goal` site at `herd.rs:809-814`, returning `Option<(id, title, mode, body)>` — and test its **six** branches: active item + no goal → that item's id/title/mode/body; active item + explicit `--goal` → `None` (explicit wins); no active item → `None`; active item + a goal it does **not** own → `None` (the fixture **shall** isolate that from a stamp mismatch — `started_goal_at = Some(1)` against a freshly minted `goal_set_at` tests the mismatch arm, not this one); active item + a goal it **does** own but already stamped `goal_done_at` → `None` (BACK-F11's exclusion — a closed-out mission is not an interrupted one); and **the re-stamp — after the resume, the item's `started_goal_at` equals the new `meta["goal_set_at"]`, so the item settles normally on the next `goal done`**. Extracting a decision function does not breach BACK-F11's "no new brief path", which constrains brief *sends*. `up` itself stays manually verified. |
 | T-13 | BACK-N02, F17 | A workspace with no `backlog.yml`: tick returns no backlog actions and the store's goal is unchanged; and the settle prod still fires on today's **global** `task_counts` semantics, unaffected by BACK-F17's per-item scoping. |
 | T-14 | BACK-N04, N06 | Malformed YAML → `load` errors naming the file; the tick returns an action string, does not panic, and the file is byte-identical afterwards. |
 | T-15 | BACK-N05, D9 | Two **guard-holding** writers (each `lock → load → mutate → save → release`) leave a parseable file containing both writers' items; `save` called without a guard does not compile; a simulated mid-write abort leaves the prior file intact; a lockfile older than the 60s stale window is broken and reported. |
