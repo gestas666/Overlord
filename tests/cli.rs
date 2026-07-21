@@ -2077,3 +2077,26 @@ fn join_prints_the_pointer_even_while_the_backlog_lock_is_held() {
         "a read-only join must not disturb a live writer's lock"
     );
 }
+
+#[test]
+fn join_warns_but_succeeds_when_the_backlog_is_unreadable() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    // Not YAML the backlog schema can accept: `peek` fails naming the file
+    // (BACK-N06). The join must still come online — but it must not go silent,
+    // or a broken file is indistinguishable from "no active item" exactly when
+    // a respawned orchestrator needs the pointer (BACK-F15).
+    std::fs::write(
+        tmp.path().join(".drover").join("backlog.yml"),
+        "version: [not, a, number\nitems: {{{\n",
+    )
+    .unwrap();
+
+    drover(tmp.path())
+        .args(["join", "orchestrator-1", "--role", "orchestrator"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("BACKLOG ITEM").not())
+        .stderr(predicate::str::contains("could not read backlog"))
+        .stderr(predicate::str::contains("backlog.yml"));
+}

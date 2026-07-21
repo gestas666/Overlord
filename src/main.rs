@@ -2177,9 +2177,17 @@ fn cmd_pending() -> Result<()> {
 /// here would make every `drover join` contend with the herder's
 /// `backlog_pass` — losing that race would silently drop the one line a
 /// respawned orchestrator needs (BACK-F15). Never fails a join either way: a
-/// broken backlog must not stop an agent from coming online.
+/// broken backlog must not stop an agent from coming online — but it degrades
+/// *visibly*, warning on stderr, so an unreadable file is diagnosable instead
+/// of being indistinguishable from "no active item". stdout is untouched.
 fn active_backlog_id(workspace: &Path) -> Option<String> {
-    let backlog = drover::backlog::peek(workspace).ok()?;
+    let backlog = match drover::backlog::peek(workspace) {
+        Ok(backlog) => backlog,
+        Err(e) => {
+            eprintln!("warning: could not read backlog ({e:#}); no item pointer");
+            return None;
+        }
+    };
     backlog.active().map(|item| item.id.clone())
 }
 
