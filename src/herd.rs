@@ -21,6 +21,84 @@ pub const SUPERVISOR_ID: &str = "drover";
 /// `drover up` launched — respawns must use the runtime that actually ran.
 const META_TEAM: &str = "team_config";
 
+/// Meta key holding the per-run backlog steering override, set by
+/// `drover backlog mode` and dropped with the rest of `herd.db` on
+/// `drover clean` — the same meta-over-config precedent as `META_TEAM`.
+pub const META_BACKLOG_MODE: &str = "backlog_mode";
+
+/// Meta key latching the settle prod to the item it last prodded, so the
+/// reminder fires at most once per item and two concurrent supervisors agree
+/// on it (BACK-F17; the momentum cooldowns are meta-backed for the same
+/// reason). Consulted ONLY while an item is active — see Task 12's tick step 3.
+/// Written by Task 10's `advance_backlog` and cleared by Task 7's
+/// `backlog release`; defined here so neither depends on a later task.
+pub const META_SETTLE_PRODDED_FOR: &str = "settle_prodded_for";
+
+/// Meta key holding the id of the backlog item the pass most recently marked
+/// `active`, written under the backlog lock by `advance_backlog` (Task 10). It
+/// is a CACHE of `backlog.yml`, never a second source of truth (BACK-N01): its
+/// only consumer is the settle prod, which must learn "is an item active, and
+/// since when" on every tick WITHOUT taking the backlog lock every 5-15s.
+/// Absent or stale, the prod degrades to today's global semantics.
+pub const META_ACTIVE_ITEM: &str = "backlog_active_item";
+
+/// Meta key holding that item's `started_goal_at`, written with
+/// [`META_ACTIVE_ITEM`] and cleared with it. Both keys live in `herd.db`, so
+/// `drover clean` drops them — after a clean the prod falls back to global
+/// counts over an empty `tasks` table, which cannot fire.
+pub const META_ACTIVE_ITEM_SINCE: &str = "backlog_active_since";
+
+/// Which tier answered the mode question. `drover backlog status` names it
+/// (BACK-F07), which is the only reason the source is returned at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModeSource {
+    /// `meta[META_BACKLOG_MODE]` — the running herd's override.
+    RunOverride,
+    /// `.drover/drover.yml` declared `backlog.mode`.
+    ProjectConfig,
+    /// No tier declared a usable mode; the built-in "auto" applies.
+    Default,
+}
+
+impl ModeSource {
+    /// The exact word `backlog status` prints in parentheses after the mode.
+    pub fn label(self) -> &'static str {
+        match self {
+            ModeSource::RunOverride => "run override",
+            ModeSource::ProjectConfig => "project config",
+            ModeSource::Default => "default",
+        }
+    }
+}
+
+/// THE single mode seam (BACK-N07): `meta` → `drover.yml` → `"auto"` (D4),
+/// read fresh on every call so `drover backlog mode` takes effect on the next
+/// tick with no restart. A value drover does not ship falls THROUGH to the
+/// next tier rather than steering the herd into a mode that has no arm — P4b
+/// adds `gated` to `config::BACKLOG_MODES` and this function, nowhere else.
+///
+/// A store read error degrades to "this tier said nothing" instead of
+/// propagating: the tick must never fail because of the backlog (BACK-N04).
+pub fn resolve_mode(store: &Store, workspace: &Path) -> (String, ModeSource) {
+    if let Some(mode) = store
+        .get_meta(META_BACKLOG_MODE)
+        .ok()
+        .flatten()
+        .filter(|m| crate::config::BACKLOG_MODES.contains(&m.as_str()))
+    {
+        return (mode, ModeSource::RunOverride);
+    }
+    if let Some(mode) = crate::config::declared_backlog_mode(workspace) {
+        return (mode, ModeSource::ProjectConfig);
+    }
+    ("auto".to_string(), ModeSource::Default)
+}
+
+/// The effective mode alone — the backlog pass does not care which tier spoke.
+pub fn effective_mode(store: &Store, workspace: &Path) -> String {
+    resolve_mode(store, workspace).0
+}
+
 /// Register the supervisor identity exactly once — an already-active
 /// registration is reused instead of spawning noisy drover-2 suffixes.
 pub fn ensure_supervisor_registered(store: &Store) -> Result<()> {
@@ -1308,5 +1386,65 @@ mod herder_tests {
         let store = crate::open_store(ws.path()).unwrap(); // no META_TEAM set
         let picked = select_up_team(&store, ws.path(), &None, true).unwrap();
         assert_eq!(picked.name, "dev"); // first fresh launch → config.team default
+    }
+
+    #[test]
+    fn backlog_mode_resolves_meta_then_config_then_default() {
+        let ws = tmp_workspace();
+        let store = crate::open_store(ws.path()).unwrap();
+
+        // (1) nothing declared anywhere → the built-in default.
+        assert_eq!(
+            resolve_mode(&store, ws.path()),
+            ("auto".to_string(), ModeSource::Default)
+        );
+
+        // (2) the project-config tier.
+        let project = crate::config::MainConfig {
+            backlog: crate::config::BacklogConfig {
+                mode: "manual".into(),
+            },
+            ..Default::default()
+        };
+        crate::config::save(ws.path(), &project).unwrap();
+        assert_eq!(
+            resolve_mode(&store, ws.path()),
+            ("manual".to_string(), ModeSource::ProjectConfig)
+        );
+
+        // (3) the per-run override beats the project config.
+        store.set_meta(META_BACKLOG_MODE, "auto").unwrap();
+        assert_eq!(
+            resolve_mode(&store, ws.path()),
+            ("auto".to_string(), ModeSource::RunOverride)
+        );
+        assert_eq!(effective_mode(&store, ws.path()), "auto");
+
+        // (4) a mode drover does not ship falls THROUGH the tier that carries
+        // it — a junk meta value must never mask a valid project config, and
+        // junk everywhere must never steer the herd into a nonexistent mode.
+        store.set_meta(META_BACKLOG_MODE, "gated").unwrap();
+        assert_eq!(
+            resolve_mode(&store, ws.path()),
+            ("manual".to_string(), ModeSource::ProjectConfig)
+        );
+        let junk = crate::config::MainConfig {
+            backlog: crate::config::BacklogConfig {
+                mode: "gated".into(),
+            },
+            ..Default::default()
+        };
+        crate::config::save(ws.path(), &junk).unwrap();
+        assert_eq!(
+            resolve_mode(&store, ws.path()),
+            ("auto".to_string(), ModeSource::Default)
+        );
+    }
+
+    #[test]
+    fn mode_source_labels_are_the_words_backlog_status_prints() {
+        assert_eq!(ModeSource::RunOverride.label(), "run override");
+        assert_eq!(ModeSource::ProjectConfig.label(), "project config");
+        assert_eq!(ModeSource::Default.label(), "default");
     }
 }
