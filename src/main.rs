@@ -1459,8 +1459,8 @@ fn cmd_backlog(cmd: BacklogCommand) -> Result<()> {
                 .filter(|i| all || i.status != Status::Done)
                 .collect();
             if json {
-                // JSONL, one object per line — the `task list --json`
-                // convention (main.rs:1168), never a wrapping array.
+                // JSONL, one object per line — the convention `TaskCommand::List`
+                // already sets for `task list --json`, never a wrapping array.
                 for item in &items {
                     println!("{}", serde_json::to_string(item)?);
                 }
@@ -1582,7 +1582,8 @@ fn cmd_backlog(cmd: BacklogCommand) -> Result<()> {
             backlog.release(&id)?;
             backlog::save(&guard, &backlog)?;
             // BACK-F18 + the cross-phase invariant: `release` is the one exit
-            // from `active` that does not go through `advance_backlog`, so it
+            // from `active` that will not go through Task 10's
+            // `advance_backlog` (not yet written), so it
             // owns clearing the meta cache the settle prod scopes itself by.
             // STILL UNDER THE GUARD: the file write and these meta writes are
             // one transition. Done after `drop(guard)`, the next lock-taker
@@ -1596,7 +1597,18 @@ fn cmd_backlog(cmd: BacklogCommand) -> Result<()> {
                 Some(&id),
             )?;
             drop(guard);
-            println!("Released {id} back to pending — its goal stamp no longer matched.");
+            // Two different states reach this line and the reason is not the
+            // same one. The guard above bails only on `stamp.is_some() &&
+            // stamp == live`, so a stampless active item is released too —
+            // telling that operator their stamp "no longer matched" names a
+            // stamp the item never carried, and sends them hunting a cause
+            // that does not exist.
+            match stamp {
+                Some(_) => {
+                    println!("Released {id} back to pending — its goal stamp no longer matched.")
+                }
+                None => println!("Released {id} back to pending — it carried no goal stamp."),
+            }
             Ok(())
         }
         BacklogCommand::Status => {
@@ -1668,8 +1680,11 @@ fn cmd_backlog(cmd: BacklogCommand) -> Result<()> {
 
 /// Surface a broken stale lock. `BacklogGuard::broke_stale` is documented
 /// "Callers should report it rather than swallow it" (backlog.rs:379), and the
-/// backlog CLI is its entire population of callers outside `advance_backlog`,
-/// which logs a `backlog_lock_broken` chronicle event instead.
+/// backlog CLI is its ENTIRE population of callers today. Task 10's
+/// `advance_backlog` will be the second, logging a `backlog_lock_broken`
+/// chronicle event instead of an advisory — neither exists in the tree yet, so
+/// nothing but this function reports the condition (herd.rs:33 labels the same
+/// forward reference the same way).
 ///
 /// THE MUTATING VERBS ONLY. `list`, `show` and `status` deliberately stay
 /// silent: they take the lock purely to read, `list --json` is scripted
@@ -1687,7 +1702,9 @@ fn warn_if_broke_stale(guard: &backlog::BacklogGuard) {
     }
 }
 
-/// Clear the active-item meta cache that `advance_backlog` writes.
+/// Clear the active-item meta cache that Task 10's `advance_backlog` WILL
+/// write — nothing writes it yet, so today this only ever clears keys a test
+/// or a hand-run seeded.
 ///
 /// The `&BacklogGuard` is unused at runtime and load-bearing at compile time —
 /// `backlog::save`'s idiom (backlog.rs:840): it is the borrow checker's proof

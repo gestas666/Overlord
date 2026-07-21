@@ -1005,6 +1005,9 @@ fn backlog_release_frees_a_stamp_mismatched_item() {
         .assert()
         .success()
         .stdout(predicate::str::contains("b-live01"))
+        // The line states a REASON, so it has to be the reason that applied:
+        // this item carried 4242 against a live 9999.
+        .stdout(predicate::str::contains("its goal stamp no longer matched"))
         .stderr(predicate::str::contains("stale backlog lock"));
 
     let items = backlog_json(tmp.path(), true);
@@ -1047,6 +1050,36 @@ fn backlog_release_frees_a_stamp_mismatched_item() {
         .assert()
         .success()
         .stdout(predicate::str::contains("backlog_item_released"));
+}
+
+#[test]
+fn backlog_release_says_which_reason_actually_applied() {
+    // The guard only bails on `active && stamp.is_some() && stamp == live`, so
+    // an active item carrying NO stamp is released too — by a different route.
+    // `Backlog::parse` forbids only the converse (a stamp on a non-active
+    // item), so this state is loadable, and hand-editing `backlog.yml` is a
+    // supported operator action (see `seed_active_item`'s callers).
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    std::fs::write(
+        tmp.path().join(".drover").join("backlog.yml"),
+        "version: 1\nitems:\n  - id: b-nostmp\n    title: Stampless item\n    body: x\n    \
+         mode: plan\n    status: active\n    created_by: drover\n    created_at: 1753000000000\n",
+    )
+    .unwrap();
+    let store = drover::open_store(tmp.path()).unwrap();
+    store.set_meta("goal_set_at", "9999").unwrap();
+    drop(store);
+
+    drover(tmp.path())
+        .args(["backlog", "release", "b-nostmp"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("carried no goal stamp"))
+        // …and NOT the mismatch wording: there was no stamp to mismatch, and
+        // telling an operator otherwise sends them hunting a false cause.
+        .stdout(predicate::str::contains("no longer matched").not());
+    assert_eq!(backlog_json(tmp.path(), true)[0]["status"], "pending");
 }
 
 #[test]
@@ -1296,21 +1329,23 @@ fn backlog_status_reports_the_active_item_and_counts() {
     init_workspace(tmp.path());
     std::fs::write(
         tmp.path().join(".drover").join("backlog.yml"),
-        // DISTINCT counts per status (2 pending, 1 active, 3 done, 2 held).
-        // One item each would make the counter line invariant under every
-        // permutation of the four arms — a swap of `done` and `held` would
-        // print the identical string and no assertion could see it.
+        // PAIRWISE-DISTINCT counts per status: 2 pending, 1 active, 4 done,
+        // 3 held. No two are equal, so every one of the 4! permutations of the
+        // counter arms changes the printed line. Equal counts anywhere (one
+        // item each, or the earlier 2/1/3/2) leave the matching swap invisible.
         {
             let mut yaml = String::from("version: 1\nitems:\n");
-            let rows: [(&str, &str, i64); 8] = [
+            let rows: [(&str, &str, i64); 10] = [
                 ("b-live01", "active", 4242),
                 ("b-wait01", "pending", 0),
                 ("b-wait02", "pending", 0),
                 ("b-done01", "done", 0),
                 ("b-done02", "done", 0),
                 ("b-done03", "done", 0),
+                ("b-done04", "done", 0),
                 ("b-held01", "held", 0),
                 ("b-held02", "held", 0),
+                ("b-held03", "held", 0),
             ];
             for (i, (id, status, stamp)) in rows.iter().enumerate() {
                 yaml.push_str(&format!(
@@ -1337,11 +1372,11 @@ fn backlog_status_reports_the_active_item_and_counts() {
         .stdout(predicate::str::contains("b-live01"))
         .stdout(predicate::str::contains("Item b-live01"))
         .stdout(predicate::str::contains(
-            "2 pending, 1 active, 3 done, 2 held",
+            "2 pending, 1 active, 4 done, 3 held",
         ))
         // The held advisory names the count and the verb that clears it.
         .stdout(predicate::str::contains(
-            "2 held (agent-created or parked) — `drover backlog resume <id>`",
+            "3 held (agent-created or parked) — `drover backlog resume <id>`",
         ))
         // …and in auto mode there is no manual-mode advisory to print.
         .stdout(predicate::str::contains("waiting for").not());
