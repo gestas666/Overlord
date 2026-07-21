@@ -1711,8 +1711,15 @@ fn cmd_backlog(cmd: BacklogCommand) -> Result<()> {
             let store = drover::open_store(&workspace)?;
             match drover::herd::advance_backlog(&workspace, &store)? {
                 drover::herd::AdvanceOutcome::Idle => {
+                    // The third clause is not padding: after `drover clean` an
+                    // active item's goal is gone, so the settle step exits on
+                    // "nothing is stamped done" and the pass is `Idle` — the
+                    // two-clause version of this line was affirmatively false
+                    // there, since the item is neither running nor absent.
                     println!(
-                        "Nothing to start — no pending item, or the active item is still running."
+                        "Nothing to start — no pending item, the active item is still running, or \
+                         its goal went with a `drover clean` (in which case `drover up` resumes \
+                         it, and `drover backlog release <id>` requeues it instead)."
                     );
                 }
                 drover::herd::AdvanceOutcome::StampMismatch { id } => {
