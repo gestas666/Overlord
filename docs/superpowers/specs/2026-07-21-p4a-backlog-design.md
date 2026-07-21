@@ -218,7 +218,13 @@ Each is testable and traced to a `T-##` in §11.
   know the id: `backlog_pass` (BACK-F09) and `up`'s resume (BACK-F11).
 - **BACK-F12** — `drover ask "<question>" [--as <agent>]` **shall** send a message of kind `question` from
   the agent named by `--as` to `SUPERVISOR_ID`, registering the supervisor first if needed, and **shall**
-  log a `question_asked` event naming that agent. `--as` is **self-declared and unverified**, exactly as in
+  log a `question_asked` event naming that agent. It **shall** refresh the asker's heartbeat
+  (`touch_agent`), as every other agent-facing verb does — the answer is asynchronous by design, so an
+  agent that has just proved it is alive by asking is then expected to go quiet, and an unrefreshed
+  heartbeat gets it nudged and eventually respawned by the stale sweep. Registration of the supervisor
+  **shall** be a single transactional upsert on the fixed id: `ask` is the first verb to register it from
+  outside the supervisor process, and `register_agent_unique`'s suffix fallback turns a lost cold-start
+  race into a permanently archived `drover-2` phantom. `--as` is **self-declared and unverified**, exactly as in
   D8a — drover has no ambient caller identity, so every agent verb takes it explicitly (`Send { from, .. }`
   `main.rs:89-91`, `Receive { id }` `:103`, `Claim { agent, .. }` `:220`). With `--as` omitted it **shall**
   default to the online orchestrator — resolved as `store.list_agents(false)` filtered by

@@ -2173,6 +2173,15 @@ fn cmd_ask(question: &str, as_agent: Option<&str>) -> Result<()> {
     // Not authentication (`--as` is self-declared, D8a) — but the answer has to
     // be deliverable, and `reply` hits require_active_agent on the way back.
     store.require_active_agent(&asker)?;
+    // Same heartbeat every other agent-facing verb refreshes (`cmd_send`,
+    // `cmd_receive`, all five `task` subcommands). Load-bearing here in
+    // particular: the answer is asynchronous by design, so an agent that just
+    // proved it is alive by asking is then expected to be quiet — and without
+    // this it looks stale to the supervisor's sweep and gets nudged, then
+    // respawned, for doing exactly what the brief told it to do. No
+    // `check_session`: `--as` is self-declared (D8a), and `ask` must work for
+    // an agent with no session file.
+    store.touch_agent(&asker)?;
     // send_message calls require_active_agent(to), so the supervisor has to
     // exist before anything can be addressed to it (the same guard
     // send_prompt_directive uses, herd.rs:93).

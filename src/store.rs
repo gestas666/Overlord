@@ -463,6 +463,46 @@ impl Store {
         bail!("Too many agents with base ID '{requested_id}'");
     }
 
+    /// Bring a FIXED identity online: insert it if absent, reactivate it if
+    /// archived, refresh it if already active — all in one write transaction,
+    /// and never under a different id.
+    ///
+    /// `register_agent_unique` is the wrong tool for the supervisor. Its
+    /// suffix fallback exists for human agents racing for `coder-1`; applied
+    /// to `drover`, a lost cold-start race inserts `drover-2` and the caller
+    /// then archives it, leaving a phantom supervisor in `drover agents --all`
+    /// forever — one per race. `drover ask` calls this from every agent
+    /// process, so that race is routine rather than exotic.
+    pub fn ensure_fixed_agent(&self, id: &str, role: &str) -> Result<()> {
+        validate_name("agent id", id)?;
+        validate_name("role", role)?;
+        let now = now_ms();
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO agents
+                (id, role, joined_at, session_token, last_seen, status, archived_at)
+             VALUES (?1, ?2, ?3, ?4, ?3, 'active', NULL)",
+            params![id, role, now, uuid::Uuid::new_v4().to_string()],
+        )?;
+        if inserted == 0 {
+            // Everything except status and the heartbeat is left alone: role,
+            // joined_at and session_token belong to the live registration, and
+            // the existing behaviour of an already-active supervisor is a plain
+            // `touch_agent`. Reactivation is silent for the same reason it is
+            // silent there — only the first registration is an event.
+            tx.execute(
+                "UPDATE agents SET status = 'active', archived_at = NULL, last_seen = ?2
+                 WHERE id = ?1",
+                params![id, now],
+            )?;
+        }
+        tx.commit()?;
+        if inserted == 1 {
+            self.log_event("join", Some(id), None, Some(role))?;
+        }
+        Ok(())
+    }
+
     pub fn unregister_agent(&self, id: &str) -> Result<()> {
         let updated = self.conn.execute(
             "UPDATE agents SET status = 'archived', archived_at = ?2

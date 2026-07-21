@@ -1951,6 +1951,74 @@ fn reply_threads_answers_and_refuses_everything_else() {
         .stderr(predicate::str::contains("already answered"));
 }
 
+/// Every other agent-facing verb refreshes the caller's heartbeat — `send`,
+/// `receive` and all five `task` subcommands. `ask` did not, so an agent that
+/// had just proved it was alive by calling drover looked silent to the
+/// supervisor's stale sweep — and the answer is asynchronous by design, so
+/// this is precisely the agent that then waits quietly.
+#[test]
+fn ask_refreshes_the_askers_heartbeat() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "coder-1", "coder");
+
+    let store = drover::open_store(tmp.path()).unwrap();
+    let before = store.get_agent("coder-1").unwrap().unwrap().last_seen;
+    drop(store);
+    assert!(before.is_some(), "join sets last_seen");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+
+    drover(tmp.path())
+        .args(["ask", "flag or block?", "--as", "coder-1"])
+        .assert()
+        .success();
+
+    let store = drover::open_store(tmp.path()).unwrap();
+    let after = store.get_agent("coder-1").unwrap().unwrap().last_seen;
+    assert!(
+        after > before,
+        "ask must touch the asker: {before:?} → {after:?}"
+    );
+}
+
+/// `ask` is the first verb that calls `ensure_supervisor_registered` from
+/// outside the supervisor process, so many agents can race the supervisor's
+/// cold-start registration at once. A lost race used to fall through to the
+/// `drover-2` candidate, insert it and then ARCHIVE it — leaving a permanent
+/// phantom supervisor in `drover agents --all`, one per race.
+#[test]
+fn concurrent_asks_do_not_leave_phantom_supervisors() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "coder-1", "coder");
+    join(tmp.path(), "coder-2", "coder");
+
+    let bin = assert_cmd::cargo::cargo_bin("drover");
+    let children: Vec<_> = ["coder-1", "coder-2", "coder-1", "coder-2"]
+        .iter()
+        .map(|asker| {
+            std::process::Command::new(&bin)
+                .current_dir(tmp.path())
+                .env("HOME", tmp.path())
+                .args(["ask", "flag or block?", "--as", asker])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for child in children {
+        assert!(child.wait_with_output().unwrap().status.success());
+    }
+
+    drover(tmp.path())
+        .args(["agents", "--all"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("drover-2").not())
+        .stdout(predicate::str::contains("drover-3").not());
+}
+
 /// BACK-F13a — a question is closed by being ANSWERED, not by being read.
 ///
 /// `drover` is a fully registered agent, so `drover receive drover` is a legal

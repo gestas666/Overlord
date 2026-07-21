@@ -169,17 +169,12 @@ pub fn effective_mode(store: &Store, workspace: &Path) -> String {
 /// Register the supervisor identity exactly once — an already-active
 /// registration is reused instead of spawning noisy drover-2 suffixes.
 pub fn ensure_supervisor_registered(store: &Store) -> Result<()> {
-    if let Some(existing) = store.get_agent(SUPERVISOR_ID)? {
-        if existing.status == "active" {
-            store.touch_agent(SUPERVISOR_ID)?;
-            return Ok(());
-        }
-    }
-    let (id, _, _) = store.register_agent_unique(SUPERVISOR_ID, Some("drover"), None, None)?;
-    if id != SUPERVISOR_ID {
-        store.unregister_agent(&id)?;
-    }
-    Ok(())
+    // One transactional upsert, not get-then-insert: `drover ask` calls this
+    // from every agent process, so several callers routinely race the
+    // supervisor's cold-start registration. The old path lost that race into
+    // `register_agent_unique`'s suffix fallback, which inserted `drover-2` and
+    // then archived it — a phantom supervisor in `drover agents --all` per race.
+    store.ensure_fixed_agent(SUPERVISOR_ID, "drover")
 }
 
 /// Standing brief line (BACK-F15): the operator return path. Unconditional by
