@@ -288,8 +288,10 @@ pub struct Announcer {
     pub muted: bool,
     pub availability: Availability,
     /// The `agent-voice` binary path paired with `availability` — always
-    /// updated in the SAME place `availability` is (setup, `open_workspace`,
-    /// `announcer_status`), so a "speaking" verdict can never be produced
+    /// updated in the SAME place `availability` is (`main.rs`'s `seed_voice`,
+    /// the only fn that assigns either field; its callers are setup,
+    /// `open_workspace`, `announcer_status_for`, and `reprobe_if_stale`'s
+    /// blocking-pool probe), so a "speaking" verdict can never be produced
     /// without a bin to actually speak it with. Kept here rather than as a
     /// second, independently-resolved field on `TauriSink` (review finding:
     /// `TauriSink.voice_bin` and `Announcer.availability` were two

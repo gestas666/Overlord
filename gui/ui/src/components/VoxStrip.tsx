@@ -51,11 +51,20 @@ export default function VoxStrip({ onOpenLog }: { onOpenLog?: () => void }) {
   // breakpoint, `.txt` (the "VOX <state>" label and the aria-live `.line`)
   // is visually hidden — see theme.css's narrow-window collapse comment for
   // the accessible-hiding technique that keeps `.line` in the a11y tree.
-  // This `title` is the OTHER promised fallback at that width: a hover/
-  // focus tooltip carrying the state word and the last utterance, matching
-  // what the collapse's own CSS comment claims. It previously always read
-  // the static "Open the voice log" outside OFFLINE, which was that claim's
+  // This `title` is the OTHER promised fallback at that width: a HOVER-only
+  // tooltip carrying the state word and the last utterance, matching what
+  // the collapse's own CSS comment claims. It previously always read the
+  // static "Open the voice log" outside OFFLINE, which was that claim's
   // false half — nothing was actually relocated there.
+  //
+  // Round-2 finding: this comment used to say "hover/focus tooltip" — false.
+  // `.vox` is a deliberately non-focusable plain `div` (see the note below
+  // on why it is not `role="button"`): no `tabIndex`, no `role`, so it is
+  // never in the tab order and no focus event can ever fire on it. Even for
+  // a focusable element, browsers surface `title` on hover, not on keyboard
+  // focus — the "focus" half of the old claim was never true for any
+  // element. The keyboard/AT path to the same information is the `.wave`
+  // button below (`aria-label="Open voice log"`), a separate element.
   const title =
     state === "offline" && reason
       ? `VOX offline — ${reason}`

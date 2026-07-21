@@ -1390,9 +1390,13 @@ button.es:hover{color:var(--amber)}
  * most. `.mute` stays for D4 — mute reachable from every view.
  *
  * Nothing is lost, only relocated: the state word and the last utterance
- * remain in the `title` tooltip (`VoxStrip.tsx`'s `title`, which reads
- * `VOX <STATE> — <last utterance>` outside OFFLINE) and in the Voice Log;
- * the aria-live `.line` region keeps announcing to a screen reader even
+ * remain in the `title` tooltip OUTSIDE OFFLINE (`VoxStrip.tsx`'s `title`,
+ * which reads `VOX <STATE> — <last utterance>` there — round-2 finding: an
+ * earlier version of this sentence claimed this held in every state; in
+ * OFFLINE the same tooltip instead reads `VOX offline — <failure reason>`,
+ * the reason being the more useful payload at that moment, not the last
+ * utterance) and, in every state including OFFLINE, in the Voice Log; the
+ * aria-live `.line` region keeps announcing to a screen reader even
  * while visually hidden (see above); and the face still carries state
  * through the existing `[data-state]` styling (speaking: blue glow +
  * pulsing eyes; muted: dimmed + warn tint; offline: faded). Above the

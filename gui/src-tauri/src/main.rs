@@ -18,6 +18,7 @@ use dto::{
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 use watcher::{spawn_watcher, EventSink, WatcherHandle};
@@ -26,6 +27,12 @@ struct Gui {
     watcher: Mutex<Option<WatcherHandle>>,
     data_dir: PathBuf,
     pub vox: Arc<Mutex<announcer::Announcer>>,
+    /// Guards against overlapping `agent-voice status` probes piling up on
+    /// Tauri's blocking pool (see `reprobe_if_stale`). `Arc<AtomicBool>`
+    /// rather than a plain field behind `vox`'s lock: the spawned probe
+    /// task must be able to clear it from a different thread, after the
+    /// subprocess exits, without re-taking the announcer lock for that.
+    probe_in_flight: Arc<AtomicBool>,
 }
 
 /// Map an announcer verdict to the wire DTO. `ts` is wall-clock millis so the
@@ -96,11 +103,56 @@ fn gate_and_resolve(
 /// timer" (VOX-N05 forbids polling): `TauriSink::snapshot`/`events` call
 /// `announce` on every ~25ms watcher tick, almost all of them with an
 /// EMPTY candidate batch, so gating here means this does not run on those
-/// ticks and cannot reintroduce the Phase C problem of stalling the poll
-/// loop on a subprocess spawn. `probe_voice` itself already runs outside
-/// any lock (see its own doc comment), so even on an eligible tick this
-/// never blocks the watcher thread for longer than the two short lock
-/// acquisitions below.
+/// ticks at all.
+///
+/// THREADING (round-2 independent-verifier finding: this doc comment used
+/// to claim the probe "never blocks the watcher thread for longer than
+/// the two short lock acquisitions below" — false. `probe_voice` spawns
+/// `agent-voice status` SYNCHRONOUSLY (measured ~67ms on the verifier's
+/// machine, ~2.7 poll ticks) and this function used to call it INLINE.
+/// The caller is `TauriSink::announce`, which is called from
+/// `EventSink::snapshot`/`events` — both run on the `drover-gui-watcher`
+/// poll thread (see `watcher.rs::run`'s `emit_all` closure). So the
+/// watcher thread sat blocked for the whole child lifetime on every
+/// eligible batch, forever when availability is `Disabled` — agent-voice's
+/// documented default, so this was the COMMON case, not an edge. That is
+/// exactly the class of defect Phase C fixed for the *other* two call
+/// sites (`.setup()`, `open_workspace`) by moving the spawn out of the
+/// mutex; this call site never got the equivalent fix because it did not
+/// exist yet.
+///
+/// The fix: the two lock acquisitions in the body below (reading
+/// `availability` to decide `stale`, and `probe_in_flight`'s
+/// `compare_exchange`) still run on the CALLER's thread, but they are
+/// only a mutex lock and an atomic op — never a subprocess wait. The
+/// `agent-voice status` spawn itself, and the `seed_voice` write of its
+/// result, run inside a `tauri::async_runtime::spawn_blocking` closure —
+/// i.e. on Tauri's blocking-pool thread, never on this function's caller.
+/// `reprobe_if_stale` returns as soon as the closure is scheduled, without
+/// waiting for it, so an eligible-but-stale tick now costs this function
+/// two lock/atomic ops, not a child-process lifetime. The probed result
+/// lands whenever the pool thread finishes — usually within a tick or two
+/// of the watcher's ~25ms cadence — so recovery costs at most a small,
+/// bounded amount of latency instead of zero (there is no promise it
+/// lands before the CURRENT batch is gated; see the call site's comment
+/// in `TauriSink::announce`).
+///
+/// `probe_in_flight` (an `Arc<AtomicBool>` on `Gui`, not a bool behind
+/// `vox`'s lock) guards against ticks piling up overlapping probes while
+/// one is already in flight: watcher ticks arrive every ~25ms, much
+/// faster than a subprocess spawn resolves, so without this guard every
+/// stale tick between the first spawn and its completion would schedule
+/// its own redundant `agent-voice status` child. `compare_exchange` lets
+/// exactly one tick claim the right to probe; every other stale tick in
+/// between is a no-op that falls through to `gate_and_resolve` against
+/// whatever availability was already latched, same as before this fix.
+/// The spawned closure clears the flag after `seed_voice` writes the
+/// result, from the blocking-pool thread, which is why it is an `Arc`
+/// rather than a plain field guarded by the SAME lock `reprobe_if_stale`
+/// already had to take for `stale` — using that lock instead would have
+/// meant either holding it across the whole spawn (defeating the point)
+/// or a second, separate critical section with the same race the atomic
+/// avoids for free.
 ///
 /// Re-probing a `Disabled` availability too, not just `Unavailable`, is
 /// safe under spec §8: `agent-voice status` is read-only, so the only
@@ -117,11 +169,34 @@ fn reprobe_if_stale(gui: &Gui, cands: &[announcer::Candidate]) {
             Availability::Unavailable(_) | Availability::Disabled
         )
     };
-    if stale {
-        let probed = probe_voice(gui);
-        let mut v = gui.vox.lock().unwrap_or_else(|e| e.into_inner());
-        seed_voice(&mut v, probed);
+    if !stale {
+        return;
     }
+    // Claim the right to probe. If another tick already claimed it and
+    // hasn't finished yet, this tick is a no-op — it falls through to
+    // `gate_and_resolve` against the still-stale availability, same as
+    // any tick before a probe has ever landed.
+    if gui
+        .probe_in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let data_dir = gui.data_dir.clone();
+    let vox = gui.vox.clone();
+    let in_flight = gui.probe_in_flight.clone();
+    // Runs on Tauri's blocking pool (VOX-N02), never on this function's
+    // caller — `reprobe_if_stale` returns immediately without waiting for
+    // this closure.
+    tauri::async_runtime::spawn_blocking(move || {
+        let probed = probe_voice_at(&data_dir);
+        {
+            let mut v = vox.lock().unwrap_or_else(|e| e.into_inner());
+            seed_voice(&mut v, probed);
+        }
+        in_flight.store(false, Ordering::Release);
+    });
 }
 
 /// The production sink: pushes DTOs to the webview AND drives the announcer.
@@ -153,9 +228,14 @@ impl TauriSink {
     /// the one that survived — on the blocking pool, never on this thread
     /// (VOX-N02: the watcher poll must not wait on ElevenLabs).
     fn announce(&self, cands: Vec<announcer::Candidate>) {
-        // MUST-FIX 1: give a latched Availability a recovery path before it
-        // is used to gate this very batch — see `reprobe_if_stale`'s doc
-        // comment for why gating on a non-empty batch is what keeps this
+        // MUST-FIX 1: give a latched Availability a recovery path. This
+        // SCHEDULES an off-thread re-probe when stale and returns
+        // immediately — it does not block THIS thread on the subprocess,
+        // and it does NOT change what `gate_and_resolve` sees below for
+        // THIS batch (recovery, if the probe finds a working binary,
+        // lands for a later batch once the blocking-pool task finishes).
+        // See `reprobe_if_stale`'s doc comment for the full threading
+        // account and why gating on a non-empty batch is what keeps this
         // off the ~25ms empty-tick hot path.
         reprobe_if_stale(&self.app.state::<Gui>(), &cands);
         let (verdicts, bin) = gate_and_resolve(&self.vox, cands);
@@ -545,9 +625,16 @@ fn agent_voice_argv(verb: &str, text: &str) -> Result<Vec<String>, String> {
     Ok(vec![verb.to_string(), text.to_string()])
 }
 
-/// Locate `agent-voice` (VOX-N06).
-fn resolve_agent_voice_bin(gui: &Gui) -> Result<PathBuf, String> {
-    let prefs = load_prefs(&gui.data_dir);
+/// Locate `agent-voice` (VOX-N06). Takes `data_dir` rather than `&Gui`
+/// (the one field this actually reads) because `reprobe_if_stale`'s
+/// `spawn_blocking` closure must be `'static` and so cannot borrow `&Gui`
+/// across the pool-thread boundary — it owns a cloned `PathBuf` instead
+/// (`Gui` itself is not `Clone`: `watcher: Mutex<Option<WatcherHandle>>`
+/// isn't, and shouldn't be — a watcher handle is a live thread join, not
+/// data). `probe_voice` (the `&Gui`-taking convenience wrapper the three
+/// synchronous call sites use) forwards here.
+fn resolve_agent_voice_bin_at(data_dir: &Path) -> Result<PathBuf, String> {
+    let prefs = load_prefs(data_dir);
     resolve_bin(
         "agent-voice",
         prefs.agent_voice_path.as_deref(),
@@ -620,8 +707,26 @@ fn probe_agent_voice(bin: &Path) -> Availability {
 /// startup the same way). The subprocess call happens here, entirely
 /// outside any lock; the caller takes the lock only to assign the paired
 /// result (see `seed_voice`).
+///
+/// NOT touching any lock is necessary but not sufficient for a caller that
+/// must never block on the subprocess itself — that is a property of WHERE
+/// this runs, not just what it holds. `.setup()`, `open_workspace` and
+/// `announcer_status_for` call this directly and synchronously because
+/// blocking their own callers (app startup, a `#[tauri::command]` handler)
+/// for one subprocess is the accepted cost at those three sites. The
+/// `drover-gui-watcher` poll thread is different — it must never wait on a
+/// subprocess at all (VOX-N02) — which is why `reprobe_if_stale` does not
+/// call this directly; see `probe_voice_at` and that function's own doc
+/// comment.
 fn probe_voice(gui: &Gui) -> (Availability, Option<PathBuf>) {
-    let bin = resolve_agent_voice_bin(gui);
+    probe_voice_at(&gui.data_dir)
+}
+
+/// Same as `probe_voice`, taking just `data_dir` so it can run inside a
+/// `'static` `spawn_blocking` closure (`reprobe_if_stale`'s fix for MUST-FIX
+/// 1's threading follow-up) instead of borrowing `&Gui`.
+fn probe_voice_at(data_dir: &Path) -> (Availability, Option<PathBuf>) {
+    let bin = resolve_agent_voice_bin_at(data_dir);
     let availability = match &bin {
         Ok(b) => probe_agent_voice(b),
         Err(e) => Availability::Unavailable(e.clone()),
@@ -629,17 +734,20 @@ fn probe_voice(gui: &Gui) -> (Availability, Option<PathBuf>) {
     (availability, bin.ok())
 }
 
-/// Write a `probe_voice` result into an already-locked `Announcer`, keeping
-/// `availability` and `voice_bin` paired (see `voice_bin`'s doc comment) —
-/// the ONLY place either field is assigned, from the three call sites
-/// (`main()`'s `.setup()`, `open_workspace`, `announcer_status`) that used
-/// to do so independently via the old combined `probe_and_seed_voice` —
-/// review finding: with three separate call sites doing the same two
-/// assignments, the pairing `gate_and_resolve` depends on ("a `speaking`
-/// verdict always has a bin") was only a convention, unpinned by any test at
-/// the sites themselves; dropping one field's write at any ONE of the three
-/// would have silently reopened the split-brain. Centralizing makes that
-/// structurally impossible instead.
+/// Write a `probe_voice`/`probe_voice_at` result into an already-locked
+/// `Announcer`, keeping `availability` and `voice_bin` paired (see
+/// `voice_bin`'s doc comment) — the ONLY place either field is assigned.
+/// Originally centralized because three call sites (`main()`'s `.setup()`,
+/// `open_workspace`, `announcer_status_for`) used to do so independently via
+/// the old combined `probe_and_seed_voice` — review finding: with three
+/// separate call sites doing the same two assignments, the pairing
+/// `gate_and_resolve` depends on ("a `speaking` verdict always has a bin")
+/// was only a convention, unpinned by any test at the sites themselves;
+/// dropping one field's write at any ONE of the three would have silently
+/// reopened the split-brain. Centralizing makes that structurally
+/// impossible instead. A fourth caller was added later: `reprobe_if_stale`'s
+/// `spawn_blocking` closure, on the blocking-pool thread — same contract,
+/// still the only four places `availability`/`voice_bin` are ever written.
 fn seed_voice(v: &mut announcer::Announcer, probed: (Availability, Option<PathBuf>)) {
     v.availability = probed.0;
     v.voice_bin = probed.1;
@@ -910,6 +1018,7 @@ fn main() {
                 watcher: Mutex::new(None),
                 data_dir,
                 vox: Arc::new(Mutex::new(announcer::Announcer::new())),
+                probe_in_flight: Arc::new(AtomicBool::new(false)),
             };
             // Seed the announcer's mute flag and probe agent-voice once at
             // startup — never a startup DEPENDENCY (VOX-N05): a missing or
@@ -1369,6 +1478,7 @@ mod deck_tests {
             watcher: Mutex::new(None),
             data_dir,
             vox: Arc::new(Mutex::new(announcer::Announcer::new())),
+            probe_in_flight: Arc::new(AtomicBool::new(false)),
         };
         let vox = gui.vox.clone();
         let stop = Arc::new(AtomicBool::new(false));
@@ -1648,10 +1758,14 @@ mod deck_tests {
 
     #[test]
     fn resolve_agent_voice_bin_reads_the_agent_voice_prefs_field_not_drover_path() {
-        // resolve_agent_voice_bin's body is a copy of resolve_drover_bin
+        // resolve_agent_voice_bin_at's body is a copy of resolve_drover_bin
         // differing only by name/prefs-field; neither had a test, so a
         // copy-paste that read prefs.drover_path instead would be invisible
-        // (review finding: resolve_agent_voice_bin has zero test coverage).
+        // (review finding: resolve_agent_voice_bin had zero test coverage).
+        // Calls `_at` directly (data_dir only) rather than building a whole
+        // `Gui` — `probe_voice`'s `&Gui` wrapper exists for the three
+        // production call sites that already have one; it has nothing left
+        // to test at this function once `probe_voice_at` is pinned too.
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = tmp.path().join("data");
         let bin_dir = tmp.path().join("bin");
@@ -1668,12 +1782,7 @@ mod deck_tests {
             },
         );
 
-        let gui = Gui {
-            watcher: Mutex::new(None),
-            data_dir,
-            vox: Arc::new(Mutex::new(announcer::Announcer::new())),
-        };
-        assert_eq!(resolve_agent_voice_bin(&gui).unwrap(), bin);
+        assert_eq!(resolve_agent_voice_bin_at(&data_dir).unwrap(), bin);
     }
 
     #[test]
@@ -1705,6 +1814,7 @@ mod deck_tests {
             watcher: Mutex::new(None),
             data_dir,
             vox: Arc::new(Mutex::new(announcer::Announcer::new())),
+            probe_in_flight: Arc::new(AtomicBool::new(false)),
         };
 
         let mut v = announcer::Announcer::new();
@@ -1726,6 +1836,11 @@ mod deck_tests {
         // transient `agent-voice say` failure silenced VOX for the rest of
         // the session with no in-app recovery. reprobe_if_stale must clear a
         // stale latch the next time there is an eligible candidate to speak.
+        //
+        // Round-2 threading fix: the probe now runs on Tauri's blocking pool
+        // and the result lands asynchronously (see reprobe_if_stale's doc
+        // comment), so this test polls with a generous timeout instead of
+        // asserting the moment `reprobe_if_stale` returns.
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = tmp.path().join("data");
         let bin = write_fake_agent_voice(
@@ -1743,6 +1858,7 @@ mod deck_tests {
             watcher: Mutex::new(None),
             data_dir,
             vox: Arc::new(Mutex::new(announcer::Announcer::new())),
+            probe_in_flight: Arc::new(AtomicBool::new(false)),
         };
         {
             let mut v = gui.vox.lock().unwrap();
@@ -1756,15 +1872,36 @@ mod deck_tests {
             severity: "warn".into(),
         };
 
+        let start = std::time::Instant::now();
         reprobe_if_stale(&gui, std::slice::from_ref(&cand));
-
-        let v = gui.vox.lock().unwrap();
-        assert_eq!(
-            v.availability,
-            Availability::Ready,
-            "a working binary must clear the latch on the next eligible candidate"
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(100),
+            "reprobe_if_stale must not block waiting for the probe"
         );
-        assert_eq!(v.voice_bin, Some(bin));
+
+        // A generous cap: this is polling for an async blocking-pool task to
+        // land, not timing a fast path, and the full suite's default
+        // parallelism forks many concurrent subprocesses across the other
+        // tests in this module — observed to occasionally push a single
+        // `/bin/sh` probe's actual completion past 2s on a loaded/throttled
+        // CPU quota, with no logic bug involved (verified serially and in
+        // isolation, both 100% reliable; only full-parallelism runs showed
+        // the delay).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let v = gui.vox.lock().unwrap();
+            if v.availability == Availability::Ready {
+                assert_eq!(v.voice_bin, Some(bin));
+                break;
+            }
+            drop(v);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a working binary must clear the latch, once the async probe lands, \
+                 for the next eligible candidate"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     #[test]
@@ -1795,6 +1932,7 @@ mod deck_tests {
             watcher: Mutex::new(None),
             data_dir,
             vox: Arc::new(Mutex::new(announcer::Announcer::new())),
+            probe_in_flight: Arc::new(AtomicBool::new(false)),
         };
         {
             let mut v = gui.vox.lock().unwrap();
@@ -1807,6 +1945,141 @@ mod deck_tests {
             gui.vox.lock().unwrap().availability,
             Availability::Unavailable("boom".into()),
             "an empty batch must not trigger a re-probe"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn reprobe_if_stale_never_blocks_its_caller_on_the_subprocess() {
+        // Round-2 independent-verifier finding 1: `reprobe_if_stale` used to
+        // call `probe_voice` INLINE, so the caller — `TauriSink::announce`,
+        // itself called from `EventSink::snapshot`/`events` on the
+        // `drover-gui-watcher` poll thread — sat blocked for the entire
+        // `agent-voice status` child lifetime on every eligible batch
+        // (measured ~67ms on the verifier's machine; forever, i.e. every
+        // single eligible batch, when availability is `Disabled`, which is
+        // agent-voice's documented default). Pin the fix directly: even
+        // with a probe binary that is deliberately much slower than one
+        // watcher tick (300ms vs. ~25ms), the call returns almost
+        // instantly. Recovery landing eventually is pinned separately by
+        // `reprobe_if_stale_recovers_availability_once_a_working_binary_is_findable_again`.
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let bin = write_fake_agent_voice(
+            tmp.path(),
+            "#!/bin/sh\nsleep 0.3\necho enabled=true\nexit 0\n",
+        );
+        save_prefs(
+            &data_dir,
+            &AppPrefs {
+                agent_voice_path: Some(bin.to_string_lossy().to_string()),
+                ..Default::default()
+            },
+        );
+        let gui = Gui {
+            watcher: Mutex::new(None),
+            data_dir,
+            vox: Arc::new(Mutex::new(announcer::Announcer::new())),
+            probe_in_flight: Arc::new(AtomicBool::new(false)),
+        };
+        {
+            let mut v = gui.vox.lock().unwrap();
+            v.availability = Availability::Unavailable("boom".into());
+        }
+        let cand = announcer::Candidate {
+            agent_id: "coder-1".into(),
+            agent_name: "Coder".into(),
+            verb: "Lease expiring".into(),
+            task_title: None,
+            severity: "warn".into(),
+        };
+
+        let start = std::time::Instant::now();
+        reprobe_if_stale(&gui, std::slice::from_ref(&cand));
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed < std::time::Duration::from_millis(100),
+            "reprobe_if_stale must return without waiting on the probe \
+             subprocess (took {elapsed:?}; the fake binary sleeps 300ms) — \
+             the watcher thread must never block on `agent-voice status`"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn reprobe_if_stale_does_not_pile_up_overlapping_probes() {
+        // Ticks arrive every ~25ms. If several land while availability is
+        // stale and a probe from an earlier tick is still running on the
+        // blocking pool, only the FIRST may actually spawn `agent-voice
+        // status` — otherwise a burst of eligible batches during an outage
+        // (or just the normal steady state while `Disabled`) piles up one
+        // concurrent subprocess per tick, unboundedly. `probe_in_flight`
+        // (an `Arc<AtomicBool>`, not a plain field behind `vox`'s lock, so
+        // the spawned task can clear it from off-thread) is the guard.
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let calls = tmp.path().join("calls"); // one line appended per invocation
+        let bin = write_fake_agent_voice(
+            tmp.path(),
+            &format!(
+                "#!/bin/sh\necho x >> {}\nsleep 0.3\necho enabled=true\nexit 0\n",
+                calls.display()
+            ),
+        );
+        save_prefs(
+            &data_dir,
+            &AppPrefs {
+                agent_voice_path: Some(bin.to_string_lossy().to_string()),
+                ..Default::default()
+            },
+        );
+        let gui = Gui {
+            watcher: Mutex::new(None),
+            data_dir,
+            vox: Arc::new(Mutex::new(announcer::Announcer::new())),
+            probe_in_flight: Arc::new(AtomicBool::new(false)),
+        };
+        {
+            let mut v = gui.vox.lock().unwrap();
+            v.availability = Availability::Unavailable("boom".into());
+        }
+        let cand = announcer::Candidate {
+            agent_id: "coder-1".into(),
+            agent_name: "Coder".into(),
+            verb: "Lease expiring".into(),
+            task_title: None,
+            severity: "warn".into(),
+        };
+
+        // Five ticks back-to-back, all well inside the 300ms the fake
+        // binary takes to answer the first probe.
+        for _ in 0..5 {
+            reprobe_if_stale(&gui, std::slice::from_ref(&cand));
+        }
+
+        // A generous cap: this is polling for an async blocking-pool task to
+        // land, not timing a fast path, and the full suite's default
+        // parallelism forks many concurrent subprocesses across the other
+        // tests in this module — observed to occasionally push a single
+        // `/bin/sh` probe's actual completion past 2s on a loaded/throttled
+        // CPU quota, with no logic bug involved (verified serially and in
+        // isolation, both 100% reliable; only full-parallelism runs showed
+        // the delay).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while gui.probe_in_flight.load(Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the in-flight probe never finished"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let invocations = std::fs::read_to_string(&calls).unwrap_or_default();
+        assert_eq!(
+            invocations.lines().count(),
+            1,
+            "overlapping stale ticks must not pile up concurrent agent-voice \
+             status spawns, got: {invocations:?}"
         );
     }
 }
