@@ -174,11 +174,27 @@ fn lock_path(workspace: &Path) -> PathBuf {
 /// whole `load → settle → save → brief → stamp → save` sequence (D9), and
 /// released by `Drop`. [`save`] takes one by reference precisely so no caller
 /// can write the file without it.
+//
+// DELIBERATE DEVIATION from the P4a Task 2 brief (review round 2, finding 1,
+// `plan_mandated`): the brief pins this struct to `{ workspace, path,
+// broke_stale }`, an unconditional `Drop`, a two-line lockfile and a constant
+// `backlog.yml.tmp`. That combination is unsound — see `token` below. The
+// public surface the brief's Interfaces → Produces list fixes (`workspace()`,
+// `broke_stale()`, `lock`, `load`, `save`, a `Drop` that removes the lockfile)
+// is unchanged, every brief-pinned test still passes verbatim, and the fix is
+// std-only so BACK-N08 is untouched. Revert is a three-hunk delete.
 #[derive(Debug)]
 pub struct BacklogGuard {
     workspace: PathBuf,
     path: PathBuf,
     broke_stale: bool,
+    /// This acquisition's ownership token, also the lockfile's third line.
+    /// Without it the stale break is a bare TOCTOU: `lock_age_ms` reads and
+    /// `remove_file` unlinks as two unsynchronised steps, so two breakers can
+    /// both win, `Drop` can unlink a *successor's* lockfile, and two live
+    /// guards then share one `backlog.yml.tmp` and rename a half-written
+    /// document over a valid backlog — exactly the outcome BACK-N05 forbids.
+    token: String,
 }
 
 impl BacklogGuard {
@@ -196,8 +212,39 @@ impl BacklogGuard {
 
 impl Drop for BacklogGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        // Only unlink the lockfile this guard actually created. A guard whose
+        // lock was broken as stale (a slow-but-alive writer) must NOT remove
+        // the file its successor now owns, or the release admits a third
+        // writer while the successor still believes it holds the lock.
+        if lock_token(&self.path).as_deref() == Some(self.token.as_str()) {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
+}
+
+/// A per-acquisition ownership token: `<pid>-<acquired_ms>-<counter>`. Unique
+/// across processes (pid), across re-acquisitions inside one process
+/// (counter), and across pid reuse (ms). Digits and dashes only, so it is safe
+/// in a filename.
+fn new_lock_token() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "{}-{}-{}",
+        std::process::id(),
+        crate::util::now_ms(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// The ownership token an existing lockfile carries on its third line, if any.
+/// `None` covers both "no such file" and a lockfile written by a drover that
+/// predates the token (or by a test fixture): those compare equal to each
+/// other, so the stale break still works on them.
+fn lock_token(path: &Path) -> Option<String> {
+    let content = std::fs::read_to_string(path).ok()?;
+    let token = content.lines().nth(2)?.trim();
+    (!token.is_empty()).then(|| token.to_string())
 }
 
 /// Age of an existing lockfile in ms: the timestamp its holder wrote on the
@@ -246,18 +293,29 @@ pub fn lock(workspace: &Path) -> Result<BacklogGuard> {
         {
             Ok(mut file) => {
                 use std::io::Write;
+                let token = new_lock_token();
                 // First line is the acquisition stamp, so staleness is decided
                 // from what the holder wrote rather than from filesystem mtime.
+                // Second is the pid, third the ownership token (see below).
                 let _ = writeln!(file, "{}", crate::util::now_ms());
                 let _ = writeln!(file, "{}", std::process::id());
+                let _ = writeln!(file, "{token}");
+                let _ = file.sync_all();
                 return Ok(BacklogGuard {
                     workspace: workspace.to_path_buf(),
                     path,
                     broke_stale,
+                    token,
                 });
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                if lock_age_ms(&path).is_some_and(|age| age > LOCK_STALE_MS) {
+                // Read the owner token BEFORE measuring the age, and confirm it
+                // is still the same file afterwards: without that check the
+                // break is a bare TOCTOU and two breakers can both unlink and
+                // both then win `create_new`.
+                let observed = lock_token(&path);
+                let stale = lock_age_ms(&path).is_some_and(|age| age > LOCK_STALE_MS);
+                if stale && lock_token(&path) == observed {
                     // A crashed writer never removes its lockfile; breaking it
                     // is the only way a herd recovers without the operator.
                     let _ = std::fs::remove_file(&path);
@@ -312,7 +370,11 @@ pub fn save(guard: &BacklogGuard, backlog: &Backlog) -> Result<()> {
     std::fs::create_dir_all(&dir).with_context(|| format!("failed to create {}", dir.display()))?;
 
     let yaml = serde_yaml::to_string(backlog).context("failed to serialize backlog")?;
-    let tmp = path.with_file_name(format!("{BACKLOG_FILE}.tmp"));
+    // Per-guard temp name, not a constant one: should two guards ever be live
+    // at once (a stale break that raced), they must not interleave `write_all`
+    // into one temp file and rename a garbled document over a valid backlog.
+    // `load` reads only `backlog.yml`, so any orphan here is inert.
+    let tmp = path.with_file_name(format!("{BACKLOG_FILE}.{}.tmp", guard.token));
     {
         use std::io::Write;
         let mut file = std::fs::File::create(&tmp)
@@ -626,6 +688,74 @@ items:
         assert_eq!(guard.workspace(), ws.path());
         drop(guard);
         assert!(!path.exists());
+    }
+
+    /// Review round 2, finding 1: a holder whose lock was broken as stale is
+    /// still alive, and its `Drop` must not unlink the lockfile its successor
+    /// now owns — that would admit a third writer behind the successor's back.
+    #[test]
+    fn a_displaced_holder_does_not_delete_the_new_holders_lock() {
+        let ws = tmp_workspace();
+        let path = lock_path(ws.path());
+        let displaced = lock(ws.path()).unwrap();
+
+        // Age the lockfile past the stale window without disturbing its owner
+        // token — exactly how a stalled-but-alive writer looks to a breaker.
+        let content = std::fs::read_to_string(&path).unwrap();
+        let old = (crate::util::now_ms() - LOCK_STALE_MS - 5_000).to_string();
+        let mut lines: Vec<&str> = content.lines().collect();
+        lines[0] = &old;
+        std::fs::write(&path, lines.join("\n")).unwrap();
+
+        let breaker = lock(ws.path()).unwrap();
+        assert!(breaker.broke_stale(), "the aged lock must be broken");
+
+        drop(displaced);
+        assert!(
+            path.exists(),
+            "the displaced holder must not remove the new holder's lockfile"
+        );
+
+        // The successor still owns it, and its own release still works.
+        drop(breaker);
+        assert!(!path.exists(), "the real holder's Drop must release it");
+    }
+
+    /// The other half of the same finding: two live guards must never share a
+    /// temp file, or their `write_all`s interleave and `rename` commits a
+    /// garbled document over a valid backlog (BACK-N05).
+    #[test]
+    fn concurrent_guards_do_not_share_a_save_temp_file() {
+        let ws = tmp_workspace();
+        let path = lock_path(ws.path());
+        let first = lock(ws.path()).unwrap();
+
+        let content = std::fs::read_to_string(&path).unwrap();
+        let old = (crate::util::now_ms() - LOCK_STALE_MS - 5_000).to_string();
+        let mut lines: Vec<&str> = content.lines().collect();
+        lines[0] = &old;
+        std::fs::write(&path, lines.join("\n")).unwrap();
+        let second = lock(ws.path()).unwrap();
+
+        let tmp_of = |g: &BacklogGuard| {
+            backlog_path(g.workspace()).with_file_name(format!("{BACKLOG_FILE}.{}.tmp", g.token))
+        };
+        assert_ne!(
+            tmp_of(&first),
+            tmp_of(&second),
+            "two live guards must write to different temp files"
+        );
+
+        // And a save through either still commits a loadable file.
+        save(
+            &second,
+            &Backlog {
+                version: SCHEMA_VERSION,
+                items: vec![item("b-tmp001", Status::Pending)],
+            },
+        )
+        .unwrap();
+        assert_eq!(load(&second).unwrap().items.len(), 1);
     }
 
     #[test]
