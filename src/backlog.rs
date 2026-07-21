@@ -29,10 +29,16 @@ pub enum Status {
     Pending,
     /// Currently briefed to the orchestrator as the live goal.
     Active,
-    /// Settled — carries `completed_at` and, usually, a `result`. Both are
-    /// written by `Backlog::settle_active` alone, which is why
-    /// `Backlog::set_status` refuses this status: it has no `completed_at` to
-    /// supply and would mint a `done` item this doc says cannot exist.
+    /// Settled. `Backlog::settle_active` — the only writer of either field —
+    /// stamps `completed_at` and records the orchestrator's summary as
+    /// `result`, and it takes that summary as an `Option`, so a settled item
+    /// need not carry one. Neither field is REQUIRED of a `done` row: a hand
+    /// edit flipping a row to `done` to mark finished work off loads fine
+    /// (BACK-F02 pins each field to its phase in one direction only — present
+    /// outside it is refused, absent inside it is not). `Backlog::set_status`
+    /// still refuses this status, because it has no `completed_at` to supply
+    /// and settling is `settle_active`'s job, not because the resulting row
+    /// would be illegal.
     Done,
     /// Parked. Agent-created items land here (D8); only `resume` promotes them.
     Held,
@@ -200,6 +206,12 @@ fn check_single_active(items: &[Item], path: &Path, verb: &str) -> Result<()> {
 /// render a "completed" line on a queued item and nothing ever heals it; a
 /// stale `started_goal_at` is worse, because it is the D5a ownership link the
 /// feed pass compares against the store's `meta["goal_set_at"]`.
+///
+/// ONE direction only, deliberately: a field PRESENT outside its phase is
+/// refused; a field ABSENT inside its phase is not. Requiring a `done` row to
+/// carry a `completed_at` would reject the operator flipping a row to `done`
+/// to mark finished work off unless they invented an epoch-millisecond
+/// timestamp. See `a_settled_row_missing_its_settlement_fields_still_loads`.
 fn check_field_phases(items: &[Item], path: &Path, verb: &str) -> Result<()> {
     for item in items {
         if item.status != Status::Active && item.started_goal_at.is_some() {
@@ -895,11 +907,12 @@ impl Backlog {
     /// file boundary by [`check_single_active`]. Re-asserting `active` on the
     /// item that already holds the slot stays a harmless no-op.
     ///
-    /// Refuses `Status::Done` outright. [`Status::Done`] is documented as
-    /// carrying a `completed_at` and this method has none to supply, so setting
-    /// it here would mint a `done` item with no completion time and no summary
-    /// — a state BACK-F02 says does not exist. [`Backlog::settle_active`] is
-    /// the only writer of the settlement fields.
+    /// Refuses `Status::Done` outright: settling stamps a `completed_at` and
+    /// this method has none to supply. The resulting row would not be illegal
+    /// — BACK-F02 does not require a `done` item to carry the settlement
+    /// fields, and [`parse`] loads one that does not — it would simply be a
+    /// completion recorded by a route that cannot record when it happened.
+    /// [`Backlog::settle_active`] is the only writer of those fields.
     ///
     /// Every field BACK-F02 pins to a phase is dropped by
     /// [`clear_fields_foreign_to`], not by hand here: a re-queued `done` item
@@ -1305,6 +1318,46 @@ items:
 ";
         let backlog = parse(legal, Path::new("/ws/.drover/backlog.yml")).unwrap();
         assert_eq!(backlog.items.len(), 2);
+    }
+
+    /// BACK-F02 pins each optional field to its phase in ONE direction only: a
+    /// field present OUTSIDE its phase is refused, a field absent INSIDE it is
+    /// not. That asymmetry is deliberate and this test is what stops it being
+    /// "fixed" without amending the requirement: flipping a row to `done` by
+    /// hand to mark finished work off is a reasonable edit, and demanding the
+    /// operator invent an epoch-millisecond `completed_at` to make it load
+    /// would be a worse product than rendering a `done` item with no time.
+    /// `settle_active` is the sole writer of those fields on drover's own
+    /// routes, and it takes `result: Option<&str>` by design.
+    #[test]
+    fn a_settled_row_missing_its_settlement_fields_still_loads() {
+        let bare_done = "\
+version: 1
+items:
+  - id: b-don002
+    title: marked off by hand
+    body: first
+    mode: plan
+    status: done
+    created_by: drover
+    created_at: 1
+";
+        let backlog = parse(bare_done, Path::new("/ws/.drover/backlog.yml"))
+            .expect("a `done` row with no completed_at/result is legal (BACK-F02)");
+        assert_eq!(backlog.items[0].completed_at, None);
+        assert_eq!(backlog.items[0].result, None);
+
+        // And the same shape survives the way out, so the loader and
+        // `check_writable` agree about it.
+        check_writable(&backlog, Path::new("/ws/.drover/backlog.yml"))
+            .expect("save must not refuse what load accepts");
+
+        // The in-memory route that produces it: settling with no summary.
+        let mut backlog = backlog_of(&[("b-act001", Status::Active)]);
+        backlog.settle_active(None, 1_753_003_600_000);
+        let settled = backlog.find("b-act001").unwrap();
+        assert_eq!(settled.status, Status::Done);
+        assert_eq!(settled.result, None, "`result` is optional by design");
     }
 
     #[test]

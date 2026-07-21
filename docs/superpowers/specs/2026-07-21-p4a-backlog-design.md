@@ -104,9 +104,14 @@ Each is testable and traced to a `T-##` in §11.
   (`pending`|`active`|`done`|`held`), `created_by` (agent id, or `drover` for the operator), and
   `created_at`. While `active` it **shall** additionally carry `started_goal_at` — the store's
   `meta["goal_set_at"]` value at the moment the pass set this item's goal, which is the item↔goal link
-  required by D5a. On completion it **shall** additionally carry `completed_at` and `result`.
-  Each of those three fields is pinned to its phase in **both** directions: a transition out of `active`
-  (including `release`) **shall** clear `started_goal_at`, a transition out of `done` (including `backlog
+  required by D5a. The settle step **shall** stamp `completed_at` on the item it settles and **shall**
+  record the orchestrator's summary as `result` when it was given one; `result` is **optional**, since
+  `goal done` may be declared without a summary. Neither field is **required** of a `done` item: a hand
+  edit that flips a row to `done` to mark finished work off **shall** load, because demanding an invented
+  epoch-millisecond timestamp of the operator is worse than rendering a settled item with no time.
+  Each of those three fields is pinned to its phase in **one** direction — a field present OUTSIDE its
+  phase is refused (BACK-N12), a field absent INSIDE it is not — and by the transition rules below: a
+  transition out of `active` (including `release`) **shall** clear `started_goal_at`, a transition out of `done` (including `backlog
   resume <a-done-item>`) **shall** clear `completed_at` and `result`, and a transition **into** `active`
   **shall** clear all three — the stamp belongs to the goal the pass is about to set, not the previous one.
   `completed_at` and `result` are written by the settle step alone, which is the only caller that has a
@@ -503,7 +508,7 @@ explicit task. Whichever the plan picks, it must say so rather than assume a sha
 | T-01 | BACK-F01, N01 | Round-trip a backlog through `save`/`load`; assert the file exists at `.drover/backlog.yml` and that no backlog row appears in any `herd.db` table. |
 | T-02 | BACK-F02, N10 | Item id shape (`b-` + 6 base36); a file with duplicate ids fails to load. |
 | T-02b | BACK-N11, N13 | A file with two `active` items fails to load and fails to `save`, naming both ids and the file, saying which side refused, and directing the operator to edit the file rather than to a verb that would itself have to load it. |
-| T-02c | BACK-F02, N12 | A file with `completed_at`/`result` on a non-`done` item, or `started_goal_at` on a non-`active` item, fails to load and fails to `save`, naming the item and the field; the legal shapes (`done` with settlement fields, `active` with a stamp) still load. |
+| T-02c | BACK-F02, N12 | A file with `completed_at`/`result` on a non-`done` item, or `started_goal_at` on a non-`active` item, fails to load and fails to `save`, naming the item and the field; the legal shapes still load — `done` with settlement fields, `active` with a stamp, **and a `done` row carrying neither**, since the pinning runs in one direction only (BACK-F02). |
 | T-02d | BACK-F02 | Every mutation route normalises the pinned fields: `release` and `set_status` off `done` drop `completed_at`/`result`, `set_status` and `start_next_pending` into `active` drop a stale `started_goal_at`, and `set_status` refuses `done` outright since it has no `completed_at` to supply. |
 | T-03 | BACK-F03 | `add` with `--body`; with `--file <path>`; with `--file -` and piped stdin (`assert_cmd`'s `.write_stdin`); and with neither flag, where the body becomes the title **and the command returns without reading stdin**. `--mode` honoured; item appends at the end. |
 | T-03b | BACK-F03, D8, D8a | `add` with no `--as` → `created_by == "drover"` and status `pending`; `add --as orchestrator-1` → `created_by` recorded and status **`held`**. |
