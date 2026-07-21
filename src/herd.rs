@@ -202,7 +202,28 @@ pub fn set_goal_and_brief(
     store.set_goal_mode(mode)?;
     store.delete_meta("goal_done_at")?;
     store.delete_meta("goal_summary")?;
+    rearm_settle_prod(store);
     brief_orchestrator(store, workspace, detail, item_id)
+}
+
+/// Clear the settle prod's persistent latch, which must happen on EVERY goal
+/// write (BACK-F17).
+///
+/// The latch holds the id of the item the prod last fired for. While an item is
+/// active it is the only thing standing between a new objective and a prod that
+/// never fires again: a goal retargeted by hand (`drover goal set`, `drover
+/// plan`/`create`, `drover up --goal`) leaves `META_ACTIVE_ITEM` naming the old
+/// item, so step 3 would keep reading `already_prodded == true` forever. Before
+/// P4a a supervisor restart healed this, because the latch was a process field.
+///
+/// `META_ACTIVE_ITEM`/`META_ACTIVE_ITEM_SINCE` are deliberately left alone: the
+/// item is still `active` in `backlog.yml` (D5a puts it in the stamp-mismatch
+/// branch until `drover backlog release`), and its older `since` stamp only
+/// WIDENS the settle window, which can never prod early.
+///
+/// Best-effort (BACK-N04): a failure here must never fail a goal write.
+pub fn rearm_settle_prod(store: &Store) {
+    let _ = store.delete_meta(META_SETTLE_PRODDED_FOR);
 }
 
 /// Send a scoped directive straight to the online orchestrator — no goal
@@ -395,9 +416,17 @@ pub fn advance_backlog(workspace: &Path, store: &Store) -> Result<AdvanceOutcome
 /// and sleeps in `wait_ready`, so no test can call it.
 ///
 /// Returns the active item's `(id, title, mode, body)`. `None` when the
-/// operator passed an explicit `--goal` (which always wins), when a goal is
-/// already set, or when no item is active. A `pending` item is never started
-/// here — resuming is not advancing.
+/// operator passed an explicit `--goal` (which always wins), when no item is
+/// active, or when a goal is set that the active item does not own. A `pending`
+/// item is never started here — resuming is not advancing.
+///
+/// Two interruptions reach this function, and both must resume. `drover clean`
+/// wipes `herd.db`, so no goal is set at all. The far commoner one — panes or
+/// the supervisor killed with `herd.db` intact — leaves the goal set and the
+/// item `active`; declining there would spawn an orchestrator that never hears
+/// which item it is driving. The D5a ownership link tells the two apart from a
+/// hand-typed goal: `started_goal_at == meta["goal_set_at"]` means the backlog
+/// set this goal, and only then is a live goal resumable.
 pub fn resume_goal(
     store: &Store,
     backlog: &crate::backlog::Backlog,
@@ -406,10 +435,15 @@ pub fn resume_goal(
     if opts_goal.is_some() {
         return None;
     }
-    if store.goal().ok().flatten().is_some() {
-        return None;
-    }
     let item = backlog.active()?;
+    if store.goal().ok().flatten().is_some() {
+        let live = store.meta_timestamp("goal_set_at").ok().flatten();
+        // An unstamped item cannot prove it owns the live goal either — treat
+        // it exactly as `advance_backlog`'s settle step does.
+        if !matches!((item.started_goal_at, live), (Some(a), Some(b)) if a == b) {
+            return None;
+        }
+    }
     Some((
         item.id.clone(),
         item.title.clone(),
@@ -426,6 +460,11 @@ pub fn resume_goal(
 /// entirely, so without overwriting `started_goal_at` here the item's stamp
 /// could never match again and the settle step would take the mismatch branch
 /// forever. Every failure degrades to `None` — a resume must never abort `up`.
+///
+/// A goal the item already owns (the "panes killed, `herd.db` intact" case) is
+/// re-briefed WITHOUT re-writing it: the mission is still the same one, and a
+/// fresh `set_goal` would mint a new `goal_set_at`, forcing a re-stamp and
+/// narrowing the settle window to tasks created after the restart for no gain.
 pub(crate) fn apply_resume(
     store: &Store,
     workspace: &Path,
@@ -434,21 +473,44 @@ pub(crate) fn apply_resume(
     let guard = crate::backlog::lock(workspace).ok()?;
     let mut backlog = crate::backlog::load(&guard).ok()?;
     let (id, title, mode, body) = resume_goal(store, &backlog, opts_goal)?;
-    store.set_goal(SUPERVISOR_ID, &title).ok()?;
-    // Same normalization as `advance_backlog`: `set_goal_mode` bails on
-    // anything outside plan|create|prompt, and a hand-edited file could carry
-    // any string — erroring here would leave the item active and unstamped.
-    let mode = if mode == "create" { "create" } else { "plan" };
-    store.set_goal_mode(mode).ok()?;
-    store.delete_meta("goal_done_at").ok()?;
-    store.delete_meta("goal_summary").ok()?;
-    let stamp = store
-        .meta_timestamp("goal_set_at")
-        .ok()
-        .flatten()
-        .unwrap_or_else(now_ms);
-    backlog.stamp_active(stamp);
-    crate::backlog::save(&guard, &backlog).ok()?;
+    if store.goal().ok().flatten().is_some() {
+        // `resume_goal` already proved the item owns this goal, so the D5a link
+        // and the prod's cache are both intact. Nothing to write; just brief.
+        let _ = store.log_event("backlog_item_resume", None, None, Some(&id));
+        return Some((id, body));
+    }
+
+    // Everything below WRITES. `set_goal` mints a fresh `goal_set_at` the item
+    // is not yet stamped with, so a failure between here and `save` leaves the
+    // item permanently on the mismatch branch — the exact state the re-stamp
+    // exists to prevent. Degrade to `None` as ever, but never silently
+    // (BACK-N04): the operator's escape is `drover backlog release`.
+    let mut write = || -> Result<i64> {
+        store.set_goal(SUPERVISOR_ID, &title)?;
+        // Same normalization as `advance_backlog`: `set_goal_mode` bails on
+        // anything outside plan|create|prompt, and a hand-edited file could
+        // carry any string — erroring here would leave the item active and
+        // unstamped.
+        let mode = if mode == "create" { "create" } else { "plan" };
+        store.set_goal_mode(mode)?;
+        store.delete_meta("goal_done_at")?;
+        store.delete_meta("goal_summary")?;
+        let stamp = store.meta_timestamp("goal_set_at")?.unwrap_or_else(now_ms);
+        backlog.stamp_active(stamp);
+        crate::backlog::save(&guard, &backlog)?;
+        Ok(stamp)
+    };
+    let stamp = match write() {
+        Ok(stamp) => stamp,
+        Err(e) => {
+            let detail = format!("{id}: {e}");
+            let _ = store.log_event("backlog_resume_failed", None, None, Some(&detail));
+            eprintln!(
+                "    · warning: could not resume backlog item {id} ({e}) — it may be stuck on the stamp-mismatch branch; `drover backlog release {id}` clears it"
+            );
+            return None;
+        }
+    };
     // Rebuild the settle prod's cache and re-arm it for the resumed item.
     let _ = store.set_meta(META_ACTIVE_ITEM, &id);
     let _ = store.set_meta(META_ACTIVE_ITEM_SINCE, &stamp.to_string());
@@ -1245,6 +1307,9 @@ pub fn up(workspace: &Path, opts: UpOptions) -> Result<()> {
         store.set_goal_mode("create")?;
         store.delete_meta("goal_done_at")?;
         store.delete_meta("goal_summary")?;
+        // A hand-typed goal retargets the mission; the prod must re-arm for it
+        // even if a backlog item is still active (BACK-F17).
+        rearm_settle_prod(&store);
         None
     } else {
         // `None` rather than `opts.goal.as_deref()`: this arm IS the no-goal
@@ -2728,6 +2793,108 @@ mod backlog_prod_resume_tests {
         assert_eq!(
             read(dir.path()).find("b-000001").unwrap().result.as_deref(),
             Some("done and dusted")
+        );
+    }
+
+    /// BACK-F11, the common interruption: panes/supervisor killed with herd.db
+    /// INTACT. The goal is still set and the item still `active`, so the
+    /// pre-fix `resume_goal` declined and the fresh orchestrator was briefed
+    /// with no item id and no plan body at all. The D5a ownership link is what
+    /// distinguishes this from a hand-typed goal, so the resume must re-brief
+    /// WITHOUT re-writing the goal or re-stamping the item.
+    #[test]
+    fn resume_rebriefs_an_owned_live_goal_without_rewriting_it() {
+        let dir = ws();
+        let store = crate::open_store(dir.path()).unwrap();
+        store.set_goal(SUPERVISOR_ID, "the item title").unwrap();
+        store.set_goal_mode("plan").unwrap();
+        let stamp = store.meta_timestamp("goal_set_at").unwrap();
+        let mut active = item(
+            "b-000001",
+            "the item title",
+            "the plan body",
+            Status::Active,
+        );
+        active.started_goal_at = stamp;
+        seed(dir.path(), vec![active]);
+        store.set_meta(META_ACTIVE_ITEM, "b-000001").unwrap();
+        store
+            .set_meta(META_ACTIVE_ITEM_SINCE, &stamp.unwrap().to_string())
+            .unwrap();
+
+        let (id, body) = apply_resume(&store, dir.path(), None)
+            .expect("an item that owns the live goal is resumable");
+        assert_eq!(id, "b-000001");
+        assert_eq!(body, "the plan body", "stage 6 must brief the item's plan");
+        // Nothing was rewritten: same goal, same goal_set_at, same stamp.
+        assert_eq!(store.goal().unwrap(), Some("the item title".to_string()));
+        assert_eq!(store.meta_timestamp("goal_set_at").unwrap(), stamp);
+        assert_eq!(
+            read(dir.path()).active().unwrap().started_goal_at,
+            stamp,
+            "the D5a link is already intact; the resume must not disturb it"
+        );
+
+        // A goal the item does NOT own is still declined — a hand-typed goal
+        // always wins over a resume.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        store.set_goal("human", "something else entirely").unwrap();
+        assert_eq!(apply_resume(&store, dir.path(), None), None);
+    }
+
+    /// BACK-F17: the latch is persistent now, so a goal the backlog did NOT set
+    /// has to re-arm it explicitly. Without that the item stays named in
+    /// META_ACTIVE_ITEM, `already_prodded` stays true forever, and the new
+    /// objective never gets a settle prod — a regression a supervisor restart
+    /// used to heal when the latch was a process field.
+    #[test]
+    fn a_hand_typed_goal_re_arms_the_settle_prod_mid_item() {
+        let dir = ws();
+        let store = crate::open_store(dir.path()).unwrap();
+        crew(&store);
+        seed(
+            dir.path(),
+            vec![item(
+                "b-000001",
+                "first title",
+                "first body",
+                Status::Pending,
+            )],
+        );
+
+        let mut herder = Herder::new(dir.path(), None);
+        let start = herder.tick(&store);
+        assert!(
+            start.iter().any(|a| a.contains("started b-000001")),
+            "{start:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        settled_task(&store, "item one's work");
+        let prod = herder.tick(&store);
+        assert!(prod.iter().any(|a| a.contains("SETTLED")), "{prod:?}");
+        assert_eq!(
+            store.get_meta(META_SETTLE_PRODDED_FOR).unwrap().as_deref(),
+            Some("b-000001")
+        );
+
+        // The operator retargets by hand while the item is still active.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        set_goal_and_brief(&store, dir.path(), "something else", "create", None, None).unwrap();
+        assert!(
+            store.get_meta(META_SETTLE_PRODDED_FOR).unwrap().is_none(),
+            "the latch must not survive a goal the backlog did not set"
+        );
+        assert_eq!(
+            store.get_meta(META_ACTIVE_ITEM).unwrap().as_deref(),
+            Some("b-000001"),
+            "the item is still active; only the latch is cleared"
+        );
+
+        settled_task(&store, "the new objective's work");
+        let again = herder.tick(&store);
+        assert!(
+            again.iter().any(|a| a.contains("SETTLED")),
+            "the new objective must still get its prod: {again:?}"
         );
     }
 }

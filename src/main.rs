@@ -1321,6 +1321,9 @@ fn cmd_goal(goal: GoalCommand) -> Result<()> {
             // A new goal reopens the mission.
             store.delete_meta("goal_done_at")?;
             store.delete_meta("goal_summary")?;
+            // …and re-arms the settle prod, whose latch is keyed on the active
+            // backlog item and would otherwise stay latched for this goal.
+            drover::herd::rearm_settle_prod(&store);
             println!("Goal set.");
             Ok(())
         }

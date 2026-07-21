@@ -1123,28 +1123,13 @@ impl Store {
     }
 
     /// (total, queued, claimed, review, done, cancelled)
+    ///
+    /// The whole table: `created_at` is `INTEGER NOT NULL`, so no row can fall
+    /// below `i64::MIN` and the scoped query below degenerates to "every task".
+    /// One implementation, so the status→field mapping can never drift between
+    /// the global and the per-item counts.
     pub fn task_counts(&self) -> Result<TaskCounts> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT status, COUNT(*) FROM tasks GROUP BY status")?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut counts = TaskCounts::default();
-        for (status, n) in rows {
-            counts.total += n;
-            match status.as_str() {
-                TASK_QUEUED => counts.queued = n,
-                TASK_CLAIMED => counts.claimed = n,
-                TASK_REVIEW => counts.review = n,
-                TASK_DONE => counts.done = n,
-                TASK_CANCELLED => counts.cancelled = n,
-                _ => {}
-            }
-        }
-        Ok(counts)
+        self.tasks_created_since(i64::MIN)
     }
 
     /// `task_counts` restricted to tasks created at or after `since_ms` — the
