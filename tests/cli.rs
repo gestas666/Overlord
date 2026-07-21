@@ -1462,3 +1462,63 @@ fn backlog_status_reports_the_active_item_and_counts() {
             "0 pending, 0 active, 0 done, 0 held",
         ));
 }
+
+/// T-11 / BACK-F10: `backlog next` runs the same settle-then-start sequence
+/// once, regardless of steering mode, and reports what it started. The second
+/// invocation proves it started EXACTLY one item.
+#[test]
+fn backlog_next_starts_exactly_one_item_in_manual_mode() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    drover(tmp.path())
+        .args(["backlog", "mode", "manual"])
+        .assert()
+        .success();
+    drover(tmp.path())
+        .args([
+            "backlog",
+            "add",
+            "first item",
+            "--body",
+            "do the first thing",
+        ])
+        .assert()
+        .success();
+    drover(tmp.path())
+        .args([
+            "backlog",
+            "add",
+            "second item",
+            "--body",
+            "do the second thing",
+        ])
+        .assert()
+        .success();
+
+    drover(tmp.path())
+        .args(["backlog", "next"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Started"))
+        .stdout(predicate::str::contains("first item"));
+
+    // The TITLE is the goal — never the body (D2a).
+    drover(tmp.path())
+        .args(["goal", "show"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("GOAL: first item"))
+        .stdout(predicate::str::contains("do the first thing").not());
+
+    // The first item is still running, so a second `next` starts nothing.
+    drover(tmp.path())
+        .args(["backlog", "next"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Nothing to start"));
+    drover(tmp.path())
+        .args(["goal", "show"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("GOAL: first item"));
+}

@@ -317,6 +317,8 @@ enum BacklogCommand {
         #[arg(long)]
         project: bool,
     },
+    /// Settle the finished item and start the next one, once, whatever the mode
+    Next,
 }
 
 #[derive(Subcommand)]
@@ -1689,6 +1691,32 @@ fn cmd_backlog(cmd: BacklogCommand) -> Result<()> {
                     "Backlog mode set to {mode} for the running herd — takes effect on the next \
                      tick, no restart needed (cleared by `drover clean`)."
                 );
+            }
+            Ok(())
+        }
+        BacklogCommand::Next => {
+            let store = drover::open_store(&workspace)?;
+            match drover::herd::advance_backlog(&workspace, &store)? {
+                drover::herd::AdvanceOutcome::Idle => {
+                    println!(
+                        "Nothing to start — no pending item, or the active item is still running."
+                    );
+                }
+                drover::herd::AdvanceOutcome::StampMismatch { id } => {
+                    println!(
+                        "{id} is active but the goal was retargeted by hand — it was NOT settled."
+                    );
+                    println!("Let the orchestrator finish it with `drover goal done \"<summary>\"`, or requeue it with `drover backlog release {id}`.");
+                }
+                drover::herd::AdvanceOutcome::Settled { settled } => {
+                    println!("Recorded {settled} done. Nothing pending to start.");
+                }
+                drover::herd::AdvanceOutcome::Started { id, title } => {
+                    println!("Started {id} — {title}");
+                }
+                drover::herd::AdvanceOutcome::SettledAndStarted { settled, id, title } => {
+                    println!("Recorded {settled} done. Started {id} — {title}");
+                }
             }
             Ok(())
         }
