@@ -730,6 +730,23 @@ fn backlog_add_holds_agent_created_items() {
         .stdout(predicate::str::contains("held"));
 
     let items = backlog_json(tmp.path(), true);
+    // The held item comes with the advisory that names who queued it and the
+    // one verb that promotes it — the operator's only cue that it will never
+    // start on its own (D8).
+    drover(tmp.path())
+        .args(["backlog", "add", "Second agent item", "--as", "coder-2"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "agent-created by coder-2: run `drover backlog resume",
+        ))
+        .stdout(predicate::str::contains("to queue it."));
+    // …and an operator-created item gets no such line.
+    drover(tmp.path())
+        .args(["backlog", "add", "Second operator item"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("agent-created").not());
     assert_eq!(items[0]["created_by"], "drover");
     assert_eq!(items[0]["status"], "pending");
     assert_eq!(items[1]["created_by"], "orchestrator-1");
@@ -781,23 +798,47 @@ fn backlog_list_hides_done_and_show_prints_the_full_body() {
     assert!(all[0]["completed_at"].is_i64(), "{:?}", all[0]);
     assert!(all[0]["created_at"].is_i64(), "{:?}", all[0]);
 
-    // The plain-text status word and the backlog.yml/JSON status word are the
-    // same token, because both come from Status — a rename in backlog.rs can
-    // never desync the human output from the file.
-    let word = open[0]["status"].as_str().unwrap().to_string();
-    drover(tmp.path())
-        .args(["backlog", "list"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains(word));
+    // The plain-text status word and the JSON status word are the SAME token,
+    // because both come from `Status` — a rename in backlog.rs can never desync
+    // the human column from the file. Cross-checked by pulling the column out
+    // of the plain output and comparing it to the JSON field for the same item,
+    // rather than by asserting a hardcoded word that is already pinned above:
+    // a substring assertion would survive the column being dropped entirely.
+    let plain = drover(tmp.path())
+        .args(["backlog", "list", "--all"])
+        .output()
+        .unwrap()
+        .stdout;
+    let plain = String::from_utf8(plain).unwrap();
+    for item in &all {
+        let id = item["id"].as_str().unwrap();
+        let line = plain
+            .lines()
+            .find(|l| l.contains(id))
+            .unwrap_or_else(|| panic!("no plain line for {id}:\n{plain}"));
+        // "[b-done01] done    plan   Shipped thing (by drover)"
+        let column = line.split_whitespace().nth(1).unwrap();
+        assert_eq!(
+            column,
+            item["status"].as_str().unwrap(),
+            "plain-text status column and JSON status must be one token: {line}"
+        );
+    }
 
-    drover(tmp.path())
+    // BACK-F05: the body is printed IN FULL, and the line structure of a
+    // multi-line body survives. Two `contains` checks would also pass if the
+    // body were joined onto one line, which is exactly the drift to catch.
+    let shown = drover(tmp.path())
         .args(["backlog", "show", "b-done01"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("line one"))
-        .stdout(predicate::str::contains("line two"))
-        .stdout(predicate::str::contains("shipped it"));
+        .output()
+        .unwrap()
+        .stdout;
+    let shown = String::from_utf8(shown).unwrap();
+    assert!(
+        shown.contains("  body:\n    line one\n    line two\n"),
+        "body must keep its lines:\n{shown}"
+    );
+    assert!(shown.contains("shipped it"), "{shown}");
 
     drover(tmp.path())
         .args(["backlog", "show", "b-nope00"])
@@ -902,8 +943,7 @@ fn backlog_rm_hold_and_resume_refuse_the_active_item() {
     init_workspace(tmp.path());
     seed_active_item(tmp.path(), 4242);
 
-    // `rm` and `hold` are refused inside backlog.rs; `resume` is refused by the
-    // CLI. All three name the item and point at `release` (BACK-F18).
+    // All three name the item and point at `release` (BACK-F18)…
     for verb in ["rm", "hold", "resume"] {
         drover(tmp.path())
             .args(["backlog", verb, "b-live01"])
@@ -912,6 +952,25 @@ fn backlog_rm_hold_and_resume_refuse_the_active_item() {
             .stderr(predicate::str::contains("active item"))
             .stderr(predicate::str::contains("drover backlog release b-live01"));
     }
+    // …but they are refused by DIFFERENT layers, and the two texts are kept in
+    // step by hand (`refuse_active`'s doc comment). Pin the phrase unique to
+    // each, or a collapse of one into the other would go unnoticed: the
+    // library text says `drover goal done` bare, the CLI's `resume` copy
+    // spells out the argument and the precondition for `release`.
+    for verb in ["rm", "hold"] {
+        drover(tmp.path())
+            .args(["backlog", verb, "b-live01"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("return it to the queue with"))
+            .stderr(predicate::str::contains("<summary>").not());
+    }
+    drover(tmp.path())
+        .args(["backlog", "resume", "b-live01"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("drover goal done \"<summary>\""))
+        .stderr(predicate::str::contains("free a stamp-mismatched item"));
     // Nothing was mutated.
     let items = backlog_json(tmp.path(), true);
     assert_eq!(items.len(), 2);
@@ -1237,7 +1296,37 @@ fn backlog_status_reports_the_active_item_and_counts() {
     init_workspace(tmp.path());
     std::fs::write(
         tmp.path().join(".drover").join("backlog.yml"),
-        "version: 1\nitems:\n  - id: b-live01\n    title: Running item\n    body: x\n    mode: plan\n    status: active\n    created_by: drover\n    created_at: 1753000000000\n    started_goal_at: 4242\n  - id: b-wait01\n    title: Waiting item\n    body: x\n    mode: plan\n    status: pending\n    created_by: drover\n    created_at: 1753000100000\n  - id: b-done01\n    title: Old item\n    body: x\n    mode: plan\n    status: done\n    created_by: drover\n    created_at: 1753000200000\n  - id: b-held01\n    title: Agent item\n    body: x\n    mode: plan\n    status: held\n    created_by: orchestrator-1\n    created_at: 1753000300000\n",
+        // DISTINCT counts per status (2 pending, 1 active, 3 done, 2 held).
+        // One item each would make the counter line invariant under every
+        // permutation of the four arms — a swap of `done` and `held` would
+        // print the identical string and no assertion could see it.
+        {
+            let mut yaml = String::from("version: 1\nitems:\n");
+            let rows: [(&str, &str, i64); 8] = [
+                ("b-live01", "active", 4242),
+                ("b-wait01", "pending", 0),
+                ("b-wait02", "pending", 0),
+                ("b-done01", "done", 0),
+                ("b-done02", "done", 0),
+                ("b-done03", "done", 0),
+                ("b-held01", "held", 0),
+                ("b-held02", "held", 0),
+            ];
+            for (i, (id, status, stamp)) in rows.iter().enumerate() {
+                yaml.push_str(&format!(
+                    "  - id: {id}\n    title: Item {id}\n    body: x\n    mode: plan\n    \
+                     status: {status}\n    created_by: drover\n    created_at: {}\n",
+                    1753000000000i64 + i as i64
+                ));
+                if *stamp != 0 {
+                    yaml.push_str(&format!("    started_goal_at: {stamp}\n"));
+                }
+                if *status == "done" {
+                    yaml.push_str("    completed_at: 1753003600000\n");
+                }
+            }
+            yaml
+        },
     )
     .unwrap();
 
@@ -1246,9 +1335,40 @@ fn backlog_status_reports_the_active_item_and_counts() {
         .assert()
         .success()
         .stdout(predicate::str::contains("b-live01"))
-        .stdout(predicate::str::contains("Running item"))
+        .stdout(predicate::str::contains("Item b-live01"))
         .stdout(predicate::str::contains(
-            "1 pending, 1 active, 1 done, 1 held",
+            "2 pending, 1 active, 3 done, 2 held",
+        ))
+        // The held advisory names the count and the verb that clears it.
+        .stdout(predicate::str::contains(
+            "2 held (agent-created or parked) — `drover backlog resume <id>`",
+        ))
+        // …and in auto mode there is no manual-mode advisory to print.
+        .stdout(predicate::str::contains("waiting for").not());
+
+    // The manual-mode advisory fires only when the queue is genuinely stalled:
+    // manual mode, nothing active, something pending.
+    drover(tmp.path())
+        .args(["backlog", "mode", "manual"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("takes effect on the next"));
+    drover(tmp.path())
+        .args(["backlog", "status"])
+        .assert()
+        .success()
+        // An item is still active, so nothing is waiting.
+        .stdout(predicate::str::contains("waiting for").not());
+    drover(tmp.path())
+        .args(["backlog", "release", "b-live01"])
+        .assert()
+        .success();
+    drover(tmp.path())
+        .args(["backlog", "status"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "waiting for `drover backlog next` (manual mode).",
         ));
 
     // With no backlog file at all, status is still a clean report.
