@@ -1026,7 +1026,9 @@ impl Backlog {
     /// promote behind it. The settle-only fields
     /// are cleared alongside the stamp by [`clear_fields_foreign_to`], the one
     /// seam both routes into `active` share, so neither can drift from the
-    /// other and both are self-healing against a hand-edited row (BACK-F02).
+    /// other and both are self-healing against a hand-edited row (BACK-F02) —
+    /// on a real transition; the one route that skips the seam is
+    /// `set_status`'s no-op, documented there.
     pub fn start_next_pending(&mut self) -> Option<Item> {
         if self.active().is_some() {
             return None;
@@ -2669,8 +2671,10 @@ items:
         assert_eq!(active.result, None);
     }
 
-    /// #15: `set_status` cannot supply a `completed_at`, so it must not mint a
-    /// `done` item — `Status::Done` is documented as carrying one.
+    /// #15: settling stamps a `completed_at` and `set_status` has none to
+    /// supply, so recording a completion here would record one with no time.
+    /// (Not because the row would be illegal — BACK-F02 pins the settlement
+    /// fields to `done` in one direction only.)
     #[test]
     fn set_status_refuses_done_outright() {
         let mut backlog = backlog_of(&[("b-pen001", Status::Pending)]);
