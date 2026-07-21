@@ -794,6 +794,47 @@ impl Backlog {
         item.started_goal_at = None;
         Ok(())
     }
+
+    /// Settle the `active` item: mark it `done`, record `completed_at` and
+    /// the orchestrator's summary as `result`, and clear `started_goal_at`
+    /// (which an item carries only while active, BACK-F02). Returns the id of
+    /// the settled item, or `None` when nothing was active.
+    ///
+    /// The D5a stamp check belongs to the CALLER — this type has no `Store`
+    /// and cannot read `meta["goal_set_at"]`.
+    pub fn settle_active(&mut self, result: Option<&str>, completed_at: i64) -> Option<String> {
+        let item = self.items.iter_mut().find(|i| i.status == Status::Active)?;
+        item.status = Status::Done;
+        item.completed_at = Some(completed_at);
+        item.result = result.map(|r| r.to_string());
+        item.started_goal_at = None;
+        Some(item.id.clone())
+    }
+
+    /// Promote the first `pending` item to `active` and return a clone of it,
+    /// so the caller can brief its title and body without holding a borrow.
+    /// `held` items are skipped — a herd never starts work it wrote for
+    /// itself (D8). The returned clone carries `started_goal_at: None`; the
+    /// stamp is written by [`Backlog::stamp_active`] once the goal is set.
+    pub fn start_next_pending(&mut self) -> Option<Item> {
+        let item = self
+            .items
+            .iter_mut()
+            .find(|i| i.status == Status::Pending)?;
+        item.status = Status::Active;
+        item.started_goal_at = None;
+        Some(item.clone())
+    }
+
+    /// Record the store's `meta["goal_set_at"]` on the `active` item — the
+    /// item↔goal ownership link (D5a). Called after `set_goal_and_brief`
+    /// returns, and again by `up`'s resume, which mints a fresh stamp. A
+    /// no-op when no item is active.
+    pub fn stamp_active(&mut self, goal_set_at: i64) {
+        if let Some(item) = self.items.iter_mut().find(|i| i.status == Status::Active) {
+            item.started_goal_at = Some(goal_set_at);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1987,5 +2028,130 @@ items:
 
         let err = backlog.release("b-nope00").unwrap_err().to_string();
         assert!(err.contains("b-nope00"), "got {err}");
+    }
+
+    #[test]
+    fn settle_active_records_result_and_clears_the_stamp() {
+        let mut backlog = backlog_of(&[
+            ("b-done01", Status::Done),
+            ("b-act001", Status::Active),
+            ("b-pen001", Status::Pending),
+        ]);
+        backlog.find_mut("b-act001").unwrap().started_goal_at = Some(1_753_000_105_000);
+
+        let settled = backlog.settle_active(Some("shipped the parser"), 1_753_003_600_000);
+        assert_eq!(settled.as_deref(), Some("b-act001"));
+
+        let item = backlog.find("b-act001").unwrap();
+        assert_eq!(item.status, Status::Done);
+        assert_eq!(item.result.as_deref(), Some("shipped the parser"));
+        assert_eq!(item.completed_at, Some(1_753_003_600_000));
+        assert_eq!(
+            item.started_goal_at, None,
+            "started_goal_at is carried only while active (BACK-F02)"
+        );
+        assert!(backlog.active().is_none());
+        assert_eq!(
+            backlog.find("b-pen001").unwrap().status,
+            Status::Pending,
+            "settling must not touch the queue behind it"
+        );
+    }
+
+    #[test]
+    fn settle_active_accepts_no_summary_and_is_none_without_an_active_item() {
+        let mut backlog = backlog_of(&[("b-act001", Status::Active)]);
+        assert_eq!(backlog.settle_active(None, 42).as_deref(), Some("b-act001"));
+        assert_eq!(backlog.find("b-act001").unwrap().result, None);
+        assert_eq!(backlog.find("b-act001").unwrap().completed_at, Some(42));
+
+        // Nothing active any more — a second settle is a no-op.
+        assert_eq!(backlog.settle_active(Some("x"), 43), None);
+        assert_eq!(backlog.find("b-act001").unwrap().completed_at, Some(42));
+    }
+
+    #[test]
+    fn start_next_pending_skips_held_and_done() {
+        let mut backlog = backlog_of(&[
+            ("b-done01", Status::Done),
+            ("b-held01", Status::Held),
+            ("b-pen001", Status::Pending),
+            ("b-pen002", Status::Pending),
+        ]);
+        let started = backlog.start_next_pending().expect("a pending item");
+        assert_eq!(started.id, "b-pen001");
+        assert_eq!(
+            started.status,
+            Status::Active,
+            "the returned clone must already read as active"
+        );
+        assert_eq!(started.title, "title for b-pen001");
+        assert_eq!(started.body, "body for b-pen001");
+        assert_eq!(started.mode, "plan");
+        assert_eq!(started.started_goal_at, None, "stamped only after briefing");
+
+        assert_eq!(backlog.active().unwrap().id, "b-pen001");
+        assert_eq!(
+            backlog.find("b-held01").unwrap().status,
+            Status::Held,
+            "held items are never started (D8)"
+        );
+        assert_eq!(backlog.find("b-pen002").unwrap().status, Status::Pending);
+    }
+
+    #[test]
+    fn start_next_pending_is_none_when_only_held_or_done_remain() {
+        let mut backlog = backlog_of(&[("b-done01", Status::Done), ("b-held01", Status::Held)]);
+        assert!(backlog.start_next_pending().is_none());
+        assert!(backlog.active().is_none());
+        assert!(Backlog {
+            version: SCHEMA_VERSION,
+            items: Vec::new(),
+        }
+        .start_next_pending()
+        .is_none());
+    }
+
+    #[test]
+    fn stamp_active_writes_started_goal_at_and_no_ops_without_one() {
+        let mut backlog = backlog_of(&[("b-pen001", Status::Pending)]);
+        backlog.stamp_active(1_753_000_105_000);
+        assert_eq!(
+            backlog.find("b-pen001").unwrap().started_goal_at,
+            None,
+            "no active item means nothing to stamp"
+        );
+
+        backlog.start_next_pending().unwrap();
+        backlog.stamp_active(1_753_000_105_000);
+        assert_eq!(
+            backlog.active().unwrap().started_goal_at,
+            Some(1_753_000_105_000)
+        );
+        // Re-stamping (the `up` resume, BACK-F11) overwrites.
+        backlog.stamp_active(1_753_009_999_000);
+        assert_eq!(
+            backlog.active().unwrap().started_goal_at,
+            Some(1_753_009_999_000)
+        );
+    }
+
+    #[test]
+    fn settle_then_start_is_the_pass_sequence() {
+        let mut backlog =
+            backlog_of(&[("b-act001", Status::Active), ("b-pen001", Status::Pending)]);
+        backlog.find_mut("b-act001").unwrap().started_goal_at = Some(100);
+
+        let settled = backlog.settle_active(Some("done and dusted"), 200);
+        let started = backlog.start_next_pending();
+        backlog.stamp_active(300);
+
+        assert_eq!(settled.as_deref(), Some("b-act001"));
+        assert_eq!(started.map(|i| i.id).as_deref(), Some("b-pen001"));
+        assert_eq!(backlog.find("b-act001").unwrap().status, Status::Done);
+        let active = backlog.active().unwrap();
+        assert_eq!(active.id, "b-pen001");
+        assert_eq!(active.started_goal_at, Some(300));
+        assert_eq!(active.result, None);
     }
 }
