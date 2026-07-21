@@ -1921,6 +1921,10 @@ fn reply_threads_answers_and_refuses_everything_else() {
         .expect("the answer was delivered");
     assert_eq!(answer.from_agent, "drover");
     assert_eq!(answer.to_agent, "coder-1");
+    // The wire value, not the constant — the same omission the ask side was
+    // explicitly guarded against. An answer sent as a `question` would land in
+    // the operator's own inbox as a question from `drover`.
+    assert_eq!(answer.kind, "system");
     assert_eq!(
         answer.reply_to,
         Some(1),
@@ -1949,6 +1953,90 @@ fn reply_threads_answers_and_refuses_everything_else() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("already answered"));
+}
+
+/// The `require_active_agent(&asker)` guard in `cmd_ask` was exercised by
+/// nothing: both `ask` tests passed an id that had just joined, and the
+/// negative test bailed on the no-orchestrator path before the guard was
+/// reached. It is not decoration — `--as` is self-declared (D8a), so a typo is
+/// the normal way to hit it, and a question from an id that cannot receive the
+/// answer is a question the operator can never close.
+#[test]
+fn ask_refuses_an_asker_that_is_not_an_active_agent() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    // An orchestrator IS online, so the default-attribution path cannot bail
+    // first: the only thing that can refuse this is the asker guard.
+    join(tmp.path(), "orchestrator-1", "orchestrator");
+
+    drover(tmp.path())
+        .args(["ask", "flag or block?", "--as", "ghost-1"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("ghost-1 does not exist"));
+
+    // An archived agent is refused too — and named as archived, because the
+    // remedy (`drover join`) differs from the typo's.
+    join(tmp.path(), "coder-1", "coder");
+    drover(tmp.path())
+        .args(["leave", "coder-1"])
+        .assert()
+        .success();
+    drover(tmp.path())
+        .args(["ask", "flag or block?", "--as", "coder-1"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("coder-1 is archived"));
+
+    // A refused ask writes nothing at all: no question, and no supervisor
+    // registration (which would add a permanently active `drover` that then
+    // collects every @all broadcast).
+    drover(tmp.path())
+        .args(["pending"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("No pending messages."));
+    drover(tmp.path())
+        .args(["agents"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("drover").not());
+}
+
+/// Both empty-input guards, which had no assertion of any kind. Whitespace
+/// counts as empty on both sides: the guards trim.
+#[test]
+fn ask_and_reply_refuse_empty_input() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "coder-1", "coder");
+
+    drover(tmp.path())
+        .args(["ask", "   ", "--as", "coder-1"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("empty question"));
+    drover(tmp.path())
+        .args(["agents"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("drover").not());
+
+    drover(tmp.path())
+        .args(["ask", "flag or block?", "--as", "coder-1"])
+        .assert()
+        .success();
+    drover(tmp.path())
+        .args(["reply", "1", "  "])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("empty reply"));
+    // …and the question it refused to answer is still open.
+    drover(tmp.path())
+        .args(["inbox"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("flag or block?"));
 }
 
 /// Every other agent-facing verb refreshes the caller's heartbeat — `send`,
