@@ -68,7 +68,8 @@ may route the operator past him to an individual agent.
   frontend, no deck. Two things under `gui/` do move, and neither is a feature:
   (a) the version bump touches `gui/src-tauri/Cargo.toml`, which carries its own `version` (currently
   `0.8.0`) and depends on drover by path, plus its `Cargo.lock` and the three JSON version files —
-  every prior slice bumped both crates; and (b) `gui/src-tauri/src/dto.rs` gains **three
+  five files under `gui/`, exactly the set the v0.8.0 bump (`5dd6ef0`) moved, and the two crates have
+  moved in lockstep since v0.7.0; and (b) `gui/src-tauri/src/dto.rs` gains **three
   `answered_at: None,` lines inside its `#[cfg(test)]` fixtures**, forced by the new `MessageRecord`
   column (BACK-F13a) because a struct literal must name every field. No non-test line of GUI source
   changes.
@@ -659,7 +660,7 @@ explicit task. Whichever the plan picks, it must say so rather than assume a sha
 | `src/main.rs` | `Backlog` subcommand group (incl. `release`, BACK-F18) + `Ask`/`Inbox`/`Reply` verbs and their `cmd_*` impls, plus `active_item_pointer` — the ownership + `goal_done_at` decision behind the active-item id and `backlog show` pointer under `cmd_join`'s `GOAL:` line (BACK-F15) — and `goal_is_complete`, the shared `meta["goal_done_at"]` read that both that decision and `cmd_join`'s complete-goal caveat use, so the caveat reaches the states with no owning item to carry it — and the `question`-kind arm of `print_received`, which names `drover reply <id>` rather than the generic `drover send` hint. |
 | `src/lib.rs` | `pub mod backlog;` |
 | `docs/`, `README.md`, `QUICKSTART.md`, `CHANGELOG.md` | Document the verbs, the file, and the modes. |
-| `gui/` | **No behaviour, no frontend, no deck surface** (P4c) — but two mechanical changes. (1) `gui/src-tauri/src/dto.rs`: three `answered_at: None,` lines inside its `#[cfg(test)]` fixtures, forced by the new `messages.answered_at` column (BACK-F13a), because a `MessageRecord` struct literal must name every field. No non-test line moves. (2) The v0.9.0 bump touches `gui/src-tauri/Cargo.toml` (its own `version`, line 3) and its `Cargo.lock`, since it depends on drover by path (line 15) — as every prior slice did. |
+| `gui/` | **No behaviour, no frontend, no deck surface** (P4c) — but two mechanical changes. (1) `gui/src-tauri/src/dto.rs`: three `answered_at: None,` lines inside its `#[cfg(test)]` fixtures, forced by the new `messages.answered_at` column (BACK-F13a), because a `MessageRecord` struct literal must name every field. No non-test line moves. (2) The v0.9.0 bump touches **five** files under `gui/` — `gui/src-tauri/Cargo.toml` (its own `version`, line 3), its `Cargo.lock` (it depends on drover by path, line 15), `gui/src-tauri/tauri.conf.json`, `gui/ui/package.json` and `gui/ui/package-lock.json` — the same set the v0.8.0 bump (`5dd6ef0`) moved. |
 
 ## 13. Open risks
 
@@ -693,9 +694,15 @@ explicit task. Whichever the plan picks, it must say so rather than assume a sha
    is now the one-line title, so the dash and the objective bar are safe at any body length. What remains
    is that a several-hundred-line body is delivered as one briefing message, which is untested territory
    for an agent's context. It is *not* re-delivered on respawn: `Herder::respawn` never briefs
-   (`herd.rs:505-604`) and `cmd_join` prints only `GOAL: {goal}` — the title. That is why BACK-F15 puts
-   the item id and the `drover backlog show <id>` pointer in the brief: it is a respawned orchestrator's
-   only route back to the body. P4b's compiler is the structural answer; the cheap interim, if it hurts
+   (`herd.rs:505-604`), and what `cmd_join` prints is a *pointer*, never the body — the `GOAL:` line
+   (the title), and beneath it either a `BACKLOG ITEM: <id>` line offering `drover backlog show <id>` when
+   the active item owns the live goal, or, when it does not, one of the three disowned lines that name the
+   item and deliberately offer no pointer to a body that is not the joiner's work (plus the completed-goal
+   caveat, which is independent of the backlog). So a respawned orchestrator has two routes back to the
+   body and both are pointers: the brief's conditional line (BACK-F15's first paragraph) if it still holds
+   the brief, and `drover join` (BACK-F15's second paragraph) if it does not — the latter *only* while its
+   item owns the live goal. Neither re-delivers the text; the body is always re-read on demand with
+   `drover backlog show <id>`. P4b's compiler is the structural answer; the cheap interim, if it hurts
    sooner, is to brief a path reference instead of the full text.
 6. **`manual` mode leaves a settled herd quiet, not noisy.** The earlier reading of this risk was
    backwards. The pre-existing prod is latched one-shot per process, and BACK-F17's re-armed prod is
