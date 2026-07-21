@@ -92,6 +92,13 @@ pub struct Backlog {
 /// Short, human-friendly backlog id: `b-` + 6 base36 chars (e.g. `b-7fk2xq`).
 /// Mirrors [`crate::util::short_task_id`] with a `b-` prefix so an id is
 /// instantly distinguishable from a task id in a shell command.
+//
+// KNOWN DUPLICATION (P4a Task 1, review round 2, deferred — not silent): this body is
+// character-for-character `crate::util::short_task_id` apart from the prefix. The brief
+// mandates the inlined body and scopes this task to `src/backlog.rs` + `src/lib.rs`, so
+// `src/util.rs` cannot be touched here. The behaviour-preserving fix, pending controller
+// adjudication, is `pub fn util::short_id(prefix: &str) -> String` with `short_task_id()`
+// = `short_id("t-")` and `short_backlog_id()` = `crate::util::short_id("b-")`.
 pub fn short_backlog_id() -> String {
     let uuid = uuid::Uuid::new_v4();
     let bytes = uuid.as_bytes();
