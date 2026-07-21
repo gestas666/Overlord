@@ -174,26 +174,37 @@ fn lock_path(workspace: &Path) -> PathBuf {
 /// whole `load → settle → save → brief → stamp → save` sequence (D9), and
 /// released by `Drop`. [`save`] takes one by reference precisely so no caller
 /// can write the file without it.
+///
+/// # What the lock does and does not guarantee
+///
+/// The lockfile is advisory and best-effort: `create_new` makes *acquisition*
+/// atomic, and breaking a stale lock cannot be made atomic with `std::fs`
+/// alone. What is guaranteed is that **at most one writer's bytes ever reach
+/// `backlog.yml`** — [`save`] revalidates ownership immediately before the
+/// rename and refuses loudly if this guard's lock was broken while the pass was
+/// in flight. A displaced writer loses its work and is told so; it never
+/// silently overwrites a successor's.
 //
 // DELIBERATE DEVIATION from the P4a Task 2 brief (review round 2, finding 1,
 // `plan_mandated`): the brief pins this struct to `{ workspace, path,
 // broke_stale }`, an unconditional `Drop`, a two-line lockfile and a constant
-// `backlog.yml.tmp`. That combination is unsound — see `token` below. The
-// public surface the brief's Interfaces → Produces list fixes (`workspace()`,
-// `broke_stale()`, `lock`, `load`, `save`, a `Drop` that removes the lockfile)
-// is unchanged, every brief-pinned test still passes verbatim, and the fix is
-// std-only so BACK-N08 is untouched. Revert is a three-hunk delete.
+// `backlog.yml.tmp`. The public surface the brief's Interfaces → Produces list
+// fixes (`workspace()`, `broke_stale()`, `lock`, `load`, `save`, a `Drop` that
+// removes the lockfile) is unchanged, every brief-pinned test still passes
+// verbatim, and the fix is std-only so BACK-N08 is untouched.
 #[derive(Debug)]
 pub struct BacklogGuard {
     workspace: PathBuf,
     path: PathBuf,
     broke_stale: bool,
     /// This acquisition's ownership token, also the lockfile's third line.
-    /// Without it the stale break is a bare TOCTOU: `lock_age_ms` reads and
-    /// `remove_file` unlinks as two unsynchronised steps, so two breakers can
-    /// both win, `Drop` can unlink a *successor's* lockfile, and two live
-    /// guards then share one `backlog.yml.tmp` and rename a half-written
-    /// document over a valid backlog — exactly the outcome BACK-N05 forbids.
+    ///
+    /// It does NOT close the stale-break race — nothing std-only can, and an
+    /// earlier version of this comment claimed otherwise. What it buys is
+    /// *identity*: a guard can ask whether the lockfile on disk is still the
+    /// one it created ([`BacklogGuard::owns_lock`]). That makes `Drop` refuse
+    /// to unlink a successor's lockfile, and it makes [`save`] refuse to commit
+    /// after being displaced — which is where the real guarantee lives.
     token: String,
 }
 
@@ -226,6 +237,13 @@ impl Drop for BacklogGuard {
         // lock was broken as stale (a slow-but-alive writer) must NOT remove
         // the file its successor now owns, or the release admits a third
         // writer while the successor still believes it holds the lock.
+        //
+        // This is compare-then-delete, not an atomic compare-and-delete, so a
+        // breaker slipping between the two syscalls can still make a releaser
+        // unlink a successor's lockfile. That residual window is bounded rather
+        // than closed: `save` revalidates ownership before its rename, so the
+        // worst case is a spurious extra acquisition whose commit is refused —
+        // never a silent lost update.
         if self.owns_lock() {
             let _ = std::fs::remove_file(&self.path);
         }
@@ -300,6 +318,15 @@ fn lock_age_ms(path: &Path) -> Option<i64> {
 /// features at all (BACK-N08). Retries briefly while a live writer holds it,
 /// and breaks a lock older than [`LOCK_STALE_MS`], reporting that through
 /// [`BacklogGuard::broke_stale`].
+///
+/// Acquisition is advisory and best-effort. `create_new` is atomic for
+/// *creation*, but breaking a stale lock is inherently {observe, unlink,
+/// recreate} — three syscalls that `std::fs` cannot fuse, and rename-based
+/// breaking only moves the window rather than closing it. Two racing breakers
+/// can therefore both create a lockfile; the confirmation read below makes at
+/// most one of them return a guard *for that round*, and [`save`]'s ownership
+/// revalidation is what makes the data safe regardless. This function does not
+/// promise absolute mutual exclusion, and no comment here should say it does.
 pub fn lock(workspace: &Path) -> Result<BacklogGuard> {
     let dir = crate::locks_dir(workspace);
     std::fs::create_dir_all(&dir).with_context(|| format!("failed to create {}", dir.display()))?;
@@ -459,6 +486,12 @@ fn save_tmp_path(guard: &BacklogGuard) -> PathBuf {
 ///
 /// Rejects duplicate ids before touching the filesystem (BACK-N10), so drover
 /// can never write a file its own `load` refuses.
+///
+/// Refuses to commit at all if this guard's lock was broken as stale while the
+/// pass was in flight. That check, not the lockfile, is what makes **at most
+/// one writer's bytes ever reach `backlog.yml`** true (BACK-N05): a displaced
+/// writer loses its work and is told so, loudly and retryably, instead of
+/// renaming a stale document over its successor's commit.
 pub fn save(guard: &BacklogGuard, backlog: &Backlog) -> Result<()> {
     let path = backlog_path(&guard.workspace);
     check_unique_ids(&backlog.items, &path, "save")?;
