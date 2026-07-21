@@ -1564,10 +1564,17 @@ fn cmd_backlog(cmd: BacklogCommand) -> Result<()> {
 }
 
 /// The refusal text for a verb that must not touch the active item, naming all
-/// three legitimate exits. `Backlog::remove` and `Backlog::set_status` carry
-/// their own copy of this rule for `rm`/`hold`; `set_status` already refuses
-/// this, and the CLI keeps its own message so `resume` names `release` in the
-/// operator's vocabulary.
+/// three legitimate exits.
+///
+/// `Backlog::set_status` (via `backlog::active_item_error`) already refuses
+/// every transition off `active`, and its text already names
+/// `drover backlog release <id>` — so this is NOT the only place `release` is
+/// surfaced. The plan (Task 7) mandates this CLI copy as defence-in-depth for
+/// the `resume` path; what it adds over the library text is spelling out the
+/// argument `goal done` requires (`"<summary>"`) and the precondition under
+/// which `release` is the right exit (a stamp-mismatched item), rather than
+/// presenting `release` as an unconditional "return it to the queue".
+/// If either text changes, change both.
 fn refuse_active(id: &str) -> anyhow::Error {
     anyhow::anyhow!(
         "{id} is the active item — close it with `drover goal done \"<summary>\"`, \
@@ -1584,8 +1591,10 @@ fn set_backlog_status(workspace: &Path, id: &str, status: Status) -> Result<()> 
         .find(id)
         .with_context(|| format!("no backlog item with id {id}"))?
         .status;
-    // `Backlog::set_status` already refuses this; this guard exists only to
-    // word the `resume` case, naming `release` in the operator's vocabulary.
+    // `Backlog::set_status` already refuses this with a text that also names
+    // `drover backlog release <id>`, so this guard changes no behaviour — it is
+    // the plan-mandated defence-in-depth copy that words the `resume` case more
+    // precisely (see `refuse_active`). Two texts for one rule: keep them in step.
     if current == Status::Active && status == Status::Pending {
         return Err(refuse_active(id));
     }
