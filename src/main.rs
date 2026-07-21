@@ -173,6 +173,17 @@ enum Command {
     },
     /// All unread messages across the herd
     Pending,
+    /// Open questions from the herd, waiting on the operator
+    Inbox {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Answer a question from `drover inbox`, threaded back to the asker
+    Reply {
+        message_id: i64,
+        /// The answer — quote it, or pass it as words
+        text: Vec<String>,
+    },
     /// Message history with filters
     History {
         agent: Option<String>,
@@ -510,6 +521,8 @@ fn main() -> Result<()> {
         Command::Digest => cmd_digest(),
         Command::Ask { question, as_agent } => cmd_ask(&question.join(" "), as_agent.as_deref()),
         Command::Pending => cmd_pending(),
+        Command::Inbox { json } => cmd_inbox(json),
+        Command::Reply { message_id, text } => cmd_reply(message_id, &text.join(" ")),
         Command::History {
             agent,
             from,
@@ -608,8 +621,20 @@ fn cmd_join(id: &str, role: Option<&str>, client: Option<&str>) -> Result<()> {
     } else {
         println!("Joined as {actual_id} (role: {role}).");
     }
-    if let Ok(Some(goal)) = store.goal() {
-        println!("\nGOAL: {goal}");
+    let goal = store.goal().ok().flatten();
+    // The goal is only the item's TITLE (D2a) and `Herder::respawn` never
+    // re-briefs (herd.rs:505-604 injects only the join command), so without
+    // this line a respawned orchestrator has no route back to the item's
+    // body (BACK-F15).
+    let item_id = active_backlog_id(&workspace);
+    if goal.is_some() || item_id.is_some() {
+        println!();
+    }
+    if let Some(goal) = &goal {
+        println!("GOAL: {goal}");
+    }
+    if let Some(item_id) = &item_id {
+        println!("BACKLOG ITEM: {item_id} — full plan: `drover backlog show {item_id}`");
     }
 
     // The loadout may point at a different doctrine (role prompt).
@@ -2141,6 +2166,115 @@ fn cmd_pending() -> Result<()> {
             msg.from_agent, msg.to_agent, preview, suffix
         );
     }
+    Ok(())
+}
+
+/// The id of the active backlog item, or `None` when there is no backlog, no
+/// active item, or the file cannot be parsed.
+///
+/// Deliberately lock-free: `backlog::save` commits by atomic rename
+/// (BACK-N05), so a reader never sees a torn file, and taking the D9 guard
+/// here would make every `drover join` contend with the herder's
+/// `backlog_pass` — losing that race would silently drop the one line a
+/// respawned orchestrator needs (BACK-F15). Never fails a join either way: a
+/// broken backlog must not stop an agent from coming online.
+fn active_backlog_id(workspace: &Path) -> Option<String> {
+    let backlog = drover::backlog::peek(workspace).ok()?;
+    backlog.active().map(|item| item.id.clone())
+}
+
+/// The operator's inbox: unanswered questions from the herd, oldest first.
+fn cmd_inbox(json: bool) -> Result<()> {
+    let workspace = drover::find_workspace()?;
+    let store = drover::open_store(&workspace)?;
+    let questions = store.questions_for_supervisor()?;
+    if json {
+        // JSONL, one object per line — the `task list --json` convention.
+        for question in &questions {
+            println!("{}", serde_json::to_string(question)?);
+        }
+        return Ok(());
+    }
+    if questions.is_empty() {
+        println!("No open questions.");
+        return Ok(());
+    }
+    let now = now_ms();
+    println!("OPEN QUESTIONS  (answer: drover reply <id> \"<text>\")");
+    for question in &questions {
+        println!(
+            "\n  #{} from {} ({} ago)",
+            question.id,
+            question.from_agent,
+            fmt_ago(question.created_at, now)
+        );
+        for line in question.content.lines() {
+            println!("    {line}");
+        }
+    }
+    Ok(())
+}
+
+/// Answer one open question. Scope-checked hard: it may only ever answer an
+/// unread `question` addressed to the supervisor, so it cannot be turned into
+/// a way to forge a message from `drover` to an arbitrary agent (BACK-F14).
+fn cmd_reply(message_id: i64, text: &str) -> Result<()> {
+    if text.trim().is_empty() {
+        bail!("empty reply. Usage: drover reply <message_id> \"<text>\"");
+    }
+    let workspace = drover::find_workspace()?;
+    let store = drover::open_store(&workspace)?;
+    let supervisor = drover::herd::SUPERVISOR_ID;
+    let Some(question) = store.get_message(message_id)? else {
+        bail!("no message #{message_id}. Open questions: `drover inbox`.");
+    };
+    if question.to_agent != supervisor {
+        bail!(
+            "message #{message_id} is addressed to {}, not the operator — \
+             `drover reply` only answers questions sent to {supervisor}.",
+            question.to_agent
+        );
+    }
+    if question.kind != drover::store::KIND_QUESTION {
+        bail!(
+            "message #{message_id} is a '{}' message, not a question — \
+             `drover reply` only answers questions.",
+            question.kind
+        );
+    }
+    if question.read_at.is_some() {
+        bail!("question #{message_id} was already answered. Open questions: `drover inbox`.");
+    }
+    drover::herd::ensure_supervisor_registered(&store)?;
+    // require_active_agent fires here if the asker left; the question stays
+    // unread because mark_read is strictly after this (BACK-F14).
+    store
+        .send_message(
+            supervisor,
+            &question.from_agent,
+            text,
+            drover::store::KIND_SYSTEM,
+            None,
+            Some(message_id),
+        )
+        .with_context(|| {
+            format!(
+                "cannot answer question #{message_id}: {} is no longer active \
+                 (the question is still open)",
+                question.from_agent
+            )
+        })?;
+    store.mark_read(&[message_id])?;
+    store.log_event(
+        "question_answered",
+        Some(question.from_agent.as_str()),
+        None,
+        Some(text),
+    )?;
+    println!(
+        "Answered question #{message_id} — replied to {}.",
+        question.from_agent
+    );
     Ok(())
 }
 

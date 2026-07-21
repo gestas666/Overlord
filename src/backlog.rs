@@ -746,11 +746,28 @@ pub fn lock(workspace: &Path) -> Result<BacklogGuard> {
     Err(lock_exhausted(&path, broke_stale))
 }
 
-/// Read the backlog. An absent file is an empty backlog, so a workspace that
-/// never ran `backlog add` behaves exactly as drover does today (BACK-N02).
-/// A malformed file is an error naming the file — never a silent repair.
+/// Read the backlog under a held guard. Delegates to [`peek`]: on the read
+/// side the guard's only job is to prove the caller has serialized against
+/// other *writers* (D9); the parsing rules are identical.
 pub fn load(guard: &BacklogGuard) -> Result<Backlog> {
-    let path = backlog_path(&guard.workspace);
+    peek(&guard.workspace)
+}
+
+/// Read the backlog WITHOUT taking the lock — for read-only callers that must
+/// never block, and must never go silent, behind a ticking herder's pass.
+///
+/// Safe by construction: [`save`] commits by atomic temp+rename (BACK-N05), so
+/// a reader observes either the previous file or the new one, never a
+/// truncated one. What a lock-free reader can see is a *stale* snapshot — the
+/// item that was active a millisecond ago — which is exactly the tolerance a
+/// "where do I read the plan" pointer has, and strictly better than the
+/// alternative of contending with `backlog_pass` on every `drover join`.
+///
+/// An absent file is an empty backlog, so a workspace that never ran
+/// `backlog add` behaves exactly as drover does today (BACK-N02). A malformed
+/// file is an error naming the file (BACK-N06) — never a silent repair.
+pub fn peek(workspace: &Path) -> Result<Backlog> {
+    let path = backlog_path(workspace);
     match std::fs::read_to_string(&path) {
         Ok(content) => parse(&content, &path),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Backlog {

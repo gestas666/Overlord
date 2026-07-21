@@ -1778,3 +1778,302 @@ fn ask_defaults_to_the_online_orchestrator_and_errors_when_none_is() {
     assert_eq!(question.from_agent, "orchestrator-1");
     assert_eq!(question.to_agent, "drover");
 }
+
+#[test]
+fn inbox_lists_only_unread_questions_for_the_supervisor() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "coder-1", "coder");
+
+    drover(tmp.path())
+        .args(["ask", "flag or block?", "--as", "coder-1"])
+        .assert()
+        .success();
+    drover(tmp.path())
+        .args(["ask", "opus or sonnet for the reviewer?", "--as", "coder-1"])
+        .assert()
+        .success();
+    // A plain note to the supervisor and an @all broadcast that reaches it:
+    // neither is a question, so neither may show up (BACK-F13).
+    drover(tmp.path())
+        .args(["send", "coder-1", "drover", "just a note"])
+        .assert()
+        .success();
+    drover(tmp.path())
+        .args(["send", "coder-1", "@all", "goal complete"])
+        .assert()
+        .success();
+
+    let out = drover(tmp.path()).args(["inbox"]).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(out.status.success(), "inbox failed: {stdout}");
+    assert!(stdout.contains("flag or block?"), "got: {stdout}");
+    assert!(
+        stdout.contains("opus or sonnet for the reviewer?"),
+        "got: {stdout}"
+    );
+    assert!(stdout.contains("coder-1"), "got: {stdout}");
+    assert!(!stdout.contains("just a note"), "note leaked: {stdout}");
+    assert!(
+        !stdout.contains("goal complete"),
+        "broadcast leaked: {stdout}"
+    );
+
+    // --json is one object per line, oldest first, and carries all nine
+    // MessageRecord fields — including `kind`, which is the whole of BACK-F13.
+    let out = drover(tmp.path())
+        .args(["inbox", "--json"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let lines: Vec<&str> = stdout.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(lines.len(), 2, "got: {stdout}");
+    let first: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+    let second: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+    assert!(first["id"].is_i64(), "got: {first}");
+    assert!(first["created_at"].is_i64(), "got: {first}");
+    assert_eq!(first["content"], "flag or block?");
+    assert_eq!(first["kind"], "question");
+    assert_eq!(first["from_agent"], "coder-1");
+    assert_eq!(first["to_agent"], "drover");
+    assert!(first["read_at"].is_null());
+    assert!(first["task_id"].is_null());
+    assert!(first["reply_to"].is_null());
+    assert_eq!(second["content"], "opus or sonnet for the reviewer?");
+    assert!(
+        second["id"].as_i64().unwrap() > first["id"].as_i64().unwrap(),
+        "oldest first: {stdout}"
+    );
+}
+
+#[test]
+fn reply_threads_marks_read_and_refuses_everything_else() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "coder-1", "coder");
+
+    // Message rowids are deterministic here: nothing but these three commands
+    // writes to `messages` in a fresh workspace (init and join write none).
+    //   #1 the question (coder-1 → drover, kind=question)
+    //   #2 a note addressed to coder-1
+    //   #3 a note addressed to drover
+    drover(tmp.path())
+        .args(["ask", "flag or block?", "--as", "coder-1"])
+        .assert()
+        .success();
+    drover(tmp.path())
+        .args(["send", "coder-1", "coder-1", "self note"])
+        .assert()
+        .success();
+    drover(tmp.path())
+        .args(["send", "coder-1", "drover", "just a note"])
+        .assert()
+        .success();
+
+    let out = drover(tmp.path())
+        .args(["inbox", "--json"])
+        .output()
+        .unwrap();
+    let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let question: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(question["id"], 1, "rowid assumption broke: {line}");
+    assert_eq!(question["kind"], "question");
+
+    // (a) unknown id
+    drover(tmp.path())
+        .args(["reply", "9999", "nope"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no message #9999"));
+    // (b) not addressed to the supervisor
+    drover(tmp.path())
+        .args(["reply", "2", "nope"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("addressed to coder-1"));
+    // (d) addressed to the supervisor, but not a question
+    drover(tmp.path())
+        .args(["reply", "3", "nope"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("not a question"));
+
+    // Nothing was consumed by the refusals.
+    drover(tmp.path())
+        .args(["inbox"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("flag or block?"));
+
+    // The real answer.
+    drover(tmp.path())
+        .args(["reply", "1", "behind a flag"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("coder-1"));
+
+    let store = drover::open_store(tmp.path()).unwrap();
+    let answer = store
+        .all_messages(Some("coder-1"))
+        .unwrap()
+        .into_iter()
+        .find(|m| m.content == "behind a flag")
+        .expect("the answer was delivered");
+    assert_eq!(answer.from_agent, "drover");
+    assert_eq!(answer.to_agent, "coder-1");
+    assert_eq!(
+        answer.reply_to,
+        Some(1),
+        "the answer must thread via reply_to"
+    );
+    assert!(
+        store.get_message(1).unwrap().unwrap().read_at.is_some(),
+        "answering must mark the question read"
+    );
+    drop(store);
+
+    drover(tmp.path())
+        .args(["inbox"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("No open questions."));
+    drover(tmp.path())
+        .args(["tail", "--limit", "100"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("question_answered coder-1"));
+
+    // (c) already answered
+    drover(tmp.path())
+        .args(["reply", "1", "again"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("already answered"));
+}
+
+#[test]
+fn reply_fails_naming_an_archived_asker_and_leaves_the_question_unread() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "coder-1", "coder");
+    drover(tmp.path())
+        .args(["ask", "flag or block?", "--as", "coder-1"])
+        .assert()
+        .success();
+    drover(tmp.path())
+        .args(["leave", "coder-1"])
+        .assert()
+        .success();
+
+    // send_message hits require_active_agent on the return leg (BACK-F14).
+    drover(tmp.path())
+        .args(["reply", "1", "behind a flag"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("coder-1"))
+        .stderr(predicate::str::contains("no longer active"));
+
+    // The question survives so it can be answered once the agent is back.
+    drover(tmp.path())
+        .args(["inbox"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("flag or block?"));
+
+    let store = drover::open_store(tmp.path()).unwrap();
+    assert!(
+        store.get_message(1).unwrap().unwrap().read_at.is_none(),
+        "a failed delivery must not consume the question"
+    );
+}
+
+/// Exactly the shipped file format (spec §7), hand-written so the join tests
+/// do not depend on the herder tick. Item one is active; item two must never
+/// appear in a pointer.
+const ACTIVE_BACKLOG_YML: &str = r#"version: 1
+items:
+  - id: b-x22p0d
+    title: Wire the review loop
+    body: |
+      Read docs/ and wire the review to stdin.
+    mode: plan
+    status: active
+    created_by: drover
+    created_at: 1753000000000
+    started_goal_at: 1753000005000
+  - id: b-a91m4c
+    title: Later work
+    body: later
+    mode: plan
+    status: pending
+    created_by: drover
+    created_at: 1753000100000
+"#;
+
+fn write_active_backlog(dir: &Path) {
+    std::fs::write(dir.join(".drover").join("backlog.yml"), ACTIVE_BACKLOG_YML).unwrap();
+}
+
+#[test]
+fn join_prints_the_active_backlog_item_pointer() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    write_active_backlog(tmp.path());
+
+    // `Herder::respawn` never re-briefs, so join is the only thing that can
+    // hand a respawned orchestrator its way back to the body (BACK-F15).
+    drover(tmp.path())
+        .args(["join", "orchestrator-1", "--role", "orchestrator"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("BACKLOG ITEM: b-x22p0d"))
+        .stdout(predicate::str::contains("drover backlog show b-x22p0d"))
+        .stdout(predicate::str::contains("b-a91m4c").not());
+
+    // A workspace with no backlog.yml prints no pointer at all (BACK-N02).
+    let bare = tempfile::tempdir().unwrap();
+    init_workspace(bare.path());
+    drover(bare.path())
+        .args(["join", "orchestrator-1", "--role", "orchestrator"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("BACKLOG ITEM").not());
+}
+
+#[test]
+fn join_prints_the_pointer_even_while_the_backlog_lock_is_held() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    write_active_backlog(tmp.path());
+
+    // Simulate a ticking herder mid-`backlog_pass`: a live, NOT-stale lockfile
+    // (first line is the acquisition stamp, well inside the 60s window).
+    // A respawn-triggered join is precisely a join concurrent with a ticking
+    // herder, so if the pointer needed the lock it would vanish exactly when
+    // BACK-F15 exists to serve it.
+    std::fs::write(
+        tmp.path()
+            .join(".drover")
+            .join("locks")
+            .join("backlog.lock"),
+        format!("{}\n{}\n", drover::util::now_ms(), std::process::id()),
+    )
+    .unwrap();
+
+    drover(tmp.path())
+        .args(["join", "orchestrator-1", "--role", "orchestrator"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("BACKLOG ITEM: b-x22p0d"))
+        .stdout(predicate::str::contains("drover backlog show b-x22p0d"));
+
+    // And the join did not take, break or remove the other writer's lock.
+    assert!(
+        tmp.path()
+            .join(".drover")
+            .join("locks")
+            .join("backlog.lock")
+            .exists(),
+        "a read-only join must not disturb a live writer's lock"
+    );
+}
