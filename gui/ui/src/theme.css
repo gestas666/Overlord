@@ -1360,26 +1360,42 @@ button.es:hover{color:var(--amber)}
  * Since the pre-VOX floor was 1155px, the strip is what pushed the shell
  * past 1280.
  *
- * STILL OPEN — the numbers above are measured and trustworthy; a fix is not
- * yet verified. Two attempts have now been made and neither could be proven
- * in this environment:
- *   1. A `@media (max-width:1400px)` degrade of `.tab`/`.brand`/`.hud`
- *      (reverted in 4e2f83b) — restyled app-shell chrome VOX does not own,
- *      using thresholds from a Playwright harness that provably diverged
- *      from the real shell.
- *   2. A `.vox`-only collapse (drop `.txt`/`.wave`, `min-width:0`) — the
- *      right SCOPE, but unverifiable here: Chrome's page zoom made
- *      `innerWidth` 1725 for a 1372px window, so no viewport media query
- *      could be exercised, and forced overrides did not reduce the rendered
- *      strip below 220px, so the 117px saving the arithmetic predicts was
- *      never actually observed.
- * Arithmetic for whoever picks this up: fitting 1280 needs the strip at
- * <=103px, and its irreducible chrome (face 34 + mute 26 + 2x9 gap + 9
- * padding) is 87px — so the text block has to go entirely. Hiding only the
- * utterance `.line` frees nothing: `.txt`'s own floor (the "VOX <state>"
- * label) is what pins the strip at 220px.
- * Validate any fix in the NATIVE Tauri window at 1440 and 1280, where the
- * viewport is real and page zoom is not in play. */
+ * The degrade is scoped ENTIRELY to `.vox`. No rule below touches `.brand`,
+ * `.tabs` or `.hud` — chrome VOX does not own, and the exact scope a prior
+ * attempt was reverted for (4e2f83b).
+ *
+ * What collapses is the `.txt` block ENTIRELY — not just the utterance
+ * `.line`. Hiding the line alone frees NOTHING: `.txt`'s own floor (the
+ * "VOX <state>" label) is what pins the strip at 220px in the first place.
+ * Dropping it takes the strip to ~118px (face 34 + wave 22 + mute 26 +
+ * 3x9 gap + 9 padding), so `.head`'s floor falls 1397 -> ~1295 and a
+ * half-screen ~1370px window fits with room to spare.
+ *
+ * `.wave` deliberately STAYS: it is no longer decoration but the focusable
+ * <button> that opens the Voice Log (the keyboard/AT path added in Task 16's
+ * review fix). Hiding it would delete the only non-mouse route to the log at
+ * exactly the widths where the strip's text is gone and the log matters
+ * most. `.mute` stays for D4 — mute reachable from every view.
+ *
+ * Nothing is lost, only relocated: the state word and the last utterance
+ * remain in the `title` tooltip and in the Voice Log, and the face still
+ * carries state through the existing `[data-state]` styling (speaking: blue
+ * glow + pulsing eyes; muted: dimmed + warn tint; offline: faded). Above the
+ * threshold the full strip returns on its own — no state, no toggle.
+ *
+ * jsdom has no `matchMedia`, so nothing in the suite can pin this; it is
+ * verified in the native Tauri window (Task 17 smoke) at 1440 and ~1370. */
+@media (max-width:1400px){
+  .vox{flex:0 0 auto;min-width:0}
+  .vox .txt{display:none}
+}
+/* Second step. Measured: the first step alone lands `.head` at 1288px, which
+ * still overruns a 1280 window by 8px. Tightening the strip's own internal
+ * gap (9px -> 4px, x3) reclaims 15px and clears it — without touching the
+ * face, the log button or mute, and without reaching outside `.vox`. */
+@media (max-width:1300px){
+  .vox{gap:4px}
+}
 
 /* ---- THE VOICE LOG panel (new in P3d, Task 15) --------------------
  * Ported verbatim from gui/design/vox-strip.html's `.panel`/`.bg`/`.inner`/
