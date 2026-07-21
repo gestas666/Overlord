@@ -69,12 +69,12 @@ data-URL IPC; P3d extends the same mechanism to the announcer's own art and reti
 | # | Decision | Rationale |
 |---|----------|-----------|
 | **D1** | **Single narrator, sparse, via the central `agent-voice` CLI.** drover shells out to `agent-voice say "<text>"` through an allow-listed runner in the P3c pattern. **No** voice IDs, templates, generated audio, scanner assets or ElevenLabs keys enter this repo. | Honors the operator's central-voice mandate and the standing "keep voice sparse" rule. `say` is an ElevenLabs network call — paid and ~1s latent — so a chatty announcer is both costly and against policy. Shelling out inherits profile/enable state and key handling with zero drift, exactly as P3c's `herd_action` inherits CLI validation. |
-| **D2** | **Two trigger sources, both gated:** (1) **alert onset** — a newly-appearing `AlertDto`, deduped by a synthetic `agent + kind` key; (2) **allow-listed feed kinds** — `task_fail`, `lease_expired`, `loop_break`, plus objective-complete. Everything else is silent. A **global cooldown** plus **burst coalescing** sits on top. | Covers both "something is wrong right now" (standing conditions produce no new feed item, so feed-only would never mention a ten-minute-old outage) and "we finished". `AlertDto` has no id and is recomputed per snapshot, so an onset key is mandatory or the same warning re-fires at watcher frequency. Coalescing stops the announcer talking over itself during a cascade. |
-| **D3** | **Rust-owned end to end.** The backend detects eligibility, composes the utterance from DTO fields, and invokes `agent-voice say` (which plays through the OS). The webview receives an `announce` event and renders state + log only — it holds **no** audio element, **no** composition logic, and never invokes `agent-voice` itself. | A spoken sentence is user-visible content; deriving it client-side would break the dumb-renderer doctrine that the golden-fixture test exists to enforce. Keeping playback in Rust also keeps the eligibility state (onset set, cooldown clock) beside the watcher that produces the events. |
+| **D2** | **Two trigger sources, both gated:** (1) **alert onset** — a newly-appearing `AlertDto`, deduped by a synthetic `agent + kind` key; (2) **allow-listed feed kinds** — `task_fail`, `lease_expired`, `loop_break`, plus objective-complete. Everything else is silent. A **global cooldown** plus **burst coalescing** sits on top. | Covers both "something is wrong right now" (standing conditions produce no new feed item, so feed-only would never mention a ten-minute-old outage) and "we finished". `AlertDto` has no id and is recomputed per snapshot, so an onset key is mandatory or the same warning re-fires at watcher frequency. Coalescing stops the announcer talking over itself during a cascade.<br><br>**Amended after execution (2026-07-20):** "coalescing" turned out to need a **persistent queue across calls**, not a per-batch one — the plan's original per-batch design lost events. See the VOX-F04 amendment. |
+| **D3** | **Rust-owned end to end.** The backend detects eligibility, composes the utterance from DTO fields, and invokes `agent-voice say` (which plays through the OS). The webview receives an `announce` event and renders state + log only — it holds **no** audio element, **no** composition logic, and never invokes `agent-voice` itself. | A spoken sentence is user-visible content; deriving it client-side would break the dumb-renderer doctrine that the golden-fixture test exists to enforce. Keeping playback in Rust also keeps the eligibility state (onset set, cooldown clock) beside the watcher that produces the events.<br><br>**Amended after execution (2026-07-20):** "beside the watcher" turned out to mean beside `TauriSink` (`main.rs`'s `EventSink` impl), not inside `watcher.rs` itself — see §6. `watcher.rs` stays completely unmodified; it only knows the generic `EventSink` trait, and `TauriSink` is the one call site that already receives both the `ArenaDto` and the `FeedItemDto` batch each tick and holds the `AppHandle` needed to `emit`. Also, playback completion is now signalled by a **second** IPC event, `announce_done`, carrying a monotonic correlation id — see the VOX-F06 amendment and §10. |
 | **D4** | **UI surface = a global chrome strip** in `.head`, present in all four views: hexagon face · `VOX` + state · last utterance · animated level meter · mute button. Clicking it opens the **Voice Log**. | Mute must be reachable the instant something speaks that the operator did not want spoken. A HUD- or Deck-owned panel cannot be muted from the view they are actually watching. |
 | **D5** | **Persona polish = speaking state + dead-field cleanup.** The VOX face lights on speaking (eye-bloom + rim glow + meter, pure CSS over one asset). **`Persona::voice` is deleted** — D1 makes it permanently unreachable. **`Persona::alt_image` is retained but documented**, and the orphaned `security` entry is resolved (§8). | The announcer gives the roster a voice, so audio and art ship as one coherent feature. `voice` has been declared-and-unread since P3a and D1 forecloses any consumer; carrying it invites a future slice to trip over it. The CSS speaking treatment removes the need for a paired "speaking" art variant entirely. |
 | **D6** | **The announcer's face is a square crop of Albert's booth art**, not a roster persona. Assets: `assets/announcer/vox-source.png` (source), `vox-avatar.png` (330² crop, the strip), `vox-booth.jpg` (full 3:2, the Voice Log backdrop). Served over the existing `persona_image` data-URL mechanism, extended with an announcer key. The strip uses the **brand sigil's hexagon clip**, never the roster's card shape. | The art is literally a broadcast booth full of waveform monitors — the announcer archetype. The hexagon reads as chrome furniture: the operator must never mistake the narrator for a squad member. Reusing `persona_image` closes context-map Q8 with no new asset pathway. |
-| **D7** | **Utterance shape = terse callsign + fact.** `"<Agent name>. <Verb>. <Task title>."` — e.g. `"Coder. Lease expired. Refactor the parser."` Every token maps to one DTO field. **No connective prose, no editorial clause.** The task reference is the **title**, not the id: ids are base36 randoms (`t-a7x9k2`, `util.rs::short_task_id`) and are unintelligible aloud. Titles are truncated for speech (§7). | ~2s of speech: cheapest per ElevenLabs call, lowest latency, trivially auditable. Flavour text ("operator attention required") asserts something no field says — precisely what the honesty doctrine forbids. Speaking an id would be honest but useless; the title is both. |
+| **D7** | **Utterance shape = terse callsign + fact.** `"<Agent name>. <Verb>. <Task title>."` — e.g. `"Coder. Lease expiring."` Every token maps to one DTO field. **No connective prose, no editorial clause.** The task reference is the **title**, not the id: ids are base36 randoms (`t-a7x9k2`, `util.rs::short_task_id`) and are unintelligible aloud. Titles are truncated for speech (§7). | ~2s of speech: cheapest per ElevenLabs call, lowest latency, trivially auditable. Flavour text ("operator attention required") asserts something no field says — precisely what the honesty doctrine forbids. Speaking an id would be honest but useless; the title is both.<br><br>**Amended after execution (2026-07-20):** the original example — `"Coder. Lease expired. Refactor the parser."` — is wrong on two counts and has been replaced above. First, the wording: it was illustrating an *alert* onset, but the `lease` alert fires while time still remains (`dto.rs::LEASE_WARN_MS`) and speaks *"Lease expiring"*; *"Lease expired"* is the wording of the separate `lease_expired` **feed** kind, which fires later. Second, the task clause: in the shipped code `Candidate.task_title` is **always `None`** at every production call site — the only available title source (the roster's cached `AgentCardDto.task`) was found to reliably name the *wrong* task for every spoken kind (the task has already moved off the agent by the time `task_fail`/`lease_expired` is logged; see the VOX-F05 amendment), so attaching it would itself violate the honesty doctrine this row's rationale invokes. Every shipped utterance is therefore the shorter `"<Agent name>. <Verb>."` form; the task-clause code path is implemented and unit-tested but never exercised by a real event. |
 | **D8** | **Version → v0.8.0.** Requirement prefix → **`VOX-`** (F## functional / N## non-functional). | P3a v0.5.0 → P3b v0.6.0 → P3c v0.7.0 → P3d v0.8.0; per-slice prefix like `HUD-`/`DECK-`. |
 | **D9** | **Default unmuted**, with mute persisted GUI-locally in `prefs.json` alongside the hero selection — never in `herd.db`. | An announcer muted by default is an announcer nobody discovers. `prefs.json` is the established GUI-local pathway (`GUI-N03`). |
 | **D10** | **All text always fits its box** — graceful truncation/ellipsis, zero overflow — at 1440×900 and narrower. | Carried from `DECK-D11`; Albert's standing approval condition. |
@@ -97,20 +97,65 @@ Each is testable and traced to a `T-##` in §11.
 - **VOX-F03** — Alert onset keys **shall** be tracked across snapshots: a key is added when its alert first
   appears and **removed when the alert is no longer present**, so a condition that clears and recurs is
   announced again. The onset set **shall** be bounded and reset on workspace change.
+  **Amended after execution (2026-07-20):** "no longer present" is evaluated through a
+  **`VOX_ONSET_HYSTERESIS_MS` (45s) hysteresis** — a key releases only once continuously absent for the
+  full window, not on the first missing tick. Without it, a presence-derived alert (`idle`/`down`) that
+  blips fresh/stale across the ~30s heartbeat boundary would release and re-announce roughly every
+  heartbeat for a perfectly healthy agent. Separately, the **first `observe_snapshot` call since
+  construction or a workspace reset primes the onset set silently** — it adopts whatever is already
+  standing as baseline rather than announcing it, so opening the GUI on an already-troubled workspace
+  doesn't immediately narrate every pre-existing condition as a fresh occurrence. `observe_snapshot`
+  therefore takes an injected `now: Instant` so hysteresis is testable without sleeping.
 - **VOX-F04** — Utterances **shall** be rate-limited by a **global cooldown** (`VOX_COOLDOWN_MS`, default
   2500ms) and **coalesced**: when eligible events arrive while an utterance is in flight or cooling, the
   oldest is spoken and the remainder collapse into a single spoken tail naming the count. Coalescing
   **shall not** silently drop events — every collapsed event still appears in the Voice Log.
+  **Amended after execution (2026-07-20):** coalescing is **not scoped to a single batch**. With a 25ms
+  watcher tick, two eligible events essentially never land in the same batch, so the plan's original
+  per-batch design almost never actually coalesced anything — the `(+N more)` tail was nearly always
+  absent — and worse, a `danger` alert arriving inside the cooldown was suppressed *and* had its onset
+  key latched, so it was never spoken at all. `Announcer::gate` instead maintains a **persistent `pending`
+  queue across calls**, oldest-queued-first: a candidate that misses this call's gate joins the same
+  backlog a candidate from many calls ago may still be waiting in, and the eventual `(+N more)` tail
+  reflects the true backlog depth, not just the current call's batch. The queue is bounded on two
+  independent axes so a long muted/offline/disabled stretch can never replay hours of history once the
+  gate lifts: a hard cap **`VOX_PENDING_CAP` = 50** (oldest evicted first) and a staleness ceiling
+  **`VOX_PENDING_TTL_MS` = 60000ms** (an entry older than this is silently dropped rather than eventually
+  spoken — it was already logged once as a suppressed `Verdict` at the moment it was queued, so nothing is
+  lost from the Voice Log). A genuinely standing condition re-arms on its own via the VOX-F03 onset
+  hysteresis, so nothing important is permanently silenced.
 - **VOX-F05** — The backend **shall** compose the utterance per **D7** from DTO fields only:
   `<AgentCardDto.name>. <verb_of(kind) in sentence case>. <AgentTaskDto.title, truncated>.` The task clause
   **shall** be omitted entirely when the event carries no task. Titles **shall** be truncated to at most
   `VOX_TITLE_WORDS` (default 8) words on a word boundary, with no ellipsis character spoken. Task **ids
   shall never be spoken** (they are base36 randoms). The composed string **shall** be carried on the emitted
   DTO — never assembled in TypeScript.
+  **Amended after execution (2026-07-20):** two corrections against the original design. **(1)** For
+  `task_fail`, the spoken *agent* is **not** `FeedItemDto.agent`. `drover task fail` logs the CALLER (the
+  reviewer who ran the review-gate verb), not the worker whose task failed — the task is already requeued
+  to its live assignee before the event is even logged. The composer instead resolves the agent through a
+  `task_id → assignee` map built from each snapshot's board, which is why `FeedItemDto` gained
+  `task_id: Option<String>` (§10); it **stays silent** if the assignee cannot be resolved, rather than ever
+  speaking the reviewer as the failing party. **(2)** In the shipped code, `Candidate.task_title` is
+  **always `None`** for every allow-listed feed kind and every alert — the only available task-title
+  source (the roster's cached `AgentCardDto.task`) was found to name the *wrong* task in exactly this
+  situation, since a lease/failure event fires only after the task has already moved off the agent, so
+  attaching it would itself be a VOX-N03 violation. The task clause therefore correctly omits per the
+  requirement above, but no live event currently supplies a title to include — every shipped utterance is
+  `"<Agent name>. <Verb>."` only. A real per-event task title needs the task id threaded through `AlertDto`
+  too; tracked as backlog, out of this slice's scope.
 - **VOX-F06** — The backend **shall** speak by invoking the resolved `agent-voice` binary as
   `agent-voice say <text>` with an **argv array**, on a blocking-pool task, and **shall** transition the
   strip SPEAKING → READY when the child exits. A non-zero exit or spawn failure **shall** mark the announcer
   OFFLINE and log the reason, never retry in a loop.
+  **Amended after execution (2026-07-20):** the SPEAKING → READY transition is carried by **two separate
+  IPC events**, not one DTO. `announce` (emitted synchronously when a verdict is decided) carries the
+  initial `speaking` state; a second event, **`announce_done { id, error }`**, is emitted from the
+  blocking-pool task once the child actually exits (or immediately, if no binary could be resolved at
+  all). Because these are emitted from different threads with no ordering guarantee against a newer
+  `announce`, both carry the **same monotonic correlation id** (`Verdict::id` / `AnnounceDto.id`) so the
+  webview can discard a stale `announce_done` from a slower, earlier utterance instead of incorrectly
+  clearing SPEAKING for a newer one. See §10.
 - **VOX-F07** — The strip **shall** expose a **mute toggle**. Muting **shall** take effect immediately
   (an in-flight utterance is not interrupted; no queued or subsequent one is spoken), persist to
   `prefs.json`, and restore on next launch. Default is **unmuted** (D9).
@@ -154,16 +199,45 @@ Each is testable and traced to a `T-##` in §11.
   minute (`VOX_MAX_PER_MIN`, default 12); events beyond it are logged as suppressed, never spoken.
 - **VOX-N10** — **Text fit (D10).** Long agent names, task titles and utterances **shall** truncate with
   ellipsis in the strip and wrap cleanly in the Voice Log; no overflow or clipping at 1440×900 or narrower.
+  **Amended after execution (2026-07-20):** truncation alone was insufficient. At 1440px wide the strip's
+  fixed-width `.txt` block — driven by the `VOX <state>` label's own floor, not the truncated utterance
+  line — pushed `.head`'s floor past the viewport, silently clipped by `body{overflow:hidden}`. The fix is
+  a **narrow-window collapse**, not further truncation: below **1400px** the strip drops its `.txt` block
+  entirely (face, the mute button, and the now-focusable log-opening button remain — the log button is the
+  keyboard/AT path to state and last utterance once the text is hidden); below **1300px** the strip
+  additionally tightens its own internal gap. Both breakpoints are scoped to `.vox` only — no other chrome
+  element is touched (a first attempt that reached into the shared header was reverted on review). Measured
+  through same-origin iframes (jsdom has no `matchMedia`) at seven real viewport widths, 1600 down to 1200;
+  a native-Tauri-window pass was not yet possible in this environment (no bundled `.app`, no `tauri` CLI)
+  and remains outstanding, tracked as backlog. See the CSS comment above
+  `@media (max-width:1400px){ .vox ... }` in `gui/ui/src/theme.css`.
 
 ## 5. Use cases (black-box)
 
-1. **A lease expires while the operator is reading the Deck.** The watcher observes the alert; its
-   `coder-1+lease` key is new; the backend composes `"Coder. Lease expired. Refactor the parser."`, spawns
-   `agent-voice say`, and emits `announce`. The strip — visible on the Deck — lights SPEAKING, shows the
-   line, then settles to READY. The Voice Log records it.
+1. **A lease is about to expire while the operator is reading the Deck.** The watcher observes the alert
+   (kind `lease`, which fires while time still remains — `dto.rs::LEASE_WARN_MS`); its `coder-1+lease` key
+   is new; the backend composes `"Coder. Lease expiring."`, spawns `agent-voice say`, and emits `announce`
+   with a fresh correlation id. The strip — visible on the Deck — lights SPEAKING, shows the line, then
+   settles to READY once the matching `announce_done` arrives. The Voice Log records it.
+
+   **Amended after execution (2026-07-20):** the original walkthrough read *"A lease expires... composes
+   'Coder. Lease expired. Refactor the parser.'"* — wrong on two counts. The alert that actually fires here
+   is `lease` (expir**ing**, with time still left); *"Lease expired"* is the wording of the separate
+   `lease_expired` **feed** kind, which fires later, once the lease has actually lapsed. And no shipped
+   candidate ever carries a task title (see the VOX-F05 amendment), so the task clause never speaks here
+   either — the corrected line above is what the shipped code actually produces.
 2. **The same alert persists.** Every subsequent snapshot still contains `coder-1+lease`. The onset key is
-   already held, so nothing is spoken; the Voice Log shows a suppressed row reading *already announced
-   (onset dedupe)*. When the lease is renewed the key is dropped; if it expires again later, it speaks again.
+   already held, so `observe_snapshot` produces no candidate for it at all — nothing is spoken, and nothing
+   is logged. When the lease is renewed the key is dropped (after `VOX_ONSET_HYSTERESIS_MS` of continuous
+   absence — VOX-F03); if it expires again later, it speaks again.
+
+   **Amended after execution (2026-07-20):** the original walkthrough promised a suppressed Voice Log row
+   reading *already announced (onset dedupe)*, per VOX-F08's suppression-reason vocabulary. The mechanism
+   exists — `Announcer::onset_dedupe_verdicts` constructs exactly that `Verdict`, `Suppress::OnsetDedupe` is
+   fully implemented, and both are unit-tested — but the method is **never called from `main.rs`**; nothing
+   in the shipped `TauriSink`/watcher wiring invokes it. VOX-F08's "onset dedupe" suppression reason is
+   therefore currently unreachable in the running app. VOX-F08 is left as written (it is not weakened here)
+   — this is a real, tracked gap against it; see §13.
 3. **A cascade.** Four eligible events land inside the cooldown. The first is spoken with a `(+3 more)`
    tail; all four appear in the Voice Log, three marked *cooldown coalesced*. The announcer never overlaps
    itself.
@@ -183,20 +257,37 @@ Each is testable and traced to a `T-##` in §11.
 Reads unchanged. The announcer is a **new consumer of the existing snapshot/events pipeline** plus one
 outbound spawn — it introduces no new read path and no DB write.
 
+> **Amended after execution (2026-07-20):** the diagram and bullets below have been corrected in two
+> load-bearing ways from the original design. `watcher.rs` is **unmodified** — the announcer hooks into
+> `TauriSink` (`main.rs`'s existing `EventSink` impl), not into the watcher loop itself. And playback
+> completion is now a **second IPC event** (`announce_done`, correlation-id-matched to `announce`), not an
+> implicit state flip inside one DTO. See the VOX-F06/D3 amendments and §10 for the exact shapes.
+
 ```
         ┌──────────────────────── drover-gui process (observer) ──────────────────────────┐
  READ   │  watcher.rs (RO conn, query_only) ─25ms data_version─▶ Snapshot ─▶ ArenaDto ┐    │
- (in-   │       └─▶ FeedItemDto tail ──────────────── emit "snapshot"/"events" ───────┼─▶  │ webview
- proc)  │                            │                       (unchanged pipeline)     │    │ (4 views)
-        │                            ▼                                                │    │
- VOX    │   announcer.rs  ── eligibility (F02): alert onset set (F03) + kind allow-list│    │
- (new)  │        │            cooldown + coalescing (F04) + per-minute ceiling (N09)   │    │
-        │        ├─▶ compose utterance from DTO fields ONLY (F05/D7, §7)              │    │
-        │        ├─▶ emit "announce" {state, utterance, verb, suppressed_reason} ──────┼─▶  │ VoxStrip
+ (UN-   │       └─▶ FeedItemDto tail ─▶ TauriSink::snapshot()/events() (impl EventSink)│    │ webview
+ TOUCHED│                            │   emit "snapshot"/"events" (unchanged pipeline) ┼─▶  │ (4 views)
+ by VOX)│                            ▼                                                │    │
+        │                                                                              │    │
+ VOX    │   TauriSink (main.rs) calls into announcer.rs on each tick:                  │    │
+ (new)  │        │  eligibility (F02): alert onset set w/ 45s hysteresis (F03)         │    │
+        │        │  + allow-listed feed kinds, `task_fail` resolved to its real        │    │
+        │        │  board assignee, not the event's own `agent` (F05)                  │    │
+        │        ├─▶ gate(): persistent `pending` queue across calls, oldest-first,    │    │
+        │        │   bounded by VOX_PENDING_CAP=50 + VOX_PENDING_TTL_MS=60s (F04),     │    │
+        │        │   plus the per-minute ceiling (N09)                                 │    │
+        │        ├─▶ compose utterance from DTO fields ONLY (F05/D7, §7)               │    │
+        │        ├─▶ emit "announce" {id, state, utterance, verb, suppressed_reason} ──┼─▶  │ VoxStrip
         │        │                                              (display + log only)   │    │ VoiceLog
         │        └─▶ spawn_blocking: `agent-voice say <text>`  (argv array, N07)       │    │
         │                 resolve_bin("agent-voice", …)  (N06: prefs → PATH → ~/.local/bin)│
-        │                 exit ok ─▶ READY   |   err/absent ─▶ OFFLINE + reason (N05)  │    │
+        │                 exit ok ─▶ emit "announce_done" {id, error:None} ─▶ READY     │    │
+        │                 exit err/absent ─▶ emit "announce_done" {id, error} ─▶       │    │
+        │                                          OFFLINE + reason (N05)              │    │
+        │                 (id = the SAME monotonic Verdict::id as the matching         │    │
+        │                  "announce" — a stale done from a slow utterance can't       │    │
+        │                  clear a newer one's SPEAKING state, F06)                    │    │
         │                                                                              │    │
  PREFS  │  invoke("set_announcer_muted", bool) ─▶ prefs.json (GUI-local, D9)           │    │
         └──────────────────────────────────────────────────────────────────────────────────┘
@@ -205,28 +296,33 @@ outbound spawn — it introduces no new read path and no DB write.
              ~/.local/share/agent-voice · ~/.config/agent-voice/.env   (external, untouched)
 ```
 
-- **New backend (`gui/src-tauri`):** `announcer.rs` — the eligibility state machine (onset set, cooldown
-  clock, rolling-minute counter), utterance composition, and the `agent-voice` runner. `main.rs` gains a
-  `set_announcer_muted` command and generalizes `resolve_bin` to take a binary name; `appstate.rs` gains
+- **New backend (`gui/src-tauri`):** `announcer.rs` — the eligibility state machine (onset set + hysteresis,
+  a persistent cooldown/coalescing `pending` queue bounded by `VOX_PENDING_CAP`/`VOX_PENDING_TTL_MS`,
+  rolling-minute counter), utterance composition, and the `agent-voice` runner. `main.rs` gains a
+  `set_announcer_muted` command, an `announcer_status` command, generalizes `resolve_bin` to take a binary
+  name, and adds the `TauriSink` hook plus the `announce_done`/`AnnounceDoneDto` emit; `appstate.rs` gains
   `AppPrefs::announcer_muted` and `agent_voice_path`; `personas.rs` gains the announcer image key.
-  `watcher.rs` gains one call into the announcer per tick. `dto.rs` gains `AnnounceDto`.
+  **`watcher.rs` is unmodified** (see amendment above). `dto.rs` gains `AnnounceDto` (with a monotonic
+  `id`) and `FeedItemDto` gains `task_id: Option<String>` (needed to resolve `task_fail`'s real assignee —
+  VOX-F05 amendment).
 - **drover crate:** `src/personas.rs` — remove `Persona::voice` (F10) and resolve the `security` entry (§8).
 - **Frontend (`gui/ui`):** `components/VoxStrip.tsx` + `components/VoiceLog.tsx`; additive `api.ts`
-  listener + wrapper; additive store slice (`announcer` state, log ring buffer, muted). `TopNav.tsx` mounts
-  the strip. No component composes utterance text (N03).
+  listener + wrapper (now for both `announce` and `announce_done`); additive store slice (`announcer`
+  state, log ring buffer, muted, in-flight correlation id). `TopNav.tsx` mounts the strip. No component
+  composes utterance text (N03).
 
 ## 7. Data mapping — honest derivations
 
 | Spoken / displayed token | Source |
 |---|---|
-| Callsign (`"Coder"`) | `AgentCardDto.name` — the same name the roster renders |
-| Verb (`"Lease expired"`) | `verb_of(kind)` in `dto.rs` — the **same map** the chronicle renders, lower-cased to sentence case for speech |
-| Task clause (`"Refactor the parser"`) | `AgentTaskDto.title` of the actor's active task, truncated to `VOX_TITLE_WORDS` on a word boundary; omitted when there is no task. The **id is never spoken** (base36 random, unintelligible aloud) though the Voice Log may display it |
+| Callsign (`"Coder"`) | `AgentCardDto.name` — the same name the roster renders. **Amended after execution:** for `task_fail` specifically, the callsign is resolved via a `task_id → assignee` map built from the board (`FeedItemDto.task_id` → `TaskNodeDto.assignee`), not from the event's own `agent` field (the reviewer who called `drover task fail` — VOX-F05). **Known limitation (Albert-accepted, Phase B):** `AgentCardDto.name` resolves per **role**, not per agent instance, so two agents sharing a role (the default teams' two `worker`s) share one spoken callsign — speech stays WYSIWYG with the roster cards, which have the same limitation; the real fix is per-instance personas, tracked as backlog |
+| Verb (`"Lease expired"`) | `verb_of(kind)` in `dto.rs` — the **same map** the chronicle renders, lower-cased to sentence case for speech. **Amended after execution:** the two lease-related kinds resolve to different wording from the same map family — the `lease` **alert** (fires with time still left) speaks *"Lease expiring"*; the `lease_expired` **feed** kind (fires once the lease has actually lapsed) speaks *"Lease expired"* |
+| Task clause (`"Refactor the parser"`) | `AgentTaskDto.title` of the actor's active task, truncated to `VOX_TITLE_WORDS` on a word boundary; omitted when there is no task. The **id is never spoken** (base36 random, unintelligible aloud) though the Voice Log may display it. **Amended after execution:** in the shipped code this clause is **never populated** — `Candidate.task_title` is hardcoded `None` at every production call site. The roster's cached `AgentCardDto.task` (the only title source that exists today) was found to reliably name the wrong task for every spoken kind, since the task has already moved off the agent by the time the event is logged, so using it would itself violate honesty. Every shipped utterance is therefore the shorter `<Agent name>. <Verb>.` form; the composer's task-clause code path is implemented and unit-tested but never exercised by a real event |
 | Alert utterance | `AlertDto.severity` selects the log's severity stripe only — it is **not** spoken as a word |
 | Objective-complete utterance | `ObjectiveDto.done == total && total > 0` edge; agent = the orchestrator from the roster |
-| Onset key | `AlertDto.agent + ":" + AlertDto.kind` — synthetic, because `AlertDto` has no id (F03) |
+| Onset key | `AlertDto.agent + ":" + AlertDto.kind` — synthetic, because `AlertDto` has no id (F03). **Amended after execution:** release of a held key is gated by `VOX_ONSET_HYSTERESIS_MS` (45s of continuous absence), not the first missing tick — see the VOX-F03 amendment |
 | Strip state | announcer state machine (F01), not inferred client-side |
-| Suppressed reason | the branch that rejected the event (F08) — a real cause, never a generic "skipped" |
+| Suppressed reason | the branch that rejected the event (F08) — a real cause, never a generic "skipped". **Note:** the `onset dedupe` reason is implemented and tested but not currently reachable from the live pipeline — see the §5 Use Case 2 amendment |
 | Announcer face / booth art | `assets/announcer/*` via `persona_image` (D6) |
 
 **Not derivable, therefore not spoken:** urgency adjectives, counts the DTO does not carry, elapsed-time
@@ -261,8 +357,8 @@ prose beyond the DTO's own `ago` strings, and any assessment of severity beyond 
 | `agent-voice status` reports `enabled=false` | Strip OFFLINE with reason *agent-voice disabled*; drover never flips it (§8) |
 | `agent-voice say` exits non-zero (no network, API error, quota) | Utterance marked suppressed with the exit reason; announcer marks OFFLINE; re-probes on the next eligible event, not on a timer |
 | Synthesis slower than the cooldown | Coalescing (F04) holds the queue; the strip stays SPEAKING until the child exits — the state is driven by process exit, not a fixed timer |
-| Watcher goes stale / workspace closed | Onset set and queue reset (F03); no utterance survives a workspace change |
-| Event storm | Cooldown + coalescing + the per-minute ceiling (N09) bound both audio and spend; everything is still logged |
+| Watcher goes stale / workspace closed | Onset set, roster caches and the `pending` queue reset (F03). **Amended after execution:** `Announcer::reset()` deliberately does **not** clear `availability`/`voice_bin`/`muted`, the rolling-minute ceiling, or the in-flight `speaking` guard — those are process/spend-control state, not per-workspace state, and a child `agent-voice say` from the OLD workspace, if still actually running, is never killed on a workspace swap. `speaking` surviving the reset is what stops a fresh utterance for the NEW workspace from overlapping that still-playing audio; it is not accurate to say "no utterance survives a workspace change" |
+| Event storm | Cooldown + coalescing + the per-minute ceiling (N09) bound both audio and spend; everything is still logged. **Amended after execution:** the backlog behind coalescing is additionally bounded by `VOX_PENDING_CAP` (50, oldest evicted) and `VOX_PENDING_TTL_MS` (60s) so a long muted/offline/disabled stretch can never replay hours of history once the gate lifts — see VOX-F04 |
 | `prefs.json` unwritable | Mute applies for the session and fails silently to persist — never blocks the toggle |
 | Missing announcer asset | Styled empty chip; strip otherwise fully functional (F09) |
 | Pre-existing `personas.yml` carrying `voice:` | Key ignored on deserialize, not an error (F10) |
@@ -274,10 +370,20 @@ prose beyond the DTO's own `ago` strings, and any assessment of severity beyond 
 - `announcer_status() -> AnnouncerStatus { available: bool, reason: Option<String>, muted: bool }` —
   resolves the binary and reads `agent-voice status`; called on mount and after a failure.
 
-**New IPC event:** `announce` carrying `AnnounceDto { state, utterance, verb, agent, severity,
-suppressed_reason: Option<String>, ts }`.
+**New IPC events (two, not one — amended after execution, 2026-07-20; see the VOX-F06/D3 amendments):**
+- `announce` carrying `AnnounceDto { id: u64, state, utterance, verb, agent, severity,
+  suppressed_reason: Option<String>, ts }` — `id` is a monotonic correlation id
+  (`announcer::Verdict::id`), added because `announce` and its completion are emitted from different
+  threads with no ordering guarantee (below).
+- `announce_done` carrying `AnnounceDoneDto { id: u64, error: Option<String> }` — emitted from the
+  blocking-pool task once the `agent-voice say` child actually exits, or immediately if no binary could be
+  resolved at all. The webview uses `id` to discard a stale `announce_done` from an earlier, slower
+  utterance rather than incorrectly clearing SPEAKING for a newer one.
 
-**Extended:** `persona_image(class)` accepts the announcer key (D6).
+**Extended:** `persona_image(class)` accepts the announcer key (D6). `FeedItemDto` gains
+`task_id: Option<String>` (amended after execution — needed to resolve `task_fail`'s real assignee, see
+the VOX-F05 amendment), mirrored in TypeScript as `FeedItem.task_id`. Both are additive and
+backward-compatible.
 
 **No new drover CLI verbs.** P3d adds nothing to the drover binary's surface; the only crate change is the
 removal of `Persona::voice` (F10) and the persona-key invariant test (§8).
@@ -291,12 +397,12 @@ gate = `./gate.sh` (cargo test + clippy `-D warnings` + fmt + Vitest + `vite bui
 
 | Test | Kind | Covers |
 |---|---|---|
-| T-01 alert onset: a new `agent+kind` is eligible; the same key on the next snapshot is **not**; the key is dropped when the alert clears and re-fires on recurrence | unit (rust) | VOX-F02, F03, D2 |
+| T-01 alert onset: a new `agent+kind` is eligible; the same key on the next snapshot is **not**; the key is dropped when the alert clears and re-fires on recurrence (amended: only after `VOX_ONSET_HYSTERESIS_MS` of continuous absence; the first observation since construction/reset primes silently) | unit (rust) | VOX-F02, F03, D2 |
 | T-02 feed allow-list: `task_fail`/`lease_expired`/`loop_break` eligible; `task_claim`/`send`/`nudge`/`agent_join`/`task_review`/heartbeat rejected | unit (rust) | VOX-F02, D2 |
 | T-03 objective-complete fires once on the `done==total` edge (and not when `total==0`, nor repeatedly) | unit (rust) | VOX-F02 |
-| T-04 cooldown + coalescing: N events inside the window produce **one** utterance with a `(+N-1)` tail and **N** log rows, none dropped | unit (rust) | VOX-F04, F08 |
+| T-04 cooldown + coalescing: N events inside the window produce **one** utterance with a `(+N-1)` tail and **N** log rows, none dropped (amended: coalescing is over the persistent `pending` queue across calls, not one batch; also covers `VOX_PENDING_CAP`/`VOX_PENDING_TTL_MS` eviction) | unit (rust) | VOX-F04, F08 |
 | T-05 per-minute ceiling suppresses beyond `VOX_MAX_PER_MIN` and logs the reason | unit (rust) | VOX-N09 |
-| T-06 utterance composition matches D7 exactly for each allow-listed kind; task clause omitted when absent; long titles truncate on a word boundary at `VOX_TITLE_WORDS`; **the task id is never spoken**; **verb comes from `verb_of`, not a second map** | unit (rust) | VOX-F05, N03, D7 |
+| T-06 utterance composition matches D7 exactly for each allow-listed kind; task clause omitted when absent; long titles truncate on a word boundary at `VOX_TITLE_WORDS`; **the task id is never spoken**; **verb comes from `verb_of`, not a second map** (amended: also pins that no production call site ever supplies a task title, and that `task_fail`'s agent is resolved via the board assignee, not the event's own `agent`) | unit (rust) | VOX-F05, N03, D7 |
 | T-07 `resolve_bin` generalized by name: configured → PATH → `$HOME/.local/bin` → typed error; `drover` resolution unchanged (regression) | unit (rust) | VOX-N06 |
 | T-08 the runner spawns an argv array and its allow-list accepts `say` only — rejects `scanner`/`switch`/`enable`/`disable`; no argument carries a credential | unit (rust) | VOX-N04, N07, §8 |
 | T-09 spawn failure / non-zero exit → OFFLINE + reason, suppressed log row, **no retry loop** | unit (rust) | VOX-F06, N05 |
@@ -321,24 +427,37 @@ gate = `./gate.sh` (cargo test + clippy `-D warnings` + fmt + Vitest + `vite bui
   "no consumer" doc note; add the persona-key/role invariant test; document the `security` placeholder.
 
 **gui/src-tauri (additive):**
-- `src/announcer.rs` — **new.** `Announcer` state (onset `HashSet`, cooldown `Instant`, rolling-minute
-  counter, muted flag, availability), `eligible(snapshot, feed_batch) -> Vec<Utterance>`, `compose(...)`,
-  `speak(...)` (blocking-pool spawn), and the suppression-reason enum.
+- `src/announcer.rs` — **new.** `Announcer` state (onset `HashSet` + hysteresis `HashMap`, a persistent
+  `pending: VecDeque` bounded by `VOX_PENDING_CAP`/`VOX_PENDING_TTL_MS`, rolling-minute counter, muted flag,
+  availability, a monotonic `Verdict::id` counter), `observe_snapshot(...)`/`observe_events(...)`,
+  `compose(...)`, `gate(...)` (the coalescing/cooldown/mute/rate-ceiling state machine), and the
+  suppression-reason enum. The `agent-voice` spawn itself (`speak_blocking`) lives in `main.rs`, not here.
 - `src/main.rs` — generalize `resolve_bin(name, configured, path_var)` (plus a `$HOME/.local/bin` tier),
-  add `set_announcer_muted` + `announcer_status`, register in `invoke_handler`.
+  add `set_announcer_muted` + `announcer_status`, add `TauriSink` (the `EventSink` impl that hooks the
+  announcer — **amended after execution:** this replaces the original plan of hooking `watcher.rs`
+  directly, see below), the `gate_and_resolve` helper, `speak_blocking`/`finish_speech`, and the
+  `announce`/`announce_done` emits; register the two commands in `invoke_handler`.
 - `src/appstate.rs` — `AppPrefs { announcer_muted: bool, agent_voice_path: Option<String> }` (both
   `#[serde(default)]`).
-- `src/watcher.rs` — one call into the announcer per tick, after the DTO is built; emits `announce`.
-- `src/dto.rs` — `AnnounceDto`; `verb_of` gains a sentence-case accessor for speech (one map, not two).
+- `src/watcher.rs` — **amended after execution: unmodified.** The plan called for "one call into the
+  announcer per tick" here; instead the hook lives in `TauriSink` (`main.rs`), the concrete `EventSink`
+  implementation `watcher.rs` already calls through its existing trait boundary. `watcher.rs` stays fully
+  decoupled and untouched — see §6.
+- `src/dto.rs` — `AnnounceDto` (with a monotonic `id: u64`); `FeedItemDto` gains `task_id: Option<String>`
+  (amended after execution, needed for `task_fail`'s assignee resolution); `verb_of` gains a sentence-case
+  accessor for speech (one map, not two).
 - `src/personas.rs` — announcer image key for `persona_image`.
 
 **gui/ui (additive):**
 - `src/components/VoxStrip.tsx`, `src/components/VoiceLog.tsx`.
-- `src/store.ts` — announcer slice (state, last utterance, log ring buffer, muted). No derivation.
-- `src/api.ts` — `listen<AnnounceDto>("announce")`, `setAnnouncerMuted`, `announcerStatus`.
-- `src/types.ts` — `AnnounceDto`, `AnnouncerStatus` mirrors.
+- `src/store.ts` — announcer slice (state, last utterance, log ring buffer, muted, in-flight correlation id
+  — amended after execution to track `announce`/`announce_done` pairing). No derivation.
+- `src/api.ts` — `listen<Announce>("announce")`, `listen("announce_done")` (amended after execution — a
+  second listener), `setAnnouncerMuted`, `announcerStatus`.
+- `src/types.ts` — `Announce`, `AnnouncerStatus` mirrors (`Announce` amended to carry `id`).
 - `src/components/TopNav.tsx` — mount `<VoxStrip />`; `src/theme.css` — the `.vox` block ported from
-  `gui/design/vox-strip.html`.
+  `gui/design/vox-strip.html`, plus narrow-window collapse media queries added after execution (VOX-N10
+  amendment).
 
 **assets:**
 - `assets/announcer/{vox-source.png, vox-avatar.png, vox-booth.jpg}` — the only new binaries (N04).
@@ -365,3 +484,24 @@ gate = `./gate.sh` (cargo test + clippy `-D warnings` + fmt + Vitest + `vite bui
 - **`security` persona stays orphaned.** P3d pins the inconsistency with a test and a comment rather than
   resolving it, because promoting a role is a drover-crate decision. If P4 adds the role, the placeholder
   becomes live with no GUI change.
+
+**Added after execution (2026-07-20) — real gaps surfaced by implementation, not present in the original
+design:**
+
+- **No shipped utterance ever includes a task title.** `Candidate.task_title` is hardcoded `None` at every
+  production call site (see the VOX-F05/D7 amendments) because the only available title source names the
+  wrong task for every spoken kind. A real fix needs the task id threaded through `AlertDto` as well as
+  `FeedItemDto` (which already gained it), so alert-derived candidates can resolve a title too. Backlog.
+- **VOX-F08's "onset dedupe" Voice Log row is currently unreachable.** `Announcer::onset_dedupe_verdicts`
+  and `Suppress::OnsetDedupe` are fully implemented and unit-tested, but nothing in `main.rs`'s `TauriSink`
+  wiring calls the method, so a persisting alert produces no suppressed row at all (see the §5 Use Case 2
+  amendment). This is a real requirement gap, left as-is rather than weakened; wiring it is a small,
+  well-scoped follow-up (call `onset_dedupe_verdicts` before `observe_snapshot` each tick and emit the
+  resulting verdicts the same way `gate`'s are).
+- **Shared per-role callsigns (Albert-accepted, Phase B).** `AgentCardDto.name` resolves per role, so the
+  default teams' two `worker` agents share one spoken callsign — see the §7 Callsign row. The real fix is
+  per-instance personas in `personas.rs`/`teams.rs`, out of this slice's scope.
+- **VOX-N10's narrow-window fix is unverified in the native Tauri window.** Measured through same-origin
+  iframes at seven real viewport widths (jsdom has no `matchMedia`); a native pass was not possible in this
+  environment (`cargo run` yields a bare binary, no bundled `.app`; the `tauri` CLI is absent). Low risk for
+  a `max-width` media query over flexbox, but not zero — outstanding, tracked as backlog.
