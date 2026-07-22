@@ -436,6 +436,68 @@ impl Store {
             .unwrap_or_else(|| "create".to_string()))
     }
 
+    // --- gates (DISP-F06) ---
+
+    /// Set the dispatch-gate marker for `task_id` — `meta[gate:<id>]` ∈
+    /// {required, approved, held}. `required` is written silently (the
+    /// orchestrator's `--gate` at create); a transition INTO `approved`/`held`
+    /// logs the matching operator-audit event, and ONLY a real transition does
+    /// — a re-approve of an already-approved gate is a no-op, keeping the verb
+    /// idempotent and the chronicle honest.
+    pub fn set_gate(&self, task_id: &str, state: &str) -> Result<()> {
+        let key = format!("gate:{task_id}");
+        if self.get_meta(&key)?.as_deref() == Some(state) {
+            return Ok(());
+        }
+        self.set_meta(&key, state)?;
+        match state {
+            "approved" => {
+                self.log_event("gate_approved", None, Some(task_id), None)?;
+            }
+            "held" => {
+                self.log_event("gate_held", None, Some(task_id), None)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The gate state for `task_id`, or `None` if it was never flagged.
+    pub fn gate_state(&self, task_id: &str) -> Result<Option<String>> {
+        self.get_meta(&format!("gate:{task_id}"))
+    }
+
+    /// Still-`required` gates, priority-then-age ordered — the operator's
+    /// "needs me" surface for `drover inbox` and `drover dispatch status`.
+    /// Scans the `meta` gate markers and re-reads each live task through
+    /// `get_task` (so the read composes the `target_role` projection); a marker
+    /// whose task was cancelled/cleaned is silently skipped.
+    pub fn pending_gates(&self) -> Result<Vec<TaskRecord>> {
+        let ids: Vec<String> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT key FROM meta WHERE key LIKE 'gate:%' AND value = 'required'")?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        let mut tasks = Vec::new();
+        for key in ids {
+            let task_id = key.strip_prefix("gate:").unwrap_or(&key);
+            if let Some(t) = self.get_task(task_id)? {
+                tasks.push(t);
+            }
+        }
+        tasks.sort_by(|a, b| {
+            b.priority
+                .cmp(&a.priority)
+                .then_with(|| a.created_at.cmp(&b.created_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(tasks)
+    }
+
     // --- events ---
 
     pub fn log_event(
@@ -460,6 +522,22 @@ impl Store {
             "SELECT detail FROM events WHERE kind = ?1 AND agent = ?2 ORDER BY id DESC LIMIT 1",
         )?;
         let mut rows = stmt.query(params![kind, agent])?;
+        match rows.next()? {
+            Some(row) => Ok(row.get(0)?),
+            None => Ok(None),
+        }
+    }
+
+    /// The task-keyed twin of `last_event_detail`: the latest `detail` logged
+    /// for `kind` on `task_id`. The `gate_pending` (DISP-F06) and
+    /// `dispatch_strand` (DISP-F08) "surface once" latches key on the task,
+    /// because a pooled task has no `agent` for the agent-keyed
+    /// `last_event_detail` to match on.
+    pub fn last_event_detail_for_task(&self, kind: &str, task_id: &str) -> Result<Option<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT detail FROM events WHERE kind = ?1 AND task_id = ?2 ORDER BY id DESC LIMIT 1",
+        )?;
+        let mut rows = stmt.query(params![kind, task_id])?;
         match rows.next()? {
             Some(row) => Ok(row.get(0)?),
             None => Ok(None),
@@ -3379,6 +3457,135 @@ mod dispatch_reclaim_tests {
             s.dispatch_attempts(&id).unwrap(),
             0,
             "a no-op reclaim must not bump the poison-park counter"
+        );
+    }
+}
+
+#[cfg(test)]
+mod store_dispatch_gate_tests {
+    use super::*;
+
+    fn gate_env() -> Store {
+        let dir = std::env::temp_dir().join(format!("drover-gate-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = Store::open(&dir.join("herd.db")).unwrap();
+        s.register_agent_unique("orchestrator", Some("orchestrator"), None, None)
+            .unwrap();
+        s.register_agent_unique("w1", Some("worker"), None, None)
+            .unwrap();
+        s
+    }
+
+    fn kind_count(s: &Store, kind: &str) -> usize {
+        s.recent_events(1000)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == kind)
+            .count()
+    }
+
+    #[test]
+    fn required_is_silent_then_approve_emits_exactly_once() {
+        let s = gate_env();
+        let t = s
+            .create_task("orchestrator", "w1", "deploy", "b", 1)
+            .unwrap();
+
+        // `required` (the `--gate` create flag) is set with NO audit event.
+        s.set_gate(&t, "required").unwrap();
+        assert_eq!(s.gate_state(&t).unwrap().as_deref(), Some("required"));
+        assert_eq!(kind_count(&s, "gate_approved"), 0);
+        assert_eq!(kind_count(&s, "gate_held"), 0);
+
+        // approve → state flips and exactly one gate_approved lands.
+        s.set_gate(&t, "approved").unwrap();
+        assert_eq!(s.gate_state(&t).unwrap().as_deref(), Some("approved"));
+        assert_eq!(kind_count(&s, "gate_approved"), 1);
+
+        // idempotent re-approve: no transition ⇒ no second event.
+        s.set_gate(&t, "approved").unwrap();
+        assert_eq!(s.gate_state(&t).unwrap().as_deref(), Some("approved"));
+        assert_eq!(
+            kind_count(&s, "gate_approved"),
+            1,
+            "re-approve must not re-emit"
+        );
+    }
+
+    #[test]
+    fn hold_sets_held_and_emits_gate_held() {
+        let s = gate_env();
+        let t = s
+            .create_task("orchestrator", "w1", "deploy", "b", 1)
+            .unwrap();
+        s.set_gate(&t, "required").unwrap();
+        s.set_gate(&t, "held").unwrap();
+        assert_eq!(s.gate_state(&t).unwrap().as_deref(), Some("held"));
+        assert_eq!(kind_count(&s, "gate_held"), 1);
+    }
+
+    #[test]
+    fn pending_gates_lists_only_required_tasks() {
+        let s = gate_env();
+        let a = s
+            .create_task("orchestrator", "w1", "gated", "b", 1)
+            .unwrap();
+        let b = s
+            .create_task("orchestrator", "w1", "cleared", "b", 1)
+            .unwrap();
+        let c = s
+            .create_task("orchestrator", "w1", "ungated", "b", 1)
+            .unwrap();
+        s.set_gate(&a, "required").unwrap();
+        s.set_gate(&b, "required").unwrap();
+        s.set_gate(&b, "approved").unwrap(); // no longer pending
+                                             // c is never flagged.
+        let pending: Vec<String> = s
+            .pending_gates()
+            .unwrap()
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(pending, vec![a.clone()], "only the still-required gate");
+        assert!(!pending.contains(&b), "approved gate is not pending");
+        assert!(!pending.contains(&c), "ungated task is not pending");
+    }
+
+    #[test]
+    fn last_event_detail_for_task_keys_on_kind_and_task() {
+        let s = gate_env();
+        // Same kind, two tasks → each keeps its own newest detail.
+        s.log_event("dispatch_strand", None, Some("t-aaa"), Some("first-a"))
+            .unwrap();
+        s.log_event("dispatch_strand", None, Some("t-bbb"), Some("for-b"))
+            .unwrap();
+        s.log_event("dispatch_strand", None, Some("t-aaa"), Some("second-a"))
+            .unwrap();
+        assert_eq!(
+            s.last_event_detail_for_task("dispatch_strand", "t-aaa")
+                .unwrap()
+                .as_deref(),
+            Some("second-a"),
+            "newest detail for this task wins"
+        );
+        assert_eq!(
+            s.last_event_detail_for_task("dispatch_strand", "t-bbb")
+                .unwrap()
+                .as_deref(),
+            Some("for-b"),
+            "the other task is unaffected by t-aaa's events"
+        );
+        // Kind-scoped: a different kind on the same task matches nothing.
+        assert_eq!(
+            s.last_event_detail_for_task("gate_pending", "t-aaa")
+                .unwrap(),
+            None
+        );
+        // Unknown task → None.
+        assert_eq!(
+            s.last_event_detail_for_task("dispatch_strand", "t-zzz")
+                .unwrap(),
+            None
         );
     }
 }

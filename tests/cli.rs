@@ -3054,3 +3054,81 @@ fn task_create_role_and_to_are_mutually_exclusive_and_role_is_validated() {
         .failure()
         .stderr(predicate::str::contains("unknown role 'wizard'"));
 }
+
+#[test]
+fn gate_flag_marks_task_and_inbox_surfaces_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "manager", "manager");
+    join(tmp.path(), "worker-1", "worker");
+
+    // `--gate` at create flags the task; the operator inbox lists it.
+    let out = drover(tmp.path())
+        .args([
+            "task", "create", "manager", "--role", "coder", "--title", "deploy", "--gate",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "create failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let task_id = stdout
+        .split_whitespace()
+        .find(|w| w.starts_with("t-"))
+        .expect("task id in output")
+        .to_string();
+
+    let inbox = drover(tmp.path()).args(["inbox"]).output().unwrap();
+    let text = String::from_utf8_lossy(&inbox.stdout).to_string();
+    assert!(text.contains("GATES PENDING"), "no gates section: {text}");
+    assert!(text.contains(&task_id), "gate task id missing: {text}");
+
+    // Approving clears it from the pending surface.
+    drover(tmp.path())
+        .args(["gate", "approve", &task_id])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Gate approved"));
+    let inbox = drover(tmp.path()).args(["inbox"]).output().unwrap();
+    let text = String::from_utf8_lossy(&inbox.stdout).to_string();
+    assert!(
+        !text.contains("GATES PENDING"),
+        "gate still pending after approve: {text}"
+    );
+}
+
+#[test]
+fn gate_hold_withholds_until_reapproved() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "manager", "manager");
+    join(tmp.path(), "worker-1", "worker");
+
+    let out = drover(tmp.path())
+        .args([
+            "task", "create", "manager", "--role", "coder", "--title", "deploy", "--gate",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let task_id = stdout
+        .split_whitespace()
+        .find(|w| w.starts_with("t-"))
+        .expect("task id in output")
+        .to_string();
+
+    drover(tmp.path())
+        .args(["gate", "hold", &task_id])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Gate held"));
+
+    // `held` ≠ `required`, so it drops off the pending-gate inbox surface.
+    let inbox = drover(tmp.path()).args(["inbox"]).output().unwrap();
+    let text = String::from_utf8_lossy(&inbox.stdout).to_string();
+    assert!(!text.contains(&task_id), "held gate still shown: {text}");
+}

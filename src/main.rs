@@ -122,6 +122,9 @@ enum Command {
         #[command(subcommand)]
         cmd: BacklogCommand,
     },
+    /// Approve or hold a dispatch gate (gated mode)
+    #[command(subcommand)]
+    Gate(GateCommand),
     /// Set a goal the orchestrator must fully roadmap as tasks BEFORE dispatching (then runs to completion).
     Plan { goal: Vec<String> },
     /// Set a goal the orchestrator decomposes and dispatches as it goes.
@@ -357,6 +360,14 @@ enum BacklogCommand {
 }
 
 #[derive(Subcommand)]
+enum GateCommand {
+    /// Approve a gated task so dispatch resumes on the next tick
+    Approve { task_id: String },
+    /// Withhold a gated task until it is re-approved
+    Hold { task_id: String },
+}
+
+#[derive(Subcommand)]
 enum LoadoutCommand {
     /// List all classes with a one-line loadout summary
     List,
@@ -505,6 +516,7 @@ fn main() -> Result<()> {
         Command::Task(task) => cmd_task(task),
         Command::Goal(goal) => cmd_goal(goal),
         Command::Backlog { cmd } => cmd_backlog(cmd),
+        Command::Gate(gate) => cmd_gate(gate),
         Command::Plan { goal } => cmd_goal_mode(&goal.join(" "), "plan"),
         Command::Create { goal } => cmd_goal_mode(&goal.join(" "), "create"),
         Command::Prompt { text } => cmd_prompt(&text.join(" ")),
@@ -1368,11 +1380,11 @@ fn cmd_task(task: TaskCommand) -> Result<()> {
                         priority,
                         &after,
                     )?;
-                    // `required` is set silently at create (no event) — identical
-                    // to Task 7's `set_gate(id, "required")`; the approve/hold
-                    // verbs and the `gate_pending` emission land there (DISP-F06).
+                    // `required` is set silently at create (no event) — routed
+                    // through `set_gate`; the approve/hold verbs and the
+                    // `gate_pending` emission land there (DISP-F06).
                     if gate {
-                        store.set_meta(&format!("gate:{task_id}"), "required")?;
+                        store.set_gate(&task_id, "required")?;
                     }
                     let after_note = if after.is_empty() {
                         String::new()
@@ -2541,6 +2553,24 @@ fn active_item_pointer(workspace: &Path, store: &Store) -> ItemPointer {
     }
 }
 
+/// Approve or hold a gated pooled task (DISP-F06).
+fn cmd_gate(cmd: GateCommand) -> Result<()> {
+    let workspace = drover::find_workspace()?;
+    let store = drover::open_store(&workspace)?;
+    match cmd {
+        GateCommand::Approve { task_id } => {
+            store.set_gate(&task_id, "approved")?;
+            println!("Gate approved for {task_id} — dispatches on the next tick.");
+            Ok(())
+        }
+        GateCommand::Hold { task_id } => {
+            store.set_gate(&task_id, "held")?;
+            println!("Gate held for {task_id} — withheld until re-approved.");
+            Ok(())
+        }
+    }
+}
+
 /// The operator's inbox: unanswered questions from the herd, oldest first.
 fn cmd_inbox(json: bool) -> Result<()> {
     let workspace = drover::find_workspace()?;
@@ -2548,26 +2578,39 @@ fn cmd_inbox(json: bool) -> Result<()> {
     let questions = store.questions_for_supervisor()?;
     if json {
         // JSONL, one object per line — the `task list --json` convention.
+        // Gates are a human-readable surface only; the JSON stays questions-only.
         for question in &questions {
             println!("{}", serde_json::to_string(question)?);
         }
         return Ok(());
     }
-    if questions.is_empty() {
+    let gates = store.pending_gates()?;
+    if questions.is_empty() && gates.is_empty() {
         println!("No open questions.");
         return Ok(());
     }
     let now = now_ms();
-    println!("OPEN QUESTIONS  (answer: drover reply <id> \"<text>\")");
-    for question in &questions {
-        println!(
-            "\n  #{} from {} ({} ago)",
-            question.id,
-            question.from_agent,
-            fmt_ago(question.created_at, now)
-        );
-        for line in question.content.lines() {
-            println!("    {line}");
+    if !questions.is_empty() {
+        println!("OPEN QUESTIONS  (answer: drover reply <id> \"<text>\")");
+        for question in &questions {
+            println!(
+                "\n  #{} from {} ({} ago)",
+                question.id,
+                question.from_agent,
+                fmt_ago(question.created_at, now)
+            );
+            for line in question.content.lines() {
+                println!("    {line}");
+            }
+        }
+    }
+    if !gates.is_empty() {
+        if !questions.is_empty() {
+            println!();
+        }
+        println!("GATES PENDING  (approve: drover gate approve <id>)");
+        for gate in &gates {
+            println!("\n  {}  {}", gate.id, gate.title);
         }
     }
     Ok(())
