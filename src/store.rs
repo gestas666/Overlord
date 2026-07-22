@@ -1041,10 +1041,36 @@ impl Store {
         body: &str,
         priority: i64,
     ) -> Result<String> {
+        self.create_task_with_deps(created_by, assigned_to, title, body, priority, &[])
+    }
+
+    pub fn create_task_with_deps(
+        &self,
+        created_by: &str,
+        assigned_to: &str,
+        title: &str,
+        body: &str,
+        priority: i64,
+        deps: &[String],
+    ) -> Result<String> {
         self.require_active_agent(created_by)?;
         self.require_active_agent(assigned_to)?;
         let now = now_ms();
         let tx = ImmediateTx::begin(&self.conn)?;
+        // Validate every prerequisite exists BEFORE inserting anything, under the
+        // write lock, so a bad `--after` leaves the store byte-for-byte unchanged.
+        // A brand-new task has no dependents, so no `--after` can form a cycle
+        // (spec locked decision 6) — nothing to check for that here.
+        for dep in deps {
+            let exists: bool = self
+                .conn
+                .query_row("SELECT 1 FROM tasks WHERE id = ?1", [dep], |_| Ok(true))
+                .optional()?
+                .unwrap_or(false);
+            if !exists {
+                bail!("no task with id {dep} to depend on (--after)");
+            }
+        }
         // Short ids can collide; regenerate instead of surfacing a raw
         // UNIQUE-constraint error to an agent mid-loop.
         let mut task_id = short_task_id();
@@ -1064,6 +1090,12 @@ impl Store {
         }
         if inserted == 0 {
             bail!("could not allocate a unique task id");
+        }
+        for dep in deps {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO task_deps (task_id, depends_on_id) VALUES (?1, ?2)",
+                params![task_id, dep],
+            )?;
         }
         self.conn.execute(
             "INSERT INTO messages (from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to)
@@ -1702,6 +1734,30 @@ mod task_dep_tests {
             .query_row("SELECT COUNT(*) FROM task_deps", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn create_with_after_records_edges_both_ways() {
+        let s = dep_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        let bdeps = vec![a.clone()];
+        let bid = s
+            .create_task_with_deps("orchestrator", "w2", "b", "b", 1, &bdeps)
+            .unwrap();
+        assert_eq!(s.task_deps(&bid).unwrap(), vec![a.clone()]);
+        assert_eq!(s.task_dependents(&a).unwrap(), vec![bid.clone()]);
+    }
+
+    #[test]
+    fn create_with_unknown_after_is_refused() {
+        let s = dep_env();
+        let err = s
+            .create_task_with_deps("orchestrator", "w1", "b", "b", 1, &["t-nope00".to_string()])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("t-nope00"), "must name the missing dep: {err}");
+        // Nothing was created (validation precedes insert).
+        assert_eq!(s.list_tasks(None, None).unwrap().len(), 0);
     }
 }
 
