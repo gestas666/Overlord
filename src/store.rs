@@ -763,6 +763,30 @@ impl Store {
         Ok(agents)
     }
 
+    /// Agents eligible for an auto-assignment (DISP-F04): `active`, *fresh*
+    /// (`now − last_seen < stale_after_ms`, the exact inverse of `stale_agents`),
+    /// and owning **zero** tasks in `queued`/`claimed`. A task in `review` has
+    /// left the worker's hands, so a review-holding agent is still idle (WIP=1;
+    /// spec decision 7). Role is *not* filtered here — `pick_agent` matches the
+    /// task's `target_role` against this set. Reads the idle set once (DISP-N08).
+    pub fn idle_agents(&self, stale_after_ms: i64) -> Result<Vec<AgentRecord>> {
+        let cutoff = now_ms() - stale_after_ms;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, role, joined_at, last_seen, status, archived_at, client_type, pane_id, branch, worktree
+             FROM agents
+             WHERE status = 'active'
+               AND last_seen IS NOT NULL AND last_seen > ?1
+               AND NOT EXISTS (
+                 SELECT 1 FROM tasks
+                 WHERE assigned_to = agents.id AND status IN (?2, ?3))
+             ORDER BY last_seen",
+        )?;
+        let agents = stmt
+            .query_map(params![cutoff, TASK_QUEUED, TASK_CLAIMED], map_agent_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(agents)
+    }
+
     // --- messages ---
 
     pub fn send_message(
@@ -1307,6 +1331,29 @@ impl Store {
             "{} WHERE status = ?1 AND NOT EXISTS (
                 SELECT 1 FROM task_deps d JOIN tasks p ON p.id = d.depends_on_id
                 WHERE d.task_id = tasks.id AND p.status != ?2)
+             ORDER BY priority DESC, created_at, id",
+            self.task_select()
+        ))?;
+        let tasks = stmt
+            .query_map(params![TASK_QUEUED, TASK_DONE], map_task_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(tasks)
+    }
+
+    /// Ready **pooled** tasks — the auto-dispatch frontier (DISP-F03).
+    ///
+    /// Dispatchable iff `queued`, every prerequisite `done` (the P4b-1 readiness
+    /// predicate, identical to `ready_tasks`), and *pooled*
+    /// (`assigned_to IS NULL AND target_role IS NOT NULL`). Pinned tasks
+    /// (assignee set, no `target_role`) and blocked pooled tasks are excluded.
+    /// Priority-then-age ordered so the highest-priority ready task dispatches
+    /// first. Write-path only (the dispatch pass), read once per tick (DISP-N08).
+    pub fn dispatchable_tasks(&self) -> Result<Vec<TaskRecord>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "{} WHERE status = ?1 AND assigned_to IS NULL AND target_role IS NOT NULL
+               AND NOT EXISTS (
+                 SELECT 1 FROM task_deps d JOIN tasks p ON p.id = d.depends_on_id
+                 WHERE d.task_id = tasks.id AND p.status != ?2)
              ORDER BY priority DESC, created_at, id",
             self.task_select()
         ))?;
@@ -2757,5 +2804,140 @@ mod store_disp_tests {
             .query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 0, "a rejected prereq must insert nothing");
+    }
+}
+
+#[cfg(test)]
+mod store_dispatch_query_tests {
+    use super::*;
+
+    /// Tmp store with the orchestrator + two workers the dispatch queries need.
+    fn dispatch_env() -> Store {
+        let dir = std::env::temp_dir().join(format!("drover-dispatch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = Store::open(&dir.join("herd.db")).unwrap();
+        for (id, role) in [
+            ("orchestrator", "orchestrator"),
+            ("w1", "worker"),
+            ("w2", "worker"),
+        ] {
+            s.register_agent_unique(id, Some(role), None, None).unwrap();
+        }
+        s
+    }
+
+    /// DISP-F03: dispatchable = ready AND pooled (assigned_to NULL, target_role
+    /// set), priority-then-age ordered. A blocked pooled task is excluded; a
+    /// pinned (assigned-at-birth) task is never touched.
+    #[test]
+    fn dispatchable_returns_only_ready_pooled_in_priority_order() {
+        let s = dispatch_env();
+
+        // Two ready pooled tasks — high priority created first, low priority second.
+        let hi = s
+            .create_pooled_task_with_deps("orchestrator", "coder", "hi", "b", 5, &[])
+            .unwrap();
+        let lo = s
+            .create_pooled_task_with_deps("orchestrator", "coder", "lo", "b", 1, &[])
+            .unwrap();
+        // A pinned task (assigned to w1, no target_role) — dispatch never touches it.
+        let pinned = s
+            .create_task("orchestrator", "w1", "pinned", "b", 9)
+            .unwrap();
+        // A pooled task blocked on `hi` — pooled but NOT ready → excluded.
+        let blocked = s
+            .create_pooled_task_with_deps(
+                "orchestrator",
+                "coder",
+                "blocked",
+                "b",
+                9,
+                std::slice::from_ref(&hi),
+            )
+            .unwrap();
+
+        let dispatchable = s.dispatchable_tasks().unwrap();
+        let ids: Vec<String> = dispatchable.iter().map(|t| t.id.clone()).collect();
+
+        assert_eq!(
+            ids,
+            vec![hi.clone(), lo.clone()],
+            "only ready pooled tasks, highest priority first"
+        );
+        assert!(
+            !ids.contains(&pinned),
+            "a pinned task is never dispatchable"
+        );
+        assert!(!ids.contains(&blocked), "a blocked pooled task is excluded");
+
+        // The frontier record carries its routed role and a null assignee.
+        let hi_rec = dispatchable.iter().find(|t| t.id == hi).unwrap();
+        assert_eq!(hi_rec.target_role.as_deref(), Some("coder"));
+        assert!(
+            hi_rec.assigned_to.is_none(),
+            "a pooled task has no assignee"
+        );
+    }
+
+    /// DISP-F04: idle iff active + fresh + owns zero queued/claimed tasks. A
+    /// stale agent is out; a queued-holding agent is out; a `review`-only agent
+    /// is IN (review has left the worker's hands — WIP=1, decision 7).
+    #[test]
+    fn idle_agents_excludes_stale_and_loaded_but_includes_reviewing() {
+        let s = dispatch_env();
+
+        // Fresh, active, owns nothing → idle.
+        s.register_agent_unique("free", Some("coder"), None, None)
+            .unwrap();
+
+        // Fresh, active, but owns a queued task → busy (WIP=1).
+        s.register_agent_unique("loaded", Some("coder"), None, None)
+            .unwrap();
+        s.create_task("orchestrator", "loaded", "queued-work", "b", 1)
+            .unwrap();
+
+        // Fresh, active, but its only task is in `review` → still idle.
+        s.register_agent_unique("reviewing", Some("coder"), None, None)
+            .unwrap();
+        let rt = s
+            .create_task("orchestrator", "reviewing", "to-review", "b", 1)
+            .unwrap();
+        s.claim_task("reviewing", &rt).unwrap();
+        s.finish_task("reviewing", &rt, "done").unwrap();
+
+        // Active but heartbeat far in the past → stale, excluded.
+        s.register_agent_unique("stale", Some("coder"), None, None)
+            .unwrap();
+        s.conn
+            .execute(
+                "UPDATE agents SET last_seen = ?1 WHERE id = ?2",
+                params![now_ms() - 500_000, "stale"],
+            )
+            .unwrap();
+
+        let stale_after_ms = 120_000;
+        let ids: Vec<String> = s
+            .idle_agents(stale_after_ms)
+            .unwrap()
+            .into_iter()
+            .map(|a| a.id)
+            .collect();
+
+        assert!(
+            ids.contains(&"free".to_string()),
+            "a fresh, unloaded agent is idle"
+        );
+        assert!(
+            ids.contains(&"reviewing".to_string()),
+            "an agent holding only a review task is idle (review not busy)"
+        );
+        assert!(
+            !ids.contains(&"loaded".to_string()),
+            "an agent holding a queued task is busy (WIP=1)"
+        );
+        assert!(
+            !ids.contains(&"stale".to_string()),
+            "a stale agent is excluded"
+        );
     }
 }
