@@ -719,6 +719,7 @@ mod tests {
             } else {
                 None
             },
+            target_role: None,
         };
         let event = |id: i64, kind: &str, agent: Option<&str>, delta: i64| EventRecord {
             id,
