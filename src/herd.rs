@@ -34,6 +34,13 @@ const META_TEAM: &str = "team_config";
 /// `drover clean` — the same meta-over-config precedent as `META_TEAM`.
 pub const META_BACKLOG_MODE: &str = "backlog_mode";
 
+/// Meta key holding the per-run dispatch steering override, set by
+/// `drover dispatch mode` (DISP-F09) and dropped with `herd.db` on
+/// `drover clean` — the same meta-over-config precedent as [`META_BACKLOG_MODE`].
+/// A SEPARATE key from the backlog override: the two mode axes are orthogonal
+/// (decision 1), so steering one never moves the other.
+pub const META_DISPATCH_MODE: &str = "dispatch_mode";
+
 /// Meta key latching the settle prod to the item it last prodded, so the
 /// reminder fires at most once per item and two concurrent supervisors agree
 /// on it (BACK-F17; the momentum cooldowns are meta-backed for the same
@@ -172,6 +179,28 @@ pub fn resolve_mode(store: &Store, workspace: &Path) -> (String, ModeSource) {
 /// The effective mode alone — the backlog pass does not care which tier spoke.
 pub fn effective_mode(store: &Store, workspace: &Path) -> String {
     resolve_mode(store, workspace).0
+}
+
+/// The dispatch-mode seam (DISP-F02): `meta` → `drover.yml` → `"auto"`, read
+/// fresh on every call so `drover dispatch mode` takes effect on the next tick
+/// with no restart — a byte-for-byte mirror of [`resolve_mode`] over the
+/// independent [`META_DISPATCH_MODE`] key and `config::DISPATCH_MODES`. A value
+/// drover does not ship falls THROUGH to the next tier rather than steering the
+/// pass into a mode with no arm. A store read error degrades to "this tier said
+/// nothing" instead of propagating: the tick must never fail (DISP-N07).
+pub fn resolve_dispatch_mode(store: &Store, workspace: &Path) -> (String, ModeSource) {
+    if let Some(mode) = store
+        .get_meta(META_DISPATCH_MODE)
+        .ok()
+        .flatten()
+        .filter(|m| crate::config::DISPATCH_MODES.contains(&m.as_str()))
+    {
+        return (mode, ModeSource::RunOverride);
+    }
+    if let Some(mode) = crate::config::declared_dispatch_mode(workspace) {
+        return (mode, ModeSource::ProjectConfig);
+    }
+    ("auto".to_string(), ModeSource::Default)
 }
 
 /// Register the supervisor identity exactly once — an already-active
@@ -1914,5 +1943,89 @@ line one\nline two"
         assert_eq!(ModeSource::RunOverride.label(), "run override");
         assert_eq!(ModeSource::ProjectConfig.label(), "project config");
         assert_eq!(ModeSource::Default.label(), "default");
+    }
+
+    #[test]
+    fn dispatch_mode_resolves_meta_then_config_then_default() {
+        let ws = tmp_workspace();
+        let store = crate::open_store(ws.path()).unwrap();
+
+        // (1) nothing declared anywhere → the built-in default (auto).
+        assert_eq!(
+            resolve_dispatch_mode(&store, ws.path()),
+            ("auto".to_string(), ModeSource::Default)
+        );
+
+        // (2) the project-config tier. There is no `MainConfig.dispatch`
+        // field — the yml key is read via a standalone probe, exactly like
+        // backlog — so a hand-authored stanza is written directly, not via
+        // `config::save`.
+        std::fs::write(
+            crate::config::config_path(ws.path()),
+            "dispatch:\n  mode: manual\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_dispatch_mode(&store, ws.path()),
+            ("manual".to_string(), ModeSource::ProjectConfig)
+        );
+
+        // (3) the per-run override beats the project config.
+        store.set_meta(META_DISPATCH_MODE, "gated").unwrap();
+        assert_eq!(
+            resolve_dispatch_mode(&store, ws.path()),
+            ("gated".to_string(), ModeSource::RunOverride)
+        );
+
+        // (4) a mode drover does not ship falls THROUGH the tier that carries
+        // it: a junk meta value must never mask a valid project config.
+        store.set_meta(META_DISPATCH_MODE, "turbo").unwrap();
+        assert_eq!(
+            resolve_dispatch_mode(&store, ws.path()),
+            ("manual".to_string(), ModeSource::ProjectConfig)
+        );
+
+        // …and junk everywhere degrades to the built-in default.
+        std::fs::write(
+            crate::config::config_path(ws.path()),
+            "dispatch:\n  mode: turbo\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_dispatch_mode(&store, ws.path()),
+            ("auto".to_string(), ModeSource::Default)
+        );
+    }
+
+    #[test]
+    fn dispatch_mode_is_independent_of_backlog_mode() {
+        let ws = tmp_workspace();
+        let store = crate::open_store(ws.path()).unwrap();
+
+        // Steer ONLY the backlog axis, at both tiers.
+        store.set_meta(META_BACKLOG_MODE, "manual").unwrap();
+        std::fs::write(
+            crate::config::config_path(ws.path()),
+            "backlog:\n  mode: manual\n",
+        )
+        .unwrap();
+        // Dispatch is untouched → still the built-in default.
+        assert_eq!(
+            resolve_dispatch_mode(&store, ws.path()),
+            ("auto".to_string(), ModeSource::Default)
+        );
+
+        // Now steer ONLY the dispatch axis via its own override key.
+        store.set_meta(META_DISPATCH_MODE, "gated").unwrap();
+        // Backlog resolution is unmoved by the dispatch override…
+        assert_eq!(
+            resolve_mode(&store, ws.path()),
+            ("manual".to_string(), ModeSource::RunOverride)
+        );
+        // …and dispatch answers only to its own key.
+        assert_eq!(
+            resolve_dispatch_mode(&store, ws.path()),
+            ("gated".to_string(), ModeSource::RunOverride)
+        );
     }
 }
