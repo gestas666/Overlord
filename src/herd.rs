@@ -567,16 +567,32 @@ impl Herder {
         let mut actions = Vec::new();
         let _ = store.touch_agent(SUPERVISOR_ID);
 
-        // 1. Expired leases → requeue and tell the orchestrator (by role, not name).
+        // 1. Expired leases → recover and tell the orchestrator (by role, not name).
+        //    A ROUTED task (target_role set) returns to the POOL so a live idle
+        //    worker re-picks it next tick (DISP-F07 / decision 8); a PINNED task
+        //    keeps today's requeue-to-self.
         if let Ok(expired) = store.expired_leases() {
             for task in expired {
                 let owner = task.assigned_to.clone().unwrap_or_default();
-                if store.requeue_task(&task.id, None).is_ok() {
+                let routed = task.target_role.is_some();
+                let recovered = if routed {
+                    store.return_to_pool(&task.id).is_ok()
+                } else {
+                    store.requeue_task(&task.id, None).is_ok()
+                };
+                if recovered {
                     let _ = store.log_event("lease_expired", Some(&owner), Some(&task.id), None);
-                    let notice = format!(
-                        "Task {} ({}) sat claimed past its lease on {owner}. It is requeued — reassign if {owner} is gone.",
-                        task.id, task.title
-                    );
+                    let notice = if routed {
+                        format!(
+                            "Task {} ({}) sat claimed past its lease on {owner}. It is back in the pool for auto-dispatch.",
+                            task.id, task.title
+                        )
+                    } else {
+                        format!(
+                            "Task {} ({}) sat claimed past its lease on {owner}. It is requeued — reassign if {owner} is gone.",
+                            task.id, task.title
+                        )
+                    };
                     if let Some(orchestrator) = self.find_by_role(store, "orchestrator") {
                         let _ = store.send_message(
                             SUPERVISOR_ID,
@@ -592,8 +608,13 @@ impl Herder {
                             task.id
                         ));
                     }
+                    let disposition = if routed {
+                        "returned to pool"
+                    } else {
+                        "requeued"
+                    };
                     actions.push(format!(
-                        "%DROVER-4-LEASE: task {} lease expired on {owner}; requeued",
+                        "%DROVER-4-LEASE: task {} lease expired on {owner}; {disposition}",
                         task.id
                     ));
                 }
@@ -2027,5 +2048,80 @@ line one\nline two"
             resolve_dispatch_mode(&store, ws.path()),
             ("gated".to_string(), ModeSource::RunOverride)
         );
+    }
+
+    /// DISP-F07 / decision 8: on lease expiry, the herder returns a ROUTED task
+    /// (target_role set) to the pool (queued + unassigned) while a PINNED task
+    /// keeps today's requeue-to-self. Dispatch is set to `manual` so the same
+    /// tick's dispatch pass does not immediately re-assign the freed routed task.
+    #[test]
+    fn lease_expiry_pools_a_routed_task_and_requeues_a_pinned_one() {
+        let dir = std::env::temp_dir().join(format!("drover-disp-lease-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("herd.db");
+        let store = Store::open(&path).unwrap();
+        for (id, role) in [
+            (SUPERVISOR_ID, "drover"),
+            ("orchestrator", "orchestrator"),
+            ("w1", "worker"),
+            ("w2", "worker"),
+        ] {
+            store
+                .register_agent_unique(id, Some(role), None, None)
+                .unwrap();
+        }
+        // Neutralize the dispatch pass so it can't re-assign the freed task this tick.
+        store.set_meta(META_DISPATCH_MODE, "manual").unwrap();
+
+        // Routed task: pooled → dispatched to w1 → claimed (lease starts).
+        let id_r = store
+            .create_pooled_task_with_deps("orchestrator", "worker", "R", "b", 1, &[])
+            .unwrap();
+        assert!(store.dispatch_ready(&id_r, "w1").unwrap());
+        store.claim_task("w1", &id_r).unwrap();
+
+        // Pinned task: assign-at-birth to w2 → claimed (lease starts).
+        let id_p = store
+            .create_task("orchestrator", "w2", "P", "b", 1)
+            .unwrap();
+        store.claim_task("w2", &id_p).unwrap();
+
+        // Force both leases into the past via a second connection (WAL-visible).
+        {
+            let raw = rusqlite::Connection::open(&path).unwrap();
+            raw.execute(
+                "UPDATE tasks SET lease_expires_at = 1 WHERE id = ?1",
+                rusqlite::params![id_r],
+            )
+            .unwrap();
+            raw.execute(
+                "UPDATE tasks SET lease_expires_at = 1 WHERE id = ?1",
+                rusqlite::params![id_p],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            store.expired_leases().unwrap().len(),
+            2,
+            "both leases now expired"
+        );
+
+        let mut herder = Herder::new(&dir, None);
+        let _ = herder.tick(&store);
+
+        let r = store.get_task(&id_r).unwrap().unwrap();
+        assert_eq!(r.assigned_to, None, "routed task returned to the pool");
+        assert_eq!(
+            r.status, "queued",
+            "and is re-dispatchable, not stuck claimed"
+        );
+
+        let p = store.get_task(&id_p).unwrap().unwrap();
+        assert_eq!(
+            p.assigned_to.as_deref(),
+            Some("w2"),
+            "pinned task keeps requeue-to-self"
+        );
+        assert_eq!(p.status, "queued");
     }
 }

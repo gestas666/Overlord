@@ -1578,46 +1578,68 @@ impl Store {
         Ok(())
     }
 
-    /// Reviewer rejects → back to `queued` with attempts++ and a message to the worker.
+    /// Reviewer rejects → back to `queued` with `attempts++` and a message to
+    /// the worker. A **routed** task (target_role set) is returned to the
+    /// *pool* (assigned_to NULL) instead of bounced to a worker drover may have
+    /// since loaded one-deep — DISP-F07 / decision 8. The review `attempts`
+    /// counter still increments (this is the sole `attempts + 1` site); the
+    /// dedicated `dispatch_attempts` reclaim counter is untouched by review-rework
+    /// (spec DISP-F07: a reviewer-failed task is never parked). The routed
+    /// pool-return is inlined here — NOT via `return_to_pool`, which would bump
+    /// that counter.
     pub fn fail_task(&self, agent_id: &str, task_id: &str, reason: &str) -> Result<()> {
         self.require_active_agent(agent_id)?;
         let task = self.require_task(task_id)?;
         if task.status != TASK_REVIEW {
             bail!("task {task_id} is not in review (status: {})", task.status);
         }
+        let routed = task.target_role.is_some();
         let now = now_ms();
         let tx = ImmediateTx::begin(&self.conn)?;
-        let updated = tx.execute(
+        let sql = if routed {
+            "UPDATE tasks SET status = ?1, review_note = ?2, attempts = attempts + 1,
+                    assigned_to = NULL, result_summary = NULL, updated_at = ?3
+             WHERE id = ?4 AND status = ?5"
+        } else {
             "UPDATE tasks SET status = ?1, review_note = ?2, attempts = attempts + 1,
                     result_summary = NULL, updated_at = ?3
-             WHERE id = ?4 AND status = ?5",
-            params![TASK_QUEUED, reason, now, task_id, TASK_REVIEW],
-        )?;
+             WHERE id = ?4 AND status = ?5"
+        };
+        let updated = tx.execute(sql, params![TASK_QUEUED, reason, now, task_id, TASK_REVIEW])?;
         ensure_updated(updated, task_id)?;
-        if let Some(worker) = task.assigned_to.as_deref() {
-            self.conn.execute(
-                "INSERT INTO messages (from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to)
-                 VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, NULL)",
-                params![
-                    agent_id,
-                    worker,
-                    format!("REWORK {task_id}: {reason}"),
-                    now,
-                    KIND_TASK_ASSIGNED,
-                    task_id
-                ],
-            )?;
+        // A pinned task bounces back to its worker; a pooled task has no worker
+        // to notify — the next dispatch tick re-picks one.
+        if !routed {
+            if let Some(worker) = task.assigned_to.as_deref() {
+                self.conn.execute(
+                    "INSERT INTO messages (from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to)
+                     VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, NULL)",
+                    params![
+                        agent_id,
+                        worker,
+                        format!("REWORK {task_id}: {reason}"),
+                        now,
+                        KIND_TASK_ASSIGNED,
+                        task_id
+                    ],
+                )?;
+            }
         }
         if task.created_by != agent_id
             && task.created_by.as_str() != task.assigned_to.as_deref().unwrap_or("")
         {
+            let disposition = if routed {
+                "returned to pool"
+            } else {
+                "requeued to worker"
+            };
             self.conn.execute(
                 "INSERT INTO messages (from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to)
                  VALUES (?1, ?2, ?3, ?4, NULL, 'note', ?5, NULL)",
                 params![
                     agent_id,
                     task.created_by,
-                    format!("FAILED {task_id}: {reason} (requeued to worker)"),
+                    format!("FAILED {task_id}: {reason} ({disposition})"),
                     now,
                     task_id
                 ],
@@ -1675,6 +1697,47 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Return a task to the dispatch pool: clear its assignee and drop it back
+    /// to `queued` (lease cleared) so the next dispatch tick re-picks a live
+    /// worker (DISP-F07 / decision 8). Bumps the dedicated `dispatch_attempts`
+    /// reclaim counter (poison protection — independent of the review
+    /// `attempts` counter) and narrates a `dispatch_reclaim` event. Callers
+    /// decide routed-vs-pinned; this only performs the pool-return.
+    ///
+    /// The pooled invariant is `status='queued' AND assigned_to IS NULL`, so a
+    /// lease-expired `claimed` task must be reset to `queued` here (not merely
+    /// unassigned) or it would strand un-dispatchable.
+    pub fn return_to_pool(&self, task_id: &str) -> Result<()> {
+        let now = now_ms();
+        let attempts_key = format!("dispatch_attempts:{task_id}");
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let updated = tx.execute(
+            "UPDATE tasks SET assigned_to = NULL, status = ?1, lease_expires_at = NULL,
+                    result_summary = NULL, updated_at = ?2
+             WHERE id = ?3",
+            params![TASK_QUEUED, now, task_id],
+        )?;
+        ensure_updated(updated, task_id)?;
+        let next = self.dispatch_attempts(task_id)? + 1;
+        self.set_meta(&attempts_key, &next.to_string())?;
+        self.conn.execute(
+            "INSERT INTO events (ts, kind, agent, task_id, detail) VALUES (?1, 'dispatch_reclaim', NULL, ?2, ?3)",
+            params![now, task_id, next.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The dedicated dispatch-cycle counter for poison protection (DISP-F07),
+    /// `0` when the task has never been reclaimed. Separate from the review
+    /// `attempts` counter, which review-rework owns.
+    pub fn dispatch_attempts(&self, task_id: &str) -> Result<i64> {
+        Ok(self
+            .get_meta(&format!("dispatch_attempts:{task_id}"))?
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0))
     }
 
     /// The root plus every task transitively depending on it, root-first. A
@@ -3136,6 +3199,112 @@ mod store_dispatch_ready_tests {
         assert!(
             s.dispatch_ready(&t2, "w2").unwrap(),
             "an idle w2 wins the still-pooled task"
+        );
+    }
+}
+
+#[cfg(test)]
+mod dispatch_reclaim_tests {
+    use super::*;
+
+    /// Store with the three agents the reclaim tests use, all active/fresh.
+    fn reclaim_env() -> Store {
+        let dir = std::env::temp_dir().join(format!("drover-reclaim-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = Store::open(&dir.join("herd.db")).unwrap();
+        for (id, role) in [
+            ("orchestrator", "orchestrator"),
+            ("w1", "worker"),
+            ("reviewer", "reviewer"),
+        ] {
+            s.register_agent_unique(id, Some(role), None, None).unwrap();
+        }
+        s
+    }
+
+    /// DISP-F07: `return_to_pool` nulls the assignee, bumps the dedicated
+    /// `dispatch_attempts` reclaim counter, and leaves the review `attempts`
+    /// counter untouched. A PINNED review-reject requeues to the same worker.
+    #[test]
+    fn return_to_pool_bumps_dispatch_attempts_and_leaves_review_attempts() {
+        let s = reclaim_env();
+        // A pinned task (no target_role): assign-at-birth to w1.
+        let id = s.create_task("orchestrator", "w1", "t", "b", 1).unwrap();
+        s.claim_task("w1", &id).unwrap();
+        s.finish_task("w1", &id, "did it").unwrap();
+        // PINNED review-reject → requeue-to-self, attempts++.
+        s.fail_task("reviewer", &id, "redo").unwrap();
+        let after_fail = s.get_task(&id).unwrap().unwrap();
+        assert_eq!(after_fail.status, TASK_QUEUED);
+        assert_eq!(
+            after_fail.assigned_to.as_deref(),
+            Some("w1"),
+            "a pinned task bounces back to its own worker"
+        );
+        assert_eq!(after_fail.attempts, 1, "review-rework owns `attempts`");
+        assert_eq!(
+            s.dispatch_attempts(&id).unwrap(),
+            0,
+            "review-rework never bumps the reclaim counter"
+        );
+
+        // Now return it to the pool: unassigned + queued + reclaim counter bumped.
+        s.return_to_pool(&id).unwrap();
+        let pooled = s.get_task(&id).unwrap().unwrap();
+        assert_eq!(
+            pooled.assigned_to, None,
+            "return_to_pool nulls the assignee"
+        );
+        assert_eq!(
+            pooled.status, TASK_QUEUED,
+            "returned task must be dispatchable"
+        );
+        assert_eq!(
+            pooled.attempts, 1,
+            "return_to_pool leaves review `attempts` untouched"
+        );
+        assert_eq!(
+            s.dispatch_attempts(&id).unwrap(),
+            1,
+            "reclaim counter bumped by one"
+        );
+
+        // Every reclaim bumps by exactly one.
+        s.return_to_pool(&id).unwrap();
+        assert_eq!(s.dispatch_attempts(&id).unwrap(), 2);
+    }
+
+    /// DISP-F07 / decision 8: `fail_task` on a ROUTED task returns it to the
+    /// pool (assigned_to NULL) instead of bouncing it back to a worker drover
+    /// may have since loaded one-deep. `attempts` still increments; the
+    /// `dispatch_attempts` reclaim counter is NOT touched by review-rework.
+    #[test]
+    fn fail_task_pools_a_routed_task() {
+        let s = reclaim_env();
+        let id = s
+            .create_pooled_task_with_deps("orchestrator", "worker", "t", "b", 1, &[])
+            .unwrap();
+        // Dispatch the pooled task to w1, then run it through to review.
+        assert!(s.dispatch_ready(&id, "w1").unwrap(), "guarded assign to w1");
+        s.claim_task("w1", &id).unwrap();
+        s.finish_task("w1", &id, "did it").unwrap();
+        s.fail_task("reviewer", &id, "redo").unwrap();
+
+        let t = s.get_task(&id).unwrap().unwrap();
+        assert_eq!(
+            t.assigned_to, None,
+            "a routed review-reject returns to the pool"
+        );
+        assert_eq!(t.status, TASK_QUEUED, "and is immediately re-dispatchable");
+        assert_eq!(t.target_role.as_deref(), Some("worker"), "still routed");
+        assert_eq!(
+            t.attempts, 1,
+            "review count still increments (sole attempts+1 site)"
+        );
+        assert_eq!(
+            s.dispatch_attempts(&id).unwrap(),
+            0,
+            "review-rework is independent of the reclaim counter — a reviewer-failed task is never parked"
         );
     }
 }
