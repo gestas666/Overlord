@@ -241,7 +241,12 @@ enum TaskCommand {
         /// 0=low 1=normal 2=high 3=critical
         #[arg(long, default_value_t = 1)]
         priority: i64,
+        /// Prerequisite task ids — this task cannot be claimed until all are done.
+        #[arg(long, value_delimiter = ',')]
+        after: Vec<String>,
     },
+    /// List tasks whose prerequisites are all done (the claimable set).
+    Ready,
     /// Claim an assigned task (starts the lease)
     Claim { agent: String, task_id: String },
     /// Submit a claimed task for review
@@ -1280,14 +1285,39 @@ fn cmd_task(task: TaskCommand) -> Result<()> {
             title,
             body,
             priority,
+            after,
         } => {
             if !(0..=3).contains(&priority) {
                 bail!("priority must be 0-3");
             }
             check_session(&workspace, &store, &from)?;
             store.touch_agent(&from)?;
-            let task_id = store.create_task(&from, &to, &title, &body, priority)?;
-            println!("Created task {task_id} for {to}: {title}");
+            let task_id =
+                store.create_task_with_deps(&from, &to, &title, &body, priority, &after)?;
+            if after.is_empty() {
+                println!("Created task {task_id} for {to}: {title}");
+            } else {
+                println!(
+                    "Created task {task_id} for {to}: {title} (after {})",
+                    after.join(", ")
+                );
+            }
+            Ok(())
+        }
+        TaskCommand::Ready => {
+            let tasks = store.ready_tasks()?;
+            if tasks.is_empty() {
+                println!("No ready tasks (all blocked or none queued).");
+            } else {
+                for t in tasks {
+                    println!(
+                        "{}  {}  → {}",
+                        t.id,
+                        t.title,
+                        t.assigned_to.as_deref().unwrap_or("-")
+                    );
+                }
+            }
             Ok(())
         }
         TaskCommand::Claim { agent, task_id } => {
@@ -1354,8 +1384,16 @@ fn cmd_task(task: TaskCommand) -> Result<()> {
             Ok(())
         }
         TaskCommand::Cancel { task_id } => {
-            store.cancel_task(&task_id)?;
-            println!("Cancelled {task_id}.");
+            let cancelled = store.cancel_task(&task_id)?;
+            match cancelled.len() {
+                0 => println!("Nothing to cancel ({task_id} was already terminal)."),
+                1 => println!("Cancelled {task_id}."),
+                n => println!(
+                    "Cancelled {task_id} and {} dependent task(s): {}",
+                    n - 1,
+                    cancelled[1..].join(", ")
+                ),
+            }
             Ok(())
         }
         TaskCommand::List {
@@ -1380,14 +1418,30 @@ fn cmd_task(task: TaskCommand) -> Result<()> {
                     2 => "! ",
                     _ => "",
                 };
+                let deps = store.task_deps(&task.id)?;
+                let dep_annotation = if deps.is_empty() {
+                    String::new()
+                } else {
+                    let blockers = store.task_blockers(&task.id)?;
+                    if blockers.is_empty() {
+                        format!("  [after: {}; ready]", deps.join(", "))
+                    } else {
+                        format!(
+                            "  [after: {}; blocked on: {}]",
+                            deps.join(", "),
+                            blockers.join(", ")
+                        )
+                    }
+                };
                 println!(
-                    "[{}] {}{} — {} (assignee: {}, attempts: {})",
+                    "[{}] {}{} — {} (assignee: {}, attempts: {}){}",
                     task.id,
                     pri,
                     task.title,
                     task.status,
                     task.assigned_to.as_deref().unwrap_or("unassigned"),
-                    task.attempts
+                    task.attempts,
+                    dep_annotation
                 );
             }
             Ok(())
@@ -1424,6 +1478,24 @@ fn cmd_task(task: TaskCommand) -> Result<()> {
             }
             if let Some(done) = task.completed_at {
                 println!("  completed: {}", fmt_rfc3339(done));
+            }
+            let deps = store.task_deps(&task_id)?;
+            if deps.is_empty() {
+                println!("  after: (none)");
+            } else {
+                let blockers = store.task_blockers(&task_id)?;
+                println!(
+                    "  after: {} [{}]",
+                    deps.join(", "),
+                    if blockers.is_empty() {
+                        "ready"
+                    } else {
+                        "blocked"
+                    }
+                );
+                if !blockers.is_empty() {
+                    println!("  blocked on: {}", blockers.join(", "));
+                }
             }
             Ok(())
         }

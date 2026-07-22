@@ -234,7 +234,7 @@ pub fn brief_orchestrator(
         .map(|a| format!("{} ({})", a.id, a.role))
         .collect();
     let mode_brief = match mode.as_str() {
-        "plan" => "PLAN MODE: materialize the COMPLETE roadmap first — `drover task create` for every step with dependencies noted — BEFORE any dispatch. Then assign it all and drive to completion without stopping.",
+        "plan" => "PLAN MODE: materialize the COMPLETE roadmap first — `drover task create ... --after <prereq-ids>` for every step so dependencies are ENFORCED, not just noted — BEFORE any dispatch. `drover task ready` shows what is claimable now. Then assign it all and drive to completion without stopping.",
         _ => "Decompose the goal into small parallel tasks and assign them now. Keep every agent saturated.",
     };
     let mut brief = format!("{goal_line}\nTeam: {}. {mode_brief}", roster.join(", "));
@@ -1731,7 +1731,7 @@ mod herder_tests {
             .unwrap()
             .content;
         let expected_plain = "GOAL (plan mode): ship the thing\n\
-Team: orchestrator (orchestrator). PLAN MODE: materialize the COMPLETE roadmap first — `drover task create` for every step with dependencies noted — BEFORE any dispatch. Then assign it all and drive to completion without stopping.\n\
+Team: orchestrator (orchestrator). PLAN MODE: materialize the COMPLETE roadmap first — `drover task create ... --after <prereq-ids>` for every step so dependencies are ENFORCED, not just noted — BEFORE any dispatch. `drover task ready` shows what is claimable now. Then assign it all and drive to completion without stopping.\n\
 BLOCKED on a decision only the human can make? Ask directly: `drover ask \"<question>\" --as <your agent id>` — the answer lands in your inbox.\n\
 Adding work to the backlog? Always pass `--as <your agent id>`: `drover backlog add \"<title>\" --file <path> --as <your agent id>`.";
         assert_eq!(plain, expected_plain);

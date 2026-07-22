@@ -2700,14 +2700,14 @@ fn join_warns_but_succeeds_when_the_backlog_is_unreadable() {
         .stderr(predicate::str::contains("backlog.yml"));
 }
 
-/// T-20 / BACK-N08 / D10 — P4a ships as v0.9.0 in **both** crates, and adds **no**
-/// dependency.
+/// T-20 / BACK-N08 / D10 — P4b-1 ships as v0.10.0 in **both** crates, and adds
+/// **no** dependency.
 ///
 /// Two crates, because `gui/src-tauri` is a separate workspace with its own
 /// lockfile that depends on drover by path (`gui/src-tauri/Cargo.toml:15`,
 /// `drover = { path = "../.." }`); the two crates have moved in lockstep since
-/// v0.7.0, and leaving drover-gui at 0.8.0 would put a 0.9.0 drover inside a
-/// 0.8.0 GUI.
+/// v0.7.0, and leaving drover-gui at 0.9.0 would put a 0.10.0 drover inside a
+/// 0.9.0 GUI.
 ///
 /// The dependency surface is pinned as an exact sorted set so a stray `cargo add`
 /// during the slice fails the suite instead of quietly landing in the release.
@@ -2720,8 +2720,8 @@ fn join_warns_but_succeeds_when_the_backlog_is_unreadable() {
 fn version_and_dependency_surface_pinned() {
     assert_eq!(
         env!("CARGO_PKG_VERSION"),
-        "0.9.0",
-        "P4a ships as v0.9.0 (spec D10) — bump [package] version in Cargo.toml"
+        "0.10.0",
+        "P4b-1 ships as v0.10.0 (spec D10) — bump [package] version in Cargo.toml"
     );
 
     let gui_manifest = include_str!("../gui/src-tauri/Cargo.toml");
@@ -2731,7 +2731,7 @@ fn version_and_dependency_surface_pinned() {
         .expect("gui/src-tauri/Cargo.toml declares a [package] version");
     assert_eq!(
         gui_version.trim().trim_matches('"'),
-        "0.9.0",
+        "0.10.0",
         "drover-gui moves with drover (it depends on drover by path) — \
          bump [package] version in gui/src-tauri/Cargo.toml"
     );
@@ -2785,4 +2785,177 @@ fn version_and_dependency_surface_pinned() {
         deps, expected,
         "BACK-N08: the backlog is serde + serde_yaml + anyhow + std — no new crate may enter"
     );
+}
+
+#[test]
+fn after_blocks_claim_until_prereq_done_via_cli() {
+    let ws = temp_git_workspace();
+    let d = ws.path();
+    join(d, "orchestrator", "orchestrator");
+    join(d, "w1", "worker");
+
+    // a (no deps), then b --after a
+    let a = create_task(d, "orchestrator", "w1", "a");
+    drover(d)
+        .args([
+            "task",
+            "create",
+            "orchestrator",
+            "w1",
+            "--title",
+            "b",
+            "--after",
+            &a,
+        ])
+        .assert()
+        .success();
+
+    // `task ready` lists only a — b is blocked and must be absent.
+    let ready_out =
+        String::from_utf8(drover(d).args(["task", "ready"]).output().unwrap().stdout).unwrap();
+    assert!(ready_out.contains(&a), "a is ready: {ready_out}");
+    // Find b's id from `task list` — real output is
+    // "[t-xxxxxx] b — queued (assignee: w1, attempts: 0)", so the id is the
+    // first whitespace token with its brackets trimmed off.
+    let list =
+        String::from_utf8(drover(d).args(["task", "list"]).output().unwrap().stdout).unwrap();
+    let b = list
+        .lines()
+        .find(|l| l.contains(" b "))
+        .and_then(|l| l.split_whitespace().next())
+        .map(|w| w.trim_start_matches('[').trim_end_matches(']').to_string())
+        .unwrap();
+    assert!(
+        !ready_out.contains(&b),
+        "b is blocked and must not appear in `task ready`: {ready_out}"
+    );
+    drover(d)
+        .args(["task", "claim", "w1", &b])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("blocked"));
+}
+
+#[test]
+fn task_show_and_list_render_blocked_prereqs_dep_f07() {
+    let ws = temp_git_workspace();
+    let d = ws.path();
+    join(d, "orchestrator", "orchestrator");
+    join(d, "w1", "worker");
+
+    let a = create_task(d, "orchestrator", "w1", "a");
+    drover(d)
+        .args([
+            "task",
+            "create",
+            "orchestrator",
+            "w1",
+            "--title",
+            "b",
+            "--after",
+            &a,
+        ])
+        .assert()
+        .success();
+
+    let list =
+        String::from_utf8(drover(d).args(["task", "list"]).output().unwrap().stdout).unwrap();
+    let b = list
+        .lines()
+        .find(|l| l.contains(" b "))
+        .and_then(|l| l.split_whitespace().next())
+        .map(|w| w.trim_start_matches('[').trim_end_matches(']').to_string())
+        .unwrap();
+
+    // `task show <b>` names the specific unsatisfied prereq.
+    drover(d)
+        .args(["task", "show", &b])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("blocked").and(predicate::str::contains(a.as_str())));
+
+    // `task list`'s row for b also renders the blocked state.
+    let b_row = list.lines().find(|l| l.contains(" b ")).unwrap();
+    assert!(
+        b_row.contains("blocked"),
+        "b's `task list` row must render blocked: {b_row}"
+    );
+}
+
+#[test]
+fn task_cancel_cascade_message_names_dependents_not_root_dep_f07_c() {
+    let ws = temp_git_workspace();
+    let d = ws.path();
+    join(d, "orchestrator", "orchestrator");
+    join(d, "w1", "worker");
+
+    let a = create_task(d, "orchestrator", "w1", "a");
+
+    drover(d)
+        .args([
+            "task",
+            "create",
+            "orchestrator",
+            "w1",
+            "--title",
+            "b",
+            "--after",
+            &a,
+        ])
+        .assert()
+        .success();
+    let list =
+        String::from_utf8(drover(d).args(["task", "list"]).output().unwrap().stdout).unwrap();
+    let b = list
+        .lines()
+        .find(|l| l.contains(" b "))
+        .and_then(|l| l.split_whitespace().next())
+        .map(|w| w.trim_start_matches('[').trim_end_matches(']').to_string())
+        .unwrap();
+
+    drover(d)
+        .args([
+            "task",
+            "create",
+            "orchestrator",
+            "w1",
+            "--title",
+            "c",
+            "--after",
+            &b,
+        ])
+        .assert()
+        .success();
+    let list =
+        String::from_utf8(drover(d).args(["task", "list"]).output().unwrap().stdout).unwrap();
+    let c = list
+        .lines()
+        .find(|l| l.contains(" c "))
+        .and_then(|l| l.split_whitespace().next())
+        .map(|w| w.trim_start_matches('[').trim_end_matches(']').to_string())
+        .unwrap();
+
+    let out = drover(d).args(["task", "cancel", &a]).output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("dependent task(s)"),
+        "names the cascade: {stdout}"
+    );
+    assert!(stdout.contains(&b), "names dependent b: {stdout}");
+    assert!(stdout.contains(&c), "names dependent c: {stdout}");
+    // The root must not be presented as one of the dependents (off-by-one fix):
+    // the "Cancelled <a> and N dependent task(s): <ids>" ids list must not
+    // repeat <a> itself.
+    let ids_part = stdout.split(':').nth(1).unwrap_or("");
+    assert!(
+        !ids_part.contains(&a),
+        "root {a} must not be listed among the dependents: {stdout}"
+    );
+
+    drover(d)
+        .args(["task", "cancel", &a])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Nothing to cancel"));
 }
