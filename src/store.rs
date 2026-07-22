@@ -72,6 +72,10 @@ pub struct TaskRecord {
     pub created_at: i64,
     pub updated_at: i64,
     pub completed_at: Option<i64>,
+    /// The worker role a *pooled* task auto-dispatches to (P4b-2). `None` for a
+    /// pinned/legacy task — its honest state; the dispatch predicate
+    /// (`assigned_to IS NULL AND target_role IS NOT NULL`) never touches it.
+    pub target_role: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -100,6 +104,12 @@ pub struct Store {
     /// today — no DTO or UI surface reads the field — but a GUI surface that
     /// renders it would show a stale "unanswered" for the life of the session.
     messages_have_answered_at: bool,
+    /// Whether `tasks.target_role` (DISP-N02) existed at open time — the exact
+    /// analog of `messages_have_answered_at`. True through `Store::open` (which
+    /// migrates it in); probed in `open_read_only` (which never migrates,
+    /// GUI-N01) and consumed by `target_role_projection` so a v0.10.0 herd.db
+    /// reads the field as NULL rather than failing the whole snapshot.
+    tasks_have_target_role: bool,
 }
 
 /// BEGIN IMMEDIATE transaction guard: takes the write lock up front so
@@ -258,9 +268,14 @@ impl Store {
         // "not answered", which is the honest state for a question and inert
         // for every other kind.
         ensure_column(&conn, "messages", "answered_at", "INTEGER")?;
+        // A pooled task's target worker role (DISP-N02). Additive, nullable, no
+        // default — a legacy/pinned task's honest state is NULL and the dispatch
+        // predicate keys on `target_role IS NOT NULL`.
+        ensure_column(&conn, "tasks", "target_role", "TEXT")?;
         Ok(Self {
             conn,
             messages_have_answered_at: true,
+            tasks_have_target_role: true,
         })
     }
 
@@ -291,9 +306,16 @@ impl Store {
         let messages_have_answered_at = table_columns(&conn, "messages")?
             .iter()
             .any(|c| c == "answered_at");
+        // Same detect-never-repair contract for `tasks.target_role`: a herd.db
+        // last written by v0.10.0 lacks it, and this handle must not migrate the
+        // operator's file (GUI-N01) — see `target_role_projection`.
+        let tasks_have_target_role = table_columns(&conn, "tasks")?
+            .iter()
+            .any(|c| c == "target_role");
         Ok(Self {
             conn,
             messages_have_answered_at,
+            tasks_have_target_role,
         })
     }
 
@@ -319,6 +341,30 @@ impl Store {
         } else {
             "NULL AS answered_at"
         }
+    }
+
+    /// The trailing column of the `tasks` projection `map_task_row` expects —
+    /// the exact analog of `answered_at_projection` for the P4b-2 `target_role`
+    /// column. A v0.10.0 `herd.db` opened read-only (the GUI Snapshot path,
+    /// GUI-N01) lacks the column; selecting `NULL AS target_role` yields the
+    /// same "no target role" the migration produces for legacy rows, so the
+    /// read-only snapshot degrades in the one field rather than failing whole.
+    fn target_role_projection(&self) -> &'static str {
+        if self.tasks_have_target_role {
+            "target_role"
+        } else {
+            "NULL AS target_role"
+        }
+    }
+
+    /// The full `tasks` SELECT that `map_task_row` maps, with the `target_role`
+    /// projection composed in as the trailing column so every task read (the
+    /// read-only GUI path included) tolerates a pre-migration db.
+    fn task_select(&self) -> String {
+        format!(
+            "{TASK_SELECT_COLS}, {} FROM tasks",
+            self.target_role_projection()
+        )
     }
 
     /// SQLite's data_version changes whenever another connection commits.
@@ -390,6 +436,68 @@ impl Store {
             .unwrap_or_else(|| "create".to_string()))
     }
 
+    // --- gates (DISP-F06) ---
+
+    /// Set the dispatch-gate marker for `task_id` — `meta[gate:<id>]` ∈
+    /// {required, approved, held}. `required` is written silently (the
+    /// orchestrator's `--gate` at create); a transition INTO `approved`/`held`
+    /// logs the matching operator-audit event, and ONLY a real transition does
+    /// — a re-approve of an already-approved gate is a no-op, keeping the verb
+    /// idempotent and the chronicle honest.
+    pub fn set_gate(&self, task_id: &str, state: &str) -> Result<()> {
+        let key = format!("gate:{task_id}");
+        if self.get_meta(&key)?.as_deref() == Some(state) {
+            return Ok(());
+        }
+        self.set_meta(&key, state)?;
+        match state {
+            "approved" => {
+                self.log_event("gate_approved", None, Some(task_id), None)?;
+            }
+            "held" => {
+                self.log_event("gate_held", None, Some(task_id), None)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The gate state for `task_id`, or `None` if it was never flagged.
+    pub fn gate_state(&self, task_id: &str) -> Result<Option<String>> {
+        self.get_meta(&format!("gate:{task_id}"))
+    }
+
+    /// Still-`required` gates, priority-then-age ordered — the operator's
+    /// "needs me" surface for `drover inbox` and `drover dispatch status`.
+    /// Scans the `meta` gate markers and re-reads each live task through
+    /// `get_task` (so the read composes the `target_role` projection); a marker
+    /// whose task was cancelled/cleaned is silently skipped.
+    pub fn pending_gates(&self) -> Result<Vec<TaskRecord>> {
+        let ids: Vec<String> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT key FROM meta WHERE key LIKE 'gate:%' AND value = 'required'")?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        let mut tasks = Vec::new();
+        for key in ids {
+            let task_id = key.strip_prefix("gate:").unwrap_or(&key);
+            if let Some(t) = self.get_task(task_id)? {
+                tasks.push(t);
+            }
+        }
+        tasks.sort_by(|a, b| {
+            b.priority
+                .cmp(&a.priority)
+                .then_with(|| a.created_at.cmp(&b.created_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(tasks)
+    }
+
     // --- events ---
 
     pub fn log_event(
@@ -414,6 +522,22 @@ impl Store {
             "SELECT detail FROM events WHERE kind = ?1 AND agent = ?2 ORDER BY id DESC LIMIT 1",
         )?;
         let mut rows = stmt.query(params![kind, agent])?;
+        match rows.next()? {
+            Some(row) => Ok(row.get(0)?),
+            None => Ok(None),
+        }
+    }
+
+    /// The task-keyed twin of `last_event_detail`: the latest `detail` logged
+    /// for `kind` on `task_id`. The `gate_pending` (DISP-F06) and
+    /// `dispatch_strand` (DISP-F08) "surface once" latches key on the task,
+    /// because a pooled task has no `agent` for the agent-keyed
+    /// `last_event_detail` to match on.
+    pub fn last_event_detail_for_task(&self, kind: &str, task_id: &str) -> Result<Option<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT detail FROM events WHERE kind = ?1 AND task_id = ?2 ORDER BY id DESC LIMIT 1",
+        )?;
+        let mut rows = stmt.query(params![kind, task_id])?;
         match rows.next()? {
             Some(row) => Ok(row.get(0)?),
             None => Ok(None),
@@ -713,6 +837,30 @@ impl Store {
         )?;
         let agents = stmt
             .query_map([cutoff], map_agent_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(agents)
+    }
+
+    /// Agents eligible for an auto-assignment (DISP-F04): `active`, *fresh*
+    /// (`now − last_seen < stale_after_ms`, the exact inverse of `stale_agents`),
+    /// and owning **zero** tasks in `queued`/`claimed`. A task in `review` has
+    /// left the worker's hands, so a review-holding agent is still idle (WIP=1;
+    /// spec decision 7). Role is *not* filtered here — `pick_agent` matches the
+    /// task's `target_role` against this set. Reads the idle set once (DISP-N08).
+    pub fn idle_agents(&self, stale_after_ms: i64) -> Result<Vec<AgentRecord>> {
+        let cutoff = now_ms() - stale_after_ms;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, role, joined_at, last_seen, status, archived_at, client_type, pane_id, branch, worktree
+             FROM agents
+             WHERE status = 'active'
+               AND last_seen IS NOT NULL AND last_seen > ?1
+               AND NOT EXISTS (
+                 SELECT 1 FROM tasks
+                 WHERE assigned_to = agents.id AND status IN (?2, ?3))
+             ORDER BY last_seen",
+        )?;
+        let agents = stmt
+            .query_map(params![cutoff, TASK_QUEUED, TASK_CLAIMED], map_agent_row)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(agents)
     }
@@ -1115,11 +1263,130 @@ impl Store {
         Ok(task_id)
     }
 
+    /// Autonomously assign a ready pooled task to `agent_id` under ONE
+    /// `BEGIN IMMEDIATE` guard (DISP-F05). The composed conditional UPDATE
+    /// guards BOTH sides: the task must still be `queued` with `assigned_to
+    /// IS NULL`, and the agent must own zero other `queued`/`claimed` tasks
+    /// (WIP=1). Two racing supervisors thus can neither double-assign one
+    /// task nor load one agent two-deep (DISP-N04). A lost race (rowcount 0)
+    /// writes NOTHING — no phantom assignment message — and returns
+    /// `Ok(false)`; the uncommitted `ImmediateTx` rolls back on drop. On a
+    /// win it emits the same `KIND_TASK_ASSIGNED` message `create_task_with_deps`
+    /// does (store.rs:1105-1109) plus a `task_dispatch` event, all in the one
+    /// transaction. It sets `assigned_to` only — never a `task_deps` edge (DISP-N05).
+    pub fn dispatch_ready(&self, task_id: &str, agent_id: &str) -> Result<bool> {
+        let now = now_ms();
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let updated = self.conn.execute(
+            "UPDATE tasks SET assigned_to = ?1, updated_at = ?2
+             WHERE id = ?3 AND status = ?4 AND assigned_to IS NULL
+               AND NOT EXISTS (
+                    SELECT 1 FROM tasks
+                    WHERE assigned_to = ?1 AND status IN (?4, ?5))",
+            params![agent_id, now, task_id, TASK_QUEUED, TASK_CLAIMED],
+        )?;
+        if updated == 0 {
+            // Lost the task-side or agent-side guard: write nothing. Dropping
+            // `tx` here ROLLBACKs the empty transaction (no phantom message).
+            return Ok(false);
+        }
+        // `created_by` is the pooling author (the message's from_agent); `title`
+        // is its content — mirroring the assign message create_task_with_deps emits.
+        let (created_by, title): (String, String) = self.conn.query_row(
+            "SELECT created_by, title FROM tasks WHERE id = ?1",
+            [task_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        self.conn.execute(
+            "INSERT INTO messages (from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to)
+             VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, NULL)",
+            params![created_by, agent_id, title, now, KIND_TASK_ASSIGNED, task_id],
+        )?;
+        self.conn.execute(
+            "INSERT INTO events (ts, kind, agent, task_id, detail) VALUES (?1, 'task_dispatch', ?2, ?3, ?4)",
+            params![now, agent_id, task_id, format!("→ {agent_id}: {title}")],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Create a POOLED task: `assigned_to = NULL`, `target_role` set, `status =
+    /// queued`. Additive sibling of `create_task_with_deps` (which stays
+    /// byte-for-byte). Validates every prerequisite identically and emits a
+    /// `task_create` event only — NO `task_assigned` message, because nobody is
+    /// assigned yet; the dispatch pass assigns an idle role-matched agent later
+    /// (DISP-F01).
+    pub fn create_pooled_task_with_deps(
+        &self,
+        created_by: &str,
+        target_role: &str,
+        title: &str,
+        body: &str,
+        priority: i64,
+        deps: &[String],
+    ) -> Result<String> {
+        self.require_active_agent(created_by)?;
+        let now = now_ms();
+        let tx = ImmediateTx::begin(&self.conn)?;
+        // Validate every prerequisite exists BEFORE inserting anything, under the
+        // write lock, so a bad `--after` leaves the store byte-for-byte unchanged.
+        // A brand-new task has no dependents, so no `--after` can form a cycle
+        // (spec locked decision 6) — nothing to check for that here.
+        for dep in deps {
+            let status: Option<String> = self
+                .conn
+                .query_row("SELECT status FROM tasks WHERE id = ?1", [dep], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            match status {
+                None => bail!("no task with id {dep} to depend on (--after)"),
+                Some(s) if s == TASK_CANCELLED => {
+                    bail!("cannot depend on cancelled task {dep}")
+                }
+                Some(_) => {}
+            }
+        }
+        // Short ids can collide; regenerate instead of surfacing a raw
+        // UNIQUE-constraint error to an agent mid-loop.
+        let mut task_id = short_task_id();
+        let mut inserted = 0;
+        for _ in 0..8 {
+            inserted = self.conn.execute(
+                "INSERT OR IGNORE INTO tasks (id, title, body, created_by, assigned_to, target_role, status,
+                                    priority, lease_expires_at, attempts, result_summary, review_note,
+                                    created_at, updated_at, completed_at)
+                 VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7, NULL, 0, NULL, NULL, ?8, ?8, NULL)",
+                params![task_id, title, body, created_by, target_role, TASK_QUEUED, priority, now],
+            )?;
+            if inserted > 0 {
+                break;
+            }
+            task_id = short_task_id();
+        }
+        if inserted == 0 {
+            bail!("could not allocate a unique task id");
+        }
+        for dep in deps {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO task_deps (task_id, depends_on_id) VALUES (?1, ?2)",
+                params![task_id, dep],
+            )?;
+        }
+        // task_create only — the pool has no assignee, so no KIND_TASK_ASSIGNED.
+        self.conn.execute(
+            "INSERT INTO events (ts, kind, agent, task_id, detail) VALUES (?1, 'task_create', ?2, ?3, ?4)",
+            params![now, created_by, task_id, format!("pooled → {target_role}: {title}")],
+        )?;
+        tx.commit()?;
+        Ok(task_id)
+    }
+
     pub fn get_task(&self, task_id: &str) -> Result<Option<TaskRecord>> {
         let task = self
             .conn
             .query_row(
-                &format!("{TASK_SELECT} WHERE id = ?1"),
+                &format!("{} WHERE id = ?1", self.task_select()),
                 [task_id],
                 map_task_row,
             )
@@ -1186,10 +1453,34 @@ impl Store {
     /// orchestrator dispatches (DEP-F06).
     pub fn ready_tasks(&self) -> Result<Vec<TaskRecord>> {
         let mut stmt = self.conn.prepare(&format!(
-            "{TASK_SELECT} WHERE status = ?1 AND NOT EXISTS (
+            "{} WHERE status = ?1 AND NOT EXISTS (
                 SELECT 1 FROM task_deps d JOIN tasks p ON p.id = d.depends_on_id
                 WHERE d.task_id = tasks.id AND p.status != ?2)
-             ORDER BY priority DESC, created_at, id"
+             ORDER BY priority DESC, created_at, id",
+            self.task_select()
+        ))?;
+        let tasks = stmt
+            .query_map(params![TASK_QUEUED, TASK_DONE], map_task_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(tasks)
+    }
+
+    /// Ready **pooled** tasks — the auto-dispatch frontier (DISP-F03).
+    ///
+    /// Dispatchable iff `queued`, every prerequisite `done` (the P4b-1 readiness
+    /// predicate, identical to `ready_tasks`), and *pooled*
+    /// (`assigned_to IS NULL AND target_role IS NOT NULL`). Pinned tasks
+    /// (assignee set, no `target_role`) and blocked pooled tasks are excluded.
+    /// Priority-then-age ordered so the highest-priority ready task dispatches
+    /// first. Write-path only (the dispatch pass), read once per tick (DISP-N08).
+    pub fn dispatchable_tasks(&self) -> Result<Vec<TaskRecord>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "{} WHERE status = ?1 AND assigned_to IS NULL AND target_role IS NOT NULL
+               AND NOT EXISTS (
+                 SELECT 1 FROM task_deps d JOIN tasks p ON p.id = d.depends_on_id
+                 WHERE d.task_id = tasks.id AND p.status != ?2)
+             ORDER BY priority DESC, created_at, id",
+            self.task_select()
         ))?;
         let tasks = stmt
             .query_map(params![TASK_QUEUED, TASK_DONE], map_task_row)?
@@ -1202,7 +1493,7 @@ impl Store {
         assigned_to: Option<&str>,
         status: Option<&str>,
     ) -> Result<Vec<TaskRecord>> {
-        let mut sql = format!("{TASK_SELECT} WHERE 1=1");
+        let mut sql = format!("{} WHERE 1=1", self.task_select());
         let mut binds: Vec<String> = Vec::new();
         if let Some(agent) = assigned_to {
             binds.push(agent.to_string());
@@ -1365,46 +1656,68 @@ impl Store {
         Ok(())
     }
 
-    /// Reviewer rejects → back to `queued` with attempts++ and a message to the worker.
+    /// Reviewer rejects → back to `queued` with `attempts++` and a message to
+    /// the worker. A **routed** task (target_role set) is returned to the
+    /// *pool* (assigned_to NULL) instead of bounced to a worker drover may have
+    /// since loaded one-deep — DISP-F07 / decision 8. The review `attempts`
+    /// counter still increments (this is the sole `attempts + 1` site); the
+    /// dedicated `dispatch_attempts` reclaim counter is untouched by review-rework
+    /// (spec DISP-F07: a reviewer-failed task is never parked). The routed
+    /// pool-return is inlined here — NOT via `return_to_pool`, which would bump
+    /// that counter.
     pub fn fail_task(&self, agent_id: &str, task_id: &str, reason: &str) -> Result<()> {
         self.require_active_agent(agent_id)?;
         let task = self.require_task(task_id)?;
         if task.status != TASK_REVIEW {
             bail!("task {task_id} is not in review (status: {})", task.status);
         }
+        let routed = task.target_role.is_some();
         let now = now_ms();
         let tx = ImmediateTx::begin(&self.conn)?;
-        let updated = tx.execute(
+        let sql = if routed {
+            "UPDATE tasks SET status = ?1, review_note = ?2, attempts = attempts + 1,
+                    assigned_to = NULL, result_summary = NULL, updated_at = ?3
+             WHERE id = ?4 AND status = ?5"
+        } else {
             "UPDATE tasks SET status = ?1, review_note = ?2, attempts = attempts + 1,
                     result_summary = NULL, updated_at = ?3
-             WHERE id = ?4 AND status = ?5",
-            params![TASK_QUEUED, reason, now, task_id, TASK_REVIEW],
-        )?;
+             WHERE id = ?4 AND status = ?5"
+        };
+        let updated = tx.execute(sql, params![TASK_QUEUED, reason, now, task_id, TASK_REVIEW])?;
         ensure_updated(updated, task_id)?;
-        if let Some(worker) = task.assigned_to.as_deref() {
-            self.conn.execute(
-                "INSERT INTO messages (from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to)
-                 VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, NULL)",
-                params![
-                    agent_id,
-                    worker,
-                    format!("REWORK {task_id}: {reason}"),
-                    now,
-                    KIND_TASK_ASSIGNED,
-                    task_id
-                ],
-            )?;
+        // A pinned task bounces back to its worker; a pooled task has no worker
+        // to notify — the next dispatch tick re-picks one.
+        if !routed {
+            if let Some(worker) = task.assigned_to.as_deref() {
+                self.conn.execute(
+                    "INSERT INTO messages (from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to)
+                     VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, NULL)",
+                    params![
+                        agent_id,
+                        worker,
+                        format!("REWORK {task_id}: {reason}"),
+                        now,
+                        KIND_TASK_ASSIGNED,
+                        task_id
+                    ],
+                )?;
+            }
         }
         if task.created_by != agent_id
             && task.created_by.as_str() != task.assigned_to.as_deref().unwrap_or("")
         {
+            let disposition = if routed {
+                "returned to pool"
+            } else {
+                "requeued to worker"
+            };
             self.conn.execute(
                 "INSERT INTO messages (from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to)
                  VALUES (?1, ?2, ?3, ?4, NULL, 'note', ?5, NULL)",
                 params![
                     agent_id,
                     task.created_by,
-                    format!("FAILED {task_id}: {reason} (requeued to worker)"),
+                    format!("FAILED {task_id}: {reason} ({disposition})"),
                     now,
                     task_id
                 ],
@@ -1464,6 +1777,81 @@ impl Store {
         Ok(())
     }
 
+    /// Return a task to the dispatch pool: clear its assignee and drop it back
+    /// to `queued` (lease cleared) so the next dispatch tick re-picks a live
+    /// worker (DISP-F07 / decision 8). Bumps the dedicated `dispatch_attempts`
+    /// reclaim counter (poison protection — independent of the review
+    /// `attempts` counter) and narrates a `dispatch_reclaim` event. Callers
+    /// decide routed-vs-pinned; this only performs the pool-return.
+    ///
+    /// The pooled invariant is `status='queued' AND assigned_to IS NULL`, so a
+    /// lease-expired `claimed` task must be reset to `queued` here (not merely
+    /// unassigned) or it would strand un-dispatchable.
+    ///
+    /// Read the task UNDER the write lock (mirrors `requeue_task`, store.rs
+    /// 1660-1664): `BEGIN IMMEDIATE` serializes this against a concurrent
+    /// `task done`/`task pass`, so a reclaim can never stomp a task that just
+    /// moved on. The herder's lease-expiry caller reads via the *unlocked*
+    /// `expired_leases()` SELECT — without this guard, a routed task whose
+    /// lease just expired could race a worker's `finish_task` (claimed ->
+    /// review): the reclaim would blindly wipe the just-submitted
+    /// `result_summary` back to queued+unassigned and spuriously bump the
+    /// poison-park counter on a task review-rework must never touch (spec
+    /// DISP-F07). The guarded UPDATE below only matches a task still in
+    /// `claimed` or `queued` — the two valid pool-return preconditions — and
+    /// safely no-ops via `ensure_updated` otherwise.
+    ///
+    /// The pool-return is a **compare-and-swap on `expected_owner`** — the
+    /// assignee the CALLER observed (F1). The `updated_at = ?6` guard alone is
+    /// tautological here (it is re-read fresh inside this very write-locked tx),
+    /// so it cannot stop a *second* concurrent supervisor that acted on the same
+    /// pre-reclaim snapshot. `AND assigned_to = ?owner` is the load-bearing
+    /// clause: once the first reclaim has re-pooled the task (`assigned_to
+    /// NULL`) or a re-dispatch has handed it to another agent, the loser matches
+    /// 0 rows → `ensure_updated` no-ops BEFORE the `dispatch_attempts` bump and
+    /// the `dispatch_reclaim` event. One expiry is thus exactly one logical
+    /// reclaim (DISP-F07/N04, decision 8), and a re-dispatched task is never
+    /// yanked back from its new owner.
+    pub fn return_to_pool(&self, task_id: &str, expected_owner: &str) -> Result<()> {
+        let now = now_ms();
+        let attempts_key = format!("dispatch_attempts:{task_id}");
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let task = self.require_task(task_id)?;
+        let updated = tx.execute(
+            "UPDATE tasks SET assigned_to = NULL, status = ?1, lease_expires_at = NULL,
+                    result_summary = NULL, updated_at = ?2
+             WHERE id = ?3 AND status IN (?4, ?5) AND updated_at = ?6 AND assigned_to = ?7",
+            params![
+                TASK_QUEUED,
+                now,
+                task_id,
+                TASK_CLAIMED,
+                TASK_QUEUED,
+                task.updated_at,
+                expected_owner
+            ],
+        )?;
+        ensure_updated(updated, task_id)?;
+        let next = self.dispatch_attempts(task_id)? + 1;
+        self.set_meta(&attempts_key, &next.to_string())?;
+        self.conn.execute(
+            "INSERT INTO events (ts, kind, agent, task_id, detail) VALUES (?1, 'dispatch_reclaim', NULL, ?2, ?3)",
+            params![now, task_id, next.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The dedicated dispatch-cycle counter for poison protection (DISP-F07),
+    /// `0` when the task has never been reclaimed. Separate from the review
+    /// `attempts` counter, which review-rework owns.
+    pub fn dispatch_attempts(&self, task_id: &str) -> Result<i64> {
+        Ok(self
+            .get_meta(&format!("dispatch_attempts:{task_id}"))?
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0))
+    }
+
     /// The root plus every task transitively depending on it, root-first. A
     /// visited-set bounds the walk so even a hand-corrupted cyclic `task_deps`
     /// terminates (DEP-N06); drover itself never writes a cycle.
@@ -1518,7 +1906,8 @@ impl Store {
     /// Claimed tasks whose lease has expired — herder requeues these.
     pub fn expired_leases(&self) -> Result<Vec<TaskRecord>> {
         let mut stmt = self.conn.prepare(&format!(
-            "{TASK_SELECT} WHERE status = ?1 AND lease_expires_at IS NOT NULL AND lease_expires_at < ?2"
+            "{} WHERE status = ?1 AND lease_expires_at IS NOT NULL AND lease_expires_at < ?2",
+            self.task_select()
         ))?;
         let tasks = stmt
             .query_map(params![TASK_CLAIMED, now_ms()], map_task_row)?
@@ -1565,6 +1954,31 @@ impl Store {
         Ok(counts)
     }
 
+    /// Count of TRUE-PINNED unclaimed queued tasks — a queued task with an
+    /// assignee but **no** `target_role` (`assigned_to IS NOT NULL AND
+    /// target_role IS NULL`): an orchestrator hand-assignment (§7's definition
+    /// of *pinned*; decisions 2/8). The momentum saturate arm (DISP-F10) keys
+    /// its "queue unclaimed → prod orchestrator" suppression on this: a wholly
+    /// POOLED queue (this count 0) is the dispatch pass's responsibility, not
+    /// the orchestrator's.
+    ///
+    /// The `target_role IS NULL` clause (F3) excludes drover's OWN
+    /// routed-dispatched-not-yet-claimed tasks (`assigned_to` set AND
+    /// `target_role` set): those are recovered by the reclaim pass, so prodding
+    /// the orchestrator to hand-assign them on the very tick dispatch just
+    /// assigned them contradicts the self-saturating-herd showcase. DISP-N06 is
+    /// preserved exactly — legacy all-pinned rows and orchestrator hand-assigns
+    /// both have `target_role` NULL, so both are still counted.
+    pub fn pinned_queued_count(&self) -> Result<i64> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM tasks
+             WHERE status = 'queued' AND assigned_to IS NOT NULL AND target_role IS NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(n)
+    }
+
     /// Per-agent completed-task counts (for the dashboard leaderboard).
     pub fn completed_by_agent(&self) -> Result<Vec<(String, i64)>> {
         let mut stmt = self.conn.prepare(
@@ -1599,9 +2013,10 @@ pub struct TaskCounts {
     pub cancelled: i64,
 }
 
-const TASK_SELECT: &str = "SELECT id, title, body, created_by, assigned_to, status, priority,
-        lease_expires_at, attempts, result_summary, review_note, created_at, updated_at, completed_at
- FROM tasks";
+/// The fixed `tasks` column list, up to (not including) the `target_role`
+/// projection and the `FROM tasks` clause — both supplied by `Store::task_select`.
+const TASK_SELECT_COLS: &str = "SELECT id, title, body, created_by, assigned_to, status, priority,
+        lease_expires_at, attempts, result_summary, review_note, created_at, updated_at, completed_at";
 
 fn map_event_row(row: &rusqlite::Row) -> rusqlite::Result<EventRecord> {
     Ok(EventRecord {
@@ -1660,6 +2075,7 @@ fn map_task_row(row: &rusqlite::Row) -> rusqlite::Result<TaskRecord> {
         created_at: row.get(11)?,
         updated_at: row.get(12)?,
         completed_at: row.get(13)?,
+        target_role: row.get(14)?,
     })
 }
 
@@ -1757,6 +2173,114 @@ mod store_p3a_tests {
                 .unwrap()
                 .as_deref(),
             Some("42")
+        );
+    }
+}
+
+#[cfg(test)]
+mod store_p4b2_target_role_tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    fn tmp_path() -> std::path::PathBuf {
+        // uuid, not now_ms(): cargo runs tests in parallel and two landing in
+        // the same millisecond would collide on one db file.
+        let dir = std::env::temp_dir().join(format!("drover-tr-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("herd.db")
+    }
+
+    /// A herd.db as v0.10.0 wrote it: a `tasks` table with no `target_role`.
+    fn legacy_v0_10_0_db() -> std::path::PathBuf {
+        let path = tmp_path();
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE tasks (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL,
+                created_by TEXT NOT NULL,
+                assigned_to TEXT,
+                status TEXT NOT NULL,
+                priority INTEGER NOT NULL DEFAULT 1,
+                lease_expires_at INTEGER,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                result_summary TEXT,
+                review_note TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                completed_at INTEGER
+             );
+             INSERT INTO tasks
+                (id, title, body, created_by, assigned_to, status, priority, created_at, updated_at)
+                VALUES ('t-legacy', 'ship it', 'body', 'orchestrator', 'coder-1', 'queued', 1, 1, 1);",
+        )
+        .unwrap();
+        path
+    }
+
+    #[test]
+    fn open_migrates_the_target_role_column() {
+        let path = tmp_path();
+        let _s = Store::open(&path).unwrap();
+        let cols = table_columns(&Connection::open(&path).unwrap(), "tasks").unwrap();
+        assert!(
+            cols.iter().any(|c| c == "target_role"),
+            "Store::open must add tasks.target_role; got {cols:?}"
+        );
+    }
+
+    /// DISP-N02 — the read-only GUI path (Snapshot::load → list_tasks) must open
+    /// a v0.10.0 db that predates `target_role` and render every task with
+    /// `target_role = None`, not fail the whole snapshot with `no such column`
+    /// (the exact answered_at GUI-regression class).
+    #[test]
+    fn read_only_reads_tasks_from_a_db_that_predates_target_role() {
+        let path = legacy_v0_10_0_db();
+        let ro = Store::open_read_only(&path).unwrap();
+
+        // The exact read the GUI Snapshot uses (snapshot.rs:59).
+        let tasks = ro.list_tasks(None, None).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].id, "t-legacy");
+        assert!(
+            tasks[0].target_role.is_none(),
+            "a pre-migration row's honest target_role is None"
+        );
+
+        // …and the column is never invented in the operator's file.
+        let cols = table_columns(&Connection::open(&path).unwrap(), "tasks").unwrap();
+        assert!(
+            !cols.iter().any(|c| c == "target_role"),
+            "open_read_only must never migrate the operator's database"
+        );
+    }
+
+    /// map_task_row reads the appended projection column, and a set value
+    /// round-trips through the composed write-path select.
+    #[test]
+    fn map_task_row_round_trips_a_set_target_role() {
+        let path = tmp_path();
+        let s = Store::open(&path).unwrap(); // migrates target_role in
+                                             // Insert through a second connection so this test does not depend on the
+                                             // pooled-create verb (a later P4b-2 task); the column already exists.
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "INSERT INTO tasks
+                    (id, title, body, created_by, assigned_to, status, priority,
+                     created_at, updated_at, target_role)
+                 VALUES ('t-pooled', 'leaf', 'do work', 'orchestrator', NULL, 'queued', 1, 1, 1, 'coder')",
+                [],
+            )
+            .unwrap();
+
+        let task = s.get_task("t-pooled").unwrap().expect("task exists");
+        assert_eq!(task.target_role.as_deref(), Some("coder"));
+        assert!(
+            task.assigned_to.is_none(),
+            "a pooled task carries a target_role but no assignee"
         );
     }
 }
@@ -2446,6 +2970,721 @@ mod store_p4a_tests {
         assert!(
             answered.answered_at.is_some(),
             "a migrated db must report the real column, not a NULL placeholder"
+        );
+    }
+}
+
+#[cfg(test)]
+mod store_disp_tests {
+    use super::*;
+
+    fn open_tmp() -> Store {
+        // uuid, not now_ms(): cargo runs tests in parallel and two tests
+        // landing in the same millisecond would collide on one db file.
+        let dir = std::env::temp_dir().join(format!("drover-store-disp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Store::open(&dir.join("herd.db")).unwrap()
+    }
+
+    #[test]
+    fn pooled_create_is_unassigned_role_targeted_and_emits_no_assign_message() {
+        let s = open_tmp();
+        s.register_agent_unique("orchestrator", Some("orchestrator"), None, None)
+            .unwrap();
+
+        let id = s
+            .create_pooled_task_with_deps("orchestrator", "coder", "leaf", "do it", 2, &[])
+            .unwrap();
+
+        let task = s.get_task(&id).unwrap().unwrap();
+        assert_eq!(task.assigned_to, None, "a pooled task has no assignee");
+        assert_eq!(task.target_role.as_deref(), Some("coder"));
+        assert_eq!(task.status, TASK_QUEUED);
+        assert_eq!(task.priority, 2);
+
+        // Nobody is assigned yet, so NO task_assigned message may exist.
+        let assigned: i64 = s
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE kind = 'task_assigned'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            assigned, 0,
+            "pooled create must not emit a task_assigned message"
+        );
+
+        // A task_create event IS emitted — the chronicle still sees the birth.
+        let creates: i64 = s
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE kind = 'task_create' AND task_id = ?1",
+                [id.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(creates, 1);
+    }
+
+    #[test]
+    fn pooled_create_validates_prereqs_like_pinned_create() {
+        let s = open_tmp();
+        s.register_agent_unique("orchestrator", Some("orchestrator"), None, None)
+            .unwrap();
+        // A bad --after must leave the store byte-for-byte unchanged and never
+        // insert a phantom task (mirrors create_task_with_deps).
+        let err = s
+            .create_pooled_task_with_deps(
+                "orchestrator",
+                "coder",
+                "leaf",
+                "b",
+                1,
+                &["t-nope00".to_string()],
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("t-nope00"), "{err}");
+        let count: i64 = s
+            .conn
+            .query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0, "a rejected prereq must insert nothing");
+    }
+}
+
+#[cfg(test)]
+mod store_dispatch_query_tests {
+    use super::*;
+
+    /// Tmp store with the orchestrator + two workers the dispatch queries need.
+    fn dispatch_env() -> Store {
+        let dir = std::env::temp_dir().join(format!("drover-dispatch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = Store::open(&dir.join("herd.db")).unwrap();
+        for (id, role) in [
+            ("orchestrator", "orchestrator"),
+            ("w1", "worker"),
+            ("w2", "worker"),
+        ] {
+            s.register_agent_unique(id, Some(role), None, None).unwrap();
+        }
+        s
+    }
+
+    /// DISP-F03: dispatchable = ready AND pooled (assigned_to NULL, target_role
+    /// set), priority-then-age ordered. A blocked pooled task is excluded; a
+    /// pinned (assigned-at-birth) task is never touched.
+    #[test]
+    fn dispatchable_returns_only_ready_pooled_in_priority_order() {
+        let s = dispatch_env();
+
+        // Two ready pooled tasks — high priority created first, low priority second.
+        let hi = s
+            .create_pooled_task_with_deps("orchestrator", "coder", "hi", "b", 5, &[])
+            .unwrap();
+        let lo = s
+            .create_pooled_task_with_deps("orchestrator", "coder", "lo", "b", 1, &[])
+            .unwrap();
+        // A pinned task (assigned to w1, no target_role) — dispatch never touches it.
+        let pinned = s
+            .create_task("orchestrator", "w1", "pinned", "b", 9)
+            .unwrap();
+        // A pooled task blocked on `hi` — pooled but NOT ready → excluded.
+        let blocked = s
+            .create_pooled_task_with_deps(
+                "orchestrator",
+                "coder",
+                "blocked",
+                "b",
+                9,
+                std::slice::from_ref(&hi),
+            )
+            .unwrap();
+
+        let dispatchable = s.dispatchable_tasks().unwrap();
+        let ids: Vec<String> = dispatchable.iter().map(|t| t.id.clone()).collect();
+
+        assert_eq!(
+            ids,
+            vec![hi.clone(), lo.clone()],
+            "only ready pooled tasks, highest priority first"
+        );
+        assert!(
+            !ids.contains(&pinned),
+            "a pinned task is never dispatchable"
+        );
+        assert!(!ids.contains(&blocked), "a blocked pooled task is excluded");
+
+        // The frontier record carries its routed role and a null assignee.
+        let hi_rec = dispatchable.iter().find(|t| t.id == hi).unwrap();
+        assert_eq!(hi_rec.target_role.as_deref(), Some("coder"));
+        assert!(
+            hi_rec.assigned_to.is_none(),
+            "a pooled task has no assignee"
+        );
+    }
+
+    /// DISP-F04: idle iff active + fresh + owns zero queued/claimed tasks. A
+    /// stale agent is out; a queued-holding agent is out; a `review`-only agent
+    /// is IN (review has left the worker's hands — WIP=1, decision 7).
+    #[test]
+    fn idle_agents_excludes_stale_and_loaded_but_includes_reviewing() {
+        let s = dispatch_env();
+
+        // Fresh, active, owns nothing → idle.
+        s.register_agent_unique("free", Some("coder"), None, None)
+            .unwrap();
+
+        // Fresh, active, but owns a queued task → busy (WIP=1).
+        s.register_agent_unique("loaded", Some("coder"), None, None)
+            .unwrap();
+        s.create_task("orchestrator", "loaded", "queued-work", "b", 1)
+            .unwrap();
+
+        // Fresh, active, but its only task is in `review` → still idle.
+        s.register_agent_unique("reviewing", Some("coder"), None, None)
+            .unwrap();
+        let rt = s
+            .create_task("orchestrator", "reviewing", "to-review", "b", 1)
+            .unwrap();
+        s.claim_task("reviewing", &rt).unwrap();
+        s.finish_task("reviewing", &rt, "done").unwrap();
+
+        // Active but heartbeat far in the past → stale, excluded.
+        s.register_agent_unique("stale", Some("coder"), None, None)
+            .unwrap();
+        s.conn
+            .execute(
+                "UPDATE agents SET last_seen = ?1 WHERE id = ?2",
+                params![now_ms() - 500_000, "stale"],
+            )
+            .unwrap();
+
+        let stale_after_ms = 120_000;
+        let ids: Vec<String> = s
+            .idle_agents(stale_after_ms)
+            .unwrap()
+            .into_iter()
+            .map(|a| a.id)
+            .collect();
+
+        assert!(
+            ids.contains(&"free".to_string()),
+            "a fresh, unloaded agent is idle"
+        );
+        assert!(
+            ids.contains(&"reviewing".to_string()),
+            "an agent holding only a review task is idle (review not busy)"
+        );
+        assert!(
+            !ids.contains(&"loaded".to_string()),
+            "an agent holding a queued task is busy (WIP=1)"
+        );
+        assert!(
+            !ids.contains(&"stale".to_string()),
+            "a stale agent is excluded"
+        );
+    }
+}
+
+#[cfg(test)]
+mod store_dispatch_ready_tests {
+    use super::*;
+
+    /// Tmp store with an orchestrator (pooled-task author) and two idle workers.
+    fn dispatch_env() -> Store {
+        let dir = std::env::temp_dir().join(format!("drover-disp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = Store::open(&dir.join("herd.db")).unwrap();
+        for (id, role) in [
+            ("orchestrator", "orchestrator"),
+            ("w1", "worker"),
+            ("w2", "worker"),
+        ] {
+            s.register_agent_unique(id, Some(role), None, None).unwrap();
+        }
+        s
+    }
+
+    /// DISP-F05: a win sets `assigned_to`, emits exactly one KIND_TASK_ASSIGNED
+    /// message and exactly one `task_dispatch` event — and never an edge (DISP-N05).
+    #[test]
+    fn dispatch_ready_assigns_and_emits_one_message_and_event() {
+        let s = dispatch_env();
+        let t = s
+            .create_pooled_task_with_deps("orchestrator", "worker", "leaf", "b", 1, &[])
+            .unwrap();
+
+        let won = s.dispatch_ready(&t, "w1").unwrap();
+        assert!(won, "first dispatch of a pooled task must win");
+
+        let task = s.get_task(&t).unwrap().unwrap();
+        assert_eq!(
+            task.assigned_to.as_deref(),
+            Some("w1"),
+            "assignee set to the picked agent"
+        );
+        assert_eq!(
+            task.status, TASK_QUEUED,
+            "dispatch assigns but does NOT claim"
+        );
+
+        let assigns: Vec<_> = s
+            .recent_messages(100)
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.kind == KIND_TASK_ASSIGNED && m.task_id.as_deref() == Some(t.as_str()))
+            .collect();
+        assert_eq!(assigns.len(), 1, "exactly one assign message");
+        assert_eq!(assigns[0].to_agent, "w1", "addressed to the assignee");
+        assert_eq!(
+            assigns[0].from_agent, "orchestrator",
+            "from the pooling author"
+        );
+        assert_eq!(
+            assigns[0].content, "leaf",
+            "content mirrors create_task_with_deps (title)"
+        );
+
+        let dispatches: Vec<_> = s
+            .recent_events(100)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == "task_dispatch" && e.task_id.as_deref() == Some(t.as_str()))
+            .collect();
+        assert_eq!(dispatches.len(), 1, "exactly one task_dispatch event");
+        assert_eq!(dispatches[0].agent.as_deref(), Some("w1"));
+
+        assert!(
+            s.task_deps(&t).unwrap().is_empty(),
+            "dispatch must never write task_deps (DISP-N05)"
+        );
+    }
+
+    /// DISP-F05: a second call on the now-assigned task loses the task-side guard,
+    /// returns false, and writes NOTHING (no phantom assignment message/event).
+    #[test]
+    fn second_dispatch_on_assigned_task_is_a_noop_false() {
+        let s = dispatch_env();
+        let t = s
+            .create_pooled_task_with_deps("orchestrator", "worker", "leaf", "b", 1, &[])
+            .unwrap();
+        assert!(s.dispatch_ready(&t, "w1").unwrap());
+
+        let msgs_before = s.recent_messages(100).unwrap().len();
+        let events_before = s.recent_events(100).unwrap().len();
+
+        // Even offered a different idle worker, the task is no longer pooled.
+        let won = s.dispatch_ready(&t, "w2").unwrap();
+        assert!(!won, "an already-assigned task returns false");
+
+        let task = s.get_task(&t).unwrap().unwrap();
+        assert_eq!(
+            task.assigned_to.as_deref(),
+            Some("w1"),
+            "assignee unchanged"
+        );
+        assert_eq!(
+            s.recent_messages(100).unwrap().len(),
+            msgs_before,
+            "no phantom message"
+        );
+        assert_eq!(
+            s.recent_events(100).unwrap().len(),
+            events_before,
+            "no phantom event"
+        );
+    }
+
+    /// DISP-N04 (agent side): the `NOT EXISTS` guard blocks loading an agent that
+    /// already holds a queued/claimed task two-deep; a different free agent still wins.
+    #[test]
+    fn agent_side_guard_blocks_a_second_task_for_a_busy_agent() {
+        let s = dispatch_env();
+        let t1 = s
+            .create_pooled_task_with_deps("orchestrator", "worker", "first", "b", 1, &[])
+            .unwrap();
+        let t2 = s
+            .create_pooled_task_with_deps("orchestrator", "worker", "second", "b", 1, &[])
+            .unwrap();
+
+        assert!(
+            s.dispatch_ready(&t1, "w1").unwrap(),
+            "w1 takes the first task"
+        );
+
+        // w1 now owns t1 (status=queued) → the agent-side NOT EXISTS guard fails.
+        let won = s.dispatch_ready(&t2, "w1").unwrap();
+        assert!(!won, "an agent already one-deep returns false");
+        assert_eq!(
+            s.get_task(&t2).unwrap().unwrap().assigned_to,
+            None,
+            "t2 stays pooled"
+        );
+
+        let assigns_t2 = s
+            .recent_messages(100)
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.kind == KIND_TASK_ASSIGNED && m.task_id.as_deref() == Some(t2.as_str()))
+            .count();
+        assert_eq!(assigns_t2, 0, "no phantom assign for the blocked task");
+
+        // The guard is per-agent, not global: a free worker still wins t2.
+        assert!(
+            s.dispatch_ready(&t2, "w2").unwrap(),
+            "an idle w2 wins the still-pooled task"
+        );
+    }
+}
+
+#[cfg(test)]
+mod dispatch_reclaim_tests {
+    use super::*;
+
+    /// Store with the three agents the reclaim tests use, all active/fresh.
+    fn reclaim_env() -> Store {
+        let dir = std::env::temp_dir().join(format!("drover-reclaim-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = Store::open(&dir.join("herd.db")).unwrap();
+        for (id, role) in [
+            ("orchestrator", "orchestrator"),
+            ("w1", "worker"),
+            ("reviewer", "reviewer"),
+        ] {
+            s.register_agent_unique(id, Some(role), None, None).unwrap();
+        }
+        s
+    }
+
+    /// DISP-F07: `return_to_pool` nulls the assignee, bumps the dedicated
+    /// `dispatch_attempts` reclaim counter, and leaves the review `attempts`
+    /// counter untouched. A PINNED review-reject requeues to the same worker.
+    #[test]
+    fn return_to_pool_bumps_dispatch_attempts_and_leaves_review_attempts() {
+        let s = reclaim_env();
+        // A pinned task (no target_role): assign-at-birth to w1.
+        let id = s.create_task("orchestrator", "w1", "t", "b", 1).unwrap();
+        s.claim_task("w1", &id).unwrap();
+        s.finish_task("w1", &id, "did it").unwrap();
+        // PINNED review-reject → requeue-to-self, attempts++.
+        s.fail_task("reviewer", &id, "redo").unwrap();
+        let after_fail = s.get_task(&id).unwrap().unwrap();
+        assert_eq!(after_fail.status, TASK_QUEUED);
+        assert_eq!(
+            after_fail.assigned_to.as_deref(),
+            Some("w1"),
+            "a pinned task bounces back to its own worker"
+        );
+        assert_eq!(after_fail.attempts, 1, "review-rework owns `attempts`");
+        assert_eq!(
+            s.dispatch_attempts(&id).unwrap(),
+            0,
+            "review-rework never bumps the reclaim counter"
+        );
+
+        // Now return it to the pool: unassigned + queued + reclaim counter
+        // bumped. The CAS matches on the observed owner `w1` (F1).
+        s.return_to_pool(&id, "w1").unwrap();
+        let pooled = s.get_task(&id).unwrap().unwrap();
+        assert_eq!(
+            pooled.assigned_to, None,
+            "return_to_pool nulls the assignee"
+        );
+        assert_eq!(
+            pooled.status, TASK_QUEUED,
+            "returned task must be dispatchable"
+        );
+        assert_eq!(
+            pooled.attempts, 1,
+            "return_to_pool leaves review `attempts` untouched"
+        );
+        assert_eq!(
+            s.dispatch_attempts(&id).unwrap(),
+            1,
+            "reclaim counter bumped by one"
+        );
+
+        // Every reclaim bumps by exactly one. Re-assign to w1 first (the CAS
+        // reclaims an OWNED task — an already-pooled one no longer matches).
+        assert!(s.dispatch_ready(&id, "w1").unwrap());
+        s.return_to_pool(&id, "w1").unwrap();
+        assert_eq!(s.dispatch_attempts(&id).unwrap(), 2);
+    }
+
+    /// DISP-F07 / decision 8: `fail_task` on a ROUTED task returns it to the
+    /// pool (assigned_to NULL) instead of bouncing it back to a worker drover
+    /// may have since loaded one-deep. `attempts` still increments; the
+    /// `dispatch_attempts` reclaim counter is NOT touched by review-rework.
+    #[test]
+    fn fail_task_pools_a_routed_task() {
+        let s = reclaim_env();
+        let id = s
+            .create_pooled_task_with_deps("orchestrator", "worker", "t", "b", 1, &[])
+            .unwrap();
+        // Dispatch the pooled task to w1, then run it through to review.
+        assert!(s.dispatch_ready(&id, "w1").unwrap(), "guarded assign to w1");
+        s.claim_task("w1", &id).unwrap();
+        s.finish_task("w1", &id, "did it").unwrap();
+        s.fail_task("reviewer", &id, "redo").unwrap();
+
+        let t = s.get_task(&id).unwrap().unwrap();
+        assert_eq!(
+            t.assigned_to, None,
+            "a routed review-reject returns to the pool"
+        );
+        assert_eq!(t.status, TASK_QUEUED, "and is immediately re-dispatchable");
+        assert_eq!(t.target_role.as_deref(), Some("worker"), "still routed");
+        assert_eq!(
+            t.attempts, 1,
+            "review count still increments (sole attempts+1 site)"
+        );
+        assert_eq!(
+            s.dispatch_attempts(&id).unwrap(),
+            0,
+            "review-rework is independent of the reclaim counter — a reviewer-failed task is never parked"
+        );
+    }
+
+    /// DISP-F07 (review finding): the herder's lease-expiry pass reads a
+    /// routed task via the *unlocked* `expired_leases()` SELECT. If a slow
+    /// worker's `finish_task` (claimed -> review) lands before
+    /// `return_to_pool`'s `BEGIN IMMEDIATE` takes the write lock,
+    /// `return_to_pool` must not blindly stomp the now-`review` task back to
+    /// queued+unassigned — that would discard the just-submitted
+    /// `result_summary` and spuriously bump the poison-park counter on a
+    /// task review-rework must never touch. The guarded UPDATE turns this
+    /// into a safe no-op (an error, not a silent corruption).
+    #[test]
+    fn return_to_pool_no_ops_when_task_already_moved_past_claimed() {
+        let s = reclaim_env();
+        let id = s
+            .create_pooled_task_with_deps("orchestrator", "worker", "t", "b", 1, &[])
+            .unwrap();
+        assert!(s.dispatch_ready(&id, "w1").unwrap());
+        s.claim_task("w1", &id).unwrap();
+
+        // The herder's lease-expiry pass would have observed this task as
+        // `claimed` via the unlocked `expired_leases()` SELECT. Before its
+        // `return_to_pool` call takes the write lock, the "slow worker" wins
+        // the race and finishes the task.
+        s.finish_task("w1", &id, "did it").unwrap();
+        let after_finish = s.get_task(&id).unwrap().unwrap();
+        assert_eq!(after_finish.status, TASK_REVIEW);
+
+        assert!(
+            s.return_to_pool(&id, "w1").is_err(),
+            "reclaim must no-op — the task already moved past claimed/queued"
+        );
+
+        let t = s.get_task(&id).unwrap().unwrap();
+        assert_eq!(
+            t.status, TASK_REVIEW,
+            "review status is not stomped back to queued"
+        );
+        assert_eq!(
+            t.result_summary.as_deref(),
+            Some("did it"),
+            "the just-submitted result is preserved"
+        );
+        assert_eq!(
+            t.assigned_to.as_deref(),
+            Some("w1"),
+            "the assignee is preserved"
+        );
+        assert_eq!(
+            s.dispatch_attempts(&id).unwrap(),
+            0,
+            "a no-op reclaim must not bump the poison-park counter"
+        );
+    }
+
+    /// F1 (DISP-F07/N04, decision 8): two concurrent supervisors that both
+    /// observed the SAME expired lease reclaim it exactly ONCE. Each opens its
+    /// own connection to the same `herd.db` (the two-supervisor topology drover
+    /// explicitly supports) and calls `return_to_pool` with the assignee it
+    /// observed (`w1`). The `AND assigned_to = ?owner` compare-and-swap makes
+    /// the loser a no-op: once the winner has re-pooled the task (`assigned_to
+    /// NULL`), the loser matches 0 rows → the `dispatch_attempts` counter is
+    /// bumped exactly once and exactly one `dispatch_reclaim` event is logged.
+    /// Without the CAS the loser's tautological `updated_at` guard would admit
+    /// the already-queued row and double-bump the poison counter.
+    #[test]
+    fn two_supervisor_lease_expiry_reclaims_exactly_once() {
+        let dir =
+            std::env::temp_dir().join(format!("drover-reclaim-race-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("herd.db");
+        let s1 = Store::open(&path).unwrap();
+        for (id, role) in [("orchestrator", "orchestrator"), ("w1", "worker")] {
+            s1.register_agent_unique(id, Some(role), None, None)
+                .unwrap();
+        }
+        let id = s1
+            .create_pooled_task_with_deps("orchestrator", "worker", "t", "b", 1, &[])
+            .unwrap();
+        assert!(s1.dispatch_ready(&id, "w1").unwrap());
+        s1.claim_task("w1", &id).unwrap(); // claimed, assignee = w1, lease started.
+
+        // A second supervisor on its own connection to the same db.
+        let s2 = Store::open(&path).unwrap();
+
+        // Both supervisors observed the same pre-reclaim snapshot: assignee w1.
+        let observed_owner = "w1";
+        // The first supervisor wins the reclaim.
+        s1.return_to_pool(&id, observed_owner).unwrap();
+        // The second acts on the SAME stale observation; the task is now pooled
+        // (assigned_to NULL), so the CAS on `w1` matches 0 rows → no-op error.
+        assert!(
+            s2.return_to_pool(&id, observed_owner).is_err(),
+            "the losing concurrent reclaim of one expiry must no-op (CAS on the observed owner)"
+        );
+
+        assert_eq!(
+            s1.dispatch_attempts(&id).unwrap(),
+            1,
+            "one expiry = exactly one reclaim: the poison counter is bumped once, not twice"
+        );
+        let reclaims = s1
+            .recent_events(50)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == "dispatch_reclaim")
+            .count();
+        assert_eq!(
+            reclaims, 1,
+            "exactly one dispatch_reclaim event for one expiry"
+        );
+    }
+}
+
+#[cfg(test)]
+mod store_dispatch_gate_tests {
+    use super::*;
+
+    fn gate_env() -> Store {
+        let dir = std::env::temp_dir().join(format!("drover-gate-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = Store::open(&dir.join("herd.db")).unwrap();
+        s.register_agent_unique("orchestrator", Some("orchestrator"), None, None)
+            .unwrap();
+        s.register_agent_unique("w1", Some("worker"), None, None)
+            .unwrap();
+        s
+    }
+
+    fn kind_count(s: &Store, kind: &str) -> usize {
+        s.recent_events(1000)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == kind)
+            .count()
+    }
+
+    #[test]
+    fn required_is_silent_then_approve_emits_exactly_once() {
+        let s = gate_env();
+        let t = s
+            .create_task("orchestrator", "w1", "deploy", "b", 1)
+            .unwrap();
+
+        // `required` (the `--gate` create flag) is set with NO audit event.
+        s.set_gate(&t, "required").unwrap();
+        assert_eq!(s.gate_state(&t).unwrap().as_deref(), Some("required"));
+        assert_eq!(kind_count(&s, "gate_approved"), 0);
+        assert_eq!(kind_count(&s, "gate_held"), 0);
+
+        // approve → state flips and exactly one gate_approved lands.
+        s.set_gate(&t, "approved").unwrap();
+        assert_eq!(s.gate_state(&t).unwrap().as_deref(), Some("approved"));
+        assert_eq!(kind_count(&s, "gate_approved"), 1);
+
+        // idempotent re-approve: no transition ⇒ no second event.
+        s.set_gate(&t, "approved").unwrap();
+        assert_eq!(s.gate_state(&t).unwrap().as_deref(), Some("approved"));
+        assert_eq!(
+            kind_count(&s, "gate_approved"),
+            1,
+            "re-approve must not re-emit"
+        );
+    }
+
+    #[test]
+    fn hold_sets_held_and_emits_gate_held() {
+        let s = gate_env();
+        let t = s
+            .create_task("orchestrator", "w1", "deploy", "b", 1)
+            .unwrap();
+        s.set_gate(&t, "required").unwrap();
+        s.set_gate(&t, "held").unwrap();
+        assert_eq!(s.gate_state(&t).unwrap().as_deref(), Some("held"));
+        assert_eq!(kind_count(&s, "gate_held"), 1);
+    }
+
+    #[test]
+    fn pending_gates_lists_only_required_tasks() {
+        let s = gate_env();
+        let a = s
+            .create_task("orchestrator", "w1", "gated", "b", 1)
+            .unwrap();
+        let b = s
+            .create_task("orchestrator", "w1", "cleared", "b", 1)
+            .unwrap();
+        let c = s
+            .create_task("orchestrator", "w1", "ungated", "b", 1)
+            .unwrap();
+        s.set_gate(&a, "required").unwrap();
+        s.set_gate(&b, "required").unwrap();
+        s.set_gate(&b, "approved").unwrap(); // no longer pending
+                                             // c is never flagged.
+        let pending: Vec<String> = s
+            .pending_gates()
+            .unwrap()
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(pending, vec![a.clone()], "only the still-required gate");
+        assert!(!pending.contains(&b), "approved gate is not pending");
+        assert!(!pending.contains(&c), "ungated task is not pending");
+    }
+
+    #[test]
+    fn last_event_detail_for_task_keys_on_kind_and_task() {
+        let s = gate_env();
+        // Same kind, two tasks → each keeps its own newest detail.
+        s.log_event("dispatch_strand", None, Some("t-aaa"), Some("first-a"))
+            .unwrap();
+        s.log_event("dispatch_strand", None, Some("t-bbb"), Some("for-b"))
+            .unwrap();
+        s.log_event("dispatch_strand", None, Some("t-aaa"), Some("second-a"))
+            .unwrap();
+        assert_eq!(
+            s.last_event_detail_for_task("dispatch_strand", "t-aaa")
+                .unwrap()
+                .as_deref(),
+            Some("second-a"),
+            "newest detail for this task wins"
+        );
+        assert_eq!(
+            s.last_event_detail_for_task("dispatch_strand", "t-bbb")
+                .unwrap()
+                .as_deref(),
+            Some("for-b"),
+            "the other task is unaffected by t-aaa's events"
+        );
+        // Kind-scoped: a different kind on the same task matches nothing.
+        assert_eq!(
+            s.last_event_detail_for_task("gate_pending", "t-aaa")
+                .unwrap(),
+            None
+        );
+        // Unknown task → None.
+        assert_eq!(
+            s.last_event_detail_for_task("dispatch_strand", "t-zzz")
+                .unwrap(),
+            None
         );
     }
 }

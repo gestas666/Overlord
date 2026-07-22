@@ -2700,14 +2700,14 @@ fn join_warns_but_succeeds_when_the_backlog_is_unreadable() {
         .stderr(predicate::str::contains("backlog.yml"));
 }
 
-/// T-20 / BACK-N08 / D10 — P4b-1 ships as v0.10.0 in **both** crates, and adds
+/// DISP-N01 / DISP-N03 — P4b-2 ships as v0.11.0 in **both** crates, and adds
 /// **no** dependency.
 ///
 /// Two crates, because `gui/src-tauri` is a separate workspace with its own
 /// lockfile that depends on drover by path (`gui/src-tauri/Cargo.toml:15`,
 /// `drover = { path = "../.." }`); the two crates have moved in lockstep since
-/// v0.7.0, and leaving drover-gui at 0.9.0 would put a 0.10.0 drover inside a
-/// 0.9.0 GUI.
+/// v0.7.0, and leaving drover-gui at 0.10.0 would put a 0.11.0 drover inside a
+/// 0.10.0 GUI.
 ///
 /// The dependency surface is pinned as an exact sorted set so a stray `cargo add`
 /// during the slice fails the suite instead of quietly landing in the release.
@@ -2720,8 +2720,8 @@ fn join_warns_but_succeeds_when_the_backlog_is_unreadable() {
 fn version_and_dependency_surface_pinned() {
     assert_eq!(
         env!("CARGO_PKG_VERSION"),
-        "0.10.0",
-        "P4b-1 ships as v0.10.0 (spec D10) — bump [package] version in Cargo.toml"
+        "0.11.0",
+        "P4b-2 ships as v0.11.0 (DISP-N01) — bump [package] version in Cargo.toml"
     );
 
     let gui_manifest = include_str!("../gui/src-tauri/Cargo.toml");
@@ -2731,7 +2731,7 @@ fn version_and_dependency_surface_pinned() {
         .expect("gui/src-tauri/Cargo.toml declares a [package] version");
     assert_eq!(
         gui_version.trim().trim_matches('"'),
-        "0.10.0",
+        "0.11.0",
         "drover-gui moves with drover (it depends on drover by path) — \
          bump [package] version in gui/src-tauri/Cargo.toml"
     );
@@ -2958,4 +2958,478 @@ fn task_cancel_cascade_message_names_dependents_not_root_dep_f07_c() {
         .assert()
         .success()
         .stdout(predicate::str::contains("Nothing to cancel"));
+}
+
+#[test]
+fn task_create_pooled_role_targets_a_worker_role() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "boss", "orchestrator");
+
+    // --role (no positional <to>) creates a pooled task.
+    drover(tmp.path())
+        .args([
+            "task", "create", "boss", "--role", "coder", "--title", "leaf", "--body", "b",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("role coder"));
+
+    // --gate is accepted and marks the pooled task gated (dispatch effect is
+    // DISP-F06 / Task 7; here we only assert the flag is honored at create).
+    drover(tmp.path())
+        .args([
+            "task", "create", "boss", "--role", "coder", "--gate", "--title", "deploy", "--body",
+            "b",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("[gated]"));
+
+    // A pinned create (positional <to>) is byte-for-byte unchanged (DISP-N01).
+    join(tmp.path(), "worker-1", "worker");
+    drover(tmp.path())
+        .args([
+            "task", "create", "boss", "worker-1", "--title", "pinned", "--body", "b",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Created task"));
+}
+
+#[test]
+fn task_create_role_and_to_are_mutually_exclusive_and_role_is_validated() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "boss", "orchestrator");
+
+    // Neither <to> nor --role.
+    drover(tmp.path())
+        .args(["task", "create", "boss", "--title", "x", "--body", "b"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("needs an owner"));
+
+    // Both <to> and --role (worker-1 need not exist — the guard fires first).
+    drover(tmp.path())
+        .args([
+            "task", "create", "boss", "worker-1", "--role", "coder", "--title", "x", "--body", "b",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("exactly one"));
+
+    // --role orchestrator refused (decision 9: never a dispatch target).
+    drover(tmp.path())
+        .args([
+            "task",
+            "create",
+            "boss",
+            "--role",
+            "orchestrator",
+            "--title",
+            "x",
+            "--body",
+            "b",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("dispatch target"));
+
+    // --role manager (legacy alias → orchestrator) refused too.
+    drover(tmp.path())
+        .args([
+            "task", "create", "boss", "--role", "manager", "--title", "x", "--body", "b",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("dispatch target"));
+
+    // An unknown role is refused, naming it.
+    drover(tmp.path())
+        .args([
+            "task", "create", "boss", "--role", "wizard", "--title", "x", "--body", "b",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("unknown role 'wizard'"));
+}
+
+#[test]
+fn gate_flag_marks_task_and_inbox_surfaces_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "manager", "manager");
+    join(tmp.path(), "worker-1", "worker");
+
+    // `--gate` at create flags the task; the operator inbox lists it.
+    let out = drover(tmp.path())
+        .args([
+            "task", "create", "manager", "--role", "coder", "--title", "deploy", "--gate",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "create failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let task_id = stdout
+        .split_whitespace()
+        .find(|w| w.starts_with("t-"))
+        .expect("task id in output")
+        .to_string();
+
+    let inbox = drover(tmp.path()).args(["inbox"]).output().unwrap();
+    let text = String::from_utf8_lossy(&inbox.stdout).to_string();
+    assert!(text.contains("GATES PENDING"), "no gates section: {text}");
+    assert!(text.contains(&task_id), "gate task id missing: {text}");
+
+    // Approving clears it from the pending surface.
+    drover(tmp.path())
+        .args(["gate", "approve", &task_id])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Gate approved"));
+    let inbox = drover(tmp.path()).args(["inbox"]).output().unwrap();
+    let text = String::from_utf8_lossy(&inbox.stdout).to_string();
+    assert!(
+        !text.contains("GATES PENDING"),
+        "gate still pending after approve: {text}"
+    );
+}
+
+#[test]
+fn gate_hold_withholds_until_reapproved() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "manager", "manager");
+    join(tmp.path(), "worker-1", "worker");
+
+    let out = drover(tmp.path())
+        .args([
+            "task", "create", "manager", "--role", "coder", "--title", "deploy", "--gate",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let task_id = stdout
+        .split_whitespace()
+        .find(|w| w.starts_with("t-"))
+        .expect("task id in output")
+        .to_string();
+
+    drover(tmp.path())
+        .args(["gate", "hold", &task_id])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Gate held"));
+
+    // `held` ≠ `required`, so it drops off the pending-gate inbox surface.
+    let inbox = drover(tmp.path()).args(["inbox"]).output().unwrap();
+    let text = String::from_utf8_lossy(&inbox.stdout).to_string();
+    assert!(!text.contains(&task_id), "held gate still shown: {text}");
+}
+
+/// F5 (DISP-F06 robustness): `drover gate approve|hold <bogus-id>` must fail
+/// loudly and write NOTHING — no orphan `meta[gate:<id>]` and no phantom
+/// `gate_*` chronicle event referencing a task that does not exist. Without the
+/// `require_task` guard the verb wrote the meta + logged a phantom
+/// `gate_approved`, corrupting the very audit trail this slice adds.
+#[test]
+fn gate_verb_rejects_a_bogus_task_id_and_writes_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+
+    let bogus = "t-does-not-exist";
+    // Both verbs are guarded by the same existence check.
+    drover(tmp.path())
+        .args(["gate", "approve", bogus])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("does not exist"));
+    drover(tmp.path())
+        .args(["gate", "hold", bogus])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("does not exist"));
+
+    // No orphan meta and no phantom gate_* event were written.
+    let store = drover::open_store(tmp.path()).unwrap();
+    assert!(
+        store.gate_state(bogus).unwrap().is_none(),
+        "a rejected gate verb must not write meta[gate:<id>]"
+    );
+    let gate_events = store
+        .recent_events(1000)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind.starts_with("gate_"))
+        .count();
+    assert_eq!(
+        gate_events, 0,
+        "no phantom gate_* event for a bogus task id"
+    );
+}
+
+#[test]
+fn dispatch_mode_writes_override_and_status_reflects_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+
+    // Fresh workspace: no run-override, no drover.yml stanza → default auto.
+    drover(tmp.path())
+        .args(["dispatch", "status"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("mode:    auto (default)"));
+
+    // Write the run-override meta (DISP-F09).
+    drover(tmp.path())
+        .args(["dispatch", "mode", "gated"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Dispatch mode set to gated"));
+
+    // Status now resolves the override and names its source.
+    drover(tmp.path())
+        .args(["dispatch", "status"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("mode:    gated (run override)"));
+
+    // An unknown mode is refused, naming the valid set (validated against DISPATCH_MODES).
+    drover(tmp.path())
+        .args(["dispatch", "mode", "turbo"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("auto, gated, or manual"));
+}
+
+#[test]
+fn dispatch_status_lists_a_pending_gate() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    // A creator to author the pooled task, and an idle coder so the GATE — not
+    // a missing agent — is why status surfaces the task.
+    join(tmp.path(), "orchestrator", "orchestrator");
+    join(tmp.path(), "coder-1", "coder");
+
+    // Pooled + gated: assigned_to NULL, target_role=coder, meta[gate:<id>]=required.
+    drover(tmp.path())
+        .args([
+            "task",
+            "create",
+            "orchestrator",
+            "--role",
+            "coder",
+            "--gate",
+            "--title",
+            "deploygate",
+            "--body",
+            "ship it",
+        ])
+        .assert()
+        .success();
+
+    drover(tmp.path())
+        .args(["dispatch", "status"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("1 pending"))
+        .stdout(predicate::str::contains("deploygate"));
+}
+
+/// DISP-N04 / DISP-F05 — the two-process double-assign race: the requirement-gap
+/// VALIDATION beat, distinct from Task 4's single-process unit guards. Two OS
+/// processes tick `dispatch_ready` against a saturated pool (N ready pooled tasks
+/// × N idle role-matched agents), released together onto the still-unassigned
+/// pool. The composed `BEGIN IMMEDIATE` guard — task-side `assigned_to IS NULL`,
+/// agent-side `NOT EXISTS(… queued/claimed)` — must let no task reach two agents
+/// and no agent reach two open tasks, while still saturating the pool. Mirrors the
+/// D9 harness of `concurrent_asks_do_not_leave_phantom_supervisors` (cli.rs:2095):
+/// the second supervisor is this very test binary re-executed with
+/// `--exact dispatch_race_child`.
+#[test]
+fn two_process_dispatch_saturation_race() {
+    const N: usize = 20;
+
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+
+    // Saturated pool: one creator, N idle coders, N ready pooled coder tasks
+    // (no deps → every one is immediately dispatchable, assigned_to NULL).
+    let mut task_ids: Vec<String> = Vec::with_capacity(N);
+    {
+        let store = drover::open_store(tmp.path()).unwrap();
+        store.ensure_fixed_agent("boss", "orchestrator").unwrap();
+        for i in 1..=N {
+            store
+                .ensure_fixed_agent(&format!("coder-{i}"), "coder")
+                .unwrap();
+        }
+        for i in 1..=N {
+            let id = store
+                .create_pooled_task_with_deps("boss", "coder", &format!("task-{i}"), "body", 1, &[])
+                .unwrap();
+            task_ids.push(id);
+        }
+        // Pre-race: the whole pool is dispatchable and nothing is assigned yet.
+        assert_eq!(
+            store.dispatchable_tasks().unwrap().len(),
+            N,
+            "all {N} pooled tasks must be dispatchable before the race"
+        );
+    } // drop the writer handle before the children open their own connections.
+
+    let agent_ids: Vec<String> = (1..=N).map(|i| format!("coder-{i}")).collect();
+
+    // Barrier: a shared start instant so both processes hit the UNassigned pool
+    // together — the only window in which the guards are actually contended.
+    let start_ms = drover::util::now_ms() + 300;
+    let bin = std::env::current_exe().unwrap();
+    let children: Vec<_> = ["task", "agent"]
+        .iter()
+        .map(|order| {
+            std::process::Command::new(&bin)
+                .args([
+                    "dispatch_race_child",
+                    "--exact",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env("HOME", tmp.path())
+                .env("DROVER_RACE_WORKSPACE", tmp.path())
+                .env("DROVER_RACE_TASKS", task_ids.join(","))
+                .env("DROVER_RACE_AGENTS", agent_ids.join(","))
+                .env("DROVER_RACE_ORDER", *order)
+                .env("DROVER_RACE_START_MS", start_ms.to_string())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for child in children {
+        assert!(
+            child.wait_with_output().unwrap().status.success(),
+            "a race child process exited non-zero"
+        );
+    }
+
+    // --- Invariants against the single committed final state. No task is ever
+    // freed in this test, so the final rows ARE the cumulative history. ---
+    let store = drover::open_store(tmp.path()).unwrap();
+    let tasks = store.list_tasks(None, None).unwrap();
+
+    // (1) Zero agent holding two queued/claimed tasks (agent-side NOT EXISTS guard).
+    let mut load: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut assigned = 0usize;
+    for t in &tasks {
+        if let Some(agent) = &t.assigned_to {
+            if t.status == "queued" || t.status == "claimed" {
+                *load.entry(agent.clone()).or_default() += 1;
+                assigned += 1;
+            }
+        }
+    }
+    for (agent, n) in &load {
+        assert!(
+            *n <= 1,
+            "agent {agent} loaded {n}-deep — WIP=1 (DISP-N04) violated"
+        );
+    }
+
+    // (2) The pool saturated fully: every task assigned, each to a distinct agent.
+    assert_eq!(
+        assigned, N,
+        "expected all {N} pooled tasks assigned exactly once"
+    );
+    assert_eq!(
+        load.len(),
+        N,
+        "expected {N} distinct assignees — no throughput lost"
+    );
+
+    // (3) Zero task assigned to two agents: exactly one durable `task_dispatch`
+    //     event per task (task-side `assigned_to IS NULL` guard). A broken guard
+    //     leaves a second, permanent dispatch event even if the final row looks
+    //     clean.
+    let dispatches: Vec<_> = store
+        .recent_events(100_000)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "task_dispatch")
+        .collect();
+    assert_eq!(
+        dispatches.len(),
+        N,
+        "expected exactly {N} task_dispatch events"
+    );
+    let uniq_tasks: std::collections::HashSet<_> = dispatches
+        .iter()
+        .filter_map(|e| e.task_id.clone())
+        .collect();
+    assert_eq!(
+        uniq_tasks.len(),
+        N,
+        "a task was dispatched more than once (double-assign)"
+    );
+}
+
+/// The child half of `two_process_dispatch_saturation_race` (the D9 two-process
+/// method). With no `DROVER_RACE_*` env it is an inert no-op, harmless in a normal
+/// suite run; the parent re-execs this very binary with `--exact dispatch_race_child`
+/// and the env set, turning it into a second supervisor ticking `dispatch_ready`.
+#[test]
+fn dispatch_race_child() {
+    let workspace = match std::env::var("DROVER_RACE_WORKSPACE") {
+        Ok(w) => w,
+        Err(_) => return, // normal suite run — not the child invocation.
+    };
+    let tasks: Vec<String> = std::env::var("DROVER_RACE_TASKS")
+        .unwrap()
+        .split(',')
+        .map(str::to_string)
+        .collect();
+    let agents: Vec<String> = std::env::var("DROVER_RACE_AGENTS")
+        .unwrap()
+        .split(',')
+        .map(str::to_string)
+        .collect();
+    let order = std::env::var("DROVER_RACE_ORDER").unwrap();
+    let start_ms: i64 = std::env::var("DROVER_RACE_START_MS")
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    let store = drover::open_store(std::path::Path::new(&workspace)).unwrap();
+
+    // Both processes wait to the same instant, then begin on the unassigned pool.
+    while drover::util::now_ms() < start_ms {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+
+    // Sweep every (task, agent) pair; the two processes nest in opposite orders so
+    // the task-side and agent-side guards are both contended. A lost race returns
+    // Ok(false) writing nothing; a transient lock error is retried by the next
+    // sweep. The parent checks the invariants against the final committed state.
+    const SWEEPS: usize = 6;
+    for _ in 0..SWEEPS {
+        if order == "agent" {
+            for agent in &agents {
+                for task in &tasks {
+                    let _ = store.dispatch_ready(task, agent);
+                }
+            }
+        } else {
+            for task in &tasks {
+                for agent in &agents {
+                    let _ = store.dispatch_ready(task, agent);
+                }
+            }
+        }
+    }
 }

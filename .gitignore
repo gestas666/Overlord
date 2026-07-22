@@ -6,3 +6,6 @@ gui/ui/node_modules/
 gui/ui/dist/
 excalidraw.log
 gui/design/personas
+
+# macOS Finder metadata — never track
+.DS_Store

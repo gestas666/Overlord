@@ -122,6 +122,14 @@ enum Command {
         #[command(subcommand)]
         cmd: BacklogCommand,
     },
+    /// Auto-dispatch: set the mode, or show mode + pending gates + stranded tasks
+    Dispatch {
+        #[command(subcommand)]
+        cmd: DispatchCommand,
+    },
+    /// Approve or hold a dispatch gate (gated mode)
+    #[command(subcommand)]
+    Gate(GateCommand),
     /// Set a goal the orchestrator must fully roadmap as tasks BEFORE dispatching (then runs to completion).
     Plan { goal: Vec<String> },
     /// Set a goal the orchestrator decomposes and dispatches as it goes.
@@ -230,10 +238,20 @@ enum Command {
 
 #[derive(Subcommand)]
 enum TaskCommand {
-    /// Create and assign a task
+    /// Create a task — pinned to an agent (<to>) or pooled to a role (--role)
     Create {
         from: String,
-        to: String,
+        /// Pin the task to this agent (assigned-at-birth). Exactly one of
+        /// <to> or --role is required.
+        to: Option<String>,
+        /// Pool the task to a worker role for auto-dispatch (leaves it
+        /// unassigned). Exactly one of <to> or --role is required.
+        #[arg(long)]
+        role: Option<String>,
+        /// Flag a pooled task as a gate: in `gated` dispatch mode it is
+        /// withheld until `drover gate approve <id>`.
+        #[arg(long)]
+        gate: bool,
         #[arg(long)]
         title: String,
         #[arg(long, default_value = "")]
@@ -344,6 +362,25 @@ enum BacklogCommand {
     },
     /// Settle the finished item and start the next one, once, whatever the mode
     Next,
+}
+
+#[derive(Subcommand)]
+enum GateCommand {
+    /// Approve a gated task so dispatch resumes on the next tick
+    Approve { task_id: String },
+    /// Withhold a gated task until it is re-approved
+    Hold { task_id: String },
+}
+
+#[derive(Subcommand)]
+enum DispatchCommand {
+    /// Set the dispatch mode for the running herd: auto | gated | manual
+    Mode {
+        /// auto | gated | manual
+        mode: String,
+    },
+    /// Resolved mode + source, pending gates, and any stranded tasks
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -495,6 +532,8 @@ fn main() -> Result<()> {
         Command::Task(task) => cmd_task(task),
         Command::Goal(goal) => cmd_goal(goal),
         Command::Backlog { cmd } => cmd_backlog(cmd),
+        Command::Dispatch { cmd } => cmd_dispatch(cmd),
+        Command::Gate(gate) => cmd_gate(gate),
         Command::Plan { goal } => cmd_goal_mode(&goal.join(" "), "plan"),
         Command::Create { goal } => cmd_goal_mode(&goal.join(" "), "create"),
         Command::Prompt { text } => cmd_prompt(&text.join(" ")),
@@ -1275,6 +1314,36 @@ fn print_received(
     Ok(())
 }
 
+/// Validate a `--role` target for a pooled task. It must be a known role a
+/// worker can actually `claim`: the orchestrator (the WHO-decider) and the
+/// supervisor never claim, so routing to them would strand the task forever
+/// (spec decision 9). Returns the canonical role name to store as `target_role`.
+fn validate_pooled_role(workspace: &Path, role: &str) -> Result<String> {
+    let canon = drover::roles::canonical_role(role);
+    if canon == "orchestrator" || canon == drover::herd::SUPERVISOR_ID {
+        bail!(
+            "--role {role} cannot be a dispatch target: the orchestrator and supervisor never claim tasks. Pool to a worker role."
+        );
+    }
+    let poolable: Vec<String> = drover::roles::list_roles(workspace)
+        .into_iter()
+        .filter(|r| {
+            drover::roles::canonical_role(r) != "orchestrator"
+                && r.as_str() != drover::herd::SUPERVISOR_ID
+        })
+        .collect();
+    if !poolable
+        .iter()
+        .any(|r| drover::roles::canonical_role(r) == canon)
+    {
+        bail!(
+            "unknown role '{role}'. Poolable roles: {}",
+            poolable.join(", ")
+        );
+    }
+    Ok(canon.to_string())
+}
+
 fn cmd_task(task: TaskCommand) -> Result<()> {
     let workspace = drover::find_workspace()?;
     let store = drover::open_store(&workspace)?;
@@ -1282,6 +1351,8 @@ fn cmd_task(task: TaskCommand) -> Result<()> {
         TaskCommand::Create {
             from,
             to,
+            role,
+            gate,
             title,
             body,
             priority,
@@ -1292,15 +1363,56 @@ fn cmd_task(task: TaskCommand) -> Result<()> {
             }
             check_session(&workspace, &store, &from)?;
             store.touch_agent(&from)?;
-            let task_id =
-                store.create_task_with_deps(&from, &to, &title, &body, priority, &after)?;
-            if after.is_empty() {
-                println!("Created task {task_id} for {to}: {title}");
-            } else {
-                println!(
-                    "Created task {task_id} for {to}: {title} (after {})",
-                    after.join(", ")
-                );
+            match (to, role) {
+                (Some(_), Some(_)) => bail!(
+                    "pass exactly one of <to> or --role: a task is either pinned to an agent or pooled to a role"
+                ),
+                (None, None) => bail!(
+                    "a task needs an owner: pass a <to> agent (pinned) or --role <role> (pooled)"
+                ),
+                (Some(to), None) => {
+                    if gate {
+                        bail!(
+                            "--gate applies only to pooled tasks (--role); a pinned task is never auto-dispatched"
+                        );
+                    }
+                    let task_id =
+                        store.create_task_with_deps(&from, &to, &title, &body, priority, &after)?;
+                    if after.is_empty() {
+                        println!("Created task {task_id} for {to}: {title}");
+                    } else {
+                        println!(
+                            "Created task {task_id} for {to}: {title} (after {})",
+                            after.join(", ")
+                        );
+                    }
+                }
+                (None, Some(role)) => {
+                    let target_role = validate_pooled_role(&workspace, &role)?;
+                    let task_id = store.create_pooled_task_with_deps(
+                        &from,
+                        &target_role,
+                        &title,
+                        &body,
+                        priority,
+                        &after,
+                    )?;
+                    // `required` is set silently at create (no event) — routed
+                    // through `set_gate`; the approve/hold verbs and the
+                    // `gate_pending` emission land there (DISP-F06).
+                    if gate {
+                        store.set_gate(&task_id, "required")?;
+                    }
+                    let after_note = if after.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (after {})", after.join(", "))
+                    };
+                    let gate_note = if gate { " [gated]" } else { "" };
+                    println!(
+                        "Pooled task {task_id} → role {target_role}: {title}{after_note}{gate_note}"
+                    );
+                }
             }
             Ok(())
         }
@@ -2458,6 +2570,115 @@ fn active_item_pointer(workspace: &Path, store: &Store) -> ItemPointer {
     }
 }
 
+fn cmd_dispatch(cmd: DispatchCommand) -> Result<()> {
+    let workspace = drover::find_workspace()?;
+    match cmd {
+        DispatchCommand::Mode { mode } => {
+            // Validated against the same list the seam resolves against (DISP-F02),
+            // so a mode this command accepts is always one the tick can steer by.
+            if !drover::config::DISPATCH_MODES.contains(&mode.as_str()) {
+                bail!("mode must be auto, gated, or manual (got '{mode}')");
+            }
+            let store = drover::open_store(&workspace)?;
+            store.set_meta(drover::herd::META_DISPATCH_MODE, &mode)?;
+            println!(
+                "Dispatch mode set to {mode} for the running herd — takes effect on the next \
+                 tick, no restart needed (cleared by `drover clean`)."
+            );
+            Ok(())
+        }
+        DispatchCommand::Status => {
+            let store = drover::open_store(&workspace)?;
+            // ONE read of the one seam (mirrors `backlog status`): meta →
+            // drover.yml → "auto", so the printed mode and source never disagree.
+            let (mode, source) = drover::herd::resolve_dispatch_mode(&store, &workspace);
+            println!("DISPATCH");
+            println!("  mode:    {mode} ({})", source.label());
+
+            // Gates the operator must clear (DISP-F06/F09) — the meta gate scan.
+            let gates = store.pending_gates()?;
+            if gates.is_empty() {
+                println!("  gates:   none pending");
+            } else {
+                println!(
+                    "  gates:   {} pending — `drover gate approve <id>`",
+                    gates.len()
+                );
+                for t in &gates {
+                    println!("    {} — {}", t.id, t.title);
+                }
+            }
+
+            // Stranded = ready pooled tasks the dispatch pass WOULD try to place
+            // this tick but has no idle, role-matched worker for (DISP-F08/F09).
+            // It must mirror what the pass actually strands, so it is gated on
+            // the resolved disposition (via the same `dispatch_disposition` the
+            // pass uses): in `manual` every task is `Skip` (the pass is a no-op —
+            // nothing strands); a gated/`required` task is `Gated` and belongs to
+            // the gates surface above, not double-surfaced here; a `held` task is
+            // `Skip`. Only an `Auto`-disposition task can strand. The role match
+            // reuses the shared `role_matches` seam `pick_agent` uses, so the two
+            // cannot drift when a later affinity/skills policy lands (F4).
+            let stale_after_ms = drover::herd::Policy::default().stale_after_ms;
+            let idle = store.idle_agents(stale_after_ms)?;
+            let dispatchable = store.dispatchable_tasks()?;
+            let stranded: Vec<&drover::store::TaskRecord> = dispatchable
+                .iter()
+                .filter(|t| {
+                    drover::herd::dispatch_disposition(t, &mode, &store)
+                        == drover::herd::DispatchDisposition::Auto
+                })
+                .filter(|t| {
+                    t.target_role.as_deref().is_some_and(|role| {
+                        !idle.iter().any(|a| drover::herd::role_matches(a, role))
+                    })
+                })
+                .collect();
+            if stranded.is_empty() {
+                println!("  stranded: none");
+            } else {
+                println!(
+                    "  stranded: {} (ready, but no idle agent of the target role)",
+                    stranded.len()
+                );
+                for t in &stranded {
+                    let role = t.target_role.as_deref().unwrap_or("?");
+                    println!("    {role}: {} — {}", t.id, t.title);
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Approve or hold a gated pooled task (DISP-F06).
+fn cmd_gate(cmd: GateCommand) -> Result<()> {
+    let workspace = drover::find_workspace()?;
+    let store = drover::open_store(&workspace)?;
+    // A bogus id (operator typo / already-cleaned task) must fail loudly and
+    // write NOTHING — no orphan `meta[gate:<id>]` and no phantom `gate_*`
+    // chronicle event referencing a task that does not exist (F5). Checked once
+    // for both verbs, before any `set_gate` write.
+    let task_id = match &cmd {
+        GateCommand::Approve { task_id } | GateCommand::Hold { task_id } => task_id.as_str(),
+    };
+    if store.get_task(task_id)?.is_none() {
+        bail!("task {task_id} does not exist");
+    }
+    match cmd {
+        GateCommand::Approve { task_id } => {
+            store.set_gate(&task_id, "approved")?;
+            println!("Gate approved for {task_id} — dispatches on the next tick.");
+            Ok(())
+        }
+        GateCommand::Hold { task_id } => {
+            store.set_gate(&task_id, "held")?;
+            println!("Gate held for {task_id} — withheld until re-approved.");
+            Ok(())
+        }
+    }
+}
+
 /// The operator's inbox: unanswered questions from the herd, oldest first.
 fn cmd_inbox(json: bool) -> Result<()> {
     let workspace = drover::find_workspace()?;
@@ -2465,26 +2686,39 @@ fn cmd_inbox(json: bool) -> Result<()> {
     let questions = store.questions_for_supervisor()?;
     if json {
         // JSONL, one object per line — the `task list --json` convention.
+        // Gates are a human-readable surface only; the JSON stays questions-only.
         for question in &questions {
             println!("{}", serde_json::to_string(question)?);
         }
         return Ok(());
     }
-    if questions.is_empty() {
+    let gates = store.pending_gates()?;
+    if questions.is_empty() && gates.is_empty() {
         println!("No open questions.");
         return Ok(());
     }
     let now = now_ms();
-    println!("OPEN QUESTIONS  (answer: drover reply <id> \"<text>\")");
-    for question in &questions {
-        println!(
-            "\n  #{} from {} ({} ago)",
-            question.id,
-            question.from_agent,
-            fmt_ago(question.created_at, now)
-        );
-        for line in question.content.lines() {
-            println!("    {line}");
+    if !questions.is_empty() {
+        println!("OPEN QUESTIONS  (answer: drover reply <id> \"<text>\")");
+        for question in &questions {
+            println!(
+                "\n  #{} from {} ({} ago)",
+                question.id,
+                question.from_agent,
+                fmt_ago(question.created_at, now)
+            );
+            for line in question.content.lines() {
+                println!("    {line}");
+            }
+        }
+    }
+    if !gates.is_empty() {
+        if !questions.is_empty() {
+            println!();
+        }
+        println!("GATES PENDING  (approve: drover gate approve <id>)");
+        for gate in &gates {
+            println!("\n  {}  {}", gate.id, gate.title);
         }
     }
     Ok(())

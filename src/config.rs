@@ -205,6 +205,43 @@ fn declared_backlog_mode_in(text: &str) -> Option<String> {
     BACKLOG_MODES.contains(&mode.as_str()).then_some(mode)
 }
 
+/// The dispatch (ready→agent assignment) steering modes drover ships — a
+/// SEPARATE axis from `BACKLOG_MODES` (DISP-F02, decision 1). `gated` lives
+/// here and nowhere in the backlog list: the two transitions are orthogonal,
+/// so "auto-feed backlog + gated dispatch" is an honest combination.
+pub const DISPATCH_MODES: [&str; 3] = ["auto", "gated", "manual"];
+
+/// Did `.drover/drover.yml` actually DECLARE a usable dispatch mode? A
+/// byte-for-byte mirror of [`declared_backlog_mode`]: `load` fills defaults so
+/// the struct alone cannot tell "the file says auto" from "nobody spoke", and
+/// `dispatch status` (DISP-F09) has to name the tier it resolved from.
+///
+/// A declared-but-unshipped value returns `None`, so this reader and
+/// `herd::resolve_dispatch_mode` can never disagree about whether the project
+/// tier spoke — the same one-answer-one-place discipline as backlog.
+pub fn declared_dispatch_mode(workspace: &Path) -> Option<String> {
+    let content = std::fs::read_to_string(config_path(workspace)).ok()?;
+    declared_dispatch_mode_in(&content)
+}
+
+/// The same question asked of config TEXT the caller already holds — mirrors
+/// [`declared_backlog_mode_in`]. The probe deserializes ONLY the `dispatch`
+/// stanza (serde ignores the surrounding keys), so it is wholly independent
+/// of the `backlog` block and of any future `MainConfig` field.
+fn declared_dispatch_mode_in(text: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct ModeProbe {
+        mode: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct ConfigProbe {
+        dispatch: Option<ModeProbe>,
+    }
+    let probe: ConfigProbe = serde_yaml::from_str(text).ok()?;
+    let mode = probe.dispatch?.mode?;
+    DISPATCH_MODES.contains(&mode.as_str()).then_some(mode)
+}
+
 /// What [`set_backlog_mode`] did to `.drover/drover.yml`. The caller prints a
 /// different sentence for each, because they are different facts about the
 /// operator's file and only one of them touched it.
@@ -1202,5 +1239,76 @@ team: dev
             std::fs::read_to_string(config_path(dir.path())).unwrap(),
             flow
         );
+    }
+}
+
+#[cfg(test)]
+mod dispatch_config_tests {
+    use super::*;
+
+    #[test]
+    fn dispatch_modes_are_the_three_shipped_words() {
+        // The gated arm is dispatch-only; backlog never grew it (BACKLOG_MODES
+        // stays two-valued). Locking the array guards that split.
+        assert_eq!(DISPATCH_MODES, ["auto", "gated", "manual"]);
+    }
+
+    #[test]
+    fn declared_dispatch_mode_reports_only_what_the_file_actually_says() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".drover")).unwrap();
+
+        // No file at all — nobody declared anything.
+        assert_eq!(declared_dispatch_mode(dir.path()), None);
+
+        // A file with no dispatch stanza — still nobody declared anything.
+        std::fs::write(config_path(dir.path()), "host: herdr\nteam: dev\n").unwrap();
+        assert_eq!(declared_dispatch_mode(dir.path()), None);
+
+        // Every shipped value is honoured.
+        std::fs::write(config_path(dir.path()), "dispatch:\n  mode: gated\n").unwrap();
+        assert_eq!(declared_dispatch_mode(dir.path()).as_deref(), Some("gated"));
+        std::fs::write(config_path(dir.path()), "dispatch:\n  mode: manual\n").unwrap();
+        assert_eq!(
+            declared_dispatch_mode(dir.path()).as_deref(),
+            Some("manual")
+        );
+
+        // A value drover does not ship is NOT a tier: it must fall through
+        // exactly as resolve_dispatch_mode does, so "which tier spoke" and
+        // "what mode is it" can never disagree.
+        std::fs::write(config_path(dir.path()), "dispatch:\n  mode: turbo\n").unwrap();
+        assert_eq!(declared_dispatch_mode(dir.path()), None);
+
+        // A malformed stanza (scalar where a map is expected) is not a tier.
+        std::fs::write(config_path(dir.path()), "dispatch: manual\n").unwrap();
+        assert_eq!(declared_dispatch_mode(dir.path()), None);
+    }
+
+    #[test]
+    fn dispatch_and_backlog_declarations_do_not_bleed_into_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".drover")).unwrap();
+
+        // Only a backlog stanza → dispatch stays silent.
+        std::fs::write(config_path(dir.path()), "backlog:\n  mode: manual\n").unwrap();
+        assert_eq!(declared_backlog_mode(dir.path()).as_deref(), Some("manual"));
+        assert_eq!(declared_dispatch_mode(dir.path()), None);
+
+        // Only a dispatch stanza → backlog stays silent. `gated` is a valid
+        // dispatch mode but NOT a backlog one, so this also proves the two
+        // validators key off their own arrays.
+        std::fs::write(config_path(dir.path()), "dispatch:\n  mode: gated\n").unwrap();
+        assert_eq!(declared_dispatch_mode(dir.path()).as_deref(), Some("gated"));
+        assert_eq!(declared_backlog_mode(dir.path()), None);
+
+        // Both stanzas, distinct values → each reads its own.
+        std::fs::write(
+            config_path(dir.path()),
+            "backlog:\n  mode: manual\ndispatch:\n  mode: gated\n",
+        )
+        .unwrap();
+        assert_eq!(declared_backlog_mode(dir.path()).as_deref(), Some("manual"));
+        assert_eq!(declared_dispatch_mode(dir.path()).as_deref(), Some("gated"));
     }
 }

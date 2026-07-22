@@ -128,12 +128,31 @@ pub fn status_hex(status: &str) -> &'static str {
 }
 
 /// (severityNumber, severityText) per spec OBS-F03 — shared by the OTLP
-/// exporter and the GUI feed tinting.
+/// exporter and the GUI feed tinting. P4b-2 adds the dispatch/gate kinds.
 pub fn event_severity(kind: &str) -> (i64, &'static str) {
     match kind {
-        "task_fail" => (17, "ERROR"),
-        "loop_break" | "lease_expired" => (13, "WARN"),
+        "task_fail" | "dispatch_parked" => (17, "ERROR"),
+        "loop_break" | "lease_expired" | "dispatch_reclaim" | "gate_pending" | "gate_held"
+        | "dispatch_strand" => (13, "WARN"),
         _ => (9, "INFO"),
+    }
+}
+
+/// Chronicle kind → (verb, CSS color-class) — the single source the GUI
+/// chronicle (`dto::verb_of`) derives the P4b-2 dispatch labels from, so a
+/// `task_dispatch`/`gate_*`/`dispatch_*` event renders with a real verb rather
+/// than the dim `PULSE` fallback. Additive (the P3b/P4a chronicle pattern);
+/// unknown kinds keep the PULSE default that `verb_of` used to hardcode.
+pub fn event_label(kind: &str) -> (&'static str, &'static str) {
+    match kind {
+        "task_dispatch" => ("DISPATCHED", "v-cyan"),
+        "dispatch_reclaim" => ("RECLAIMED", "v-amber"),
+        "gate_pending" => ("GATE PENDING", "v-amber"),
+        "gate_approved" => ("GATE OPEN", "v-green"),
+        "gate_held" => ("GATE HELD", "v-amber"),
+        "dispatch_strand" => ("STRANDED", "v-amber"),
+        "dispatch_parked" => ("PARKED", "v-red"),
+        _ => ("PULSE", "v-dim"),
     }
 }
 
@@ -216,6 +235,33 @@ mod tests {
         assert_eq!(event_severity("loop_break"), (13, "WARN"));
         assert_eq!(event_severity("lease_expired"), (13, "WARN"));
         assert_eq!(event_severity("send"), (9, "INFO"));
+    }
+
+    #[test]
+    fn dispatch_events_get_a_label_and_severity_not_the_default() {
+        // The 7 P4b-2 kinds must NOT fall through to the dim PULSE default — this
+        // is the guard for the `_ => ("PULSE","v-dim")` chronicle fallthrough.
+        for kind in [
+            "task_dispatch",
+            "dispatch_reclaim",
+            "gate_pending",
+            "gate_approved",
+            "gate_held",
+            "dispatch_strand",
+            "dispatch_parked",
+        ] {
+            assert_ne!(event_label(kind), ("PULSE", "v-dim"), "{kind} fell through");
+        }
+        // Explicit pins for the two the plan calls out.
+        assert_eq!(event_label("task_dispatch"), ("DISPATCHED", "v-cyan"));
+        assert_eq!(event_label("gate_pending"), ("GATE PENDING", "v-amber"));
+        // A genuinely unknown kind still dims to PULSE.
+        assert_eq!(event_label("heartbeat"), ("PULSE", "v-dim"));
+
+        // Severity mapping (the OTLP export tier) is likewise additive + non-default.
+        assert_eq!(event_severity("dispatch_parked"), (17, "ERROR"));
+        assert_eq!(event_severity("gate_pending"), (13, "WARN"));
+        assert_eq!(event_severity("task_dispatch"), (9, "INFO"));
     }
 
     #[test]

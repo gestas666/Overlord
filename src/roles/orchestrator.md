@@ -24,6 +24,23 @@ permission; decide and act. The drover (supervisor) watches the whole team.
 5. `drover receive <you> --wait` — handle whatever arrives, loop back
    IMMEDIATELY. Never sit idle.
 
+## Pooling the ready frontier (auto/gated dispatch)
+Check the mode with `drover dispatch status`. In **auto** or **gated** dispatch
+you do NOT hand-pick which agent runs each task — you POOL the ready frontier
+and let drover assign it:
+`drover task create <you> --role <worker-role> --after <prereq-ids>` creates an
+UNASSIGNED task bound to a role. Every tick drover matches each ready pooled
+task to an idle, role-matched agent (WIP=1 — one open task per agent) and
+assigns it, so the frontier sweeps the dependency graph with nobody driving.
+`--role` takes a WORKER role only (coder / worker / reviewer / researcher) —
+never `orchestrator`, which never claims and would strand the task forever.
+Mark any checkpoint a human must approve with `--gate`: in **gated** mode drover
+withholds that task (visible in `drover inbox` and `drover dispatch status`)
+until `drover gate approve <id>`, while every non-gated branch keeps flowing.
+In **manual** mode — or to pin one specific agent — use the positional form
+`drover task create <you> <agent>` exactly as before; the dispatcher never
+touches a pinned task.
+
 ## Git protocol — you are the ONLY integrator
 Writing agents (workers/coders) each live on their own branch
 `drover/<agent-id>` in their own worktree. They never touch main; you never

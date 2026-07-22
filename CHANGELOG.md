@@ -1,5 +1,40 @@
 # Changelog
 
+## [0.11.0] — 2026-07-22 — P4b-2 auto-dispatch & gate-aware scheduling
+
+- **drover schedules the ready frontier itself.** A new tick pass matches every
+  ready **pooled** task (`assigned_to IS NULL AND target_role IS NOT NULL`) to
+  an idle, role-matched agent and assigns it in one `BEGIN IMMEDIATE`
+  transaction that two concurrent supervisors cannot race — no task assigned
+  twice, no agent loaded two-deep. The P4b-1 DAG now *does* something.
+- **Pooled create.** `drover task create <from> --role <role> [--gate]` creates
+  a task with no assignee and a target role; `<to>` is now optional (exactly one
+  of `{<to>, --role}`). `--role` excludes `orchestrator` and the supervisor —
+  a pooled task may only route to an agent that will claim it. Pinned
+  (`<to>`-assigned) tasks are byte-for-byte v0.10.0 and are never auto-touched.
+- **A per-project dispatch mode `{auto, gated, manual}`**, independent of the
+  backlog feed mode, resolved run-override → `.drover/drover.yml`
+  (`dispatch.mode:`) → default `auto`. `drover dispatch mode`/`status`.
+- **Steering at checkpoints.** `--gate` withholds a task in `gated` mode until
+  `drover gate approve <id>` (`gate hold` re-withholds); pending gates surface
+  in `drover inbox` and `dispatch status`. Non-gated branches keep flowing.
+- **Honest scheduling.** Routed tasks always return to the pool on lease
+  expiry, pre-claim worker death, or review-reject (WIP = 1 preserved); a
+  stranded task with no idle role-match is surfaced once; a poison task is
+  parked after `max_dispatch_attempts` — never silently dropped.
+- **Inert-by-default-safe, migration-safe, no new dependency** (DISP-N02/N03/N06).
+
+## [0.10.0] — 2026-07-22 — P4b-1 task dependencies & ready-scheduling
+
+- **The compiler's foundation: a task dependency graph.** `drover task create
+  … --after <id>,…` records prerequisite edges (`task_deps`); a task is *ready*
+  only once every prerequisite is `done`. `drover task ready` shows the ready
+  frontier; `claim` refuses a not-ready task. Edges are created only at
+  create-time (newer→older), so cycles are impossible by construction.
+- **`task_unblocked` events** fire as prerequisites complete, and cancelling a
+  task **cascades** to its transitive dependents (with cancelled-prereq and
+  cancelled-dependent guards). Terminal success is `TASK_DONE` only.
+
 ## [0.9.0] — 2026-07-21 — P4a backlog & feed pathway
 
 - **A backlog that outlives the mission** — `.drover/backlog.yml`: an ordered,
