@@ -40,7 +40,13 @@ pub enum Status {
     /// and settling is `settle_active`'s job, not because the resulting row
     /// would be illegal.
     Done,
-    /// Parked. Agent-created items land here (D8); only `resume` promotes them.
+    /// Parked. Agent-created items land here (D8); `resume` — `set_status(id,
+    /// Pending)` — is the intended promotion route, and the only CLI verb that
+    /// reaches this status. The model does not *enforce* that: `set_status(id,
+    /// Active)` on a held item is not rejected (unlike the away-from-`active`
+    /// and second-`active` transitions, which are). No CLI verb constructs that
+    /// call, so it is unreachable in practice, but the guarantee is a pathway
+    /// convention here, not a type-level invariant (P4a review item 5).
     Held,
 }
 
@@ -99,27 +105,11 @@ pub struct Backlog {
 }
 
 /// Short, human-friendly backlog id: `b-` + 6 base36 chars (e.g. `b-7fk2xq`).
-/// Mirrors [`crate::util::short_task_id`] with a `b-` prefix so an id is
-/// instantly distinguishable from a task id in a shell command.
-//
-// KNOWN DUPLICATION (P4a Task 1, review round 2, deferred — not silent): this body is
-// character-for-character `crate::util::short_task_id` apart from the prefix. The brief
-// mandates the inlined body and scopes this task to `src/backlog.rs` + `src/lib.rs`, so
-// `src/util.rs` cannot be touched here. The behaviour-preserving fix, pending controller
-// adjudication, is `pub fn util::short_id(prefix: &str) -> String` with `short_task_id()`
-// = `short_id("t-")` and `short_backlog_id()` = `crate::util::short_id("b-")`.
+/// Shares [`crate::util::short_id`] with task ids so a `b-` id is instantly
+/// distinguishable from a `t-` task id in a shell command, and the two id spaces
+/// cannot drift apart (P4a review item 1 — the deferred DRY fix, now taken).
 pub fn short_backlog_id() -> String {
-    let uuid = uuid::Uuid::new_v4();
-    let bytes = uuid.as_bytes();
-    let mut n = u64::from_le_bytes(bytes[..8].try_into().unwrap());
-    const ALPHABET: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
-    let mut out = String::with_capacity(8);
-    out.push_str("b-");
-    for _ in 0..6 {
-        out.push(ALPHABET[(n % 36) as usize] as char);
-        n /= 36;
-    }
-    out
+    crate::util::short_id("b-")
 }
 
 /// The ONE writer of BACK-F02's field/phase pinning: given the status an item
@@ -627,8 +617,12 @@ fn lock_exhausted(path: &Path, broke_stale: bool) -> anyhow::Error {
 /// It does promise something stronger than that disclaimer suggests, and the
 /// precondition matters more than the disclaimer: displacement is only
 /// reachable once a holder has held the lock longer than [`LOCK_STALE_MS`],
-/// because the only paths that unlink `backlog.lock` are the owner's
-/// token-checked `Drop` and the stale break. A pass that completes inside the
+/// because the only paths that unlink a lockfile *another* guard could hold are
+/// the owner's token-checked `Drop` and the stale break. There is a third
+/// unlink — the body-write-failure cleanup below — but it removes only the
+/// lockfile THIS call just created and never returned a guard for, so it can
+/// never displace a live holder and does not weaken the enumeration this
+/// argument rests on (P4a review item 4). A pass that completes inside the
 /// stale window is exactly mutually excluded — keeping critical sections under
 /// that threshold is what makes the residual race unreachable rather than
 /// merely narrow.
@@ -678,6 +672,16 @@ pub fn lock(workspace: &Path) -> Result<BacklogGuard> {
                 // atomic with `std::fs`, so a concurrent breaker may have
                 // unlinked this brand-new lockfile and created its own. A loser
                 // must never return a guard.
+                //
+                // Like its sibling narrowing in the AlreadyExists arm below, the
+                // exact interleaving this rejects cannot be forced without a
+                // scheduler seam this module does not have, so no unit test
+                // exercises the mismatch branch; it is recorded as unverified
+                // rather than claimed covered (P4a review item 8). The
+                // two-process stale-break race in
+                // `.superpowers/sdd/p4a-d9-two-process-verification.md` fired 74
+                // real breaks with zero lost updates, which exercises the path
+                // end-to-end even though it cannot pin this one branch.
                 if lock_token(&path).as_deref() != Some(token.as_str()) {
                     if attempt + 1 < LOCK_ATTEMPTS {
                         std::thread::sleep(std::time::Duration::from_millis(LOCK_RETRY_MS));
@@ -949,6 +953,13 @@ fn second_active_error(id: &str, active: &str) -> anyhow::Error {
     )
 }
 
+/// The "unknown id" refusal, shared by every id-taking mutation (`remove`,
+/// `move_to`, `set_status`, `release`). One producer so the four cannot drift —
+/// their CLI tests are written against this exact wording (P4a review item 7).
+fn no_such_item(id: &str) -> anyhow::Error {
+    anyhow::anyhow!("no backlog item with id {id}")
+}
+
 impl Backlog {
     /// The item currently briefed to the orchestrator, if any.
     ///
@@ -988,7 +999,7 @@ impl Backlog {
     /// work the orchestrator is currently briefed on would strand the goal.
     pub fn remove(&mut self, id: &str) -> Result<()> {
         let Some(pos) = self.items.iter().position(|i| i.id == id) else {
-            bail!("no backlog item with id {id}");
+            return Err(no_such_item(id));
         };
         if self.items[pos].status == Status::Active {
             return Err(active_item_error(id));
@@ -1001,7 +1012,7 @@ impl Backlog {
     /// end moves the item to the back rather than erroring.
     pub fn move_to(&mut self, id: &str, position: usize) -> Result<()> {
         let Some(from) = self.items.iter().position(|i| i.id == id) else {
-            bail!("no backlog item with id {id}");
+            return Err(no_such_item(id));
         };
         let item = self.items.remove(from);
         let to = position.min(self.items.len());
@@ -1053,7 +1064,7 @@ impl Backlog {
     pub fn set_status(&mut self, id: &str, status: Status) -> Result<()> {
         let other_active = self.active().map(|i| i.id.clone());
         let Some(item) = self.find_mut(id) else {
-            bail!("no backlog item with id {id}");
+            return Err(no_such_item(id));
         };
         // After the lookup, deliberately: this is a policy refusal, and a
         // policy refusal must not answer a question about an id that is not
@@ -1092,7 +1103,7 @@ impl Backlog {
     /// caller owns that check, because only the caller has the `Store`.
     pub fn release(&mut self, id: &str) -> Result<()> {
         let Some(item) = self.find_mut(id) else {
-            bail!("no backlog item with id {id}");
+            return Err(no_such_item(id));
         };
         if item.status != Status::Active {
             bail!(
@@ -1604,6 +1615,15 @@ items:
         .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("99"), "must name the file's version: {msg}");
+        // BACK-N14 says the error names BOTH versions. The file's (99) is pinned
+        // above; this pins the drover's own understood version, so a mutation
+        // that dropped `{SCHEMA_VERSION}` from the message no longer survives
+        // (P4a review item 9). Keyed off the constant, not a literal `1`, so it
+        // tracks the real version when SCHEMA_VERSION bumps.
+        assert!(
+            msg.contains(&format!("understands {SCHEMA_VERSION}")),
+            "must name this drover's understood version: {msg}"
+        );
         assert!(
             msg.contains("/ws/.drover/backlog.yml"),
             "must name the file, got: {msg}"

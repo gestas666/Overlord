@@ -8,20 +8,27 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Short, human-friendly task id: `t-` + 6 base36 chars (e.g. `t-9fk2xq`).
-/// Agents type these into shell commands, so brevity beats UUIDs.
-pub fn short_task_id() -> String {
+/// A short, human-friendly id: `prefix` + 6 base36 chars (e.g. `t-9fk2xq`).
+/// Agents type these into shell commands, so brevity beats UUIDs. One generator
+/// so every id space (task `t-`, backlog `b-`) shares the same alphabet, width
+/// and collision resistance and cannot drift apart.
+pub fn short_id(prefix: &str) -> String {
     let uuid = uuid::Uuid::new_v4();
     let bytes = uuid.as_bytes();
     let mut n = u64::from_le_bytes(bytes[..8].try_into().unwrap());
     const ALPHABET: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
-    let mut out = String::with_capacity(8);
-    out.push_str("t-");
+    let mut out = String::with_capacity(prefix.len() + 6);
+    out.push_str(prefix);
     for _ in 0..6 {
         out.push(ALPHABET[(n % 36) as usize] as char);
         n /= 36;
     }
     out
+}
+
+/// Short, human-friendly task id: `t-` + 6 base36 chars (e.g. `t-9fk2xq`).
+pub fn short_task_id() -> String {
+    short_id("t-")
 }
 
 /// Render a millisecond timestamp as local HH:MM:SS.
