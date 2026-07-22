@@ -40,7 +40,7 @@ fn verb_of(kind: &str) -> (&'static str, &'static str) {
         "nudge" => ("NUDGE", "v-amber"),
         "agent_join" => ("DEPLOYED", "v-green"),
         "task_review" => ("REVIEW", "v-magenta"),
-        _ => ("PULSE", "v-dim"), // heartbeat + anything else
+        _ => snapshot::event_label(kind), // dispatch kinds + heartbeat/PULSE default
     }
 }
 
@@ -1075,6 +1075,18 @@ mod tests {
         assert_eq!(by_kind["task_fail"].verb, "FAILED");
         assert_eq!(by_kind["loop_break"].verb, "LOOP GUARD");
         assert_eq!(by_kind["task_claim"].verb, "CLAIMED");
+    }
+
+    #[test]
+    fn dispatch_kinds_render_in_the_chronicle_not_as_pulse() {
+        // `verb_of`'s `_` arm now delegates to `snapshot::event_label`, so the 7
+        // dispatch kinds render with a real verb instead of the dim PULSE default.
+        assert_ne!(verb_of_public("task_dispatch"), ("PULSE", "v-dim"));
+        assert_eq!(verb_of_public("gate_pending"), ("GATE PENDING", "v-amber"));
+        // Kinds `verb_of` already owns are untouched.
+        assert_eq!(verb_of_public("task_done"), ("MISSION COMPLETE", "v-green"));
+        // A genuinely unknown kind still falls through to PULSE.
+        assert_eq!(verb_of_public("heartbeat"), ("PULSE", "v-dim"));
     }
 
     /// Data-honesty pin (spec D12): nothing gamified is hardcoded — every level

@@ -3132,3 +3132,71 @@ fn gate_hold_withholds_until_reapproved() {
     let text = String::from_utf8_lossy(&inbox.stdout).to_string();
     assert!(!text.contains(&task_id), "held gate still shown: {text}");
 }
+
+#[test]
+fn dispatch_mode_writes_override_and_status_reflects_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+
+    // Fresh workspace: no run-override, no drover.yml stanza → default auto.
+    drover(tmp.path())
+        .args(["dispatch", "status"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("mode:    auto (default)"));
+
+    // Write the run-override meta (DISP-F09).
+    drover(tmp.path())
+        .args(["dispatch", "mode", "gated"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Dispatch mode set to gated"));
+
+    // Status now resolves the override and names its source.
+    drover(tmp.path())
+        .args(["dispatch", "status"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("mode:    gated (run override)"));
+
+    // An unknown mode is refused, naming the valid set (validated against DISPATCH_MODES).
+    drover(tmp.path())
+        .args(["dispatch", "mode", "turbo"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("auto, gated, or manual"));
+}
+
+#[test]
+fn dispatch_status_lists_a_pending_gate() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    // A creator to author the pooled task, and an idle coder so the GATE — not
+    // a missing agent — is why status surfaces the task.
+    join(tmp.path(), "orchestrator", "orchestrator");
+    join(tmp.path(), "coder-1", "coder");
+
+    // Pooled + gated: assigned_to NULL, target_role=coder, meta[gate:<id>]=required.
+    drover(tmp.path())
+        .args([
+            "task",
+            "create",
+            "orchestrator",
+            "--role",
+            "coder",
+            "--gate",
+            "--title",
+            "deploygate",
+            "--body",
+            "ship it",
+        ])
+        .assert()
+        .success();
+
+    drover(tmp.path())
+        .args(["dispatch", "status"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("1 pending"))
+        .stdout(predicate::str::contains("deploygate"));
+}

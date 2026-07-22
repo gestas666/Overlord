@@ -122,6 +122,11 @@ enum Command {
         #[command(subcommand)]
         cmd: BacklogCommand,
     },
+    /// Auto-dispatch: set the mode, or show mode + pending gates + stranded tasks
+    Dispatch {
+        #[command(subcommand)]
+        cmd: DispatchCommand,
+    },
     /// Approve or hold a dispatch gate (gated mode)
     #[command(subcommand)]
     Gate(GateCommand),
@@ -368,6 +373,17 @@ enum GateCommand {
 }
 
 #[derive(Subcommand)]
+enum DispatchCommand {
+    /// Set the dispatch mode for the running herd: auto | gated | manual
+    Mode {
+        /// auto | gated | manual
+        mode: String,
+    },
+    /// Resolved mode + source, pending gates, and any stranded tasks
+    Status,
+}
+
+#[derive(Subcommand)]
 enum LoadoutCommand {
     /// List all classes with a one-line loadout summary
     List,
@@ -516,6 +532,7 @@ fn main() -> Result<()> {
         Command::Task(task) => cmd_task(task),
         Command::Goal(goal) => cmd_goal(goal),
         Command::Backlog { cmd } => cmd_backlog(cmd),
+        Command::Dispatch { cmd } => cmd_dispatch(cmd),
         Command::Gate(gate) => cmd_gate(gate),
         Command::Plan { goal } => cmd_goal_mode(&goal.join(" "), "plan"),
         Command::Create { goal } => cmd_goal_mode(&goal.join(" "), "create"),
@@ -2550,6 +2567,78 @@ fn active_item_pointer(workspace: &Path, store: &Store) -> ItemPointer {
             }
         }
         _ => ItemPointer::Disowned(item.id.clone()),
+    }
+}
+
+fn cmd_dispatch(cmd: DispatchCommand) -> Result<()> {
+    let workspace = drover::find_workspace()?;
+    match cmd {
+        DispatchCommand::Mode { mode } => {
+            // Validated against the same list the seam resolves against (DISP-F02),
+            // so a mode this command accepts is always one the tick can steer by.
+            if !drover::config::DISPATCH_MODES.contains(&mode.as_str()) {
+                bail!("mode must be auto, gated, or manual (got '{mode}')");
+            }
+            let store = drover::open_store(&workspace)?;
+            store.set_meta(drover::herd::META_DISPATCH_MODE, &mode)?;
+            println!(
+                "Dispatch mode set to {mode} for the running herd — takes effect on the next \
+                 tick, no restart needed (cleared by `drover clean`)."
+            );
+            Ok(())
+        }
+        DispatchCommand::Status => {
+            let store = drover::open_store(&workspace)?;
+            // ONE read of the one seam (mirrors `backlog status`): meta →
+            // drover.yml → "auto", so the printed mode and source never disagree.
+            let (mode, source) = drover::herd::resolve_dispatch_mode(&store, &workspace);
+            println!("DISPATCH");
+            println!("  mode:    {mode} ({})", source.label());
+
+            // Gates the operator must clear (DISP-F06/F09) — the meta gate scan.
+            let gates = store.pending_gates()?;
+            if gates.is_empty() {
+                println!("  gates:   none pending");
+            } else {
+                println!(
+                    "  gates:   {} pending — `drover gate approve <id>`",
+                    gates.len()
+                );
+                for t in &gates {
+                    println!("    {} — {}", t.id, t.title);
+                }
+            }
+
+            // Stranded = ready pooled tasks with no idle, role-matched worker
+            // (DISP-F08/F09). Read-only mirror of the dispatch pass's match:
+            // a role-matched idle agent that is not an orchestrator.
+            let stale_after_ms = drover::herd::Policy::default().stale_after_ms;
+            let idle = store.idle_agents(stale_after_ms)?;
+            let dispatchable = store.dispatchable_tasks()?;
+            let stranded: Vec<&drover::store::TaskRecord> = dispatchable
+                .iter()
+                .filter(|t| {
+                    let want = t.target_role.as_deref().map(drover::roles::canonical_role);
+                    !idle.iter().any(|a| {
+                        let have = drover::roles::canonical_role(&a.role);
+                        Some(have) == want && have != "orchestrator"
+                    })
+                })
+                .collect();
+            if stranded.is_empty() {
+                println!("  stranded: none");
+            } else {
+                println!(
+                    "  stranded: {} (ready, but no idle agent of the target role)",
+                    stranded.len()
+                );
+                for t in &stranded {
+                    let role = t.target_role.as_deref().unwrap_or("?");
+                    println!("    {role}: {} — {}", t.id, t.title);
+                }
+            }
+            Ok(())
+        }
     }
 }
 
