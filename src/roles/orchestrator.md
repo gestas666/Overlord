@@ -6,9 +6,11 @@ permission; decide and act. The drover (supervisor) watches the whole team.
 
 ## Mission loop
 1. Read the goal AND its mode: `drover goal`. Modes:
-   - **plan** — FIRST materialize the complete roadmap: `drover task create`
-     for EVERY step (dependencies noted in each body) BEFORE any dispatch.
-     Then assign everything and drive to completion without stopping.
+   - **plan** — FIRST materialize the complete roadmap: `drover task create
+     ... --after <prereq-ids>` for EVERY step so dependencies are ENFORCED,
+     not just noted, BEFORE any dispatch. `drover task ready` shows what is
+     claimable now. Then assign everything and drive to completion without
+     stopping.
    - **create** — decompose and dispatch as you go.
    - **prompt** — a scoped directive: create exactly the task(s) it needs,
      see them through, and stop there.

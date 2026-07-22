@@ -2700,14 +2700,14 @@ fn join_warns_but_succeeds_when_the_backlog_is_unreadable() {
         .stderr(predicate::str::contains("backlog.yml"));
 }
 
-/// T-20 / BACK-N08 / D10 — P4a ships as v0.9.0 in **both** crates, and adds **no**
-/// dependency.
+/// T-20 / BACK-N08 / D10 — P4b-1 ships as v0.10.0 in **both** crates, and adds
+/// **no** dependency.
 ///
 /// Two crates, because `gui/src-tauri` is a separate workspace with its own
 /// lockfile that depends on drover by path (`gui/src-tauri/Cargo.toml:15`,
 /// `drover = { path = "../.." }`); the two crates have moved in lockstep since
-/// v0.7.0, and leaving drover-gui at 0.8.0 would put a 0.9.0 drover inside a
-/// 0.8.0 GUI.
+/// v0.7.0, and leaving drover-gui at 0.9.0 would put a 0.10.0 drover inside a
+/// 0.9.0 GUI.
 ///
 /// The dependency surface is pinned as an exact sorted set so a stray `cargo add`
 /// during the slice fails the suite instead of quietly landing in the release.
@@ -2720,8 +2720,8 @@ fn join_warns_but_succeeds_when_the_backlog_is_unreadable() {
 fn version_and_dependency_surface_pinned() {
     assert_eq!(
         env!("CARGO_PKG_VERSION"),
-        "0.9.0",
-        "P4a ships as v0.9.0 (spec D10) — bump [package] version in Cargo.toml"
+        "0.10.0",
+        "P4b-1 ships as v0.10.0 (spec D10) — bump [package] version in Cargo.toml"
     );
 
     let gui_manifest = include_str!("../gui/src-tauri/Cargo.toml");
@@ -2731,7 +2731,7 @@ fn version_and_dependency_surface_pinned() {
         .expect("gui/src-tauri/Cargo.toml declares a [package] version");
     assert_eq!(
         gui_version.trim().trim_matches('"'),
-        "0.9.0",
+        "0.10.0",
         "drover-gui moves with drover (it depends on drover by path) — \
          bump [package] version in gui/src-tauri/Cargo.toml"
     );
