@@ -36,9 +36,9 @@ P4b-1 makes it real.
 ## 2. Goals & non-goals
 
 **Goals.** A task can declare prerequisites; drover computes readiness from them, refuses to let a non-ready
-task be claimed, wakes the herd when a task unblocks, exposes the ready set, rejects dependency cycles, and
-cascades cancellation. Parallelism is the existing multi-agent claim: independent branches run concurrently,
-dependent ones wait.
+task be claimed, wakes the herd when a task unblocks, exposes the ready set, and cascades cancellation.
+Parallelism is the existing multi-agent claim: independent branches run concurrently, dependent ones wait. The
+graph is a DAG by construction (edges point newer→older), so there is no cycle to detect.
 
 **Non-goals (deferred to later P4b slices — YAGNI).**
 - Clarification Q&A (the compiler asking the human) — reuses P4a `ask`/`inbox`/`reply`; a later slice.
@@ -60,7 +60,12 @@ dependent ones wait.
 4. **Failure is not terminal and does not cascade** — dependents of a failed task simply keep waiting; drover's
    fail→requeue lifecycle already makes failure retryable, and the orchestrator adjudicates.
 5. **Cancel cascades** — the one graph traversal in the slice; prevents a stranded-forever branch.
-6. **Cycles are rejected at create time** — the graph is a DAG by construction.
+6. **The graph is a DAG by construction — no cycle detection needed.** *(Amended during plan-writing.)* Edges
+   are created ONLY at task-create time (`--after`), and `--after` names must already exist, so every edge
+   points newer→older and a brand-new task has no dependents. A cycle is therefore structurally unreachable;
+   rejecting one would be dead code. A future `task block <id> --after <id>` that adds edges to *existing* tasks
+   would be the first thing able to form a cycle, and cycle detection is deferred with it. The readiness and
+   cascade graph walks still carry a defensive visited-set so a hand-corrupted cyclic `task_deps` terminates.
 7. **Dispatch stays orchestrator-driven** — drover exposes the ready set and enforces claims; it does not
    assign. (Auto-dispatch is a clean later enhancement, not this slice.)
 
@@ -88,8 +93,11 @@ dependent ones wait.
 - **DEP-F08** `drover task cancel <id>` **shall** transitively cancel every not-yet-terminal dependent of the
   cancelled task, emitting a `task_cancelled` event for each, in one transaction. A dependent already in a
   terminal state is left untouched.
-- **DEP-F09** `--after` that would introduce a **cycle** (direct or transitive) **shall** be refused at create
-  time, naming the offending id, leaving the store unchanged.
+- **DEP-F09** *(Amended — no code.)* Cycles are **structurally impossible** in this slice: `--after` names must
+  already exist and edges are created only at task-create time, so the graph is a DAG by construction (see
+  locked decision 6). No cycle-rejection code is written; a test asserts the DAG-by-construction property
+  (a task cannot depend on one created after it), and cycle detection is deferred to the future `task block`
+  verb that first makes cycles reachable.
 
 ### Non-functional
 
@@ -98,14 +106,15 @@ dependent ones wait.
 - **DEP-N02** **Migration-safe**: the `task_deps` table is created by `Store::open`'s migration (like the
   P4a-era `messages.answered_at` / `agents.branch` columns); a v0.9.0 `herd.db` opens and runs with an empty
   dep set. `open_read_only` (the GUI path) tolerates its absence and never migrates (VOX-N01 / DECK-N01).
-- **DEP-N03** **No new dependencies** (the P4a BACK-N08 discipline continues) — cycle detection and cascade are
-  a plain graph walk over `task_deps`, no crate added.
+- **DEP-N03** **No new dependencies** (the P4a BACK-N08 discipline continues) — the cascade and readiness
+  walks are plain graph traversals over `task_deps`, no crate added.
 - **DEP-N04** **Atomic** — DEP-F02 (create+edges) and DEP-F08 (cascade cancel) each commit in one
   `ImmediateTx`; a crash mid-operation leaves the previous consistent state, never a half-built graph.
 - **DEP-N05** **No self-lock / no double-write** — readiness is a query, claimed under the task row's existing
   locking; no new lock is introduced and the backlog lock (D9) is untouched.
-- **DEP-N06** Cycle detection and cascade are **bounded** by the edge count and must not recurse unboundedly on
-  a malformed store — a defensive visited-set makes even a hand-corrupted cyclic `task_deps` terminate.
+- **DEP-N06** The readiness and cascade graph walks are **bounded** and must not recurse unboundedly on a
+  malformed store — a defensive visited-set makes even a hand-corrupted cyclic `task_deps` terminate (drover
+  itself never writes a cycle, per locked decision 6, so this is belt-and-braces against manual db edits).
 
 ## 5. Use cases (black-box)
 
@@ -122,8 +131,8 @@ dependent ones wait.
   `t-d` unblocks. No lost work.
 - **UC-4 — Cancel a branch.** Orchestrator cancels `t-a` (the plan changed). `t-b`, `t-c`, `t-d` — its
   transitive not-terminal dependents — are cancelled with events; an already-`done` sibling is untouched.
-- **UC-5 — Cycle refused.** `task create … --after t-d` for a task `t-d` already (transitively) depends on is
-  refused at create, store unchanged.
+- **UC-5 — DAG by construction.** `--after` can only name tasks that already exist, so a task can never depend
+  on one created after it; the newer→older edge direction makes a cycle unreachable. No user action forms one.
 - **UC-6 — Legacy workspace.** A v0.9.0 `herd.db` opens; every task is depless and ready; `task create` with
   no `--after` is unchanged. `--after` becomes available after the migration adds `task_deps`.
 
@@ -132,7 +141,7 @@ dependent ones wait.
 ```
 orchestrator agent (LLM)                    drover (primitives)
   reads item body (the plan) ──► drover task create --after <ids>
-                                   │  DEP-F01/F02/F09: validate ids, reject cycle,
+                                   │  DEP-F01/F02: validate ids exist,
                                    │  INSERT task + edges in one ImmediateTx
   drover task ready ◄──────────────┤  DEP-F03/F06: readiness = no unsatisfied prereq
   assigns a ready task to agent ──► drover task claim  (DEP-F04: refuse if not ready)
@@ -141,9 +150,9 @@ orchestrator agent (LLM)                    drover (primitives)
   (plan changed) task cancel ──────► DEP-F08: transitive cascade cancel, one tx
 ```
 
-drover owns: the edge store, readiness computation, claim-enforcement, unblock events, the ready view, cycle
-rejection, cascade cancel. The orchestrator owns: turning prose into the graph, and dispatch. Parallelism is
-the pre-existing multi-agent claim — drover adds no scheduler process.
+drover owns: the edge store, readiness computation, claim-enforcement, unblock events, the ready view, and
+cascade cancel. The orchestrator owns: turning prose into the graph, and dispatch. Parallelism is the
+pre-existing multi-agent claim — drover adds no scheduler process.
 
 ## 7. Data model
 
@@ -160,8 +169,9 @@ CREATE INDEX IF NOT EXISTS idx_task_deps_dependent ON task_deps(depends_on_id);
 
 `depends_on_id` indexed so "who does this task unblock?" (DEP-F05) is a keyed lookup, not a scan. Readiness of
 `t` (DEP-F03) = `NOT EXISTS (SELECT 1 FROM task_deps d JOIN tasks p ON p.id = d.depends_on_id WHERE d.task_id =
-t AND p.status NOT IN ('done','passed'))` — the exact terminal-success set matches the lifecycle's success
-states (confirm the concrete status strings against `store.rs` during implementation; the spec names the
+t AND p.status != 'done')` — **grounded**: the lifecycle's one terminal-success state is `TASK_DONE` ("done"),
+set by `pass_task` (`store.rs:1192`); `review` is intermediate, `queued`/`claimed` are in-flight, `cancelled`
+never satisfies. Use the `TASK_DONE` constant, not a literal (the spec names the
 concept, the plan pins the literals).
 
 ## 8. Config & security
@@ -178,7 +188,7 @@ like P3b/P4a). `task create/cancel/claim` remain agent-and-operator CLI verbs, u
 | Prerequisite fails / is requeued | Dependents stay blocked (DEP-F04); no cascade, no lost work (D4). |
 | Prerequisite cancelled | Transitive not-terminal dependents cancelled in one tx (DEP-F08). |
 | `--after` unknown id | Refused at create, store unchanged (DEP-F01). |
-| `--after` would form a cycle | Refused at create, store unchanged (DEP-F09); visited-set bounds detection (DEP-N06). |
+| A cycle | Structurally impossible — edges point newer→older (DEP-F09 / locked decision 6). |
 | Hand-corrupted cyclic `task_deps` (e.g. a manual edit) | Readiness/cascade terminate via the visited-set; no infinite recursion (DEP-N06). |
 | Legacy `herd.db` without `task_deps` | Migration creates it empty; all tasks ready; `open_read_only` tolerant (DEP-N02). |
 
@@ -196,8 +206,9 @@ No verb is removed or repurposed; every existing invocation without `--after` is
 
 Every requirement gets ≥1 test; concurrency and migration get dedicated ones.
 
-- DEP-F01/F02/F09 — create with valid `--after`; unknown id refused; cycle refused (self, direct, transitive);
-  edges present atomically.
+- DEP-F01/F02 — create with valid `--after`; unknown id refused; edges present atomically.
+- DEP-F09 — the DAG-by-construction property: `--after` naming a not-yet-existing id is refused (you cannot
+  depend on a task created after you), so no cycle can form.
 - DEP-F03/F04 — readiness truth table; `claim` refused-then-allowed across a prereq pass.
 - DEP-F05 — `task_unblocked` emitted exactly once per newly-ready dependent, only on the *last* prereq.
 - DEP-F06/F07 — `ready`/`list`/`show` render the right set and name unsatisfied prereqs.
@@ -211,19 +222,22 @@ Every requirement gets ≥1 test; concurrency and migration get dedicated ones.
 
 ## 12. Module layout
 
-- `store.rs` — `task_deps` migration; `create_task` gains a `deps: &[String]` arg (validate + cycle-check +
-  insert edges in the existing `ImmediateTx`); `task_ready(id)`, `ready_tasks()`, `dependents_of(id)`,
-  `cancel_task_cascade(id)`; `claim` gains the readiness gate.
+- `store.rs` — `task_deps` migration; a new `create_task_with_deps(…, deps: &[String])` (validate ids + insert
+  edges in the existing `ImmediateTx`) with `create_task` delegating to it with `&[]` so all six existing
+  callers stay byte-for-byte unchanged; `task_deps(id)`, `task_dependents(id)`, `task_ready(id)`,
+  `ready_tasks()`; `claim_task` gains the readiness gate; `cancel_task` becomes a transitive cascade returning
+  the cancelled ids; `pass_task` emits `task_unblocked`.
 - `main.rs` — `TaskCommand::Create` gains `--after`; new `TaskCommand::Ready`; `list`/`show`/`cancel`
-  rendering; `claim` error path.
-- The graph walk (cycle detection, transitive dependents) is small and pure — a private helper in `store.rs`
-  with its own unit tests, kept out of the SQL layer so it is testable without a DB where possible.
+  rendering; `claim` error surfaces the store's message.
+- The transitive-dependents walk (for cascade) is small and pure — a private helper in `store.rs` with a
+  visited-set (DEP-N06) and its own unit tests.
 
 ## 13. Open risks
 
-- **The success-status set (`done`/`passed`) must exactly match the lifecycle.** The plan pins the literal
-  status strings against `store.rs`; a wrong literal would make tasks eternally blocked or prematurely ready.
-  This is the one place a spec-to-code mismatch would be load-bearing — verify it first.
+- **The success-status literal — RESOLVED during plan-writing.** Terminal success is `TASK_DONE` ("done")
+  only (`pass_task`, `store.rs:1192`); readiness uses `status != TASK_DONE`. Using the constant, not a literal,
+  keeps it correct if the string ever changes. (A wrong literal would make tasks eternally blocked or
+  prematurely ready — hence it was the top risk; it is now pinned.)
 - **Orchestrator adoption is out of drover's hands.** The primitive is only as useful as the orchestrator's use
   of `--after`; the brief update (a doc change) is in-slice, but a real model *honouring* it is model behaviour,
   conceded exactly as P4a conceded it. The primitive is verifiable headless; the end-to-end is a manual beat.
