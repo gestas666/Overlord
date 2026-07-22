@@ -1149,6 +1149,42 @@ impl Store {
         Ok(ids)
     }
 
+    /// Prerequisites of `task_id` that are not yet `done` — the reason a task is
+    /// blocked. Empty ⇒ ready. `TASK_DONE` is the lifecycle's one terminal-success
+    /// state (pass_task); `review`/`queued`/`claimed`/`cancelled` never satisfy.
+    fn unsatisfied_deps(&self, task_id: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT d.depends_on_id FROM task_deps d JOIN tasks p ON p.id = d.depends_on_id
+             WHERE d.task_id = ?1 AND p.status != ?2 ORDER BY d.depends_on_id",
+        )?;
+        let ids = stmt
+            .query_map(params![task_id, TASK_DONE], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids)
+    }
+
+    /// A task is ready iff every prerequisite is `done`. Readiness is computed, not
+    /// stored (no cache to drift). Monotonic once true: a `done` task is terminal
+    /// (cancel/requeue refuse it), so a ready task stays ready.
+    pub fn task_ready(&self, task_id: &str) -> Result<bool> {
+        Ok(self.unsatisfied_deps(task_id)?.is_empty())
+    }
+
+    /// Queued tasks with all prerequisites `done` — the claimable set the
+    /// orchestrator dispatches (DEP-F06).
+    pub fn ready_tasks(&self) -> Result<Vec<TaskRecord>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "{TASK_SELECT} WHERE status = ?1 AND NOT EXISTS (
+                SELECT 1 FROM task_deps d JOIN tasks p ON p.id = d.depends_on_id
+                WHERE d.task_id = tasks.id AND p.status != ?2)
+             ORDER BY priority DESC, created_at, id"
+        ))?;
+        let tasks = stmt
+            .query_map(params![TASK_QUEUED, TASK_DONE], map_task_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(tasks)
+    }
+
     pub fn list_tasks(
         &self,
         assigned_to: Option<&str>,
@@ -1758,6 +1794,45 @@ mod task_dep_tests {
         assert!(err.contains("t-nope00"), "must name the missing dep: {err}");
         // Nothing was created (validation precedes insert).
         assert_eq!(s.list_tasks(None, None).unwrap().len(), 0);
+    }
+
+    /// Take a queued task all the way to `done`.
+    fn drive_to_done(s: &Store, worker: &str, task_id: &str) {
+        s.claim_task(worker, task_id).unwrap();
+        s.finish_task(worker, task_id, "done").unwrap();
+        s.pass_task("orchestrator", task_id, None).unwrap();
+    }
+
+    #[test]
+    fn readiness_tracks_prerequisite_completion() {
+        let s = dep_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        let bdeps = vec![a.clone()];
+        let b = s
+            .create_task_with_deps("orchestrator", "w2", "b", "b", 1, &bdeps)
+            .unwrap();
+
+        assert!(s.task_ready(&a).unwrap(), "a has no prereqs");
+        assert!(!s.task_ready(&b).unwrap(), "b waits on a");
+        assert_eq!(
+            s.ready_tasks()
+                .unwrap()
+                .iter()
+                .map(|t| t.id.clone())
+                .collect::<Vec<_>>(),
+            vec![a.clone()]
+        );
+
+        drive_to_done(&s, "w1", &a);
+        assert!(s.task_ready(&b).unwrap(), "a is done → b ready");
+        assert_eq!(
+            s.ready_tasks()
+                .unwrap()
+                .iter()
+                .map(|t| t.id.clone())
+                .collect::<Vec<_>>(),
+            vec![b.clone()]
+        );
     }
 }
 
