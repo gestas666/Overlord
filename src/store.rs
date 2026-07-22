@@ -1800,7 +1800,19 @@ impl Store {
     /// DISP-F07). The guarded UPDATE below only matches a task still in
     /// `claimed` or `queued` — the two valid pool-return preconditions — and
     /// safely no-ops via `ensure_updated` otherwise.
-    pub fn return_to_pool(&self, task_id: &str) -> Result<()> {
+    ///
+    /// The pool-return is a **compare-and-swap on `expected_owner`** — the
+    /// assignee the CALLER observed (F1). The `updated_at = ?6` guard alone is
+    /// tautological here (it is re-read fresh inside this very write-locked tx),
+    /// so it cannot stop a *second* concurrent supervisor that acted on the same
+    /// pre-reclaim snapshot. `AND assigned_to = ?owner` is the load-bearing
+    /// clause: once the first reclaim has re-pooled the task (`assigned_to
+    /// NULL`) or a re-dispatch has handed it to another agent, the loser matches
+    /// 0 rows → `ensure_updated` no-ops BEFORE the `dispatch_attempts` bump and
+    /// the `dispatch_reclaim` event. One expiry is thus exactly one logical
+    /// reclaim (DISP-F07/N04, decision 8), and a re-dispatched task is never
+    /// yanked back from its new owner.
+    pub fn return_to_pool(&self, task_id: &str, expected_owner: &str) -> Result<()> {
         let now = now_ms();
         let attempts_key = format!("dispatch_attempts:{task_id}");
         let tx = ImmediateTx::begin(&self.conn)?;
@@ -1808,14 +1820,15 @@ impl Store {
         let updated = tx.execute(
             "UPDATE tasks SET assigned_to = NULL, status = ?1, lease_expires_at = NULL,
                     result_summary = NULL, updated_at = ?2
-             WHERE id = ?3 AND status IN (?4, ?5) AND updated_at = ?6",
+             WHERE id = ?3 AND status IN (?4, ?5) AND updated_at = ?6 AND assigned_to = ?7",
             params![
                 TASK_QUEUED,
                 now,
                 task_id,
                 TASK_CLAIMED,
                 TASK_QUEUED,
-                task.updated_at
+                task.updated_at,
+                expected_owner
             ],
         )?;
         ensure_updated(updated, task_id)?;
@@ -1941,15 +1954,25 @@ impl Store {
         Ok(counts)
     }
 
-    /// Count of PINNED unclaimed queued tasks — a queued task with an assignee
-    /// (`assigned_to IS NOT NULL`): the orchestrator's hand-assignment or a
-    /// routed task already dispatched-not-yet-claimed. The momentum saturate
-    /// arm (DISP-F10) keys its "queue unclaimed → prod orchestrator"
-    /// suppression on this: a wholly POOLED queue (this count 0) is the dispatch
-    /// pass's responsibility, not the orchestrator's.
+    /// Count of TRUE-PINNED unclaimed queued tasks — a queued task with an
+    /// assignee but **no** `target_role` (`assigned_to IS NOT NULL AND
+    /// target_role IS NULL`): an orchestrator hand-assignment (§7's definition
+    /// of *pinned*; decisions 2/8). The momentum saturate arm (DISP-F10) keys
+    /// its "queue unclaimed → prod orchestrator" suppression on this: a wholly
+    /// POOLED queue (this count 0) is the dispatch pass's responsibility, not
+    /// the orchestrator's.
+    ///
+    /// The `target_role IS NULL` clause (F3) excludes drover's OWN
+    /// routed-dispatched-not-yet-claimed tasks (`assigned_to` set AND
+    /// `target_role` set): those are recovered by the reclaim pass, so prodding
+    /// the orchestrator to hand-assign them on the very tick dispatch just
+    /// assigned them contradicts the self-saturating-herd showcase. DISP-N06 is
+    /// preserved exactly — legacy all-pinned rows and orchestrator hand-assigns
+    /// both have `target_role` NULL, so both are still counted.
     pub fn pinned_queued_count(&self) -> Result<i64> {
         let n: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM tasks WHERE status = 'queued' AND assigned_to IS NOT NULL",
+            "SELECT COUNT(*) FROM tasks
+             WHERE status = 'queued' AND assigned_to IS NOT NULL AND target_role IS NULL",
             [],
             |row| row.get(0),
         )?;
@@ -3362,8 +3385,9 @@ mod dispatch_reclaim_tests {
             "review-rework never bumps the reclaim counter"
         );
 
-        // Now return it to the pool: unassigned + queued + reclaim counter bumped.
-        s.return_to_pool(&id).unwrap();
+        // Now return it to the pool: unassigned + queued + reclaim counter
+        // bumped. The CAS matches on the observed owner `w1` (F1).
+        s.return_to_pool(&id, "w1").unwrap();
         let pooled = s.get_task(&id).unwrap().unwrap();
         assert_eq!(
             pooled.assigned_to, None,
@@ -3383,8 +3407,10 @@ mod dispatch_reclaim_tests {
             "reclaim counter bumped by one"
         );
 
-        // Every reclaim bumps by exactly one.
-        s.return_to_pool(&id).unwrap();
+        // Every reclaim bumps by exactly one. Re-assign to w1 first (the CAS
+        // reclaims an OWNED task — an already-pooled one no longer matches).
+        assert!(s.dispatch_ready(&id, "w1").unwrap());
+        s.return_to_pool(&id, "w1").unwrap();
         assert_eq!(s.dispatch_attempts(&id).unwrap(), 2);
     }
 
@@ -3449,7 +3475,7 @@ mod dispatch_reclaim_tests {
         assert_eq!(after_finish.status, TASK_REVIEW);
 
         assert!(
-            s.return_to_pool(&id).is_err(),
+            s.return_to_pool(&id, "w1").is_err(),
             "reclaim must no-op — the task already moved past claimed/queued"
         );
 
@@ -3472,6 +3498,64 @@ mod dispatch_reclaim_tests {
             s.dispatch_attempts(&id).unwrap(),
             0,
             "a no-op reclaim must not bump the poison-park counter"
+        );
+    }
+
+    /// F1 (DISP-F07/N04, decision 8): two concurrent supervisors that both
+    /// observed the SAME expired lease reclaim it exactly ONCE. Each opens its
+    /// own connection to the same `herd.db` (the two-supervisor topology drover
+    /// explicitly supports) and calls `return_to_pool` with the assignee it
+    /// observed (`w1`). The `AND assigned_to = ?owner` compare-and-swap makes
+    /// the loser a no-op: once the winner has re-pooled the task (`assigned_to
+    /// NULL`), the loser matches 0 rows → the `dispatch_attempts` counter is
+    /// bumped exactly once and exactly one `dispatch_reclaim` event is logged.
+    /// Without the CAS the loser's tautological `updated_at` guard would admit
+    /// the already-queued row and double-bump the poison counter.
+    #[test]
+    fn two_supervisor_lease_expiry_reclaims_exactly_once() {
+        let dir =
+            std::env::temp_dir().join(format!("drover-reclaim-race-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("herd.db");
+        let s1 = Store::open(&path).unwrap();
+        for (id, role) in [("orchestrator", "orchestrator"), ("w1", "worker")] {
+            s1.register_agent_unique(id, Some(role), None, None)
+                .unwrap();
+        }
+        let id = s1
+            .create_pooled_task_with_deps("orchestrator", "worker", "t", "b", 1, &[])
+            .unwrap();
+        assert!(s1.dispatch_ready(&id, "w1").unwrap());
+        s1.claim_task("w1", &id).unwrap(); // claimed, assignee = w1, lease started.
+
+        // A second supervisor on its own connection to the same db.
+        let s2 = Store::open(&path).unwrap();
+
+        // Both supervisors observed the same pre-reclaim snapshot: assignee w1.
+        let observed_owner = "w1";
+        // The first supervisor wins the reclaim.
+        s1.return_to_pool(&id, observed_owner).unwrap();
+        // The second acts on the SAME stale observation; the task is now pooled
+        // (assigned_to NULL), so the CAS on `w1` matches 0 rows → no-op error.
+        assert!(
+            s2.return_to_pool(&id, observed_owner).is_err(),
+            "the losing concurrent reclaim of one expiry must no-op (CAS on the observed owner)"
+        );
+
+        assert_eq!(
+            s1.dispatch_attempts(&id).unwrap(),
+            1,
+            "one expiry = exactly one reclaim: the poison counter is bumped once, not twice"
+        );
+        let reclaims = s1
+            .recent_events(50)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == "dispatch_reclaim")
+            .count();
+        assert_eq!(
+            reclaims, 1,
+            "exactly one dispatch_reclaim event for one expiry"
         );
     }
 }

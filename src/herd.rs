@@ -501,27 +501,49 @@ fn surface_once(store: &Store, kind: &str, task_id: &str, sig: &str) -> bool {
     true
 }
 
+/// Whether `agent` can take a task routed to `target_role`: their
+/// `canonical_role`s match AND the target is a WORKER role, never the
+/// orchestrator (decision 9 — a pooled task routes only to an agent that will
+/// `claim` it, and the orchestrator never claims). The ONE role-match predicate
+/// — shared by `pick_agent` (the dispatch pass) and `drover dispatch status`'s
+/// stranded mirror (main.rs) so a later affinity/skills refinement lands in one
+/// place and the two can never drift (F4).
+pub fn role_matches(agent: &AgentRecord, target_role: &str) -> bool {
+    let want = crate::roles::canonical_role(target_role);
+    want != "orchestrator" && crate::roles::canonical_role(&agent.role) == want
+}
+
 /// Pure routing seam (locked decision 3): return the FIRST idle agent whose
-/// `canonical_role` matches the task's `target_role`, removing it from `idle`
-/// so one agent takes at most one assignment per tick (DISP-F03). Never an
-/// orchestrator-role agent (decision 9) — a pooled task routes only to an agent
-/// that will `claim` it, and the orchestrator never claims. A richer policy
-/// (least-loaded, affinity, skills) is a later refinement of this body alone.
+/// role matches the task's `target_role`, removing it from `idle` so one agent
+/// takes at most one assignment per tick (DISP-F03). Never an orchestrator-role
+/// agent (decision 9). A richer policy (least-loaded, affinity, skills) is a
+/// later refinement of `role_matches`/this body alone.
 fn pick_agent(task: &TaskRecord, idle: &mut Vec<AgentRecord>) -> Option<AgentRecord> {
-    let want = crate::roles::canonical_role(task.target_role.as_deref()?);
-    if want == "orchestrator" {
-        return None;
-    }
-    let pos = idle
-        .iter()
-        .position(|a| crate::roles::canonical_role(&a.role) == want)?;
+    let target = task.target_role.as_deref()?;
+    let pos = idle.iter().position(|a| role_matches(a, target))?;
     Some(idle.remove(pos))
+}
+
+/// Outcome of a routed-task reclaim decision (DISP-F07; findings F1/F2). The
+/// poison-park threshold check and the pool-return CAS both live in the ONE
+/// [`Herder::reclaim_or_park`] helper, so the threshold is enforced wherever the
+/// `dispatch_attempts` counter is bumped — both the lease-expiry pass and the
+/// dispatch-pass assign→claim reclaim route through it.
+enum ReclaimOutcome {
+    /// Returned to the pool; a live idle agent re-picks it next tick.
+    Reclaimed,
+    /// Already cycled the herd `max_dispatch_attempts` times — parked once
+    /// (surface deduped, orchestrator pinged) and NOT re-pooled.
+    Parked,
+    /// The pool-return matched no rows (a concurrent supervisor reclaimed or
+    /// re-dispatched it first — the F1 CAS) or errored; nothing was written.
+    Failed(anyhow::Error),
 }
 
 /// How the dispatch pass should treat one ready pooled task under the resolved
 /// mode (DISP-F06). Pure — no writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DispatchDisposition {
+pub enum DispatchDisposition {
     /// Assign it now (auto, or gated with no unmet gate).
     Auto,
     /// Withhold it and surface the pending gate (gated + `required`).
@@ -534,7 +556,7 @@ enum DispatchDisposition {
 /// EVERY mode (an operator's explicit stop); a `required` gate is withheld only
 /// in `gated` (auto treats the `--gate` flag as advisory — decision 3b);
 /// everything else auto-dispatches.
-fn dispatch_disposition(task: &TaskRecord, mode: &str, store: &Store) -> DispatchDisposition {
+pub fn dispatch_disposition(task: &TaskRecord, mode: &str, store: &Store) -> DispatchDisposition {
     if mode == "manual" {
         return DispatchDisposition::Skip;
     }
@@ -659,8 +681,19 @@ impl Herder {
             for task in expired {
                 let owner = task.assigned_to.clone().unwrap_or_default();
                 let routed = task.target_role.is_some();
+                // A routed task reclaims-or-parks through the shared helper, so
+                // the poison-park threshold (F2) and the assignee CAS (F1) are
+                // enforced on THIS path too — a claim→lease-expiry poison cycle
+                // no longer bumps the counter forever without ever parking. A
+                // parked (or lost-CAS) routed task is NOT "recovered": the helper
+                // already narrated the park, and a lost CAS means a concurrent
+                // supervisor handled this exact expiry — so the pool notice below
+                // (which would wrongly say "back in the pool") is skipped.
                 let recovered = if routed {
-                    store.return_to_pool(&task.id).is_ok()
+                    matches!(
+                        self.reclaim_or_park(store, &task, &owner, &mut actions),
+                        ReclaimOutcome::Reclaimed
+                    )
                 } else {
                     store.requeue_task(&task.id, None).is_ok()
                 };
@@ -1036,6 +1069,56 @@ impl Herder {
         Ok(actions)
     }
 
+    /// Reclaim a routed task to the pool, or PARK it once it has cycled the herd
+    /// `max_dispatch_attempts` times (DISP-F07). The poison threshold is checked
+    /// HERE — the single home for the reclaim decision — so it is enforced on
+    /// BOTH reclaim paths: the lease-expiry pass AND the dispatch-pass
+    /// assign→claim reclaim. That closes the F2 gap where a
+    /// claim→lease-expiry→re-dispatch cycle bumped the counter (via
+    /// `return_to_pool`) but never consulted it, poisoning forever. The
+    /// pool-return is a compare-and-swap on the assignee the caller observed
+    /// (`expected_owner`, F1): a concurrent second reclaim of the same expiry —
+    /// or one racing a re-dispatch to a different agent — matches 0 rows in
+    /// `return_to_pool` and no-ops before the counter bump and the
+    /// `dispatch_reclaim` event. The park surface (deduped `dispatch_parked`
+    /// event + orchestrator ping + `%DROVER-3` action line) is emitted here; the
+    /// caller narrates a successful reclaim in its own voice.
+    fn reclaim_or_park(
+        &self,
+        store: &Store,
+        task: &TaskRecord,
+        expected_owner: &str,
+        actions: &mut Vec<String>,
+    ) -> ReclaimOutcome {
+        let attempts = store.dispatch_attempts(&task.id).unwrap_or(0);
+        if attempts >= self.policy.max_dispatch_attempts {
+            if surface_once(store, "dispatch_parked", &task.id, "parked") {
+                if let Some(orch) = self.find_by_role(store, "orchestrator") {
+                    let _ = store.send_message(
+                        SUPERVISOR_ID,
+                        &orch,
+                        &format!(
+                            "Task {} ({}) cycled the herd {attempts} times without completing — parked. Reassign by hand or cancel it.",
+                            task.id, task.title
+                        ),
+                        KIND_SYSTEM,
+                        Some(&task.id),
+                        None,
+                    );
+                }
+                actions.push(format!(
+                    "%DROVER-3-DISPATCH: task {} parked after {attempts} dispatch attempts",
+                    task.id
+                ));
+            }
+            return ReclaimOutcome::Parked;
+        }
+        match store.return_to_pool(&task.id, expected_owner) {
+            Ok(()) => ReclaimOutcome::Reclaimed,
+            Err(e) => ReclaimOutcome::Failed(e),
+        }
+    }
+
     /// Tick step 2b (DISP-F03/F06/F07/F08): drover's own scheduler. In `auto`
     /// or `gated` dispatch mode it (1) reclaims a routed task whose assignee
     /// went stale before claiming and (2) assigns every ready pooled task to an
@@ -1072,35 +1155,15 @@ impl Herder {
             if !stale_ids.iter().any(|id| id == assignee) {
                 continue; // assignee is alive; leave its claim window open.
             }
-            let attempts = store.dispatch_attempts(&task.id).unwrap_or(0);
-            if attempts >= self.policy.max_dispatch_attempts {
-                if surface_once(store, "dispatch_parked", &task.id, "parked") {
-                    if let Some(orch) = self.find_by_role(store, "orchestrator") {
-                        let _ = store.send_message(
-                            SUPERVISOR_ID,
-                            &orch,
-                            &format!(
-                                "Task {} ({}) cycled the herd {attempts} times without completing — parked. Reassign by hand or cancel it.",
-                                task.id, task.title
-                            ),
-                            KIND_SYSTEM,
-                            Some(&task.id),
-                            None,
-                        );
-                    }
-                    actions.push(format!(
-                        "%DROVER-3-DISPATCH: task {} parked after {attempts} dispatch attempts",
-                        task.id
-                    ));
-                }
-                continue;
-            }
-            match store.return_to_pool(&task.id) {
-                Ok(()) => actions.push(format!(
+            // Reclaim-or-park through the ONE helper (F1 CAS + F2 threshold).
+            match self.reclaim_or_park(store, &task, assignee, &mut actions) {
+                ReclaimOutcome::Reclaimed => actions.push(format!(
                     "%DROVER-5-DISPATCH: reclaimed {} from stale {assignee} — returned to pool",
                     task.id
                 )),
-                Err(e) => actions.push(format!(
+                // Parked: the helper already emitted the park surface.
+                ReclaimOutcome::Parked => {}
+                ReclaimOutcome::Failed(e) => actions.push(format!(
                     "%DROVER-4-DISPATCH: could not reclaim {} ({e})",
                     task.id
                 )),
@@ -1957,6 +2020,40 @@ mod herder_tests {
     }
 
     #[test]
+    fn momentum_not_prodded_by_drovers_own_routed_dispatch() {
+        // F3 / DISP-F10: a task drover ITSELF routed and just dispatched
+        // (`assigned_to` set AND `target_role` set, still `queued` because the
+        // worker has not claimed yet) is drover's own responsibility — the
+        // reclaim pass recovers it. It must NOT, on its own, trip the saturate
+        // arm that tells the orchestrator to hand-assign, or the flagship UC-1
+        // tick would prod the orchestrator on the very tick dispatch assigned the
+        // frontier. `pinned_queued_count`'s `target_role IS NULL` clause excludes
+        // it while still counting true hand-assigned pins (DISP-N06).
+        let store = tmp_store();
+        store
+            .register_agent_unique("orchestrator", Some("orchestrator"), None, None)
+            .unwrap();
+        store
+            .register_agent_unique("coder-1", Some("coder"), None, None)
+            .unwrap();
+        store.set_goal("drover", "g").unwrap();
+        let id = store
+            .create_pooled_task_with_deps("orchestrator", "coder", "t", "b", 1, &[])
+            .unwrap();
+        // drover routes + dispatches it: assigned_to set, target_role set, queued.
+        assert!(store.dispatch_ready(&id, "coder-1").unwrap());
+
+        let ws = std::env::temp_dir().join(format!("drover-ws-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let herder = Herder::new(&ws, None);
+        let actions = herder.momentum_pass(&store).unwrap();
+        assert!(
+            !actions.iter().any(|a| a.contains("queue unclaimed")),
+            "a routed-dispatched-not-yet-claimed task is drover's own — no orchestrator prod: {actions:?}"
+        );
+    }
+
+    #[test]
     fn dispatch_pass_degrades_when_store_cannot_write() {
         // DISP-N07: any store error inside the dispatch pass degrades — the
         // tick never fails because of dispatch. A read-only Store (query_only)
@@ -2792,6 +2889,112 @@ line one\nline two"
             1,
             "dispatch_parked fires once"
         );
+    }
+
+    /// F2 (DISP-F07): the poison-park threshold is enforced on the POST-CLAIM
+    /// lease-expiry path, not only the assign→claim reclaim. A routed task that
+    /// hangs whatever worker claims it cycles claim→lease-expiry→re-dispatch;
+    /// each lease-expiry `return_to_pool` bumps `dispatch_attempts`, so once the
+    /// counter reaches `max_dispatch_attempts` the lease-expiry pass must PARK it
+    /// (once) instead of re-pooling it forever. Drives the lease-expiry path
+    /// specifically (NOT the assign→claim branch): dispatch → claim → force the
+    /// lease into the past → tick. Dispatch mode is `manual` so the dispatch pass
+    /// cannot re-assign the freed task — the reclaim/park decision is the lease
+    /// pass's alone.
+    #[test]
+    fn claim_lease_expiry_cycle_parks_once_and_stops_redispatching() {
+        let dir = std::env::temp_dir().join(format!("drover-disp-poison-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("herd.db");
+        let store = Store::open(&path).unwrap();
+        for (id, role) in [
+            (SUPERVISOR_ID, "drover"),
+            ("orchestrator", "orchestrator"),
+            ("w1", "worker"),
+        ] {
+            store
+                .register_agent_unique(id, Some(role), None, None)
+                .unwrap();
+        }
+        // Manual dispatch: the lease pass still runs, but the dispatch pass never
+        // re-assigns — so nothing but the lease pass touches the task.
+        store.set_meta(META_DISPATCH_MODE, "manual").unwrap();
+
+        let id = store
+            .create_pooled_task_with_deps("orchestrator", "worker", "R", "b", 1, &[])
+            .unwrap();
+
+        let mut herder = Herder::new(&dir, None);
+        herder.policy.max_dispatch_attempts = 1; // park on the 2nd lease-expiry.
+
+        // Force the just-claimed lease of `id` into the past (WAL-visible).
+        let expire_now = |task: &str| {
+            let raw = rusqlite::Connection::open(&path).unwrap();
+            raw.execute(
+                "UPDATE tasks SET lease_expires_at = 1 WHERE id = ?1",
+                rusqlite::params![task],
+            )
+            .unwrap();
+        };
+
+        // --- Cycle 1: claim → lease-expiry. attempts 0 < 1 → reclaimed. ---
+        assert!(store.dispatch_ready(&id, "w1").unwrap());
+        store.claim_task("w1", &id).unwrap();
+        expire_now(&id);
+        let _ = herder.tick(&store);
+        let t = store.get_task(&id).unwrap().unwrap();
+        assert_eq!(t.assigned_to, None, "cycle 1: routed task returned to pool");
+        assert_eq!(t.status, "queued", "cycle 1: re-dispatchable, not stuck");
+        assert_eq!(
+            store.dispatch_attempts(&id).unwrap(),
+            1,
+            "cycle 1: one lease-expiry reclaim bumped the counter to 1"
+        );
+        assert_eq!(
+            parked_count(&store),
+            0,
+            "cycle 1: under threshold — not parked yet"
+        );
+
+        // --- Cycle 2: re-dispatch → claim → lease-expiry. attempts 1 >= 1 → PARK. ---
+        assert!(store.dispatch_ready(&id, "w1").unwrap());
+        store.claim_task("w1", &id).unwrap();
+        expire_now(&id);
+        let _ = herder.tick(&store);
+        let t = store.get_task(&id).unwrap().unwrap();
+        assert_eq!(
+            t.assigned_to.as_deref(),
+            Some("w1"),
+            "cycle 2: a PARKED task is NOT returned to the pool — it stays put, not re-dispatched"
+        );
+        assert_eq!(
+            t.status, "claimed",
+            "cycle 2: the parked task is left as-is, not re-pooled"
+        );
+        assert_eq!(
+            store.dispatch_attempts(&id).unwrap(),
+            1,
+            "cycle 2: parking never bumps the counter"
+        );
+        assert_eq!(parked_count(&store), 1, "cycle 2: parked exactly once");
+
+        // --- Tick again on the still-expired parked task: park is announced ONCE. ---
+        let _ = herder.tick(&store);
+        assert_eq!(
+            parked_count(&store),
+            1,
+            "the poison-park signal fires exactly once, not every lease-expiry tick"
+        );
+    }
+
+    /// Count of `dispatch_parked` chronicle events — the poison-park signal.
+    fn parked_count(store: &Store) -> usize {
+        store
+            .recent_events(200)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == "dispatch_parked")
+            .count()
     }
 
     /// DISP-F06 decision 3b (pre-flight grounding fix N3): an *approved* gate

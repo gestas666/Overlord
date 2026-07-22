@@ -2609,19 +2609,28 @@ fn cmd_dispatch(cmd: DispatchCommand) -> Result<()> {
                 }
             }
 
-            // Stranded = ready pooled tasks with no idle, role-matched worker
-            // (DISP-F08/F09). Read-only mirror of the dispatch pass's match:
-            // a role-matched idle agent that is not an orchestrator.
+            // Stranded = ready pooled tasks the dispatch pass WOULD try to place
+            // this tick but has no idle, role-matched worker for (DISP-F08/F09).
+            // It must mirror what the pass actually strands, so it is gated on
+            // the resolved disposition (via the same `dispatch_disposition` the
+            // pass uses): in `manual` every task is `Skip` (the pass is a no-op —
+            // nothing strands); a gated/`required` task is `Gated` and belongs to
+            // the gates surface above, not double-surfaced here; a `held` task is
+            // `Skip`. Only an `Auto`-disposition task can strand. The role match
+            // reuses the shared `role_matches` seam `pick_agent` uses, so the two
+            // cannot drift when a later affinity/skills policy lands (F4).
             let stale_after_ms = drover::herd::Policy::default().stale_after_ms;
             let idle = store.idle_agents(stale_after_ms)?;
             let dispatchable = store.dispatchable_tasks()?;
             let stranded: Vec<&drover::store::TaskRecord> = dispatchable
                 .iter()
                 .filter(|t| {
-                    let want = t.target_role.as_deref().map(drover::roles::canonical_role);
-                    !idle.iter().any(|a| {
-                        let have = drover::roles::canonical_role(&a.role);
-                        Some(have) == want && have != "orchestrator"
+                    drover::herd::dispatch_disposition(t, &mode, &store)
+                        == drover::herd::DispatchDisposition::Auto
+                })
+                .filter(|t| {
+                    t.target_role.as_deref().is_some_and(|role| {
+                        !idle.iter().any(|a| drover::herd::role_matches(a, role))
                     })
                 })
                 .collect();
@@ -2646,6 +2655,16 @@ fn cmd_dispatch(cmd: DispatchCommand) -> Result<()> {
 fn cmd_gate(cmd: GateCommand) -> Result<()> {
     let workspace = drover::find_workspace()?;
     let store = drover::open_store(&workspace)?;
+    // A bogus id (operator typo / already-cleaned task) must fail loudly and
+    // write NOTHING — no orphan `meta[gate:<id>]` and no phantom `gate_*`
+    // chronicle event referencing a task that does not exist (F5). Checked once
+    // for both verbs, before any `set_gate` write.
+    let task_id = match &cmd {
+        GateCommand::Approve { task_id } | GateCommand::Hold { task_id } => task_id.as_str(),
+    };
+    if store.get_task(task_id)?.is_none() {
+        bail!("task {task_id} does not exist");
+    }
     match cmd {
         GateCommand::Approve { task_id } => {
             store.set_gate(&task_id, "approved")?;

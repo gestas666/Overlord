@@ -3133,6 +3133,47 @@ fn gate_hold_withholds_until_reapproved() {
     assert!(!text.contains(&task_id), "held gate still shown: {text}");
 }
 
+/// F5 (DISP-F06 robustness): `drover gate approve|hold <bogus-id>` must fail
+/// loudly and write NOTHING — no orphan `meta[gate:<id>]` and no phantom
+/// `gate_*` chronicle event referencing a task that does not exist. Without the
+/// `require_task` guard the verb wrote the meta + logged a phantom
+/// `gate_approved`, corrupting the very audit trail this slice adds.
+#[test]
+fn gate_verb_rejects_a_bogus_task_id_and_writes_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+
+    let bogus = "t-does-not-exist";
+    // Both verbs are guarded by the same existence check.
+    drover(tmp.path())
+        .args(["gate", "approve", bogus])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("does not exist"));
+    drover(tmp.path())
+        .args(["gate", "hold", bogus])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("does not exist"));
+
+    // No orphan meta and no phantom gate_* event were written.
+    let store = drover::open_store(tmp.path()).unwrap();
+    assert!(
+        store.gate_state(bogus).unwrap().is_none(),
+        "a rejected gate verb must not write meta[gate:<id>]"
+    );
+    let gate_events = store
+        .recent_events(1000)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind.starts_with("gate_"))
+        .count();
+    assert_eq!(
+        gate_events, 0,
+        "no phantom gate_* event for a bogus task id"
+    );
+}
+
 #[test]
 fn dispatch_mode_writes_override_and_status_reflects_it() {
     let tmp = tempfile::tempdir().unwrap();
