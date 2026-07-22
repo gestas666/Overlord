@@ -230,10 +230,20 @@ enum Command {
 
 #[derive(Subcommand)]
 enum TaskCommand {
-    /// Create and assign a task
+    /// Create a task — pinned to an agent (<to>) or pooled to a role (--role)
     Create {
         from: String,
-        to: String,
+        /// Pin the task to this agent (assigned-at-birth). Exactly one of
+        /// <to> or --role is required.
+        to: Option<String>,
+        /// Pool the task to a worker role for auto-dispatch (leaves it
+        /// unassigned). Exactly one of <to> or --role is required.
+        #[arg(long)]
+        role: Option<String>,
+        /// Flag a pooled task as a gate: in `gated` dispatch mode it is
+        /// withheld until `drover gate approve <id>`.
+        #[arg(long)]
+        gate: bool,
         #[arg(long)]
         title: String,
         #[arg(long, default_value = "")]
@@ -1275,6 +1285,36 @@ fn print_received(
     Ok(())
 }
 
+/// Validate a `--role` target for a pooled task. It must be a known role a
+/// worker can actually `claim`: the orchestrator (the WHO-decider) and the
+/// supervisor never claim, so routing to them would strand the task forever
+/// (spec decision 9). Returns the canonical role name to store as `target_role`.
+fn validate_pooled_role(workspace: &Path, role: &str) -> Result<String> {
+    let canon = drover::roles::canonical_role(role);
+    if canon == "orchestrator" || canon == drover::herd::SUPERVISOR_ID {
+        bail!(
+            "--role {role} cannot be a dispatch target: the orchestrator and supervisor never claim tasks. Pool to a worker role."
+        );
+    }
+    let poolable: Vec<String> = drover::roles::list_roles(workspace)
+        .into_iter()
+        .filter(|r| {
+            drover::roles::canonical_role(r) != "orchestrator"
+                && r.as_str() != drover::herd::SUPERVISOR_ID
+        })
+        .collect();
+    if !poolable
+        .iter()
+        .any(|r| drover::roles::canonical_role(r) == canon)
+    {
+        bail!(
+            "unknown role '{role}'. Poolable roles: {}",
+            poolable.join(", ")
+        );
+    }
+    Ok(canon.to_string())
+}
+
 fn cmd_task(task: TaskCommand) -> Result<()> {
     let workspace = drover::find_workspace()?;
     let store = drover::open_store(&workspace)?;
@@ -1282,6 +1322,8 @@ fn cmd_task(task: TaskCommand) -> Result<()> {
         TaskCommand::Create {
             from,
             to,
+            role,
+            gate,
             title,
             body,
             priority,
@@ -1292,15 +1334,56 @@ fn cmd_task(task: TaskCommand) -> Result<()> {
             }
             check_session(&workspace, &store, &from)?;
             store.touch_agent(&from)?;
-            let task_id =
-                store.create_task_with_deps(&from, &to, &title, &body, priority, &after)?;
-            if after.is_empty() {
-                println!("Created task {task_id} for {to}: {title}");
-            } else {
-                println!(
-                    "Created task {task_id} for {to}: {title} (after {})",
-                    after.join(", ")
-                );
+            match (to, role) {
+                (Some(_), Some(_)) => bail!(
+                    "pass exactly one of <to> or --role: a task is either pinned to an agent or pooled to a role"
+                ),
+                (None, None) => bail!(
+                    "a task needs an owner: pass a <to> agent (pinned) or --role <role> (pooled)"
+                ),
+                (Some(to), None) => {
+                    if gate {
+                        bail!(
+                            "--gate applies only to pooled tasks (--role); a pinned task is never auto-dispatched"
+                        );
+                    }
+                    let task_id =
+                        store.create_task_with_deps(&from, &to, &title, &body, priority, &after)?;
+                    if after.is_empty() {
+                        println!("Created task {task_id} for {to}: {title}");
+                    } else {
+                        println!(
+                            "Created task {task_id} for {to}: {title} (after {})",
+                            after.join(", ")
+                        );
+                    }
+                }
+                (None, Some(role)) => {
+                    let target_role = validate_pooled_role(&workspace, &role)?;
+                    let task_id = store.create_pooled_task_with_deps(
+                        &from,
+                        &target_role,
+                        &title,
+                        &body,
+                        priority,
+                        &after,
+                    )?;
+                    // `required` is set silently at create (no event) — identical
+                    // to Task 7's `set_gate(id, "required")`; the approve/hold
+                    // verbs and the `gate_pending` emission land there (DISP-F06).
+                    if gate {
+                        store.set_meta(&format!("gate:{task_id}"), "required")?;
+                    }
+                    let after_note = if after.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (after {})", after.join(", "))
+                    };
+                    let gate_note = if gate { " [gated]" } else { "" };
+                    println!(
+                        "Pooled task {task_id} → role {target_role}: {title}{after_note}{gate_note}"
+                    );
+                }
             }
             Ok(())
         }

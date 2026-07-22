@@ -2959,3 +2959,98 @@ fn task_cancel_cascade_message_names_dependents_not_root_dep_f07_c() {
         .success()
         .stdout(predicate::str::contains("Nothing to cancel"));
 }
+
+#[test]
+fn task_create_pooled_role_targets_a_worker_role() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "boss", "orchestrator");
+
+    // --role (no positional <to>) creates a pooled task.
+    drover(tmp.path())
+        .args([
+            "task", "create", "boss", "--role", "coder", "--title", "leaf", "--body", "b",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("role coder"));
+
+    // --gate is accepted and marks the pooled task gated (dispatch effect is
+    // DISP-F06 / Task 7; here we only assert the flag is honored at create).
+    drover(tmp.path())
+        .args([
+            "task", "create", "boss", "--role", "coder", "--gate", "--title", "deploy", "--body",
+            "b",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("[gated]"));
+
+    // A pinned create (positional <to>) is byte-for-byte unchanged (DISP-N01).
+    join(tmp.path(), "worker-1", "worker");
+    drover(tmp.path())
+        .args([
+            "task", "create", "boss", "worker-1", "--title", "pinned", "--body", "b",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Created task"));
+}
+
+#[test]
+fn task_create_role_and_to_are_mutually_exclusive_and_role_is_validated() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "boss", "orchestrator");
+
+    // Neither <to> nor --role.
+    drover(tmp.path())
+        .args(["task", "create", "boss", "--title", "x", "--body", "b"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("needs an owner"));
+
+    // Both <to> and --role (worker-1 need not exist — the guard fires first).
+    drover(tmp.path())
+        .args([
+            "task", "create", "boss", "worker-1", "--role", "coder", "--title", "x", "--body", "b",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("exactly one"));
+
+    // --role orchestrator refused (decision 9: never a dispatch target).
+    drover(tmp.path())
+        .args([
+            "task",
+            "create",
+            "boss",
+            "--role",
+            "orchestrator",
+            "--title",
+            "x",
+            "--body",
+            "b",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("dispatch target"));
+
+    // --role manager (legacy alias → orchestrator) refused too.
+    drover(tmp.path())
+        .args([
+            "task", "create", "boss", "--role", "manager", "--title", "x", "--body", "b",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("dispatch target"));
+
+    // An unknown role is refused, naming it.
+    drover(tmp.path())
+        .args([
+            "task", "create", "boss", "--role", "wizard", "--title", "x", "--body", "b",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("unknown role 'wizard'"));
+}

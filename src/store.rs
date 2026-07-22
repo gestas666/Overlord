@@ -1161,6 +1161,78 @@ impl Store {
         Ok(task_id)
     }
 
+    /// Create a POOLED task: `assigned_to = NULL`, `target_role` set, `status =
+    /// queued`. Additive sibling of `create_task_with_deps` (which stays
+    /// byte-for-byte). Validates every prerequisite identically and emits a
+    /// `task_create` event only — NO `task_assigned` message, because nobody is
+    /// assigned yet; the dispatch pass assigns an idle role-matched agent later
+    /// (DISP-F01).
+    pub fn create_pooled_task_with_deps(
+        &self,
+        created_by: &str,
+        target_role: &str,
+        title: &str,
+        body: &str,
+        priority: i64,
+        deps: &[String],
+    ) -> Result<String> {
+        self.require_active_agent(created_by)?;
+        let now = now_ms();
+        let tx = ImmediateTx::begin(&self.conn)?;
+        // Validate every prerequisite exists BEFORE inserting anything, under the
+        // write lock, so a bad `--after` leaves the store byte-for-byte unchanged.
+        // A brand-new task has no dependents, so no `--after` can form a cycle
+        // (spec locked decision 6) — nothing to check for that here.
+        for dep in deps {
+            let status: Option<String> = self
+                .conn
+                .query_row("SELECT status FROM tasks WHERE id = ?1", [dep], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            match status {
+                None => bail!("no task with id {dep} to depend on (--after)"),
+                Some(s) if s == TASK_CANCELLED => {
+                    bail!("cannot depend on cancelled task {dep}")
+                }
+                Some(_) => {}
+            }
+        }
+        // Short ids can collide; regenerate instead of surfacing a raw
+        // UNIQUE-constraint error to an agent mid-loop.
+        let mut task_id = short_task_id();
+        let mut inserted = 0;
+        for _ in 0..8 {
+            inserted = self.conn.execute(
+                "INSERT OR IGNORE INTO tasks (id, title, body, created_by, assigned_to, target_role, status,
+                                    priority, lease_expires_at, attempts, result_summary, review_note,
+                                    created_at, updated_at, completed_at)
+                 VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7, NULL, 0, NULL, NULL, ?8, ?8, NULL)",
+                params![task_id, title, body, created_by, target_role, TASK_QUEUED, priority, now],
+            )?;
+            if inserted > 0 {
+                break;
+            }
+            task_id = short_task_id();
+        }
+        if inserted == 0 {
+            bail!("could not allocate a unique task id");
+        }
+        for dep in deps {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO task_deps (task_id, depends_on_id) VALUES (?1, ?2)",
+                params![task_id, dep],
+            )?;
+        }
+        // task_create only — the pool has no assignee, so no KIND_TASK_ASSIGNED.
+        self.conn.execute(
+            "INSERT INTO events (ts, kind, agent, task_id, detail) VALUES (?1, 'task_create', ?2, ?3, ?4)",
+            params![now, created_by, task_id, format!("pooled → {target_role}: {title}")],
+        )?;
+        tx.commit()?;
+        Ok(task_id)
+    }
+
     pub fn get_task(&self, task_id: &str) -> Result<Option<TaskRecord>> {
         let task = self
             .conn
@@ -2605,5 +2677,85 @@ mod store_p4a_tests {
             answered.answered_at.is_some(),
             "a migrated db must report the real column, not a NULL placeholder"
         );
+    }
+}
+
+#[cfg(test)]
+mod store_disp_tests {
+    use super::*;
+
+    fn open_tmp() -> Store {
+        // uuid, not now_ms(): cargo runs tests in parallel and two tests
+        // landing in the same millisecond would collide on one db file.
+        let dir = std::env::temp_dir().join(format!("drover-store-disp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Store::open(&dir.join("herd.db")).unwrap()
+    }
+
+    #[test]
+    fn pooled_create_is_unassigned_role_targeted_and_emits_no_assign_message() {
+        let s = open_tmp();
+        s.register_agent_unique("orchestrator", Some("orchestrator"), None, None)
+            .unwrap();
+
+        let id = s
+            .create_pooled_task_with_deps("orchestrator", "coder", "leaf", "do it", 2, &[])
+            .unwrap();
+
+        let task = s.get_task(&id).unwrap().unwrap();
+        assert_eq!(task.assigned_to, None, "a pooled task has no assignee");
+        assert_eq!(task.target_role.as_deref(), Some("coder"));
+        assert_eq!(task.status, TASK_QUEUED);
+        assert_eq!(task.priority, 2);
+
+        // Nobody is assigned yet, so NO task_assigned message may exist.
+        let assigned: i64 = s
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE kind = 'task_assigned'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            assigned, 0,
+            "pooled create must not emit a task_assigned message"
+        );
+
+        // A task_create event IS emitted — the chronicle still sees the birth.
+        let creates: i64 = s
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE kind = 'task_create' AND task_id = ?1",
+                [id.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(creates, 1);
+    }
+
+    #[test]
+    fn pooled_create_validates_prereqs_like_pinned_create() {
+        let s = open_tmp();
+        s.register_agent_unique("orchestrator", Some("orchestrator"), None, None)
+            .unwrap();
+        // A bad --after must leave the store byte-for-byte unchanged and never
+        // insert a phantom task (mirrors create_task_with_deps).
+        let err = s
+            .create_pooled_task_with_deps(
+                "orchestrator",
+                "coder",
+                "leaf",
+                "b",
+                1,
+                &["t-nope00".to_string()],
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("t-nope00"), "{err}");
+        let count: i64 = s
+            .conn
+            .query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0, "a rejected prereq must insert nothing");
     }
 }
