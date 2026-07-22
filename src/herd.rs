@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::host::{choose_host, PaneHost, SpawnSpec};
-use crate::store::{Store, KIND_NUDGE, KIND_SYSTEM};
+use crate::store::{AgentRecord, Store, TaskRecord, KIND_NUDGE, KIND_SYSTEM};
 use crate::teams::TeamConfig;
 use crate::util::{fmt_ago, now_ms};
 
@@ -471,6 +471,74 @@ fn latch(store: &Store, key: &str, value: &str) -> bool {
     false
 }
 
+/// Emit a task-keyed chronicle event at most once per distinct `sig` — the
+/// event-log analogue of [`latch`], keyed on `(kind, task_id)` instead of meta
+/// because a pooled task has no agent for the agent-keyed `last_event_detail`
+/// (`store.rs:412`) to key on (DISP-F06 / DISP-F08). Returns `true` when this
+/// call actually emitted (so the caller pushes its action line), `false` when
+/// `sig` is already the latest detail for that kind+task. Best-effort: a read
+/// error emits, the safe (noisy, never silent) direction.
+fn surface_once(store: &Store, kind: &str, task_id: &str, sig: &str) -> bool {
+    if store
+        .last_event_detail_for_task(kind, task_id)
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some(sig)
+    {
+        return false;
+    }
+    let _ = store.log_event(kind, None, Some(task_id), Some(sig));
+    true
+}
+
+/// Pure routing seam (locked decision 3): return the FIRST idle agent whose
+/// `canonical_role` matches the task's `target_role`, removing it from `idle`
+/// so one agent takes at most one assignment per tick (DISP-F03). Never an
+/// orchestrator-role agent (decision 9) — a pooled task routes only to an agent
+/// that will `claim` it, and the orchestrator never claims. A richer policy
+/// (least-loaded, affinity, skills) is a later refinement of this body alone.
+fn pick_agent(task: &TaskRecord, idle: &mut Vec<AgentRecord>) -> Option<AgentRecord> {
+    let want = crate::roles::canonical_role(task.target_role.as_deref()?);
+    if want == "orchestrator" {
+        return None;
+    }
+    let pos = idle
+        .iter()
+        .position(|a| crate::roles::canonical_role(&a.role) == want)?;
+    Some(idle.remove(pos))
+}
+
+/// How the dispatch pass should treat one ready pooled task under the resolved
+/// mode (DISP-F06). Pure — no writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DispatchDisposition {
+    /// Assign it now (auto, or gated with no unmet gate).
+    Auto,
+    /// Withhold it and surface the pending gate (gated + `required`).
+    Gated,
+    /// Do nothing (manual mode, or an operator `hold`).
+    Skip,
+}
+
+/// Pure gate predicate: `manual` never dispatches; a `held` gate is withheld in
+/// EVERY mode (an operator's explicit stop); a `required` gate is withheld only
+/// in `gated` (auto treats the `--gate` flag as advisory — decision 3b);
+/// everything else auto-dispatches.
+fn dispatch_disposition(task: &TaskRecord, mode: &str, store: &Store) -> DispatchDisposition {
+    if mode == "manual" {
+        return DispatchDisposition::Skip;
+    }
+    let gate = store.gate_state(&task.id).ok().flatten();
+    if gate.as_deref() == Some("held") {
+        return DispatchDisposition::Skip;
+    }
+    if mode == "gated" && gate.as_deref() == Some("required") {
+        return DispatchDisposition::Gated;
+    }
+    DispatchDisposition::Auto
+}
+
 #[derive(Debug, Clone)]
 pub struct Policy {
     /// No heartbeat for this long → agent counts as stale.
@@ -485,6 +553,11 @@ pub struct Policy {
     pub loop_break_after: i64,
     /// Minimum gap between momentum nudges (queue-unclaimed / review-bottleneck) sent to the same role.
     pub momentum_cooldown_ms: i64,
+    /// A routed task returned to the pool this many times without completing is
+    /// PARKED (logged once, orchestrator pinged) instead of cycled forever
+    /// through the herd — poison protection on the dedicated
+    /// `dispatch_attempts` counter, never review's `attempts` (DISP-F07).
+    pub max_dispatch_attempts: i64,
 }
 
 impl Default for Policy {
@@ -496,6 +569,7 @@ impl Default for Policy {
             restart_cooldown_ms: 300_000,
             loop_break_after: 2,
             momentum_cooldown_ms: 300_000,
+            max_dispatch_attempts: 5,
         }
     }
 }
@@ -554,6 +628,7 @@ impl Herder {
                 restart_cooldown_ms: cfg.restart_cooldown_s * 1000,
                 loop_break_after: cfg.loop_break_after,
                 momentum_cooldown_ms: cfg.momentum_cooldown_s * 1000,
+                max_dispatch_attempts: 5,
             },
             settle_prodded_without_item: false,
             #[cfg(feature = "telemetry")]
@@ -717,6 +792,13 @@ impl Herder {
                 ));
             }
         }
+
+        // 2b. Auto-dispatch (DISP-F03/F06/F07/F08): reclaim routed tasks whose
+        //     assignee went stale before claiming, then assign ready pooled
+        //     tasks to idle role-matched agents. Placed after the stale-agent
+        //     pass so a just-known-stale assignee is reclaimed this tick, and
+        //     before momentum so momentum sees post-dispatch state.
+        actions.extend(self.dispatch_pass(store));
 
         // 3. All tasks settled → remind the orchestrator to close the goal out.
         //    Two changes from the pre-P4a one-shot (BACK-F17). While an item is
@@ -929,6 +1011,141 @@ impl Herder {
             }
         }
         Ok(actions)
+    }
+
+    /// Tick step 2b (DISP-F03/F06/F07/F08): drover's own scheduler. In `auto`
+    /// or `gated` dispatch mode it (1) reclaims a routed task whose assignee
+    /// went stale before claiming and (2) assigns every ready pooled task to an
+    /// idle role-matched agent — one per agent per tick, withholding
+    /// gate-flagged tasks in `gated` and surfacing anything it cannot place. In
+    /// `manual` it is a no-op, exactly v0.10.0 (DISP-N06: inert until a task is
+    /// pooled). Every store error degrades to one action line; this never
+    /// returns `Err` and never fails the tick (DISP-N07).
+    fn dispatch_pass(&self, store: &Store) -> Vec<String> {
+        let mut actions = Vec::new();
+        let mode = resolve_dispatch_mode(store, &self.workspace).0;
+        if mode == "manual" {
+            return actions;
+        }
+
+        // (1) Reclaim: a routed task still `queued` (assigned but not yet
+        //     claimed — no lease exists, so lease-expiry cannot see it) whose
+        //     assignee has gone stale returns to the pool for a live agent next
+        //     tick (DISP-F07 assign→claim gap; UC-3). Past max_dispatch_attempts
+        //     it is parked once instead of re-cycled (no auto-cancel).
+        let stale_ids: Vec<String> = store
+            .stale_agents(self.policy.stale_after_ms)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| a.id)
+            .collect();
+        for task in store.list_tasks(None, Some("queued")).unwrap_or_default() {
+            if task.target_role.is_none() {
+                continue; // pinned — the dispatcher never touches it (DISP-N01).
+            }
+            let Some(assignee) = task.assigned_to.as_deref() else {
+                continue; // already pooled — the match step below handles it.
+            };
+            if !stale_ids.iter().any(|id| id == assignee) {
+                continue; // assignee is alive; leave its claim window open.
+            }
+            let attempts = store.dispatch_attempts(&task.id).unwrap_or(0);
+            if attempts >= self.policy.max_dispatch_attempts {
+                if surface_once(store, "dispatch_parked", &task.id, "parked") {
+                    if let Some(orch) = self.find_by_role(store, "orchestrator") {
+                        let _ = store.send_message(
+                            SUPERVISOR_ID,
+                            &orch,
+                            &format!(
+                                "Task {} ({}) cycled the herd {attempts} times without completing — parked. Reassign by hand or cancel it.",
+                                task.id, task.title
+                            ),
+                            KIND_SYSTEM,
+                            Some(&task.id),
+                            None,
+                        );
+                    }
+                    actions.push(format!(
+                        "%DROVER-3-DISPATCH: task {} parked after {attempts} dispatch attempts",
+                        task.id
+                    ));
+                }
+                continue;
+            }
+            match store.return_to_pool(&task.id) {
+                Ok(()) => actions.push(format!(
+                    "%DROVER-5-DISPATCH: reclaimed {} from stale {assignee} — returned to pool",
+                    task.id
+                )),
+                Err(e) => actions.push(format!(
+                    "%DROVER-4-DISPATCH: could not reclaim {} ({e})",
+                    task.id
+                )),
+            }
+        }
+
+        // (2) Match: ready pooled tasks × idle role-matched agents, in
+        //     priority-then-age order, one assignment per agent per tick.
+        let mut idle = store
+            .idle_agents(self.policy.stale_after_ms)
+            .unwrap_or_default();
+        for task in store.dispatchable_tasks().unwrap_or_default() {
+            match dispatch_disposition(&task, &mode, store) {
+                DispatchDisposition::Skip => {}
+                DispatchDisposition::Gated => {
+                    if surface_once(store, "gate_pending", &task.id, "required") {
+                        actions.push(format!(
+                            "%DROVER-5-GATE: {} is gated — approve with `drover gate approve {}`",
+                            task.id, task.id
+                        ));
+                    }
+                }
+                DispatchDisposition::Auto => match pick_agent(&task, &mut idle) {
+                    Some(agent) => match store.dispatch_ready(&task.id, &agent.id) {
+                        Ok(true) => actions.push(format!(
+                            "%DROVER-5-DISPATCH: dispatched {} to {}",
+                            task.id, agent.id
+                        )),
+                        // Lost race: the guarded UPDATE wrote nothing. The agent
+                        // is left consumed for this tick (WIP=1); a later tick
+                        // retries the still-pooled task.
+                        Ok(false) => {}
+                        Err(e) => actions.push(format!(
+                            "%DROVER-4-DISPATCH: could not assign {} to {} ({e})",
+                            task.id, agent.id
+                        )),
+                    },
+                    None => {
+                        let role = task.target_role.as_deref().unwrap_or("");
+                        let attempts = store.dispatch_attempts(&task.id).unwrap_or(0);
+                        // Sig carries the dispatch generation so a re-strand
+                        // after a reclaim (attempts bumped) re-fires, while a
+                        // repeat strand in the same generation stays quiet.
+                        let sig = format!("{role}#{attempts}");
+                        if surface_once(store, "dispatch_strand", &task.id, &sig) {
+                            if let Some(orch) = self.find_by_role(store, "orchestrator") {
+                                let _ = store.send_message(
+                                    SUPERVISOR_ID,
+                                    &orch,
+                                    &format!(
+                                        "Task {} is ready but no idle {role} agent can take it. Add or free a {role}.",
+                                        task.id
+                                    ),
+                                    KIND_SYSTEM,
+                                    Some(&task.id),
+                                    None,
+                                );
+                            }
+                            actions.push(format!(
+                                "%DROVER-4-DISPATCH: task {} ready but no idle {role} — left pooled",
+                                task.id
+                            ));
+                        }
+                    }
+                },
+            }
+        }
+        actions
     }
 
     /// Tick step 5 (BACK-F09): in `auto` steering, settle the finished item
@@ -2123,5 +2340,364 @@ line one\nline two"
             "pinned task keeps requeue-to-self"
         );
         assert_eq!(p.status, "queued");
+    }
+
+    /// A store with an orchestrator (task creator + ping target) and the
+    /// dispatch mode pinned via the run-override meta, so these tests never
+    /// depend on a stray /tmp/.drover/drover.yml.
+    fn dispatch_fixture(mode: &str) -> crate::store::Store {
+        let store = tmp_store();
+        store
+            .register_agent_unique("orchestrator", Some("orchestrator"), None, None)
+            .unwrap();
+        store.set_meta(META_DISPATCH_MODE, mode).unwrap();
+        store
+    }
+
+    #[test]
+    fn auto_dispatches_ready_pooled_task_to_role_matched_idle_agent() {
+        let store = dispatch_fixture("auto");
+        store
+            .register_agent_unique("coder-1", Some("coder"), None, None)
+            .unwrap();
+        let task = store
+            .create_pooled_task_with_deps("orchestrator", "coder", "build", "b", 1, &[])
+            .unwrap();
+        let herder = Herder::new(std::path::Path::new("/tmp"), None);
+
+        let actions = herder.dispatch_pass(&store);
+
+        assert_eq!(
+            store
+                .get_task(&task)
+                .unwrap()
+                .unwrap()
+                .assigned_to
+                .as_deref(),
+            Some("coder-1"),
+            "ready pooled task must be assigned to the idle coder: {actions:?}"
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|a| a.contains("dispatched") && a.contains("coder-1")),
+            "{actions:?}"
+        );
+        let dispatches = store
+            .recent_events(50)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == "task_dispatch")
+            .count();
+        assert_eq!(dispatches, 1, "exactly one task_dispatch event");
+    }
+
+    #[test]
+    fn gated_withholds_required_task_and_emits_one_gate_pending() {
+        let store = dispatch_fixture("gated");
+        store
+            .register_agent_unique("coder-1", Some("coder"), None, None)
+            .unwrap();
+        let task = store
+            .create_pooled_task_with_deps("orchestrator", "coder", "deploy", "b", 1, &[])
+            .unwrap();
+        store.set_gate(&task, "required").unwrap();
+        let herder = Herder::new(std::path::Path::new("/tmp"), None);
+
+        // Two ticks: the gate holds across both and surfaces exactly once.
+        let _ = herder.dispatch_pass(&store);
+        let _ = herder.dispatch_pass(&store);
+
+        assert!(
+            store
+                .get_task(&task)
+                .unwrap()
+                .unwrap()
+                .assigned_to
+                .is_none(),
+            "a gated `required` task must NOT be dispatched"
+        );
+        let pendings = store
+            .recent_events(50)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == "gate_pending")
+            .count();
+        assert_eq!(
+            pendings, 1,
+            "gate_pending surfaces once per unresolved gate"
+        );
+    }
+
+    #[test]
+    fn ready_pooled_task_with_no_idle_role_match_strands_once() {
+        let store = dispatch_fixture("auto");
+        // A reviewer is idle, but the task wants a coder — no match.
+        store
+            .register_agent_unique("reviewer-1", Some("reviewer"), None, None)
+            .unwrap();
+        let task = store
+            .create_pooled_task_with_deps("orchestrator", "coder", "build", "b", 1, &[])
+            .unwrap();
+        let herder = Herder::new(std::path::Path::new("/tmp"), None);
+
+        let first = herder.dispatch_pass(&store);
+        let second = herder.dispatch_pass(&store);
+
+        assert!(
+            store
+                .get_task(&task)
+                .unwrap()
+                .unwrap()
+                .assigned_to
+                .is_none(),
+            "an unroutable task stays pooled"
+        );
+        assert!(
+            first
+                .iter()
+                .any(|a| a.contains("%DROVER-4-DISPATCH") && a.contains("coder")),
+            "first tick names the missing role: {first:?}"
+        );
+        assert!(
+            !second.iter().any(|a| a.contains("no idle")),
+            "strand is deduped on the second tick: {second:?}"
+        );
+        let strands = store
+            .recent_events(50)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == "dispatch_strand")
+            .count();
+        assert_eq!(
+            strands, 1,
+            "dispatch_strand surfaces once per unresolved strand"
+        );
+    }
+
+    #[test]
+    fn manual_mode_is_a_noop() {
+        let store = dispatch_fixture("manual");
+        store
+            .register_agent_unique("coder-1", Some("coder"), None, None)
+            .unwrap();
+        let task = store
+            .create_pooled_task_with_deps("orchestrator", "coder", "build", "b", 1, &[])
+            .unwrap();
+        let herder = Herder::new(std::path::Path::new("/tmp"), None);
+
+        let actions = herder.dispatch_pass(&store);
+
+        assert!(
+            actions.is_empty(),
+            "manual dispatch is a no-op: {actions:?}"
+        );
+        assert!(
+            store
+                .get_task(&task)
+                .unwrap()
+                .unwrap()
+                .assigned_to
+                .is_none(),
+            "manual mode must not assign a pooled task"
+        );
+        assert_eq!(
+            store
+                .recent_events(50)
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.kind == "task_dispatch")
+                .count(),
+            0,
+            "manual mode writes nothing"
+        );
+    }
+
+    #[test]
+    fn at_most_one_assignment_per_agent_per_tick() {
+        let store = dispatch_fixture("auto");
+        store
+            .register_agent_unique("coder-1", Some("coder"), None, None)
+            .unwrap();
+        let t1 = store
+            .create_pooled_task_with_deps("orchestrator", "coder", "one", "b", 1, &[])
+            .unwrap();
+        let t2 = store
+            .create_pooled_task_with_deps("orchestrator", "coder", "two", "b", 1, &[])
+            .unwrap();
+        let herder = Herder::new(std::path::Path::new("/tmp"), None);
+
+        let _ = herder.dispatch_pass(&store);
+
+        let a1 = store.get_task(&t1).unwrap().unwrap().assigned_to;
+        let a2 = store.get_task(&t2).unwrap().unwrap().assigned_to;
+        let slots = [a1.as_deref(), a2.as_deref()];
+        let assigned = slots.iter().filter(|a| **a == Some("coder-1")).count();
+        let pooled = slots.iter().filter(|a| a.is_none()).count();
+        assert_eq!(
+            assigned, 1,
+            "the one idle coder takes exactly one task this tick"
+        );
+        assert_eq!(pooled, 1, "the other stays pooled for a later tick");
+    }
+
+    #[test]
+    fn reclaims_routed_task_from_a_stale_assignee() {
+        let store = dispatch_fixture("auto");
+        store
+            .register_agent_unique("coder-1", Some("coder"), None, None)
+            .unwrap();
+        let task = store
+            .create_pooled_task_with_deps("orchestrator", "coder", "build", "b", 1, &[])
+            .unwrap();
+        // Assign it, then treat every agent as stale so the assignee is unreachable.
+        assert!(store.dispatch_ready(&task, "coder-1").unwrap());
+        let mut herder = Herder::new(std::path::Path::new("/tmp"), None);
+        herder.policy.stale_after_ms = -1; // now - last_seen >= -1 ⇒ everyone stale
+
+        let actions = herder.dispatch_pass(&store);
+
+        assert!(
+            store
+                .get_task(&task)
+                .unwrap()
+                .unwrap()
+                .assigned_to
+                .is_none(),
+            "a routed task with a stale assignee returns to the pool: {actions:?}"
+        );
+        assert_eq!(
+            store.dispatch_attempts(&task).unwrap(),
+            1,
+            "reclaim bumps the dispatch-cycle counter once"
+        );
+        assert!(
+            store
+                .recent_events(50)
+                .unwrap()
+                .iter()
+                .any(|e| e.kind == "dispatch_reclaim"),
+            "reclaim logs a dispatch_reclaim event"
+        );
+    }
+
+    #[test]
+    fn parks_a_task_once_past_max_dispatch_attempts() {
+        let store = dispatch_fixture("auto");
+        store
+            .register_agent_unique("coder-1", Some("coder"), None, None)
+            .unwrap();
+        let task = store
+            .create_pooled_task_with_deps("orchestrator", "coder", "build", "b", 1, &[])
+            .unwrap();
+        assert!(store.dispatch_ready(&task, "coder-1").unwrap());
+        let mut herder = Herder::new(std::path::Path::new("/tmp"), None);
+        herder.policy.stale_after_ms = -1; // assignee is stale
+        herder.policy.max_dispatch_attempts = 0; // already at the park threshold
+
+        let first = herder.dispatch_pass(&store);
+        let second = herder.dispatch_pass(&store);
+
+        // Parked, NOT reclaimed: the assignment stays, the counter is untouched,
+        // and the park is announced exactly once.
+        assert_eq!(
+            store
+                .get_task(&task)
+                .unwrap()
+                .unwrap()
+                .assigned_to
+                .as_deref(),
+            Some("coder-1"),
+            "a parked task is not returned to the pool"
+        );
+        assert_eq!(
+            store.dispatch_attempts(&task).unwrap(),
+            0,
+            "parking never bumps the counter"
+        );
+        assert!(first.iter().any(|a| a.contains("parked")), "{first:?}");
+        assert!(
+            !second.iter().any(|a| a.contains("parked")),
+            "park is announced once: {second:?}"
+        );
+        assert_eq!(
+            store
+                .recent_events(50)
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.kind == "dispatch_parked")
+                .count(),
+            1,
+            "dispatch_parked fires once"
+        );
+    }
+
+    /// DISP-F06 decision 3b (pre-flight grounding fix N3): an *approved* gate
+    /// persists across a reclaim — a routed gated task that was approved,
+    /// dispatched, then returned to the pool (stale assignee) re-dispatches
+    /// WITHOUT re-gating, and its gate stays `approved` (you approved the work,
+    /// not the worker). `return_to_pool` never touches `meta[gate:<id>]`, so this
+    /// is correct-by-construction; this test is the regression guard the spec's
+    /// DISP-F06 testing strategy enumerates. (Adapt the freshness-reset helper
+    /// calls to the module's actual fixtures if signatures differ — the three
+    /// load-bearing assertions are the invariant.)
+    #[test]
+    fn approved_gate_persists_across_reclaim() {
+        let store = dispatch_fixture("gated");
+        store
+            .register_agent_unique("coder-1", Some("coder"), None, None)
+            .unwrap();
+        let task = store
+            .create_pooled_task_with_deps("orchestrator", "coder", "deploy", "b", 1, &[])
+            .unwrap();
+        store.set_gate(&task, "required").unwrap();
+        store.set_gate(&task, "approved").unwrap();
+
+        let mut herder = Herder::new(std::path::Path::new("/tmp"), None);
+        // An approved gate dispatches even in gated mode.
+        let _ = herder.dispatch_pass(&store);
+        assert_eq!(
+            store
+                .get_task(&task)
+                .unwrap()
+                .unwrap()
+                .assigned_to
+                .as_deref(),
+            Some("coder-1"),
+            "an approved gate dispatches in gated mode"
+        );
+
+        // Assignee goes stale → the still-queued routed task returns to the pool.
+        herder.policy.stale_after_ms = -1;
+        let _ = herder.dispatch_pass(&store);
+        assert!(
+            store
+                .get_task(&task)
+                .unwrap()
+                .unwrap()
+                .assigned_to
+                .is_none(),
+            "a stale assignee returns the routed task to the pool"
+        );
+        assert_eq!(
+            store.gate_state(&task).unwrap().as_deref(),
+            Some("approved"),
+            "the approval survives the reclaim — never reset to required"
+        );
+
+        // Fresh coder again → re-dispatches WITHOUT re-withholding (decision 3b).
+        herder.policy.stale_after_ms = 60_000;
+        store.touch_agent("coder-1").unwrap();
+        let _ = herder.dispatch_pass(&store);
+        assert_eq!(
+            store
+                .get_task(&task)
+                .unwrap()
+                .unwrap()
+                .assigned_to
+                .as_deref(),
+            Some("coder-1"),
+            "an already-approved gate does not re-gate after a reclaim"
+        );
     }
 }
