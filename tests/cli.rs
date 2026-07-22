@@ -3200,3 +3200,195 @@ fn dispatch_status_lists_a_pending_gate() {
         .stdout(predicate::str::contains("1 pending"))
         .stdout(predicate::str::contains("deploygate"));
 }
+
+/// DISP-N04 / DISP-F05 — the two-process double-assign race: the requirement-gap
+/// VALIDATION beat, distinct from Task 4's single-process unit guards. Two OS
+/// processes tick `dispatch_ready` against a saturated pool (N ready pooled tasks
+/// × N idle role-matched agents), released together onto the still-unassigned
+/// pool. The composed `BEGIN IMMEDIATE` guard — task-side `assigned_to IS NULL`,
+/// agent-side `NOT EXISTS(… queued/claimed)` — must let no task reach two agents
+/// and no agent reach two open tasks, while still saturating the pool. Mirrors the
+/// D9 harness of `concurrent_asks_do_not_leave_phantom_supervisors` (cli.rs:2095):
+/// the second supervisor is this very test binary re-executed with
+/// `--exact dispatch_race_child`.
+#[test]
+fn two_process_dispatch_saturation_race() {
+    const N: usize = 20;
+
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+
+    // Saturated pool: one creator, N idle coders, N ready pooled coder tasks
+    // (no deps → every one is immediately dispatchable, assigned_to NULL).
+    let mut task_ids: Vec<String> = Vec::with_capacity(N);
+    {
+        let store = drover::open_store(tmp.path()).unwrap();
+        store.ensure_fixed_agent("boss", "orchestrator").unwrap();
+        for i in 1..=N {
+            store
+                .ensure_fixed_agent(&format!("coder-{i}"), "coder")
+                .unwrap();
+        }
+        for i in 1..=N {
+            let id = store
+                .create_pooled_task_with_deps("boss", "coder", &format!("task-{i}"), "body", 1, &[])
+                .unwrap();
+            task_ids.push(id);
+        }
+        // Pre-race: the whole pool is dispatchable and nothing is assigned yet.
+        assert_eq!(
+            store.dispatchable_tasks().unwrap().len(),
+            N,
+            "all {N} pooled tasks must be dispatchable before the race"
+        );
+    } // drop the writer handle before the children open their own connections.
+
+    let agent_ids: Vec<String> = (1..=N).map(|i| format!("coder-{i}")).collect();
+
+    // Barrier: a shared start instant so both processes hit the UNassigned pool
+    // together — the only window in which the guards are actually contended.
+    let start_ms = drover::util::now_ms() + 300;
+    let bin = std::env::current_exe().unwrap();
+    let children: Vec<_> = ["task", "agent"]
+        .iter()
+        .map(|order| {
+            std::process::Command::new(&bin)
+                .args([
+                    "dispatch_race_child",
+                    "--exact",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env("HOME", tmp.path())
+                .env("DROVER_RACE_WORKSPACE", tmp.path())
+                .env("DROVER_RACE_TASKS", task_ids.join(","))
+                .env("DROVER_RACE_AGENTS", agent_ids.join(","))
+                .env("DROVER_RACE_ORDER", *order)
+                .env("DROVER_RACE_START_MS", start_ms.to_string())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for child in children {
+        assert!(
+            child.wait_with_output().unwrap().status.success(),
+            "a race child process exited non-zero"
+        );
+    }
+
+    // --- Invariants against the single committed final state. No task is ever
+    // freed in this test, so the final rows ARE the cumulative history. ---
+    let store = drover::open_store(tmp.path()).unwrap();
+    let tasks = store.list_tasks(None, None).unwrap();
+
+    // (1) Zero agent holding two queued/claimed tasks (agent-side NOT EXISTS guard).
+    let mut load: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut assigned = 0usize;
+    for t in &tasks {
+        if let Some(agent) = &t.assigned_to {
+            if t.status == "queued" || t.status == "claimed" {
+                *load.entry(agent.clone()).or_default() += 1;
+                assigned += 1;
+            }
+        }
+    }
+    for (agent, n) in &load {
+        assert!(
+            *n <= 1,
+            "agent {agent} loaded {n}-deep — WIP=1 (DISP-N04) violated"
+        );
+    }
+
+    // (2) The pool saturated fully: every task assigned, each to a distinct agent.
+    assert_eq!(
+        assigned, N,
+        "expected all {N} pooled tasks assigned exactly once"
+    );
+    assert_eq!(
+        load.len(),
+        N,
+        "expected {N} distinct assignees — no throughput lost"
+    );
+
+    // (3) Zero task assigned to two agents: exactly one durable `task_dispatch`
+    //     event per task (task-side `assigned_to IS NULL` guard). A broken guard
+    //     leaves a second, permanent dispatch event even if the final row looks
+    //     clean.
+    let dispatches: Vec<_> = store
+        .recent_events(100_000)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "task_dispatch")
+        .collect();
+    assert_eq!(
+        dispatches.len(),
+        N,
+        "expected exactly {N} task_dispatch events"
+    );
+    let uniq_tasks: std::collections::HashSet<_> = dispatches
+        .iter()
+        .filter_map(|e| e.task_id.clone())
+        .collect();
+    assert_eq!(
+        uniq_tasks.len(),
+        N,
+        "a task was dispatched more than once (double-assign)"
+    );
+}
+
+/// The child half of `two_process_dispatch_saturation_race` (the D9 two-process
+/// method). With no `DROVER_RACE_*` env it is an inert no-op, harmless in a normal
+/// suite run; the parent re-execs this very binary with `--exact dispatch_race_child`
+/// and the env set, turning it into a second supervisor ticking `dispatch_ready`.
+#[test]
+fn dispatch_race_child() {
+    let workspace = match std::env::var("DROVER_RACE_WORKSPACE") {
+        Ok(w) => w,
+        Err(_) => return, // normal suite run — not the child invocation.
+    };
+    let tasks: Vec<String> = std::env::var("DROVER_RACE_TASKS")
+        .unwrap()
+        .split(',')
+        .map(str::to_string)
+        .collect();
+    let agents: Vec<String> = std::env::var("DROVER_RACE_AGENTS")
+        .unwrap()
+        .split(',')
+        .map(str::to_string)
+        .collect();
+    let order = std::env::var("DROVER_RACE_ORDER").unwrap();
+    let start_ms: i64 = std::env::var("DROVER_RACE_START_MS")
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    let store = drover::open_store(std::path::Path::new(&workspace)).unwrap();
+
+    // Both processes wait to the same instant, then begin on the unassigned pool.
+    while drover::util::now_ms() < start_ms {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+
+    // Sweep every (task, agent) pair; the two processes nest in opposite orders so
+    // the task-side and agent-side guards are both contended. A lost race returns
+    // Ok(false) writing nothing; a transient lock error is retried by the next
+    // sweep. The parent checks the invariants against the final committed state.
+    const SWEEPS: usize = 6;
+    for _ in 0..SWEEPS {
+        if order == "agent" {
+            for agent in &agents {
+                for task in &tasks {
+                    let _ = store.dispatch_ready(task, agent);
+                }
+            }
+        } else {
+            for task in &tasks {
+                for agent in &agents {
+                    let _ = store.dispatch_ready(task, agent);
+                }
+            }
+        }
+    }
+}
