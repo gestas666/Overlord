@@ -1709,15 +1709,36 @@ impl Store {
     /// The pooled invariant is `status='queued' AND assigned_to IS NULL`, so a
     /// lease-expired `claimed` task must be reset to `queued` here (not merely
     /// unassigned) or it would strand un-dispatchable.
+    ///
+    /// Read the task UNDER the write lock (mirrors `requeue_task`, store.rs
+    /// 1660-1664): `BEGIN IMMEDIATE` serializes this against a concurrent
+    /// `task done`/`task pass`, so a reclaim can never stomp a task that just
+    /// moved on. The herder's lease-expiry caller reads via the *unlocked*
+    /// `expired_leases()` SELECT — without this guard, a routed task whose
+    /// lease just expired could race a worker's `finish_task` (claimed ->
+    /// review): the reclaim would blindly wipe the just-submitted
+    /// `result_summary` back to queued+unassigned and spuriously bump the
+    /// poison-park counter on a task review-rework must never touch (spec
+    /// DISP-F07). The guarded UPDATE below only matches a task still in
+    /// `claimed` or `queued` — the two valid pool-return preconditions — and
+    /// safely no-ops via `ensure_updated` otherwise.
     pub fn return_to_pool(&self, task_id: &str) -> Result<()> {
         let now = now_ms();
         let attempts_key = format!("dispatch_attempts:{task_id}");
         let tx = ImmediateTx::begin(&self.conn)?;
+        let task = self.require_task(task_id)?;
         let updated = tx.execute(
             "UPDATE tasks SET assigned_to = NULL, status = ?1, lease_expires_at = NULL,
                     result_summary = NULL, updated_at = ?2
-             WHERE id = ?3",
-            params![TASK_QUEUED, now, task_id],
+             WHERE id = ?3 AND status IN (?4, ?5) AND updated_at = ?6",
+            params![
+                TASK_QUEUED,
+                now,
+                task_id,
+                TASK_CLAIMED,
+                TASK_QUEUED,
+                task.updated_at
+            ],
         )?;
         ensure_updated(updated, task_id)?;
         let next = self.dispatch_attempts(task_id)? + 1;
@@ -3305,6 +3326,59 @@ mod dispatch_reclaim_tests {
             s.dispatch_attempts(&id).unwrap(),
             0,
             "review-rework is independent of the reclaim counter — a reviewer-failed task is never parked"
+        );
+    }
+
+    /// DISP-F07 (review finding): the herder's lease-expiry pass reads a
+    /// routed task via the *unlocked* `expired_leases()` SELECT. If a slow
+    /// worker's `finish_task` (claimed -> review) lands before
+    /// `return_to_pool`'s `BEGIN IMMEDIATE` takes the write lock,
+    /// `return_to_pool` must not blindly stomp the now-`review` task back to
+    /// queued+unassigned — that would discard the just-submitted
+    /// `result_summary` and spuriously bump the poison-park counter on a
+    /// task review-rework must never touch. The guarded UPDATE turns this
+    /// into a safe no-op (an error, not a silent corruption).
+    #[test]
+    fn return_to_pool_no_ops_when_task_already_moved_past_claimed() {
+        let s = reclaim_env();
+        let id = s
+            .create_pooled_task_with_deps("orchestrator", "worker", "t", "b", 1, &[])
+            .unwrap();
+        assert!(s.dispatch_ready(&id, "w1").unwrap());
+        s.claim_task("w1", &id).unwrap();
+
+        // The herder's lease-expiry pass would have observed this task as
+        // `claimed` via the unlocked `expired_leases()` SELECT. Before its
+        // `return_to_pool` call takes the write lock, the "slow worker" wins
+        // the race and finishes the task.
+        s.finish_task("w1", &id, "did it").unwrap();
+        let after_finish = s.get_task(&id).unwrap().unwrap();
+        assert_eq!(after_finish.status, TASK_REVIEW);
+
+        assert!(
+            s.return_to_pool(&id).is_err(),
+            "reclaim must no-op — the task already moved past claimed/queued"
+        );
+
+        let t = s.get_task(&id).unwrap().unwrap();
+        assert_eq!(
+            t.status, TASK_REVIEW,
+            "review status is not stomped back to queued"
+        );
+        assert_eq!(
+            t.result_summary.as_deref(),
+            Some("did it"),
+            "the just-submitted result is preserved"
+        );
+        assert_eq!(
+            t.assigned_to.as_deref(),
+            Some("w1"),
+            "the assignee is preserved"
+        );
+        assert_eq!(
+            s.dispatch_attempts(&id).unwrap(),
+            0,
+            "a no-op reclaim must not bump the poison-park counter"
         );
     }
 }
