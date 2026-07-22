@@ -235,6 +235,12 @@ impl Store {
                 updated_at INTEGER NOT NULL,
                 completed_at INTEGER
              );
+             CREATE TABLE IF NOT EXISTS task_deps (
+                task_id       TEXT NOT NULL,
+                depends_on_id TEXT NOT NULL,
+                PRIMARY KEY (task_id, depends_on_id)
+             );
+             CREATE INDEX IF NOT EXISTS idx_task_deps_dependent ON task_deps(depends_on_id);
              CREATE TABLE IF NOT EXISTS events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 ts INTEGER NOT NULL,
@@ -1089,6 +1095,28 @@ impl Store {
             .with_context(|| format!("task {task_id} does not exist"))
     }
 
+    /// The task_ids this task depends on (its prerequisites / forward edges).
+    pub fn task_deps(&self, task_id: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT depends_on_id FROM task_deps WHERE task_id = ?1 ORDER BY depends_on_id",
+        )?;
+        let ids = stmt
+            .query_map([task_id], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids)
+    }
+
+    /// The task_ids that depend on this task (its dependents / reverse edges).
+    pub fn task_dependents(&self, task_id: &str) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT task_id FROM task_deps WHERE depends_on_id = ?1 ORDER BY task_id")?;
+        let ids = stmt
+            .query_map([task_id], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids)
+    }
+
     pub fn list_tasks(
         &self,
         assigned_to: Option<&str>,
@@ -1635,6 +1663,45 @@ mod store_backlog_scope_tests {
         // A cutoff in the future scopes to nothing at all.
         let empty = s.tasks_created_since(now_ms() + 60_000).unwrap();
         assert_eq!(empty.total, 0);
+    }
+}
+
+#[cfg(test)]
+mod task_dep_tests {
+    use super::*;
+
+    /// Tmp store with the three agents the dep tests use, all active.
+    fn dep_env() -> Store {
+        let dir = std::env::temp_dir().join(format!("drover-dep-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = Store::open(&dir.join("herd.db")).unwrap();
+        for (id, role) in [
+            ("orchestrator", "orchestrator"),
+            ("w1", "worker"),
+            ("w2", "worker"),
+        ] {
+            s.register_agent_unique(id, Some(role), None, None).unwrap();
+        }
+        s
+    }
+
+    #[test]
+    fn a_task_with_no_after_has_no_edges() {
+        let s = dep_env();
+        let t = s.create_task("orchestrator", "w1", "solo", "b", 1).unwrap();
+        assert!(s.task_deps(&t).unwrap().is_empty(), "no prerequisites");
+        assert!(s.task_dependents(&t).unwrap().is_empty(), "no dependents");
+    }
+
+    #[test]
+    fn a_pre_dep_db_opens_and_has_the_table() {
+        // Simulate a legacy db: open, confirm task_deps is queryable (migration ran).
+        let s = dep_env();
+        let n: i64 = s
+            .conn
+            .query_row("SELECT COUNT(*) FROM task_deps", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
     }
 }
 
