@@ -72,6 +72,10 @@ pub struct TaskRecord {
     pub created_at: i64,
     pub updated_at: i64,
     pub completed_at: Option<i64>,
+    /// The worker role a *pooled* task auto-dispatches to (P4b-2). `None` for a
+    /// pinned/legacy task — its honest state; the dispatch predicate
+    /// (`assigned_to IS NULL AND target_role IS NOT NULL`) never touches it.
+    pub target_role: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -100,6 +104,12 @@ pub struct Store {
     /// today — no DTO or UI surface reads the field — but a GUI surface that
     /// renders it would show a stale "unanswered" for the life of the session.
     messages_have_answered_at: bool,
+    /// Whether `tasks.target_role` (DISP-N02) existed at open time — the exact
+    /// analog of `messages_have_answered_at`. True through `Store::open` (which
+    /// migrates it in); probed in `open_read_only` (which never migrates,
+    /// GUI-N01) and consumed by `target_role_projection` so a v0.10.0 herd.db
+    /// reads the field as NULL rather than failing the whole snapshot.
+    tasks_have_target_role: bool,
 }
 
 /// BEGIN IMMEDIATE transaction guard: takes the write lock up front so
@@ -258,9 +268,14 @@ impl Store {
         // "not answered", which is the honest state for a question and inert
         // for every other kind.
         ensure_column(&conn, "messages", "answered_at", "INTEGER")?;
+        // A pooled task's target worker role (DISP-N02). Additive, nullable, no
+        // default — a legacy/pinned task's honest state is NULL and the dispatch
+        // predicate keys on `target_role IS NOT NULL`.
+        ensure_column(&conn, "tasks", "target_role", "TEXT")?;
         Ok(Self {
             conn,
             messages_have_answered_at: true,
+            tasks_have_target_role: true,
         })
     }
 
@@ -291,9 +306,16 @@ impl Store {
         let messages_have_answered_at = table_columns(&conn, "messages")?
             .iter()
             .any(|c| c == "answered_at");
+        // Same detect-never-repair contract for `tasks.target_role`: a herd.db
+        // last written by v0.10.0 lacks it, and this handle must not migrate the
+        // operator's file (GUI-N01) — see `target_role_projection`.
+        let tasks_have_target_role = table_columns(&conn, "tasks")?
+            .iter()
+            .any(|c| c == "target_role");
         Ok(Self {
             conn,
             messages_have_answered_at,
+            tasks_have_target_role,
         })
     }
 
@@ -319,6 +341,30 @@ impl Store {
         } else {
             "NULL AS answered_at"
         }
+    }
+
+    /// The trailing column of the `tasks` projection `map_task_row` expects —
+    /// the exact analog of `answered_at_projection` for the P4b-2 `target_role`
+    /// column. A v0.10.0 `herd.db` opened read-only (the GUI Snapshot path,
+    /// GUI-N01) lacks the column; selecting `NULL AS target_role` yields the
+    /// same "no target role" the migration produces for legacy rows, so the
+    /// read-only snapshot degrades in the one field rather than failing whole.
+    fn target_role_projection(&self) -> &'static str {
+        if self.tasks_have_target_role {
+            "target_role"
+        } else {
+            "NULL AS target_role"
+        }
+    }
+
+    /// The full `tasks` SELECT that `map_task_row` maps, with the `target_role`
+    /// projection composed in as the trailing column so every task read (the
+    /// read-only GUI path included) tolerates a pre-migration db.
+    fn task_select(&self) -> String {
+        format!(
+            "{TASK_SELECT_COLS}, {} FROM tasks",
+            self.target_role_projection()
+        )
     }
 
     /// SQLite's data_version changes whenever another connection commits.
@@ -1119,7 +1165,7 @@ impl Store {
         let task = self
             .conn
             .query_row(
-                &format!("{TASK_SELECT} WHERE id = ?1"),
+                &format!("{} WHERE id = ?1", self.task_select()),
                 [task_id],
                 map_task_row,
             )
@@ -1186,10 +1232,11 @@ impl Store {
     /// orchestrator dispatches (DEP-F06).
     pub fn ready_tasks(&self) -> Result<Vec<TaskRecord>> {
         let mut stmt = self.conn.prepare(&format!(
-            "{TASK_SELECT} WHERE status = ?1 AND NOT EXISTS (
+            "{} WHERE status = ?1 AND NOT EXISTS (
                 SELECT 1 FROM task_deps d JOIN tasks p ON p.id = d.depends_on_id
                 WHERE d.task_id = tasks.id AND p.status != ?2)
-             ORDER BY priority DESC, created_at, id"
+             ORDER BY priority DESC, created_at, id",
+            self.task_select()
         ))?;
         let tasks = stmt
             .query_map(params![TASK_QUEUED, TASK_DONE], map_task_row)?
@@ -1202,7 +1249,7 @@ impl Store {
         assigned_to: Option<&str>,
         status: Option<&str>,
     ) -> Result<Vec<TaskRecord>> {
-        let mut sql = format!("{TASK_SELECT} WHERE 1=1");
+        let mut sql = format!("{} WHERE 1=1", self.task_select());
         let mut binds: Vec<String> = Vec::new();
         if let Some(agent) = assigned_to {
             binds.push(agent.to_string());
@@ -1518,7 +1565,8 @@ impl Store {
     /// Claimed tasks whose lease has expired — herder requeues these.
     pub fn expired_leases(&self) -> Result<Vec<TaskRecord>> {
         let mut stmt = self.conn.prepare(&format!(
-            "{TASK_SELECT} WHERE status = ?1 AND lease_expires_at IS NOT NULL AND lease_expires_at < ?2"
+            "{} WHERE status = ?1 AND lease_expires_at IS NOT NULL AND lease_expires_at < ?2",
+            self.task_select()
         ))?;
         let tasks = stmt
             .query_map(params![TASK_CLAIMED, now_ms()], map_task_row)?
@@ -1599,9 +1647,10 @@ pub struct TaskCounts {
     pub cancelled: i64,
 }
 
-const TASK_SELECT: &str = "SELECT id, title, body, created_by, assigned_to, status, priority,
-        lease_expires_at, attempts, result_summary, review_note, created_at, updated_at, completed_at
- FROM tasks";
+/// The fixed `tasks` column list, up to (not including) the `target_role`
+/// projection and the `FROM tasks` clause — both supplied by `Store::task_select`.
+const TASK_SELECT_COLS: &str = "SELECT id, title, body, created_by, assigned_to, status, priority,
+        lease_expires_at, attempts, result_summary, review_note, created_at, updated_at, completed_at";
 
 fn map_event_row(row: &rusqlite::Row) -> rusqlite::Result<EventRecord> {
     Ok(EventRecord {
@@ -1660,6 +1709,7 @@ fn map_task_row(row: &rusqlite::Row) -> rusqlite::Result<TaskRecord> {
         created_at: row.get(11)?,
         updated_at: row.get(12)?,
         completed_at: row.get(13)?,
+        target_role: row.get(14)?,
     })
 }
 
@@ -1757,6 +1807,114 @@ mod store_p3a_tests {
                 .unwrap()
                 .as_deref(),
             Some("42")
+        );
+    }
+}
+
+#[cfg(test)]
+mod store_p4b2_target_role_tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    fn tmp_path() -> std::path::PathBuf {
+        // uuid, not now_ms(): cargo runs tests in parallel and two landing in
+        // the same millisecond would collide on one db file.
+        let dir = std::env::temp_dir().join(format!("drover-tr-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("herd.db")
+    }
+
+    /// A herd.db as v0.10.0 wrote it: a `tasks` table with no `target_role`.
+    fn legacy_v0_10_0_db() -> std::path::PathBuf {
+        let path = tmp_path();
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE tasks (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL,
+                created_by TEXT NOT NULL,
+                assigned_to TEXT,
+                status TEXT NOT NULL,
+                priority INTEGER NOT NULL DEFAULT 1,
+                lease_expires_at INTEGER,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                result_summary TEXT,
+                review_note TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                completed_at INTEGER
+             );
+             INSERT INTO tasks
+                (id, title, body, created_by, assigned_to, status, priority, created_at, updated_at)
+                VALUES ('t-legacy', 'ship it', 'body', 'orchestrator', 'coder-1', 'queued', 1, 1, 1);",
+        )
+        .unwrap();
+        path
+    }
+
+    #[test]
+    fn open_migrates_the_target_role_column() {
+        let path = tmp_path();
+        let _s = Store::open(&path).unwrap();
+        let cols = table_columns(&Connection::open(&path).unwrap(), "tasks").unwrap();
+        assert!(
+            cols.iter().any(|c| c == "target_role"),
+            "Store::open must add tasks.target_role; got {cols:?}"
+        );
+    }
+
+    /// DISP-N02 — the read-only GUI path (Snapshot::load → list_tasks) must open
+    /// a v0.10.0 db that predates `target_role` and render every task with
+    /// `target_role = None`, not fail the whole snapshot with `no such column`
+    /// (the exact answered_at GUI-regression class).
+    #[test]
+    fn read_only_reads_tasks_from_a_db_that_predates_target_role() {
+        let path = legacy_v0_10_0_db();
+        let ro = Store::open_read_only(&path).unwrap();
+
+        // The exact read the GUI Snapshot uses (snapshot.rs:59).
+        let tasks = ro.list_tasks(None, None).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].id, "t-legacy");
+        assert!(
+            tasks[0].target_role.is_none(),
+            "a pre-migration row's honest target_role is None"
+        );
+
+        // …and the column is never invented in the operator's file.
+        let cols = table_columns(&Connection::open(&path).unwrap(), "tasks").unwrap();
+        assert!(
+            !cols.iter().any(|c| c == "target_role"),
+            "open_read_only must never migrate the operator's database"
+        );
+    }
+
+    /// map_task_row reads the appended projection column, and a set value
+    /// round-trips through the composed write-path select.
+    #[test]
+    fn map_task_row_round_trips_a_set_target_role() {
+        let path = tmp_path();
+        let s = Store::open(&path).unwrap(); // migrates target_role in
+                                             // Insert through a second connection so this test does not depend on the
+                                             // pooled-create verb (a later P4b-2 task); the column already exists.
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "INSERT INTO tasks
+                    (id, title, body, created_by, assigned_to, status, priority,
+                     created_at, updated_at, target_role)
+                 VALUES ('t-pooled', 'leaf', 'do work', 'orchestrator', NULL, 'queued', 1, 1, 1, 'coder')",
+                [],
+            )
+            .unwrap();
+
+        let task = s.get_task("t-pooled").unwrap().expect("task exists");
+        assert_eq!(task.target_role.as_deref(), Some("coder"));
+        assert!(
+            task.assigned_to.is_none(),
+            "a pooled task carries a target_role but no assignee"
         );
     }
 }
