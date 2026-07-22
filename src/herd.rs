@@ -223,6 +223,13 @@ const BRIEF_ASK_LINE: &str = "BLOCKED on a decision only the human can make? Ask
 /// recorded as the OPERATOR's, lands `pending`, and will auto-start unattended.
 const BRIEF_BACKLOG_LINE: &str = "Adding work to the backlog? Always pass `--as <your agent id>`: `drover backlog add \"<title>\" --file <path> --as <your agent id>`.";
 
+/// Standing brief line (DISP-F11): under auto/gated dispatch drover assigns the
+/// ready frontier itself, so the orchestrator POOLs tasks by role rather than
+/// hand-picking an agent, and marks human checkpoints with `--gate`. The fuller
+/// doctrine lives in `src/roles/orchestrator.md`; this compile-time line is the
+/// statically-tested carrier so the guidance can never silently drop (DEP-F07).
+const BRIEF_DISPATCH_LINE: &str = "Under auto/gated dispatch, POOL the ready frontier instead of hand-assigning: `drover task create <you> --role <worker-role> --after <prereq-ids>` (no assignee — drover matches an idle role-matched agent and assigns it), and add `--gate` on any checkpoint that must wait for `drover gate approve`.";
+
 /// Compose the mode-aware brief and send it to the orchestrator if one is
 /// online. Returns whether it was sent. Shared by `drover up` (stage 6), the
 /// `plan`/`create` goal-mode verbs and the backlog pass, so the brief text
@@ -271,6 +278,8 @@ pub fn brief_orchestrator(
     brief.push_str(BRIEF_ASK_LINE);
     brief.push('\n');
     brief.push_str(BRIEF_BACKLOG_LINE);
+    brief.push('\n');
+    brief.push_str(BRIEF_DISPATCH_LINE);
     if let Some(id) = item_id {
         brief.push_str(&format!(
             "\nBACKLOG ITEM {id} — re-read its full plan any time with `drover backlog show {id}`."
@@ -2117,10 +2126,13 @@ mod herder_tests {
             .pop()
             .unwrap()
             .content;
-        let expected_plain = "GOAL (plan mode): ship the thing\n\
+        let expected_plain = format!(
+            "GOAL (plan mode): ship the thing\n\
 Team: orchestrator (orchestrator). PLAN MODE: materialize the COMPLETE roadmap first — `drover task create ... --after <prereq-ids>` for every step so dependencies are ENFORCED, not just noted — BEFORE any dispatch. `drover task ready` shows what is claimable now. Then assign it all and drive to completion without stopping.\n\
 BLOCKED on a decision only the human can make? Ask directly: `drover ask \"<question>\" --as <your agent id>` — the answer lands in your inbox.\n\
-Adding work to the backlog? Always pass `--as <your agent id>`: `drover backlog add \"<title>\" --file <path> --as <your agent id>`.";
+Adding work to the backlog? Always pass `--as <your agent id>`: `drover backlog add \"<title>\" --file <path> --as <your agent id>`.\n\
+{BRIEF_DISPATCH_LINE}"
+        );
         assert_eq!(plain, expected_plain);
         assert!(!plain.contains("BACKLOG ITEM"), "{plain}");
         assert!(!plain.contains("=== PLAN"), "{plain}");
@@ -2148,6 +2160,36 @@ BACKLOG ITEM b-abc123 — re-read its full plan any time with `drover backlog sh
 line one\nline two"
         );
         assert_eq!(rich, expected_rich);
+    }
+
+    /// DISP-F11: the composed orchestrator brief carries the pooling-guidance
+    /// line, so the auto-dispatch primitive is taught end-to-end and can never
+    /// be silently under-delivered (the DEP-F07 lesson — a requirement-less
+    /// deliverable gets under-delivered). Presence only; the byte-for-byte pin
+    /// is owned by `brief_is_pinned_with_and_without_an_item`.
+    #[test]
+    fn brief_carries_the_dispatch_pooling_line() {
+        let store = tmp_store();
+        store
+            .register_agent_unique("orchestrator", Some("orchestrator"), None, None)
+            .unwrap();
+        store.set_goal(SUPERVISOR_ID, "ship the thing").unwrap();
+        store.set_goal_mode("plan").unwrap();
+
+        assert!(brief_orchestrator(&store, std::path::Path::new("/tmp"), None, None).unwrap());
+        let brief = store
+            .all_messages(Some("orchestrator"))
+            .unwrap()
+            .pop()
+            .unwrap()
+            .content;
+        assert!(
+            brief.contains(BRIEF_DISPATCH_LINE),
+            "orchestrator brief must carry the pooling-guidance line; got:\n{brief}"
+        );
+        // The load-bearing tokens, not merely some prose: pooled create + gate.
+        assert!(brief.contains("--role"), "{brief}");
+        assert!(brief.contains("--gate"), "{brief}");
     }
 
     fn tmp_workspace() -> tempfile::TempDir {
