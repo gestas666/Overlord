@@ -1391,7 +1391,7 @@ fn cmd_task(task: TaskCommand) -> Result<()> {
                 n => println!(
                     "Cancelled {task_id} and {} dependent task(s): {}",
                     n - 1,
-                    cancelled.join(", ")
+                    cancelled[1..].join(", ")
                 ),
             }
             Ok(())
@@ -1418,14 +1418,30 @@ fn cmd_task(task: TaskCommand) -> Result<()> {
                     2 => "! ",
                     _ => "",
                 };
+                let deps = store.task_deps(&task.id)?;
+                let dep_annotation = if deps.is_empty() {
+                    String::new()
+                } else {
+                    let blockers = store.task_blockers(&task.id)?;
+                    if blockers.is_empty() {
+                        format!("  [after: {}; ready]", deps.join(", "))
+                    } else {
+                        format!(
+                            "  [after: {}; blocked on: {}]",
+                            deps.join(", "),
+                            blockers.join(", ")
+                        )
+                    }
+                };
                 println!(
-                    "[{}] {}{} — {} (assignee: {}, attempts: {})",
+                    "[{}] {}{} — {} (assignee: {}, attempts: {}){}",
                     task.id,
                     pri,
                     task.title,
                     task.status,
                     task.assigned_to.as_deref().unwrap_or("unassigned"),
-                    task.attempts
+                    task.attempts,
+                    dep_annotation
                 );
             }
             Ok(())
@@ -1467,12 +1483,19 @@ fn cmd_task(task: TaskCommand) -> Result<()> {
             if deps.is_empty() {
                 println!("  after: (none)");
             } else {
-                let ready = store.task_ready(&task_id)?;
+                let blockers = store.task_blockers(&task_id)?;
                 println!(
                     "  after: {} [{}]",
                     deps.join(", "),
-                    if ready { "ready" } else { "blocked" }
+                    if blockers.is_empty() {
+                        "ready"
+                    } else {
+                        "blocked"
+                    }
                 );
+                if !blockers.is_empty() {
+                    println!("  blocked on: {}", blockers.join(", "));
+                }
             }
             Ok(())
         }

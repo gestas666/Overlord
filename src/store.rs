@@ -1062,13 +1062,18 @@ impl Store {
         // A brand-new task has no dependents, so no `--after` can form a cycle
         // (spec locked decision 6) — nothing to check for that here.
         for dep in deps {
-            let exists: bool = self
+            let status: Option<String> = self
                 .conn
-                .query_row("SELECT 1 FROM tasks WHERE id = ?1", [dep], |_| Ok(true))
-                .optional()?
-                .unwrap_or(false);
-            if !exists {
-                bail!("no task with id {dep} to depend on (--after)");
+                .query_row("SELECT status FROM tasks WHERE id = ?1", [dep], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            match status {
+                None => bail!("no task with id {dep} to depend on (--after)"),
+                Some(s) if s == TASK_CANCELLED => {
+                    bail!("cannot depend on cancelled task {dep}")
+                }
+                Some(_) => {}
             }
         }
         // Short ids can collide; regenerate instead of surfacing a raw
@@ -1168,6 +1173,13 @@ impl Store {
     /// (cancel/requeue refuse it), so a ready task stays ready.
     pub fn task_ready(&self, task_id: &str) -> Result<bool> {
         Ok(self.unsatisfied_deps(task_id)?.is_empty())
+    }
+
+    /// The specific prerequisites of `task_id` that are not yet `done` — the
+    /// reason it is blocked (DEP-F07: `show`/`list` name these, not just an
+    /// aggregate blocked/ready flag). Empty ⇒ ready.
+    pub fn task_blockers(&self, task_id: &str) -> Result<Vec<String>> {
+        self.unsatisfied_deps(task_id)
     }
 
     /// Queued tasks with all prerequisites `done` — the claimable set the
@@ -1315,7 +1327,11 @@ impl Store {
         // `task_unblocked` per such dependent. A dependent still waiting on another
         // prereq is not ready and gets no event.
         for dependent in self.task_dependents(task_id)? {
-            if self.task_ready(&dependent)? {
+            let still_queued = self
+                .get_task(&dependent)?
+                .map(|t| t.status == TASK_QUEUED)
+                .unwrap_or(false);
+            if still_queued && self.task_ready(&dependent)? {
                 self.conn.execute(
                     "INSERT INTO events (ts, kind, agent, task_id, detail) VALUES (?1, 'task_unblocked', NULL, ?2, ?3)",
                     params![now, dependent, format!("unblocked by {task_id}")],
@@ -1982,6 +1998,82 @@ mod task_dep_tests {
             s.get_task(&d).unwrap().unwrap().status,
             TASK_DONE,
             "unrelated done task untouched"
+        );
+    }
+
+    /// DEP-N06 (spec §11): a hand-corrupted cyclic `task_deps` edge must not
+    /// hang the walk — the visited-set is the only thing bounding it. Nothing
+    /// in the normal API can create a cycle (spec locked decision 6); this
+    /// simulates data corruption / a future bug directly at the SQL layer.
+    #[test]
+    fn a_hand_inserted_cycle_does_not_hang_cancel_or_ready() {
+        let s = dep_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        let b = s.create_task("orchestrator", "w2", "b", "b", 1).unwrap();
+        // Force a 2-cycle: a depends on b AND b depends on a.
+        s.conn
+            .execute(
+                "INSERT INTO task_deps (task_id, depends_on_id) VALUES (?1, ?2)",
+                params![a, b],
+            )
+            .unwrap();
+        s.conn
+            .execute(
+                "INSERT INTO task_deps (task_id, depends_on_id) VALUES (?1, ?2)",
+                params![b, a],
+            )
+            .unwrap();
+
+        // Both must simply return — termination is the assertion.
+        let _ = s.task_ready(&a).unwrap();
+        let cancelled = s.cancel_task(&a).unwrap();
+        use std::collections::HashSet;
+        let got: HashSet<String> = cancelled.into_iter().collect();
+        assert_eq!(got, HashSet::from([a.clone(), b.clone()]));
+    }
+
+    #[test]
+    fn depending_on_a_cancelled_task_is_refused() {
+        let s = dep_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        s.cancel_task(&a).unwrap();
+
+        let err = s
+            .create_task_with_deps("orchestrator", "w2", "b", "b", 1, std::slice::from_ref(&a))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cancelled"), "names the reason: {err}");
+        // Nothing was created — validation precedes insert.
+        assert_eq!(
+            s.list_tasks(None, None).unwrap().len(),
+            1,
+            "only the cancelled a exists — b must not have been created"
+        );
+    }
+
+    #[test]
+    fn depending_on_a_done_task_is_still_valid() {
+        let s = dep_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        drive_to_done(&s, "w1", &a);
+        let b = s
+            .create_task_with_deps("orchestrator", "w2", "b", "b", 1, std::slice::from_ref(&a))
+            .unwrap();
+        assert!(s.task_ready(&b).unwrap(), "prereq already done → ready");
+    }
+
+    #[test]
+    fn cancelling_a_blocked_dependent_suppresses_its_unblock_event() {
+        let s = dep_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        let b = s
+            .create_task_with_deps("orchestrator", "w2", "b", "b", 1, std::slice::from_ref(&a))
+            .unwrap();
+        s.cancel_task(&b).unwrap();
+        drive_to_done(&s, "w1", &a);
+        assert!(
+            !unblocked_ids(&s).contains(&b),
+            "a cancelled dependent must not get a spurious task_unblocked"
         );
     }
 }
