@@ -45,7 +45,7 @@ _Every task's requirements implicitly include this section._
 | DISP-F04 idle rule (WIP=1) | T3 | `idle_agents` excludes stale/loaded, includes a review-holder |
 | DISP-F05 guarded autonomous writer | T4, T12 | `dispatch_ready` CAS; two-process race |
 | DISP-F06 per-task gate + surfacing | T7, T8 | gate verbs + `inbox`; gated withhold emits one `gate_pending` |
-| DISP-F07 routed return-to-pool + park | T5 | `return_to_pool`/`dispatch_attempts`; routed lease + review-reject |
+| DISP-F07 routed return-to-pool + park | T5, T8 | `return_to_pool`/`dispatch_attempts` + routed lease + review-reject (T5); pre-claim stale reclaim + poison-park at `max_dispatch_attempts` in `dispatch_pass` (T8) |
 | DISP-F08 stranded-task visibility | T8 | one `dispatch_strand` per unresolved strand |
 | DISP-F09 `dispatch mode`/`status` | T6, T10 | mode override write; status renders mode + pending gates + strands |
 | DISP-F10 pooled-scoped momentum | T9 | suppressed when all-pooled; fires for a pinned unclaimed task |
@@ -984,7 +984,7 @@ Insert `idle_agents` immediately after `stale_agents` (after store.rs:718). It m
     }
 ```
 
-Insert `dispatchable_tasks` immediately after `ready_tasks` (after store.rs:1198). It reuses `ready_tasks`' readiness `NOT EXISTS` (store.rs:1189-1191) and adds the pooled predicate; the `target_role` column is projected via `target_role_projection()` so the SELECT stays consistent with the codebase's task reads (write-path only, so it always resolves to the literal column):
+Insert `dispatchable_tasks` immediately after `ready_tasks` (after store.rs:1198). It reuses `ready_tasks`' readiness `NOT EXISTS` (store.rs:1189-1191) and adds the pooled predicate; it composes the shared `self.task_select()` helper (Task 1: `TASK_SELECT_COLS` + `target_role_projection()` + `FROM tasks`), exactly as `ready_tasks` does, so the column list stays DRY — a future column added to `TASK_SELECT_COLS` is picked up here automatically:
 
 ```rust
     /// Ready **pooled** tasks — the auto-dispatch frontier (DISP-F03).
@@ -997,16 +997,12 @@ Insert `dispatchable_tasks` immediately after `ready_tasks` (after store.rs:1198
     /// first. Write-path only (the dispatch pass), read once per tick (DISP-N08).
     pub fn dispatchable_tasks(&self) -> Result<Vec<TaskRecord>> {
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT id, title, body, created_by, assigned_to, status, priority,
-                    lease_expires_at, attempts, result_summary, review_note,
-                    created_at, updated_at, completed_at, {}
-             FROM tasks
-             WHERE status = ?1 AND assigned_to IS NULL AND target_role IS NOT NULL
+            "{} WHERE status = ?1 AND assigned_to IS NULL AND target_role IS NOT NULL
                AND NOT EXISTS (
                  SELECT 1 FROM task_deps d JOIN tasks p ON p.id = d.depends_on_id
                  WHERE d.task_id = tasks.id AND p.status != ?2)
              ORDER BY priority DESC, created_at, id",
-            self.target_role_projection()
+            self.task_select()
         ))?;
         let tasks = stmt
             .query_map(params![TASK_QUEUED, TASK_DONE], map_task_row)?
@@ -1268,10 +1264,12 @@ Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>"
 - Test: `src/store.rs` (`mod dispatch_reclaim_tests`) + `src/herd.rs` (`mod herder_tests`).
 
 **Interfaces:**
-- **Consumes** — `TaskRecord.target_role: Option<String>` (Task 1); `Store::create_pooled_task_with_deps(&self, created_by: &str, target_role: &str, title: &str, body: &str, priority: i64, deps: &[String]) -> Result<String>` (Task 2, test fixture); `Store::dispatch_ready(&self, task_id: &str, agent_id: &str) -> Result<bool>` (Task 3, test fixture); `herd::META_DISPATCH_MODE: &str` + Task 4's `dispatch_pass` being a no-op in `manual` mode (herd test neutralizes same-tick re-dispatch); existing `ImmediateTx`, `ensure_updated`, `set_meta`/`get_meta`, `requeue_task(&self, task_id, Option<&str>)`, `now_ms`, `TASK_QUEUED`, `TASK_REVIEW`, `KIND_TASK_ASSIGNED`.
+- **Consumes** — `TaskRecord.target_role: Option<String>` (Task 1); `Store::create_pooled_task_with_deps(&self, created_by: &str, target_role: &str, title: &str, body: &str, priority: i64, deps: &[String]) -> Result<String>` (Task 2, test fixture); `Store::dispatch_ready(&self, task_id: &str, agent_id: &str) -> Result<bool>` (Task 4, test fixture); `herd::META_DISPATCH_MODE: &str` (authored by Task 6, which runs before this task — see the execution-order note below) + Task 8's `dispatch_pass` being a no-op in `manual` mode (herd test neutralizes same-tick re-dispatch); existing `ImmediateTx`, `ensure_updated`, `set_meta`/`get_meta`, `requeue_task(&self, task_id, Option<&str>)`, `now_ms`, `TASK_QUEUED`, `TASK_REVIEW`, `KIND_TASK_ASSIGNED`.
 - **Produces** — `Store::return_to_pool(&self, task_id: &str) -> Result<()>` (consumed by Task 4's dispatch-pass reclaim step); `Store::dispatch_attempts(&self, task_id: &str) -> Result<i64>` (consumed by Task 4's park threshold + `dispatch status`); modified `fail_task` (routed→pool) and lease-expiry pass (routed→`return_to_pool`); meta key `dispatch_attempts:<task_id>` (integer-as-string); event kind `dispatch_reclaim`.
 
 **Trace:** DISP-F07, decision 8.
+
+> **⚠ Execution order (pre-flight grounding fix — B1):** run Task 6 (the dispatch-mode axis) BEFORE this task. This task's herd test writes `store.set_meta(META_DISPATCH_MODE, "manual")`, and `META_DISPATCH_MODE` is authored by Task 6; Task 6 is independent of Tasks 2–5, so the execution order is **1, 2, 3, 4, 6, 5, 7, …, 13**. At this task's position the `tick` still has no dispatch pass (added in Task 8), so the neutralization line is a harmless no-op here that starts doing its real job once Task 8 wires `dispatch_pass`. (Running Task 5 before Task 6 would fail the whole `--lib` test binary with `E0425: cannot find value 'META_DISPATCH_MODE'`.)
 
 > **Reconciliation (read before Step 3):** the contract pins `return_to_pool` as `UPDATE tasks SET assigned_to=NULL, updated_at=? WHERE id=?`. That is under-specified: the lease-expiry caller returns a task that is in `claimed` status, and the pooled/dispatchable invariant is `status='queued' AND assigned_to IS NULL AND target_role IS NOT NULL` (spec DISP-F01 + DISP-F03). Nulling only `assigned_to` would strand a lease-expired task in `claimed` with no owner — never re-dispatched. So `return_to_pool` additionally sets `status='queued'`, `lease_expires_at=NULL`, `result_summary=NULL` (mirroring `requeue_task`'s reset at store.rs:1439). This is a deliberate correctness superset of the pinned SQL, not a name/signature deviation. For the dispatch-pass reclaim caller (Task 4), whose task is already `queued`, the extra `status='queued'` is a harmless no-op.
 >
@@ -1956,13 +1954,13 @@ Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>"
 
 **Files:**
 - Modify `src/store.rs` — insert gate helpers (`set_gate`/`gate_state`/`pending_gates`) after `goal_mode` (L387-391); insert `last_event_detail_for_task` right after `last_event_detail` (L412-421); add a `store_dispatch_gate_tests` module beside the existing test modules (after L1809).
-- Modify `src/main.rs` — add `Gate(GateCommand)` to `Command` (after the `Backlog` variant, L120-124); add `enum GateCommand` (beside `BacklogCommand`, L347); add `gate: bool` to `TaskCommand::Create` (L234-247) and the `set_gate` call in its handler (L1282-1306); dispatch arm `Command::Gate(gate) => cmd_gate(gate)` (near L497); add `cmd_gate`; rewrite `cmd_inbox` (L2462-2491) to render a pending-gates section.
+- Modify `src/main.rs` — add `Gate(GateCommand)` to `Command` (after the `Backlog` variant, L120-124); add `enum GateCommand` (beside `BacklogCommand`, L347); in the pooled arm of `TaskCommand::Create`'s handler (L1282-1306), swap Task 2's `set_meta("gate:{task_id}", "required")` write for `set_gate(&task_id, "required")` (the `gate` field is **already added by Task 2 / DISP-F01** — do NOT re-declare it); dispatch arm `Command::Gate(gate) => cmd_gate(gate)` (near L497); add `cmd_gate`; rewrite `cmd_inbox` (L2462-2491) to render a pending-gates section.
 - Test `src/store.rs` (`#[cfg(test)] mod store_dispatch_gate_tests`) and `tests/cli.rs` (two appended CLI tests).
 
 **Interfaces:**
 - **Consumes** —
   - From Task 1 (store.rs): `TaskRecord.target_role: Option<String>`; `Store::get_task(&self, task_id: &str) -> Result<Option<TaskRecord>>` and `map_task_row` already return the appended `target_role` column.
-  - From the DISP-F01 create task (main.rs): `TaskCommand::Create` is already restructured so `to: Option<String>`, a `role: Option<String>` (`--role`) field exists, and the handler binds `let task_id: String` from `create_task_with_deps`/`create_pooled_task_with_deps`. This task only *adds* the `gate` field + the `set_gate` call after that binding.
+  - From the DISP-F01 create task (main.rs): `TaskCommand::Create` is already restructured so `to: Option<String>`, a `role: Option<String>` (`--role`) field exists, **the `gate: bool` field already exists**, and the pooled arm already writes the gate marker via `store.set_meta(&format!("gate:{task_id}"), "required")`. This task does **not** re-declare the field or the write; it **swaps** that single `set_meta` line for `store.set_gate(&task_id, "required")` (observationally identical — `set_gate("required")` writes the marker silently), so the create-time write routes through the new helper. Pinned `--gate` still bails (Task 2), per DISP-N06/decision 9: only pooled tasks can be gated.
   - Existing: `Store::set_meta/get_meta` (store.rs:335/344), `Store::log_event(kind, Option<&str> agent, Option<&str> task_id, Option<&str> detail)` (store.rs:395), `Store::recent_events(limit)` (store.rs:434), `Store::questions_for_supervisor()` (store.rs:958), `drover::open_store`/`find_workspace`, `fmt_ago`, `now_ms`, clap `Subcommand`.
 - **Produces** (later tasks rely on these exact names) —
   - `pub fn Store::set_gate(&self, task_id: &str, state: &str) -> Result<()>`
@@ -2105,7 +2103,7 @@ Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>"
       // `--gate` at create flags the task; the operator inbox lists it.
       let out = drover(tmp.path())
           .args([
-              "task", "create", "manager", "worker-1", "--title", "deploy", "--gate",
+              "task", "create", "manager", "--role", "coder", "--title", "deploy", "--gate",
           ])
           .output()
           .unwrap();
@@ -2149,7 +2147,7 @@ Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>"
 
       let out = drover(tmp.path())
           .args([
-              "task", "create", "manager", "worker-1", "--title", "deploy", "--gate",
+              "task", "create", "manager", "--role", "coder", "--title", "deploy", "--gate",
           ])
           .output()
           .unwrap();
@@ -2180,7 +2178,7 @@ Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>"
   cargo test --lib store_dispatch_gate_tests
   cargo test --test cli gate_
   ```
-  Expected: the lib run fails to compile with `E0599: no method named set_gate / gate_state / pending_gates / last_event_detail_for_task found for struct Store`; the CLI run fails because `--gate` is an `unexpected argument` and `gate` is an unrecognized subcommand, so `assert().success()` panics on a non-zero exit.
+  Expected: the lib run fails to compile with `E0599: no method named set_gate / gate_state / pending_gates / last_event_detail_for_task found for struct Store`; the CLI run fails because the `gate` subcommand is unrecognized (`gate approve` → `unrecognized subcommand`, a non-zero exit → `assert().success()` panics) and `drover inbox` does not yet render a `GATES PENDING` section (the `contains("GATES PENDING")` assertion fails). Note `--gate` at create is **already accepted** (Task 2/DISP-F01), so the pooled create itself succeeds — the RED is the missing gate verbs + inbox section, not the create.
 
 - [ ] **Step 3: Minimal implementation**
 
@@ -2319,21 +2317,23 @@ Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>"
   }
   ```
 
-  Wire `--gate` into create. In the `TaskCommand::Create { … }` struct (L234-247), add the field (beside the `role` field DISP-F01 added, after `after`):
+  Wire `--gate` into create — **reconcile with Task 2, do NOT re-add anything.** Task 2 (DISP-F01) already (a) declared the `gate: bool` field on `TaskCommand::Create`, (b) destructures `gate` in the handler, and (c) in the **pooled** arm writes the marker with `set_meta` when `gate` is set. Make exactly ONE change — in that pooled arm, replace
 
   ```rust
-          /// Pause dispatch here until `drover gate approve` (gated mode).
-          #[arg(long)]
-          gate: bool,
+              if gate {
+                  store.set_meta(&format!("gate:{task_id}"), "required")?;
+              }
   ```
 
-  In the Create handler (L1282-1306), add `gate,` to the destructure, then insert the flag write immediately after the `let task_id = …;` binding that DISP-F01 produces (before the "Created task …" `println!`s):
+  with the new helper (observationally identical — `set_gate("required")` writes the marker silently, no event):
 
   ```rust
               if gate {
                   store.set_gate(&task_id, "required")?;
               }
   ```
+
+  Do NOT re-declare the `gate` field (E0124 duplicate) and do NOT touch the pinned arm — it correctly bails on `--gate` per DISP-N06 / decision 9 (only pooled tasks can be gated).
 
   Replace `cmd_inbox` (L2462-2491) so it renders a pending-gates section alongside questions. The `--json` branch stays questions-only (the `inbox --json` JSONL contract and its existing 2-line test are unchanged):
 
@@ -2690,9 +2690,63 @@ Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>"
             "dispatch_parked fires once"
         );
     }
+
+    /// DISP-F06 decision 3b (pre-flight grounding fix N3): an *approved* gate
+    /// persists across a reclaim — a routed gated task that was approved,
+    /// dispatched, then returned to the pool (stale assignee) re-dispatches
+    /// WITHOUT re-gating, and its gate stays `approved` (you approved the work,
+    /// not the worker). `return_to_pool` never touches `meta[gate:<id>]`, so this
+    /// is correct-by-construction; this test is the regression guard the spec's
+    /// DISP-F06 testing strategy enumerates. (Adapt the freshness-reset helper
+    /// calls to the module's actual fixtures if signatures differ — the three
+    /// load-bearing assertions are the invariant.)
+    #[test]
+    fn approved_gate_persists_across_reclaim() {
+        let store = dispatch_fixture("gated");
+        store
+            .register_agent_unique("coder-1", Some("coder"), None, None)
+            .unwrap();
+        let task = store
+            .create_pooled_task_with_deps("orchestrator", "coder", "deploy", "b", 1, &[])
+            .unwrap();
+        store.set_gate(&task, "required").unwrap();
+        store.set_gate(&task, "approved").unwrap();
+
+        let mut herder = Herder::new(std::path::Path::new("/tmp"), None);
+        // An approved gate dispatches even in gated mode.
+        let _ = herder.dispatch_pass(&store);
+        assert_eq!(
+            store.get_task(&task).unwrap().unwrap().assigned_to.as_deref(),
+            Some("coder-1"),
+            "an approved gate dispatches in gated mode"
+        );
+
+        // Assignee goes stale → the still-queued routed task returns to the pool.
+        herder.policy.stale_after_ms = -1;
+        let _ = herder.dispatch_pass(&store);
+        assert!(
+            store.get_task(&task).unwrap().unwrap().assigned_to.is_none(),
+            "a stale assignee returns the routed task to the pool"
+        );
+        assert_eq!(
+            store.gate_state(&task).unwrap().as_deref(),
+            Some("approved"),
+            "the approval survives the reclaim — never reset to required"
+        );
+
+        // Fresh coder again → re-dispatches WITHOUT re-withholding (decision 3b).
+        herder.policy.stale_after_ms = 60_000;
+        store.touch_agent("coder-1").unwrap();
+        let _ = herder.dispatch_pass(&store);
+        assert_eq!(
+            store.get_task(&task).unwrap().unwrap().assigned_to.as_deref(),
+            Some("coder-1"),
+            "an already-approved gate does not re-gate after a reclaim"
+        );
+    }
 ```
 
-- [ ] **Step 2: Run it, verify it FAILS** — `cargo test --lib herder_tests` fails to **compile**: `error[E0599]: no method named 'dispatch_pass' found for struct 'Herder'`, `cannot find function 'pick_agent'`/`'dispatch_disposition'`, `cannot find value 'DispatchDisposition'`, and `no field 'max_dispatch_attempts' on type 'Policy'` (in the two `.policy.max_dispatch_attempts` writes). Zero of the seven new tests run.
+- [ ] **Step 2: Run it, verify it FAILS** — `cargo test --lib herder_tests` fails to **compile**: `error[E0599]: no method named 'dispatch_pass' found for struct 'Herder'`, `cannot find function 'pick_agent'`/`'dispatch_disposition'`, `cannot find value 'DispatchDisposition'`, and `no field 'max_dispatch_attempts' on type 'Policy'` (in the two `.policy.max_dispatch_attempts` writes). Zero of the eight new tests run (seven original + the N3 `approved_gate_persists_across_reclaim` regression guard).
 
 - [ ] **Step 3: Minimal implementation** — in `src/herd.rs`.
 
@@ -3830,7 +3884,7 @@ fn dispatch_race_child() {
 
 - [ ] **Step 2: Run it, and prove it has teeth (RED).** A validation beat adds no production code, so the guarded `dispatch_ready` from the earlier store task already makes it green — which is worthless unless the test can actually catch a broken guard. Temporarily delete the **agent-side** clause in `dispatch_ready` (src/store.rs) so agents can be loaded two-deep — change the composed `WHERE` from
   `… AND assigned_to IS NULL AND NOT EXISTS (SELECT 1 FROM tasks WHERE assigned_to = ?agent AND status IN ('queued','claimed'))`
-  to just `… AND assigned_to IS NULL`. Then run:
+  to just `… AND assigned_to IS NULL`, **and drop the now-unused `TASK_CLAIMED` from the `params!` array** so it becomes `params![agent_id, now, task_id, TASK_QUEUED]`. (Otherwise `?5` loses its placeholder and rusqlite errors `InvalidParameterCount(5, 4)`, which the child's `let _ = store.dispatch_ready(…)` swallows — so the run would panic on the *count* assertion rather than the two-deep `WIP=1` assertion this beat is meant to demonstrate.) Then run:
 
   ```
   cargo test --test cli two_process_dispatch_saturation_race -- --nocapture
