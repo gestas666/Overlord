@@ -1448,20 +1448,55 @@ impl Store {
         Ok(())
     }
 
-    pub fn cancel_task(&self, task_id: &str) -> Result<()> {
+    /// The root plus every task transitively depending on it, root-first. A
+    /// visited-set bounds the walk so even a hand-corrupted cyclic `task_deps`
+    /// terminates (DEP-N06); drover itself never writes a cycle.
+    fn transitive_dependents_including(&self, root: &str) -> Result<Vec<String>> {
+        let mut visited = std::collections::HashSet::new();
+        let mut order = Vec::new();
+        let mut stack = vec![root.to_string()];
+        while let Some(id) = stack.pop() {
+            if !visited.insert(id.clone()) {
+                continue;
+            }
+            order.push(id.clone());
+            for dep in self.task_dependents(&id)? {
+                if !visited.contains(&dep) {
+                    stack.push(dep);
+                }
+            }
+        }
+        Ok(order)
+    }
+
+    /// Cancel a task and every not-yet-terminal task that transitively depends on
+    /// it (DEP-F08): a cancelled prerequisite can never reach `done`, so its
+    /// dependents are moot. Already-`done` (and already-`cancelled`) tasks are
+    /// spared. One transaction; returns the ids actually cancelled.
+    pub fn cancel_task(&self, task_id: &str) -> Result<Vec<String>> {
         let task = self.require_task(task_id)?;
         if task.status == TASK_DONE {
             bail!("task {task_id} is already done — cannot cancel");
         }
         let now = now_ms();
-        let updated = self.conn.execute(
-            "UPDATE tasks SET status = ?1, updated_at = ?2, lease_expires_at = NULL
-             WHERE id = ?3 AND status != ?1 AND status != ?4",
-            params![TASK_CANCELLED, now, task_id, TASK_DONE],
-        )?;
-        ensure_updated(updated, task_id)?;
-        self.log_event("task_cancel", None, Some(task_id), Some(&task.title))?;
-        Ok(())
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let mut cancelled = Vec::new();
+        for id in self.transitive_dependents_including(task_id)? {
+            let updated = self.conn.execute(
+                "UPDATE tasks SET status = ?1, updated_at = ?2, lease_expires_at = NULL
+                 WHERE id = ?3 AND status != ?1 AND status != ?4",
+                params![TASK_CANCELLED, now, id, TASK_DONE],
+            )?;
+            if updated == 1 {
+                self.conn.execute(
+                    "INSERT INTO events (ts, kind, agent, task_id, detail) VALUES (?1, 'task_cancel', NULL, ?2, ?3)",
+                    params![now, id, if id == task_id { "cancelled" } else { "cancelled (cascade)" }],
+                )?;
+                cancelled.push(id);
+            }
+        }
+        tx.commit()?;
+        Ok(cancelled)
     }
 
     /// Claimed tasks whose lease has expired — herder requeues these.
@@ -1915,6 +1950,38 @@ mod task_dep_tests {
             all.iter().filter(|id| **id == d).count(),
             1,
             "d unblocked exactly once"
+        );
+    }
+
+    #[test]
+    fn cancel_cascades_to_transitive_dependents_but_spares_done() {
+        let s = dep_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        let b = s
+            .create_task_with_deps("orchestrator", "w2", "b", "b", 1, std::slice::from_ref(&a))
+            .unwrap();
+        let c = s
+            .create_task_with_deps("orchestrator", "w1", "c", "b", 1, std::slice::from_ref(&b))
+            .unwrap();
+        let d = s.create_task("orchestrator", "w2", "d", "b", 1).unwrap();
+        drive_to_done(&s, "w2", &d); // an unrelated, already-done task
+
+        let cancelled = s.cancel_task(&a).unwrap();
+        use std::collections::HashSet;
+        let got: HashSet<String> = cancelled.into_iter().collect();
+        assert_eq!(
+            got,
+            HashSet::from([a.clone(), b.clone(), c.clone()]),
+            "root + transitive dependents"
+        );
+
+        for id in [&a, &b, &c] {
+            assert_eq!(s.get_task(id).unwrap().unwrap().status, TASK_CANCELLED);
+        }
+        assert_eq!(
+            s.get_task(&d).unwrap().unwrap().status,
+            TASK_DONE,
+            "unrelated done task untouched"
         );
     }
 }
