@@ -2786,3 +2786,51 @@ fn version_and_dependency_surface_pinned() {
         "BACK-N08: the backlog is serde + serde_yaml + anyhow + std — no new crate may enter"
     );
 }
+
+#[test]
+fn after_blocks_claim_until_prereq_done_via_cli() {
+    let ws = temp_git_workspace();
+    let d = ws.path();
+    join(d, "orchestrator", "orchestrator");
+    join(d, "w1", "worker");
+
+    // a (no deps), then b --after a
+    let a = create_task(d, "orchestrator", "w1", "a");
+    drover(d)
+        .args([
+            "task",
+            "create",
+            "orchestrator",
+            "w1",
+            "--title",
+            "b",
+            "--after",
+            &a,
+        ])
+        .assert()
+        .success();
+
+    // `task ready` lists only a.
+    drover(d)
+        .args(["task", "ready"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(&a));
+
+    // Find b's id from `task list` — real output is
+    // "[t-xxxxxx] b — queued (assignee: w1, attempts: 0)", so the id is the
+    // first whitespace token with its brackets trimmed off.
+    let list =
+        String::from_utf8(drover(d).args(["task", "list"]).output().unwrap().stdout).unwrap();
+    let b = list
+        .lines()
+        .find(|l| l.contains(" b "))
+        .and_then(|l| l.split_whitespace().next())
+        .map(|w| w.trim_start_matches('[').trim_end_matches(']').to_string())
+        .unwrap();
+    drover(d)
+        .args(["task", "claim", "w1", &b])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("blocked"));
+}
