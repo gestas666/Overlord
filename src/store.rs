@@ -1941,6 +1941,21 @@ impl Store {
         Ok(counts)
     }
 
+    /// Count of PINNED unclaimed queued tasks — a queued task with an assignee
+    /// (`assigned_to IS NOT NULL`): the orchestrator's hand-assignment or a
+    /// routed task already dispatched-not-yet-claimed. The momentum saturate
+    /// arm (DISP-F10) keys its "queue unclaimed → prod orchestrator"
+    /// suppression on this: a wholly POOLED queue (this count 0) is the dispatch
+    /// pass's responsibility, not the orchestrator's.
+    pub fn pinned_queued_count(&self) -> Result<i64> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM tasks WHERE status = 'queued' AND assigned_to IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(n)
+    }
+
     /// Per-agent completed-task counts (for the dashboard leaderboard).
     pub fn completed_by_agent(&self) -> Result<Vec<(String, i64)>> {
         let mut stmt = self.conn.prepare(

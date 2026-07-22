@@ -972,9 +972,23 @@ impl Herder {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0)
         };
+        // DISP-F10: in auto/gated the dispatch pass sweeps the POOLED portion
+        // of the queue itself, so only a PINNED unclaimed queued task
+        // (`assigned_to IS NOT NULL`) is still the orchestrator's to move; a
+        // wholly-pooled queue is left to dispatch and suppressed here. In manual
+        // dispatch mode nothing is swept, so momentum keeps prodding on the
+        // whole queued count exactly as v0.10.0. Keying on pooled-ness (not
+        // mode) keeps DISP-N06 true: an all-pinned project on default `auto`
+        // gets today's stuck-queue prod unchanged. A count error degrades to the
+        // global queued count — prod-if-in-doubt, never drop throughput.
+        let dispatch_mode = resolve_dispatch_mode(store, &self.workspace).0;
+        let orch_backlog = if dispatch_mode == "manual" {
+            counts.queued
+        } else {
+            store.pinned_queued_count().unwrap_or(counts.queued)
+        };
         // Queue is loaded but nobody is claiming — prod the orchestrator.
-        if counts.queued > 0 && counts.claimed == 0 && now - last("momentum_orch_at") > cooldown_ms
-        {
+        if orch_backlog > 0 && counts.claimed == 0 && now - last("momentum_orch_at") > cooldown_ms {
             if let Some(orch) = self.find_by_role(store, "orchestrator") {
                 let _ = store.send_message(
                     SUPERVISOR_ID,
@@ -1858,6 +1872,112 @@ mod herder_tests {
         assert!(
             actions.iter().any(|a| a.contains("MOMENTUM")),
             "{actions:?}"
+        );
+    }
+
+    #[test]
+    fn momentum_suppressed_when_queue_is_wholly_pooled() {
+        // DISP-F10 / DISP-N06: on default `auto`, a queue of only POOLED
+        // (assigned_to NULL) tasks is the dispatch pass's job — the saturate
+        // arm must NOT prod the orchestrator about it.
+        let store = tmp_store();
+        store
+            .register_agent_unique("orchestrator", Some("orchestrator"), None, None)
+            .unwrap();
+        store.set_goal("drover", "g").unwrap();
+        store
+            .create_pooled_task_with_deps("orchestrator", "worker", "t", "b", 1, &[])
+            .unwrap();
+        let ws = std::env::temp_dir().join(format!("drover-ws-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let herder = Herder::new(&ws, None);
+        let actions = herder.momentum_pass(&store).unwrap();
+        assert!(
+            !actions.iter().any(|a| a.contains("queue unclaimed")),
+            "wholly-pooled queue must not prod the orchestrator: {actions:?}"
+        );
+    }
+
+    #[test]
+    fn momentum_still_fires_for_a_pinned_unclaimed_task() {
+        // DISP-N06 backward-compat: a PINNED (assigned_to set) queued task on
+        // default `auto` still gets today's stuck-queue prod — the shipped
+        // all-pinned project's behavior is unchanged.
+        let store = tmp_store();
+        store
+            .register_agent_unique("orchestrator", Some("orchestrator"), None, None)
+            .unwrap();
+        store
+            .register_agent_unique("worker-1", Some("worker"), None, None)
+            .unwrap();
+        store.set_goal("drover", "g").unwrap();
+        store
+            .create_task("orchestrator", "worker-1", "t", "b", 1)
+            .unwrap();
+        let ws = std::env::temp_dir().join(format!("drover-ws-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let herder = Herder::new(&ws, None);
+        let actions = herder.momentum_pass(&store).unwrap();
+        assert!(
+            actions.iter().any(|a| a.contains("queue unclaimed")),
+            "a pinned unclaimed task must still prod the orchestrator: {actions:?}"
+        );
+    }
+
+    #[test]
+    fn momentum_unchanged_in_manual_dispatch_mode() {
+        // DISP-F10: manual dispatch sweeps nothing, so momentum keeps prodding
+        // on the whole queued count — a POOLED task still fires the arm.
+        let store = tmp_store();
+        store
+            .register_agent_unique("orchestrator", Some("orchestrator"), None, None)
+            .unwrap();
+        store.set_goal("drover", "g").unwrap();
+        store
+            .create_pooled_task_with_deps("orchestrator", "worker", "t", "b", 1, &[])
+            .unwrap();
+        store.set_meta(META_DISPATCH_MODE, "manual").unwrap();
+        let ws = std::env::temp_dir().join(format!("drover-ws-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let herder = Herder::new(&ws, None);
+        let actions = herder.momentum_pass(&store).unwrap();
+        assert!(
+            actions.iter().any(|a| a.contains("queue unclaimed")),
+            "manual dispatch must leave momentum fully unchanged: {actions:?}"
+        );
+    }
+
+    #[test]
+    fn dispatch_pass_degrades_when_store_cannot_write() {
+        // DISP-N07: any store error inside the dispatch pass degrades — the
+        // tick never fails because of dispatch. A read-only Store (query_only)
+        // makes dispatch_ready's write fail; the pass must return without
+        // panicking or propagating, leaving the task still pooled.
+        let dir = std::env::temp_dir().join(format!("drover-herd-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("herd.db");
+        {
+            let store = crate::store::Store::open(&db).unwrap();
+            store
+                .register_agent_unique("orchestrator", Some("orchestrator"), None, None)
+                .unwrap();
+            store
+                .register_agent_unique("worker-1", Some("worker"), None, None)
+                .unwrap();
+            store
+                .create_pooled_task_with_deps("orchestrator", "worker", "t", "b", 1, &[])
+                .unwrap();
+        }
+        // Read-only handle: every write inside the pass fails (PRAGMA query_only).
+        let ro = crate::store::Store::open_read_only(&db).unwrap();
+        let herder = Herder::new(&dir, None);
+        // Returns (no panic, no propagation) despite the failed dispatch write...
+        let _actions = herder.dispatch_pass(&ro);
+        // ...and the un-writable assignment left the task pooled, not assigned.
+        assert_eq!(
+            ro.dispatchable_tasks().unwrap().len(),
+            1,
+            "a failed dispatch write must leave the task pooled, not assigned"
         );
     }
 
