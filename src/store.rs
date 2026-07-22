@@ -1309,6 +1309,19 @@ impl Store {
             params![TASK_DONE, note, now, task_id, TASK_REVIEW],
         )?;
         ensure_updated(updated, task_id)?;
+        // DEP-F05: this pass may have completed the LAST prerequisite of some
+        // dependents. `task_ready` now sees this task as `done`, so a dependent is
+        // newly ready iff it has no OTHER unsatisfied prereq — emit exactly one
+        // `task_unblocked` per such dependent. A dependent still waiting on another
+        // prereq is not ready and gets no event.
+        for dependent in self.task_dependents(task_id)? {
+            if self.task_ready(&dependent)? {
+                self.conn.execute(
+                    "INSERT INTO events (ts, kind, agent, task_id, detail) VALUES (?1, 'task_unblocked', NULL, ?2, ?3)",
+                    params![now, dependent, format!("unblocked by {task_id}")],
+                )?;
+            }
+        }
         let verdict = format!(
             "PASSED {task_id}{}",
             note.map(|n| format!(": {n}")).unwrap_or_default()
@@ -1862,6 +1875,47 @@ mod task_dep_tests {
 
         drive_to_done(&s, "w1", &a);
         s.claim_task("w2", &b).unwrap(); // now allowed
+    }
+
+    fn unblocked_ids(s: &Store) -> Vec<String> {
+        s.recent_events(1000)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == "task_unblocked")
+            .filter_map(|e| e.task_id)
+            .collect()
+    }
+
+    #[test]
+    fn passing_the_last_prereq_emits_task_unblocked_once() {
+        let s = dep_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        let b = s.create_task("orchestrator", "w2", "bb", "b", 1).unwrap();
+        // c waits on BOTH a and b; d waits on a only.
+        let c = s
+            .create_task_with_deps("orchestrator", "w1", "c", "b", 1, &[a.clone(), b.clone()])
+            .unwrap();
+        let d = s
+            .create_task_with_deps("orchestrator", "w2", "d", "b", 1, std::slice::from_ref(&a))
+            .unwrap();
+
+        drive_to_done(&s, "w1", &a);
+        // a done: d unblocks (its only prereq); c still waits on b → no c event yet.
+        assert_eq!(unblocked_ids(&s), vec![d.clone()]);
+
+        drive_to_done(&s, "w2", &b);
+        // b done: c unblocks now.
+        let all = unblocked_ids(&s);
+        assert_eq!(
+            all.iter().filter(|id| **id == c).count(),
+            1,
+            "c unblocked exactly once"
+        );
+        assert_eq!(
+            all.iter().filter(|id| **id == d).count(),
+            1,
+            "d unblocked exactly once"
+        );
     }
 }
 
