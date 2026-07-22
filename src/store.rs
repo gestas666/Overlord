@@ -1220,6 +1220,16 @@ impl Store {
                 task.assigned_to.as_deref().unwrap_or("nobody")
             );
         }
+        // Dependency gate (DEP-F04): a task cannot start until every prerequisite
+        // is done. Readiness is monotonic-once-true, so this pre-check needs no
+        // extra lock — a prereq cannot un-complete between here and the UPDATE.
+        let blockers = self.unsatisfied_deps(task_id)?;
+        if !blockers.is_empty() {
+            bail!(
+                "task {task_id} is blocked — waiting on {}",
+                blockers.join(", ")
+            );
+        }
         let now = now_ms();
         let updated = self.conn.execute(
             "UPDATE tasks SET status = ?1, lease_expires_at = ?2, updated_at = ?3
@@ -1833,6 +1843,25 @@ mod task_dep_tests {
                 .collect::<Vec<_>>(),
             vec![b.clone()]
         );
+    }
+
+    #[test]
+    fn claim_is_refused_until_prereqs_are_done() {
+        let s = dep_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        let b = s
+            .create_task_with_deps("orchestrator", "w2", "b", "b", 1, std::slice::from_ref(&a))
+            .unwrap();
+
+        let err = s.claim_task("w2", &b).unwrap_err().to_string();
+        assert!(err.contains("blocked"), "message names the block: {err}");
+        assert!(
+            err.contains(&a),
+            "message names the unsatisfied prereq: {err}"
+        );
+
+        drive_to_done(&s, "w1", &a);
+        s.claim_task("w2", &b).unwrap(); // now allowed
     }
 }
 
