@@ -1185,6 +1185,53 @@ impl Store {
         Ok(task_id)
     }
 
+    /// Autonomously assign a ready pooled task to `agent_id` under ONE
+    /// `BEGIN IMMEDIATE` guard (DISP-F05). The composed conditional UPDATE
+    /// guards BOTH sides: the task must still be `queued` with `assigned_to
+    /// IS NULL`, and the agent must own zero other `queued`/`claimed` tasks
+    /// (WIP=1). Two racing supervisors thus can neither double-assign one
+    /// task nor load one agent two-deep (DISP-N04). A lost race (rowcount 0)
+    /// writes NOTHING — no phantom assignment message — and returns
+    /// `Ok(false)`; the uncommitted `ImmediateTx` rolls back on drop. On a
+    /// win it emits the same `KIND_TASK_ASSIGNED` message `create_task_with_deps`
+    /// does (store.rs:1105-1109) plus a `task_dispatch` event, all in the one
+    /// transaction. It sets `assigned_to` only — never a `task_deps` edge (DISP-N05).
+    pub fn dispatch_ready(&self, task_id: &str, agent_id: &str) -> Result<bool> {
+        let now = now_ms();
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let updated = self.conn.execute(
+            "UPDATE tasks SET assigned_to = ?1, updated_at = ?2
+             WHERE id = ?3 AND status = ?4 AND assigned_to IS NULL
+               AND NOT EXISTS (
+                    SELECT 1 FROM tasks
+                    WHERE assigned_to = ?1 AND status IN (?4, ?5))",
+            params![agent_id, now, task_id, TASK_QUEUED, TASK_CLAIMED],
+        )?;
+        if updated == 0 {
+            // Lost the task-side or agent-side guard: write nothing. Dropping
+            // `tx` here ROLLBACKs the empty transaction (no phantom message).
+            return Ok(false);
+        }
+        // `created_by` is the pooling author (the message's from_agent); `title`
+        // is its content — mirroring the assign message create_task_with_deps emits.
+        let (created_by, title): (String, String) = self.conn.query_row(
+            "SELECT created_by, title FROM tasks WHERE id = ?1",
+            [task_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        self.conn.execute(
+            "INSERT INTO messages (from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to)
+             VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, NULL)",
+            params![created_by, agent_id, title, now, KIND_TASK_ASSIGNED, task_id],
+        )?;
+        self.conn.execute(
+            "INSERT INTO events (ts, kind, agent, task_id, detail) VALUES (?1, 'task_dispatch', ?2, ?3, ?4)",
+            params![now, agent_id, task_id, format!("→ {agent_id}: {title}")],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// Create a POOLED task: `assigned_to = NULL`, `target_role` set, `status =
     /// queued`. Additive sibling of `create_task_with_deps` (which stays
     /// byte-for-byte). Validates every prerequisite identically and emits a
@@ -2938,6 +2985,157 @@ mod store_dispatch_query_tests {
         assert!(
             !ids.contains(&"stale".to_string()),
             "a stale agent is excluded"
+        );
+    }
+}
+
+#[cfg(test)]
+mod store_dispatch_ready_tests {
+    use super::*;
+
+    /// Tmp store with an orchestrator (pooled-task author) and two idle workers.
+    fn dispatch_env() -> Store {
+        let dir = std::env::temp_dir().join(format!("drover-disp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = Store::open(&dir.join("herd.db")).unwrap();
+        for (id, role) in [
+            ("orchestrator", "orchestrator"),
+            ("w1", "worker"),
+            ("w2", "worker"),
+        ] {
+            s.register_agent_unique(id, Some(role), None, None).unwrap();
+        }
+        s
+    }
+
+    /// DISP-F05: a win sets `assigned_to`, emits exactly one KIND_TASK_ASSIGNED
+    /// message and exactly one `task_dispatch` event — and never an edge (DISP-N05).
+    #[test]
+    fn dispatch_ready_assigns_and_emits_one_message_and_event() {
+        let s = dispatch_env();
+        let t = s
+            .create_pooled_task_with_deps("orchestrator", "worker", "leaf", "b", 1, &[])
+            .unwrap();
+
+        let won = s.dispatch_ready(&t, "w1").unwrap();
+        assert!(won, "first dispatch of a pooled task must win");
+
+        let task = s.get_task(&t).unwrap().unwrap();
+        assert_eq!(
+            task.assigned_to.as_deref(),
+            Some("w1"),
+            "assignee set to the picked agent"
+        );
+        assert_eq!(
+            task.status, TASK_QUEUED,
+            "dispatch assigns but does NOT claim"
+        );
+
+        let assigns: Vec<_> = s
+            .recent_messages(100)
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.kind == KIND_TASK_ASSIGNED && m.task_id.as_deref() == Some(t.as_str()))
+            .collect();
+        assert_eq!(assigns.len(), 1, "exactly one assign message");
+        assert_eq!(assigns[0].to_agent, "w1", "addressed to the assignee");
+        assert_eq!(
+            assigns[0].from_agent, "orchestrator",
+            "from the pooling author"
+        );
+        assert_eq!(
+            assigns[0].content, "leaf",
+            "content mirrors create_task_with_deps (title)"
+        );
+
+        let dispatches: Vec<_> = s
+            .recent_events(100)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == "task_dispatch" && e.task_id.as_deref() == Some(t.as_str()))
+            .collect();
+        assert_eq!(dispatches.len(), 1, "exactly one task_dispatch event");
+        assert_eq!(dispatches[0].agent.as_deref(), Some("w1"));
+
+        assert!(
+            s.task_deps(&t).unwrap().is_empty(),
+            "dispatch must never write task_deps (DISP-N05)"
+        );
+    }
+
+    /// DISP-F05: a second call on the now-assigned task loses the task-side guard,
+    /// returns false, and writes NOTHING (no phantom assignment message/event).
+    #[test]
+    fn second_dispatch_on_assigned_task_is_a_noop_false() {
+        let s = dispatch_env();
+        let t = s
+            .create_pooled_task_with_deps("orchestrator", "worker", "leaf", "b", 1, &[])
+            .unwrap();
+        assert!(s.dispatch_ready(&t, "w1").unwrap());
+
+        let msgs_before = s.recent_messages(100).unwrap().len();
+        let events_before = s.recent_events(100).unwrap().len();
+
+        // Even offered a different idle worker, the task is no longer pooled.
+        let won = s.dispatch_ready(&t, "w2").unwrap();
+        assert!(!won, "an already-assigned task returns false");
+
+        let task = s.get_task(&t).unwrap().unwrap();
+        assert_eq!(
+            task.assigned_to.as_deref(),
+            Some("w1"),
+            "assignee unchanged"
+        );
+        assert_eq!(
+            s.recent_messages(100).unwrap().len(),
+            msgs_before,
+            "no phantom message"
+        );
+        assert_eq!(
+            s.recent_events(100).unwrap().len(),
+            events_before,
+            "no phantom event"
+        );
+    }
+
+    /// DISP-N04 (agent side): the `NOT EXISTS` guard blocks loading an agent that
+    /// already holds a queued/claimed task two-deep; a different free agent still wins.
+    #[test]
+    fn agent_side_guard_blocks_a_second_task_for_a_busy_agent() {
+        let s = dispatch_env();
+        let t1 = s
+            .create_pooled_task_with_deps("orchestrator", "worker", "first", "b", 1, &[])
+            .unwrap();
+        let t2 = s
+            .create_pooled_task_with_deps("orchestrator", "worker", "second", "b", 1, &[])
+            .unwrap();
+
+        assert!(
+            s.dispatch_ready(&t1, "w1").unwrap(),
+            "w1 takes the first task"
+        );
+
+        // w1 now owns t1 (status=queued) → the agent-side NOT EXISTS guard fails.
+        let won = s.dispatch_ready(&t2, "w1").unwrap();
+        assert!(!won, "an agent already one-deep returns false");
+        assert_eq!(
+            s.get_task(&t2).unwrap().unwrap().assigned_to,
+            None,
+            "t2 stays pooled"
+        );
+
+        let assigns_t2 = s
+            .recent_messages(100)
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.kind == KIND_TASK_ASSIGNED && m.task_id.as_deref() == Some(t2.as_str()))
+            .count();
+        assert_eq!(assigns_t2, 0, "no phantom assign for the blocked task");
+
+        // The guard is per-agent, not global: a free worker still wins t2.
+        assert!(
+            s.dispatch_ready(&t2, "w2").unwrap(),
+            "an idle w2 wins the still-pooled task"
         );
     }
 }
