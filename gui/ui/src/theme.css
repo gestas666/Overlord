@@ -1489,3 +1489,22 @@ button.es:hover{color:var(--amber)}
 
 /* Voice Log popover — anchored under the VOX strip in the header chrome. */
 .voxlog-pop{position:absolute;top:100%;right:22px;z-index:40;width:min(560px,calc(100vw - 44px))}
+
+/* P4c — pending-gates tray (DSURF-F05) */
+.psec.gates .gaterows { display: flex; flex-direction: column; gap: 6px; }
+.psec.gates .gaterow {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 6px 8px; border: 1px solid var(--line, #2a2f3a); border-radius: 6px;
+  background: rgba(255, 200, 0, 0.04);
+}
+.psec.gates .gaterow.held { background: rgba(160, 160, 160, 0.06); }
+.psec.gates .gt { display: flex; flex-direction: column; min-width: 0; }
+.psec.gates .gt b { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.psec.gates .gi { font-size: 10px; opacity: 0.6; font-family: var(--mono, monospace); }
+.psec.gates .gbtns { display: flex; gap: 4px; flex: none; }
+.psec.gates .gbtn {
+  font-size: 10px; letter-spacing: 0.04em; padding: 3px 8px; border-radius: 4px;
+  border: 1px solid var(--line, #2a2f3a); cursor: pointer; background: transparent; color: inherit;
+}
+.psec.gates .gbtn.approve { border-color: var(--green, #3fb950); color: var(--green, #3fb950); }
+.psec.gates .gbtn.hold { border-color: var(--amber, #d29922); color: var(--amber, #d29922); }

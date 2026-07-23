@@ -13,6 +13,7 @@ import ComposeSlot from "../components/ComposeSlot";
 import ActionRail from "../components/ActionRail";
 import OrderLedger from "../components/OrderLedger";
 import MissionControlBar from "../components/MissionControlBar";
+import GatesTray from "../components/GatesTray";
 import TextEntry from "../components/TextEntry";
 import ConfirmModal from "../components/ConfirmModal";
 import LoadoutEditor from "../components/LoadoutEditor";
@@ -131,7 +132,10 @@ export default function Deck() {
                 onOrder={(a, args) => onOrder(a, args, c)}
                 onReArm={(card) => setEditorTarget({ cls: card.class, agentId: card.id })} />
             )} />
-          <aside className="dock"><OrderLedger /></aside>
+          <aside className="dock">
+            <GatesTray onGate={(a, id) => onOrder(a, [id])} />
+            <OrderLedger />
+          </aside>
 
           {text && (
             <TextEntry
