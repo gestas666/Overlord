@@ -295,11 +295,19 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("drover-snap-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(dir.join(".drover")).unwrap();
         let store = crate::store::Store::open(&dir.join(".drover").join("herd.db")).unwrap();
-        store.register_agent_unique("orchestrator", Some("orchestrator"), None, None).unwrap();
-        store.register_agent_unique("w1", Some("worker"), None, None).unwrap();
-        let t = store.create_task("orchestrator", "w1", "deploy", "b", 1).unwrap();
+        store
+            .register_agent_unique("orchestrator", Some("orchestrator"), None, None)
+            .unwrap();
+        store
+            .register_agent_unique("w1", Some("worker"), None, None)
+            .unwrap();
+        let t = store
+            .create_task("orchestrator", "w1", "deploy", "b", 1)
+            .unwrap();
         store.set_gate(&t, "required").unwrap();
-        store.set_meta(crate::herd::META_DISPATCH_MODE, "gated").unwrap();
+        store
+            .set_meta(crate::herd::META_DISPATCH_MODE, "gated")
+            .unwrap();
 
         let snap = Snapshot::load(&store, &dir).unwrap();
         assert_eq!(snap.gates.len(), 1);

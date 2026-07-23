@@ -1098,9 +1098,15 @@ mod deck_tests {
 
     #[test]
     fn allow_list_includes_p4c_dispatch_write_verbs() {
-        assert_eq!(lookup_allowed("gate_approve"), Some(&["gate", "approve"][..]));
+        assert_eq!(
+            lookup_allowed("gate_approve"),
+            Some(&["gate", "approve"][..])
+        );
         assert_eq!(lookup_allowed("gate_hold"), Some(&["gate", "hold"][..]));
-        assert_eq!(lookup_allowed("dispatch_mode"), Some(&["dispatch", "mode"][..]));
+        assert_eq!(
+            lookup_allowed("dispatch_mode"),
+            Some(&["dispatch", "mode"][..])
+        );
         // the bare verb stems are NOT keys — only the exact composed keys route.
         assert!(lookup_allowed("gate").is_none());
         assert!(lookup_allowed("dispatch").is_none());

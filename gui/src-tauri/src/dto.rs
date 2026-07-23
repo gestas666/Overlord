@@ -1152,7 +1152,10 @@ mod tests {
         let ws = seed_workspace();
         let mut snap = fixture_snapshot();
         let t = snap.tasks[0].clone();
-        snap.gates = vec![drover::store::GatePending { state: "held".into(), task: t.clone() }];
+        snap.gates = vec![drover::store::GatePending {
+            state: "held".into(),
+            task: t.clone(),
+        }];
         let dto = build_arena_dto(&snap, ws.path());
         assert_eq!(dto.gates.len(), 1);
         assert_eq!(dto.gates[0].task_id, t.id);
@@ -1180,7 +1183,10 @@ mod tests {
         }
         let dto = build_arena_dto(&snap, ws.path());
         let queued = dto.board.iter().find(|l| l.key == "queued").unwrap();
-        assert!(queued.tasks.iter().any(|n| n.target_role.as_deref() == Some("coder")));
+        assert!(queued
+            .tasks
+            .iter()
+            .any(|n| n.target_role.as_deref() == Some("coder")));
         // a pinned/legacy task stays None (no badge) — the read-only-tolerance guard.
         let done = dto.board.iter().find(|l| l.key == "done").unwrap();
         assert!(done.tasks.iter().all(|n| n.target_role.is_none()));
@@ -1191,20 +1197,39 @@ mod tests {
         let ws = seed_workspace();
         let mut snap = fixture_snapshot();
         snap.events.push(EventRecord {
-            id: 900, ts: snap.now - 1000, kind: "dispatch_parked".into(),
-            agent: None, task_id: Some("t-poison".into()), detail: Some("parked".into()),
+            id: 900,
+            ts: snap.now - 1000,
+            kind: "dispatch_parked".into(),
+            agent: None,
+            task_id: Some("t-poison".into()),
+            detail: Some("parked".into()),
         });
         snap.events.push(EventRecord {
-            id: 901, ts: snap.now - 500, kind: "dispatch_strand".into(),
-            agent: None, task_id: Some("t-wait".into()), detail: Some("deployer#0".into()),
+            id: 901,
+            ts: snap.now - 500,
+            kind: "dispatch_strand".into(),
+            agent: None,
+            task_id: Some("t-wait".into()),
+            detail: Some("deployer#0".into()),
         });
         let dto = build_arena_dto(&snap, ws.path());
-        let parked = dto.alerts.iter().find(|a| a.kind == "parked").expect("parked alert");
+        let parked = dto
+            .alerts
+            .iter()
+            .find(|a| a.kind == "parked")
+            .expect("parked alert");
         assert_eq!(parked.severity, "danger");
         assert!(parked.body.contains("t-poison"));
-        let strand = dto.alerts.iter().find(|a| a.kind == "strand").expect("strand alert");
+        let strand = dto
+            .alerts
+            .iter()
+            .find(|a| a.kind == "strand")
+            .expect("strand alert");
         assert_eq!(strand.severity, "warn");
-        assert!(strand.body.contains("deployer"), "names the role parsed from the event detail");
+        assert!(
+            strand.body.contains("deployer"),
+            "names the role parsed from the event detail"
+        );
         // danger sorts before warn
         let pi = dto.alerts.iter().position(|a| a.kind == "parked").unwrap();
         let si = dto.alerts.iter().position(|a| a.kind == "strand").unwrap();

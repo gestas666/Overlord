@@ -520,7 +520,9 @@ impl Store {
                  WHERE key LIKE 'gate:%' AND value IN ('required', 'held')",
             )?;
             let rows = stmt
-                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
                 .collect::<Result<Vec<_>, _>>()?;
             rows
         };
@@ -3696,10 +3698,18 @@ mod store_dispatch_gate_tests {
     #[test]
     fn open_gates_lists_required_and_held_with_state() {
         let s = gate_env();
-        let req = s.create_task("orchestrator", "w1", "needs-approve", "b", 1).unwrap();
-        let held = s.create_task("orchestrator", "w1", "parked", "b", 1).unwrap();
-        let appr = s.create_task("orchestrator", "w1", "cleared", "b", 1).unwrap();
-        let none = s.create_task("orchestrator", "w1", "ungated", "b", 1).unwrap();
+        let req = s
+            .create_task("orchestrator", "w1", "needs-approve", "b", 1)
+            .unwrap();
+        let held = s
+            .create_task("orchestrator", "w1", "parked", "b", 1)
+            .unwrap();
+        let appr = s
+            .create_task("orchestrator", "w1", "cleared", "b", 1)
+            .unwrap();
+        let none = s
+            .create_task("orchestrator", "w1", "ungated", "b", 1)
+            .unwrap();
         s.set_gate(&req, "required").unwrap();
         s.set_gate(&held, "required").unwrap();
         s.set_gate(&held, "held").unwrap();
@@ -3708,12 +3718,26 @@ mod store_dispatch_gate_tests {
         // `none` is never flagged.
 
         let open = s.open_gates().unwrap();
-        let pairs: Vec<(&str, &str)> =
-            open.iter().map(|g| (g.state.as_str(), g.task.id.as_str())).collect();
-        assert!(pairs.contains(&("required", req.as_str())), "required gate present");
-        assert!(pairs.contains(&("held", held.as_str())), "held gate present WITH its state");
-        assert!(!open.iter().any(|g| g.task.id == appr), "approved gate excluded");
-        assert!(!open.iter().any(|g| g.task.id == none), "ungated task excluded");
+        let pairs: Vec<(&str, &str)> = open
+            .iter()
+            .map(|g| (g.state.as_str(), g.task.id.as_str()))
+            .collect();
+        assert!(
+            pairs.contains(&("required", req.as_str())),
+            "required gate present"
+        );
+        assert!(
+            pairs.contains(&("held", held.as_str())),
+            "held gate present WITH its state"
+        );
+        assert!(
+            !open.iter().any(|g| g.task.id == appr),
+            "approved gate excluded"
+        );
+        assert!(
+            !open.iter().any(|g| g.task.id == none),
+            "ungated task excluded"
+        );
     }
 
     #[test]
