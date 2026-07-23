@@ -377,6 +377,56 @@ pub fn alerts_of(snap: &Snapshot) -> Vec<AlertDto> {
             });
         }
     }
+    // parked (danger): a task poison-parked at max dispatch attempts (DSURF-F03).
+    // Event-sourced — dispatch_attempts/max_dispatch_attempts live off the
+    // read-only Snapshot; the dispatch_parked event is the reachable signal.
+    {
+        use std::collections::BTreeSet;
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        for e in &snap.events {
+            if e.kind == "dispatch_parked" {
+                if let Some(id) = &e.task_id {
+                    if seen.insert(id.as_str()) {
+                        out.push(AlertDto {
+                            severity: "danger".into(),
+                            agent: id.clone(),
+                            kind: "parked".into(),
+                            head: "Task parked".into(),
+                            body: format!("{id} · hit max dispatch attempts · orchestrator pinged"),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    // stranded (warn): a ready pooled task with no idle role-match (DSURF-F03).
+    // Event-sourced so it matches `drover dispatch status` (the engine computed
+    // readiness when it emitted); detail is "{role}#{attempts}".
+    {
+        use std::collections::BTreeSet;
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        for e in &snap.events {
+            if e.kind == "dispatch_strand" {
+                if let Some(id) = &e.task_id {
+                    if seen.insert(id.as_str()) {
+                        let role = e
+                            .detail
+                            .as_deref()
+                            .and_then(|d| d.split('#').next())
+                            .filter(|r| !r.is_empty())
+                            .unwrap_or("a worker");
+                        out.push(AlertDto {
+                            severity: "warn".into(),
+                            agent: id.clone(),
+                            kind: "strand".into(),
+                            head: "Task stranded".into(),
+                            body: format!("{id} · no idle {role}"),
+                        });
+                    }
+                }
+            }
+        }
+    }
     out.sort_by_key(|x| if x.severity == "danger" { 0 } else { 1 });
     out
 }
@@ -1134,6 +1184,31 @@ mod tests {
         // a pinned/legacy task stays None (no badge) — the read-only-tolerance guard.
         let done = dto.board.iter().find(|l| l.key == "done").unwrap();
         assert!(done.tasks.iter().all(|n| n.target_role.is_none()));
+    }
+
+    #[test]
+    fn strand_and_parked_alerts_derive_from_events() {
+        let ws = seed_workspace();
+        let mut snap = fixture_snapshot();
+        snap.events.push(EventRecord {
+            id: 900, ts: snap.now - 1000, kind: "dispatch_parked".into(),
+            agent: None, task_id: Some("t-poison".into()), detail: Some("parked".into()),
+        });
+        snap.events.push(EventRecord {
+            id: 901, ts: snap.now - 500, kind: "dispatch_strand".into(),
+            agent: None, task_id: Some("t-wait".into()), detail: Some("deployer#0".into()),
+        });
+        let dto = build_arena_dto(&snap, ws.path());
+        let parked = dto.alerts.iter().find(|a| a.kind == "parked").expect("parked alert");
+        assert_eq!(parked.severity, "danger");
+        assert!(parked.body.contains("t-poison"));
+        let strand = dto.alerts.iter().find(|a| a.kind == "strand").expect("strand alert");
+        assert_eq!(strand.severity, "warn");
+        assert!(strand.body.contains("deployer"), "names the role parsed from the event detail");
+        // danger sorts before warn
+        let pi = dto.alerts.iter().position(|a| a.kind == "parked").unwrap();
+        let si = dto.alerts.iter().position(|a| a.kind == "strand").unwrap();
+        assert!(pi < si);
     }
 
     #[test]
