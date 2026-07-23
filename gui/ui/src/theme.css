@@ -1508,3 +1508,17 @@ button.es:hover{color:var(--amber)}
 }
 .psec.gates .gbtn.approve { border-color: var(--green, #3fb950); color: var(--green, #3fb950); }
 .psec.gates .gbtn.hold { border-color: var(--amber, #d29922); color: var(--amber, #d29922); }
+
+/* P4c — herd-wide dispatch-mode selector (DSURF-F08) */
+.herdbar .dispatchmode { display: inline-flex; align-items: center; gap: 4px; margin-left: 8px; }
+.herdbar .dispatchmode .dm-k { font-size: 10px; letter-spacing: 0.06em; opacity: 0.6; text-transform: uppercase; }
+.herdbar .dispatchmode .dm-seg {
+  font-size: 10px; text-transform: uppercase; letter-spacing: 0.04em; padding: 3px 8px;
+  border: 1px solid var(--line, #2a2f3a); background: transparent; color: inherit; cursor: pointer;
+}
+.herdbar .dispatchmode .dm-seg:first-of-type { border-radius: 4px 0 0 4px; }
+.herdbar .dispatchmode .dm-seg:last-of-type { border-radius: 0 4px 4px 0; }
+.herdbar .dispatchmode .dm-seg + .dm-seg { border-left: none; }
+.herdbar .dispatchmode .dm-seg.on { background: var(--amber, #d29922); color: #1a1a1a; }
+.herdbar .dispatchmode .dm-seg:disabled { opacity: 0.4; cursor: not-allowed; }
+.herdbar .dispatchmode .dm-src { font-size: 10px; opacity: 0.5; }
