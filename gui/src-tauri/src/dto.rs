@@ -159,6 +159,7 @@ pub struct TaskNodeDto {
     pub id: String,
     pub title: String,
     pub assignee: Option<String>,
+    pub target_role: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -429,6 +430,7 @@ fn lane(key: &str, label: &str, tasks: &[TaskRecord], now_status: &str) -> TaskL
             id: t.id.clone(),
             title: t.title.clone(),
             assignee: t.assigned_to.clone(),
+            target_role: t.target_role.clone(),
         })
         .collect();
     TaskLaneDto {
@@ -1117,6 +1119,21 @@ mod tests {
         let dto = build_arena_dto(&snap, ws.path());
         assert_eq!(dto.dispatch_mode, "gated");
         assert_eq!(dto.dispatch_mode_source, "run override");
+    }
+
+    #[test]
+    fn task_nodes_carry_target_role_for_pooled_tasks() {
+        let ws = seed_workspace();
+        let mut snap = fixture_snapshot();
+        if let Some(t) = snap.tasks.iter_mut().find(|t| t.status == "queued") {
+            t.target_role = Some("coder".into());
+        }
+        let dto = build_arena_dto(&snap, ws.path());
+        let queued = dto.board.iter().find(|l| l.key == "queued").unwrap();
+        assert!(queued.tasks.iter().any(|n| n.target_role.as_deref() == Some("coder")));
+        // a pinned/legacy task stays None (no badge) — the read-only-tolerance guard.
+        let done = dto.board.iter().find(|l| l.key == "done").unwrap();
+        assert!(done.tasks.iter().all(|n| n.target_role.is_none()));
     }
 
     #[test]

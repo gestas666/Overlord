@@ -39,16 +39,19 @@
         {
           "assignee": "worker-1",
           "id": "t-q00001",
+          "target_role": null,
           "title": "wire the watcher"
         },
         {
           "assignee": "worker-2",
           "id": "t-q00002",
+          "target_role": null,
           "title": "draft the objective bar"
         },
         {
           "assignee": "coder-1",
           "id": "t-q00003",
+          "target_role": null,
           "title": "seed the engine roster"
         }
       ]
@@ -61,16 +64,19 @@
         {
           "assignee": "worker-1",
           "id": "t-c00001",
+          "target_role": null,
           "title": "build persona cards"
         },
         {
           "assignee": "coder-2",
           "id": "t-c00002",
+          "target_role": null,
           "title": "port arena tokens"
         },
         {
           "assignee": "coder-1",
           "id": "t-c00003",
+          "target_role": null,
           "title": "assemble the roster rail"
         }
       ]
@@ -83,16 +89,19 @@
         {
           "assignee": "reviewer-1",
           "id": "t-r00001",
+          "target_role": null,
           "title": "review kanban lanes"
         },
         {
           "assignee": "reviewer-1",
           "id": "t-r00002",
+          "target_role": null,
           "title": "audit the honesty pins"
         },
         {
           "assignee": "orchestrator",
           "id": "t-r00003",
+          "target_role": null,
           "title": "Integrating reviewer-1's verdict"
         }
       ]
@@ -105,31 +114,37 @@
         {
           "assignee": "coder-1",
           "id": "t-d00001",
+          "target_role": null,
           "title": "scaffold the crate"
         },
         {
           "assignee": "coder-2",
           "id": "t-d00002",
+          "target_role": null,
           "title": "lift snapshot into the lib"
         },
         {
           "assignee": "coder-1",
           "id": "t-d00003",
+          "target_role": null,
           "title": "read-only store"
         },
         {
           "assignee": "coder-2",
           "id": "t-d00004",
+          "target_role": null,
           "title": "derive the level curve"
         },
         {
           "assignee": "worker-1",
           "id": "t-d00005",
+          "target_role": null,
           "title": "wire the palette hex"
         },
         {
           "assignee": "worker-2",
           "id": "t-d00006",
+          "target_role": null,
           "title": "map the squads"
         }
       ]
@@ -142,11 +157,13 @@
         {
           "assignee": "worker-1",
           "id": "t-x00001",
+          "target_role": null,
           "title": "cancelled experiment"
         },
         {
           "assignee": "worker-2",
           "id": "t-x00002",
+          "target_role": null,
           "title": "cancel the faked LV12"
         }
       ]
