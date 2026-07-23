@@ -1522,3 +1522,9 @@ button.es:hover{color:var(--amber)}
 .herdbar .dispatchmode .dm-seg.on { background: var(--amber, #d29922); color: #1a1a1a; }
 .herdbar .dispatchmode .dm-seg:disabled { opacity: 0.4; cursor: not-allowed; }
 .herdbar .dispatchmode .dm-src { font-size: 10px; opacity: 0.5; }
+
+/* P4c — pooled target-role badge (DSURF-F04) */
+.obj-node .pool {
+  margin-left: auto; font-size: 10px; letter-spacing: 0.03em; padding: 1px 6px;
+  border: 1px dashed var(--cyan, #39c5cf); border-radius: 10px; color: var(--cyan, #39c5cf); opacity: 0.9;
+}

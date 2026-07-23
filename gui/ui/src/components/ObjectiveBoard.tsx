@@ -35,6 +35,9 @@ export default function ObjectiveBoard() {
                   <span className="dot" />
                   <span>{label}</span>
                   {task.assignee ? <span className="owner">{task.assignee}</span> : null}
+                  {!task.assignee && task.target_role ? (
+                    <span className="pool">⇢ {task.target_role}</span>
+                  ) : null}
                 </div>
               );
             })}
