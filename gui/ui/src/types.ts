@@ -33,6 +33,12 @@ export interface Alert {
   head: string;
   body: string;
 }
+/** Mirrors `GateDto` — an un-cleared dispatch gate (required|held). */
+export interface Gate {
+  task_id: string;
+  title: string;
+  state: string;
+}
 /** Mirrors `AgentTaskDto`. */
 export interface AgentTask { id: string; title: string; status: string; lease_pct: number | null; }
 /** Mirrors `CommDto`. */
@@ -80,6 +86,7 @@ export interface TaskNode {
   id: string;
   title: string;
   assignee: string | null;
+  target_role: string | null;
 }
 
 /** Mirrors `TaskLaneDto`. */
@@ -143,6 +150,9 @@ export interface Arena {
   roster_max_missions: number;
   graph: Graph;
   alerts: Alert[];
+  gates: Gate[];
+  dispatch_mode: string;
+  dispatch_mode_source: string;
 }
 
 /** The `open_workspace` command's `InitialPayload` (gui/src-tauri/src/main.rs). */

@@ -159,6 +159,7 @@ pub struct TaskNodeDto {
     pub id: String,
     pub title: String,
     pub assignee: Option<String>,
+    pub target_role: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -266,6 +267,15 @@ pub struct AlertDto {
     pub body: String,
 }
 
+/// A still-open dispatch gate for the operator's tray (DSURF-F01). `state` is
+/// `"required"` or `"held"`; an `approved` gate never appears.
+#[derive(Debug, Clone, Serialize)]
+pub struct GateDto {
+    pub task_id: String,
+    pub title: String,
+    pub state: String,
+}
+
 const LEASE_WARN_MS: i64 = 3 * 60_000; // surface a lease within 3 min of expiry
 const REVIEW_BOTTLENECK: usize = 2; // >=2 review-lane tasks on one reviewer
 
@@ -367,6 +377,60 @@ pub fn alerts_of(snap: &Snapshot) -> Vec<AlertDto> {
             });
         }
     }
+    // parked (danger): a task poison-parked at max dispatch attempts (DSURF-F03).
+    // Event-sourced — dispatch_attempts/max_dispatch_attempts live off the
+    // read-only Snapshot; the dispatch_parked event is the reachable signal.
+    {
+        use std::collections::BTreeSet;
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        for e in &snap.events {
+            if e.kind == "dispatch_parked" {
+                if let Some(id) = &e.task_id {
+                    if seen.insert(id.as_str()) {
+                        out.push(AlertDto {
+                            severity: "danger".into(),
+                            // Empty: a pooled task has no agent — the click-to-inspect
+                            // seam (SystemAlerts→onSelect) treats `agent` as a hero id,
+                            // so a task id here would misnavigate the inspector.
+                            agent: String::new(),
+                            kind: "parked".into(),
+                            head: "Task parked".into(),
+                            body: format!("{id} · hit max dispatch attempts"),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    // stranded (warn): a ready pooled task with no idle role-match (DSURF-F03).
+    // Event-sourced so it matches `drover dispatch status` (the engine computed
+    // readiness when it emitted); detail is "{role}#{attempts}".
+    {
+        use std::collections::BTreeSet;
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        for e in &snap.events {
+            if e.kind == "dispatch_strand" {
+                if let Some(id) = &e.task_id {
+                    if seen.insert(id.as_str()) {
+                        let role = e
+                            .detail
+                            .as_deref()
+                            .and_then(|d| d.split('#').next())
+                            .filter(|r| !r.is_empty())
+                            .unwrap_or("a worker");
+                        out.push(AlertDto {
+                            severity: "warn".into(),
+                            // Empty: a pooled task has no agent (see the parked case).
+                            agent: String::new(),
+                            kind: "strand".into(),
+                            head: "Task stranded".into(),
+                            body: format!("{id} · no idle {role}"),
+                        });
+                    }
+                }
+            }
+        }
+    }
     out.sort_by_key(|x| if x.severity == "danger" { 0 } else { 1 });
     out
 }
@@ -392,6 +456,9 @@ pub struct ArenaDto {
     pub roster_max_missions: i64,
     pub graph: GraphDto,
     pub alerts: Vec<AlertDto>,
+    pub gates: Vec<GateDto>,
+    pub dispatch_mode: String,
+    pub dispatch_mode_source: String,
 }
 
 pub fn feed_item(ev: &EventRecord) -> FeedItemDto {
@@ -417,6 +484,7 @@ fn lane(key: &str, label: &str, tasks: &[TaskRecord], now_status: &str) -> TaskL
             id: t.id.clone(),
             title: t.title.clone(),
             assignee: t.assigned_to.clone(),
+            target_role: t.target_role.clone(),
         })
         .collect();
     TaskLaneDto {
@@ -514,6 +582,15 @@ pub fn build_arena_dto(snap: &Snapshot, workspace: &Path) -> ArenaDto {
     let roster_max_missions = roster.iter().map(|a| a.missions).max().unwrap_or(1).max(1);
     let graph = graph_of(snap);
     let alerts = alerts_of(snap);
+    let gates = snap
+        .gates
+        .iter()
+        .map(|g| GateDto {
+            task_id: g.task.id.clone(),
+            title: g.task.title.clone(),
+            state: g.state.clone(),
+        })
+        .collect();
 
     ArenaDto {
         workspace: workspace.display().to_string(),
@@ -550,6 +627,9 @@ pub fn build_arena_dto(snap: &Snapshot, workspace: &Path) -> ArenaDto {
         roster_max_missions,
         graph,
         alerts,
+        gates,
+        dispatch_mode: snap.dispatch_mode.clone(),
+        dispatch_mode_source: snap.dispatch_mode_source.clone(),
     }
 }
 
@@ -608,6 +688,9 @@ pub mod test_support {
             roster_max_missions: 0,
             graph: GraphDto { edges: Vec::new() },
             alerts: Vec::new(),
+            gates: vec![],
+            dispatch_mode: "auto".into(),
+            dispatch_mode_source: "default".into(),
         }
     }
 }
@@ -926,6 +1009,9 @@ mod tests {
             ]),
             avg_delivery_ms: Some(84.0),
             personas: personas::defaults(),
+            gates: vec![],
+            dispatch_mode: "auto".into(),
+            dispatch_mode_source: "default".into(),
         }
     }
 
@@ -1063,6 +1149,99 @@ mod tests {
             .tasks
             .iter()
             .any(|t| t.title.contains("cancel")));
+    }
+
+    #[test]
+    fn gates_project_open_dispatch_gates() {
+        let ws = seed_workspace();
+        let mut snap = fixture_snapshot();
+        let t = snap.tasks[0].clone();
+        snap.gates = vec![drover::store::GatePending {
+            state: "held".into(),
+            task: t.clone(),
+        }];
+        let dto = build_arena_dto(&snap, ws.path());
+        assert_eq!(dto.gates.len(), 1);
+        assert_eq!(dto.gates[0].task_id, t.id);
+        assert_eq!(dto.gates[0].title, t.title);
+        assert_eq!(dto.gates[0].state, "held");
+    }
+
+    #[test]
+    fn dispatch_mode_projects_from_snapshot() {
+        let ws = seed_workspace();
+        let mut snap = fixture_snapshot();
+        snap.dispatch_mode = "gated".into();
+        snap.dispatch_mode_source = "run override".into();
+        let dto = build_arena_dto(&snap, ws.path());
+        assert_eq!(dto.dispatch_mode, "gated");
+        assert_eq!(dto.dispatch_mode_source, "run override");
+    }
+
+    #[test]
+    fn task_nodes_carry_target_role_for_pooled_tasks() {
+        let ws = seed_workspace();
+        let mut snap = fixture_snapshot();
+        if let Some(t) = snap.tasks.iter_mut().find(|t| t.status == "queued") {
+            t.target_role = Some("coder".into());
+        }
+        let dto = build_arena_dto(&snap, ws.path());
+        let queued = dto.board.iter().find(|l| l.key == "queued").unwrap();
+        assert!(queued
+            .tasks
+            .iter()
+            .any(|n| n.target_role.as_deref() == Some("coder")));
+        // a pinned/legacy task stays None (no badge) — the read-only-tolerance guard.
+        let done = dto.board.iter().find(|l| l.key == "done").unwrap();
+        assert!(done.tasks.iter().all(|n| n.target_role.is_none()));
+    }
+
+    #[test]
+    fn strand_and_parked_alerts_derive_from_events() {
+        let ws = seed_workspace();
+        let mut snap = fixture_snapshot();
+        snap.events.push(EventRecord {
+            id: 900,
+            ts: snap.now - 1000,
+            kind: "dispatch_parked".into(),
+            agent: None,
+            task_id: Some("t-poison".into()),
+            detail: Some("parked".into()),
+        });
+        snap.events.push(EventRecord {
+            id: 901,
+            ts: snap.now - 500,
+            kind: "dispatch_strand".into(),
+            agent: None,
+            task_id: Some("t-wait".into()),
+            detail: Some("deployer#0".into()),
+        });
+        let dto = build_arena_dto(&snap, ws.path());
+        let parked = dto
+            .alerts
+            .iter()
+            .find(|a| a.kind == "parked")
+            .expect("parked alert");
+        assert_eq!(parked.severity, "danger");
+        assert!(parked.body.contains("t-poison"));
+        // agentless: a pooled task has no hero to inspect, so the click seam
+        // must not misnavigate (whole-branch review fix).
+        assert_eq!(parked.agent, "", "parked alert carries no agent id");
+        let strand = dto
+            .alerts
+            .iter()
+            .find(|a| a.kind == "strand")
+            .expect("strand alert");
+        assert_eq!(strand.severity, "warn");
+        assert!(
+            strand.body.contains("deployer"),
+            "names the role parsed from the event detail"
+        );
+        assert_eq!(strand.agent, "", "strand alert carries no agent id");
+        // danger sorts before warn
+        let pi = dto.alerts.iter().position(|a| a.kind == "parked").unwrap();
+        let si = dto.alerts.iter().position(|a| a.kind == "strand").unwrap();
+        assert!(pi < si);
     }
 
     #[test]

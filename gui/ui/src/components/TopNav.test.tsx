@@ -3,6 +3,10 @@ import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import TopNav from "./TopNav";
 import { useGui } from "../store";
+import type { Arena } from "../types";
+import arenaFixture from "../fixtures/arena.json";
+
+const base = arenaFixture as unknown as Arena;
 
 // TopNav mounts VoxStrip + VoiceLog, both of which touch ../api — stub the
 // whole surface, same pattern as VoxStrip.test.tsx / VoiceLog.test.tsx.
@@ -31,5 +35,16 @@ describe("TopNav — Voice Log popover", () => {
     expect(document.querySelector(".voxlog-pop")).not.toBeNull();
     await userEvent.keyboard("{Escape}");
     expect(document.querySelector(".voxlog-pop")).toBeNull();
+  });
+});
+
+describe("TopNav", () => {
+  beforeEach(() => useGui.getState().reset());
+
+  it("labels the goal-mode cell 'Goal' (not 'Mode')", () => {
+    useGui.setState({ arena: base });
+    render(<TopNav />);
+    expect(screen.getByText("Goal")).toBeInTheDocument();
+    expect(screen.queryByText("Mode")).not.toBeInTheDocument();
   });
 });

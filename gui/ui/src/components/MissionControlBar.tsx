@@ -13,6 +13,9 @@ export default function MissionControlBar({ onText, onOrder }: {
   const herdLive = !!arena?.objective.live && (arena?.roster.length ?? 0) > 0;
   const objective = arena?.objective.text ?? "";
   const reason = herdLive ? undefined : "No herd running — deploy or open a live workspace";
+  const dispatchMode = arena?.dispatch_mode ?? "auto";
+  const dispatchSource = arena?.dispatch_mode_source ?? "default";
+  const MODES = ["auto", "gated", "manual"] as const;
 
   // The command hint shows each verb's REAL drover prefix (via VERB_WORDS inside
   // commandLabel) — REDIRECT→"drover goal set", PROMPT→"drover prompt", etc. — so
@@ -33,6 +36,23 @@ export default function MissionControlBar({ onText, onOrder }: {
           the bar passes [objective] straight to the confirm/goal-done command. */}
       {cmd(ACTIONS.COMPLETE, "danger", () => onOrder(ACTIONS.COMPLETE, [objective]))}
       {cmd(ACTIONS.FRESH_RESTART, "danger", () => onOrder(ACTIONS.FRESH_RESTART, []))}
+      <div className="dispatchmode" role="group" aria-label="Dispatch mode">
+        <span className="dm-k">Dispatch</span>
+        {MODES.map((m) => (
+          <button
+            key={m}
+            type="button"
+            className={"dm-seg" + (m === dispatchMode ? " on" : "")}
+            aria-pressed={m === dispatchMode}
+            disabled={!herdLive}
+            title={reason}
+            onClick={() => onOrder(ACTIONS.DISPATCH_MODE, [m])}
+          >
+            {m}
+          </button>
+        ))}
+        <span className="dm-src">({dispatchSource})</span>
+      </div>
     </div>
   );
 }

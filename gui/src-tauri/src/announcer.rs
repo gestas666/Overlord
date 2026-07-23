@@ -1651,6 +1651,7 @@ mod tests {
                 id: "t-a7x9k2".into(),
                 title: "Refactor the parser".into(),
                 assignee: Some("coder-1".into()),
+                target_role: None,
             }],
         }];
         snapshot.roster = vec![

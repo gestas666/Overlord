@@ -36,6 +36,11 @@ pub struct Snapshot {
     pub done_by_agent: HashMap<String, i64>,
     pub avg_delivery_ms: Option<f64>,
     pub personas: BTreeMap<String, Persona>,
+    /// Un-cleared dispatch gates (required|held) for the GUI tray (P4c, DSURF-F01).
+    pub gates: Vec<crate::store::GatePending>,
+    /// Resolved dispatch mode + the tier that answered (P4c, DSURF-F02).
+    pub dispatch_mode: String,
+    pub dispatch_mode_source: String,
 }
 
 impl Snapshot {
@@ -44,6 +49,10 @@ impl Snapshot {
             .get_meta("goal_done_at")?
             .and_then(|s| s.parse::<i64>().ok())
             .filter(|v| *v > 0);
+        let (dispatch_mode, dispatch_mode_source) = {
+            let (m, src) = crate::herd::resolve_dispatch_mode(store, workspace);
+            (m, src.label().to_string())
+        };
         Ok(Self {
             now: now_ms(),
             goal: store.goal()?,
@@ -64,6 +73,11 @@ impl Snapshot {
             done_by_agent: store.completed_by_agent()?.into_iter().collect(),
             avg_delivery_ms: store.avg_delivery_ms()?,
             personas: crate::personas::load(workspace),
+            // DSURF-N05: degrade to empty on a store error, never fail the whole
+            // snapshot build — parity with dispatch_mode's `.ok()` resilience.
+            gates: store.open_gates().unwrap_or_default(),
+            dispatch_mode,
+            dispatch_mode_source,
         })
     }
 
@@ -276,6 +290,33 @@ mod tests {
         let json = serde_json::to_value(&snap).unwrap();
         assert_eq!(json["goal_mode"], "create");
         assert_eq!(json["agents"][0]["id"], "worker-1");
+    }
+
+    #[test]
+    fn snapshot_carries_open_gates_and_dispatch_mode() {
+        let dir = std::env::temp_dir().join(format!("drover-snap-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join(".drover")).unwrap();
+        let store = crate::store::Store::open(&dir.join(".drover").join("herd.db")).unwrap();
+        store
+            .register_agent_unique("orchestrator", Some("orchestrator"), None, None)
+            .unwrap();
+        store
+            .register_agent_unique("w1", Some("worker"), None, None)
+            .unwrap();
+        let t = store
+            .create_task("orchestrator", "w1", "deploy", "b", 1)
+            .unwrap();
+        store.set_gate(&t, "required").unwrap();
+        store
+            .set_meta(crate::herd::META_DISPATCH_MODE, "gated")
+            .unwrap();
+
+        let snap = Snapshot::load(&store, &dir).unwrap();
+        assert_eq!(snap.gates.len(), 1);
+        assert_eq!(snap.gates[0].state, "required");
+        assert_eq!(snap.gates[0].task.id, t);
+        assert_eq!(snap.dispatch_mode, "gated");
+        assert_eq!(snap.dispatch_mode_source, "run override");
     }
 
     #[test]

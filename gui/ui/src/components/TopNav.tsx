@@ -98,7 +98,7 @@ export default function TopNav() {
 
       <div className="hud">
         <div className="cell">
-          <div className="k">Mode</div>
+          <div className="k">Goal</div>
           <div className="v" style={{ color: "var(--amber)" }}>
             {(objective?.mode ?? "").toUpperCase()}
           </div>

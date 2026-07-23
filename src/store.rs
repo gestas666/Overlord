@@ -78,6 +78,17 @@ pub struct TaskRecord {
     pub target_role: Option<String>,
 }
 
+/// A still-open dispatch gate for the operator's tray (P4c, DSURF-F01): a task
+/// whose `meta[gate:<id>]` is `required` OR `held` (not yet `approved`), paired
+/// with its state — `TaskRecord` carries no gate field, so the state rides
+/// alongside. Unlike `pending_gates` (required-only, for `inbox`), held gates
+/// stay visible so the GUI can offer an APPROVE to release them (dec. 4).
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct GatePending {
+    pub state: String,
+    pub task: TaskRecord,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct EventRecord {
     pub id: i64,
@@ -496,6 +507,40 @@ impl Store {
                 .then_with(|| a.id.cmp(&b.id))
         });
         Ok(tasks)
+    }
+
+    /// Every un-cleared gate — `required` OR `held` — priority-then-age ordered,
+    /// each paired with its state (DSURF-F01). Re-reads each task via `get_task`
+    /// (composing the `target_role` projection, so it tolerates a pre-migration
+    /// db); a marker whose task was cancelled/cleaned is silently skipped.
+    pub fn open_gates(&self) -> Result<Vec<GatePending>> {
+        let rows: Vec<(String, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT key, value FROM meta \
+                 WHERE key LIKE 'gate:%' AND value IN ('required', 'held')",
+            )?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        let mut gates = Vec::new();
+        for (key, state) in rows {
+            let task_id = key.strip_prefix("gate:").unwrap_or(&key);
+            if let Some(task) = self.get_task(task_id)? {
+                gates.push(GatePending { state, task });
+            }
+        }
+        gates.sort_by(|a, b| {
+            b.task
+                .priority
+                .cmp(&a.task.priority)
+                .then_with(|| a.task.created_at.cmp(&b.task.created_at))
+                .then_with(|| a.task.id.cmp(&b.task.id))
+        });
+        Ok(gates)
     }
 
     // --- events ---
@@ -3648,6 +3693,78 @@ mod store_dispatch_gate_tests {
         assert_eq!(pending, vec![a.clone()], "only the still-required gate");
         assert!(!pending.contains(&b), "approved gate is not pending");
         assert!(!pending.contains(&c), "ungated task is not pending");
+    }
+
+    #[test]
+    fn open_gates_lists_required_and_held_with_state() {
+        let s = gate_env();
+        let req = s
+            .create_task("orchestrator", "w1", "needs-approve", "b", 1)
+            .unwrap();
+        let held = s
+            .create_task("orchestrator", "w1", "parked", "b", 1)
+            .unwrap();
+        let appr = s
+            .create_task("orchestrator", "w1", "cleared", "b", 1)
+            .unwrap();
+        let none = s
+            .create_task("orchestrator", "w1", "ungated", "b", 1)
+            .unwrap();
+        s.set_gate(&req, "required").unwrap();
+        s.set_gate(&held, "required").unwrap();
+        s.set_gate(&held, "held").unwrap();
+        s.set_gate(&appr, "required").unwrap();
+        s.set_gate(&appr, "approved").unwrap();
+        // `none` is never flagged.
+
+        let open = s.open_gates().unwrap();
+        let pairs: Vec<(&str, &str)> = open
+            .iter()
+            .map(|g| (g.state.as_str(), g.task.id.as_str()))
+            .collect();
+        assert!(
+            pairs.contains(&("required", req.as_str())),
+            "required gate present"
+        );
+        assert!(
+            pairs.contains(&("held", held.as_str())),
+            "held gate present WITH its state"
+        );
+        assert!(
+            !open.iter().any(|g| g.task.id == appr),
+            "approved gate excluded"
+        );
+        assert!(
+            !open.iter().any(|g| g.task.id == none),
+            "ungated task excluded"
+        );
+    }
+
+    #[test]
+    fn open_gates_skips_a_gate_whose_task_is_gone() {
+        // DSURF-N05 resilience: a dangling gate marker (its task row deleted out
+        // from under it) is silently skipped via the per-row `get_task` (which
+        // returns None) — never an error, so it cannot fail the snapshot build.
+        let s = gate_env();
+        let live = s
+            .create_task("orchestrator", "w1", "live-gate", "b", 1)
+            .unwrap();
+        let gone = s
+            .create_task("orchestrator", "w1", "doomed", "b", 1)
+            .unwrap();
+        s.set_gate(&live, "required").unwrap();
+        s.set_gate(&gone, "required").unwrap();
+        s.conn
+            .execute("DELETE FROM tasks WHERE id = ?1", [&gone])
+            .unwrap();
+
+        let ids: Vec<String> = s
+            .open_gates()
+            .unwrap()
+            .into_iter()
+            .map(|g| g.task.id)
+            .collect();
+        assert_eq!(ids, vec![live], "the dangling gate is skipped, not errored");
     }
 
     #[test]
