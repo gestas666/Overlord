@@ -402,6 +402,8 @@ pub struct ArenaDto {
     pub graph: GraphDto,
     pub alerts: Vec<AlertDto>,
     pub gates: Vec<GateDto>,
+    pub dispatch_mode: String,
+    pub dispatch_mode_source: String,
 }
 
 pub fn feed_item(ev: &EventRecord) -> FeedItemDto {
@@ -570,6 +572,8 @@ pub fn build_arena_dto(snap: &Snapshot, workspace: &Path) -> ArenaDto {
         graph,
         alerts,
         gates,
+        dispatch_mode: snap.dispatch_mode.clone(),
+        dispatch_mode_source: snap.dispatch_mode_source.clone(),
     }
 }
 
@@ -629,6 +633,8 @@ pub mod test_support {
             graph: GraphDto { edges: Vec::new() },
             alerts: Vec::new(),
             gates: vec![],
+            dispatch_mode: "auto".into(),
+            dispatch_mode_source: "default".into(),
         }
     }
 }
@@ -1100,6 +1106,17 @@ mod tests {
         assert_eq!(dto.gates[0].task_id, t.id);
         assert_eq!(dto.gates[0].title, t.title);
         assert_eq!(dto.gates[0].state, "held");
+    }
+
+    #[test]
+    fn dispatch_mode_projects_from_snapshot() {
+        let ws = seed_workspace();
+        let mut snap = fixture_snapshot();
+        snap.dispatch_mode = "gated".into();
+        snap.dispatch_mode_source = "run override".into();
+        let dto = build_arena_dto(&snap, ws.path());
+        assert_eq!(dto.dispatch_mode, "gated");
+        assert_eq!(dto.dispatch_mode_source, "run override");
     }
 
     #[test]
