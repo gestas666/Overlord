@@ -926,6 +926,9 @@ mod tests {
             ]),
             avg_delivery_ms: Some(84.0),
             personas: personas::defaults(),
+            gates: vec![],
+            dispatch_mode: "auto".into(),
+            dispatch_mode_source: "default".into(),
         }
     }
 
