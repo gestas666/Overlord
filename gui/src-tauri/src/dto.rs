@@ -266,6 +266,15 @@ pub struct AlertDto {
     pub body: String,
 }
 
+/// A still-open dispatch gate for the operator's tray (DSURF-F01). `state` is
+/// `"required"` or `"held"`; an `approved` gate never appears.
+#[derive(Debug, Clone, Serialize)]
+pub struct GateDto {
+    pub task_id: String,
+    pub title: String,
+    pub state: String,
+}
+
 const LEASE_WARN_MS: i64 = 3 * 60_000; // surface a lease within 3 min of expiry
 const REVIEW_BOTTLENECK: usize = 2; // >=2 review-lane tasks on one reviewer
 
@@ -392,6 +401,7 @@ pub struct ArenaDto {
     pub roster_max_missions: i64,
     pub graph: GraphDto,
     pub alerts: Vec<AlertDto>,
+    pub gates: Vec<GateDto>,
 }
 
 pub fn feed_item(ev: &EventRecord) -> FeedItemDto {
@@ -514,6 +524,15 @@ pub fn build_arena_dto(snap: &Snapshot, workspace: &Path) -> ArenaDto {
     let roster_max_missions = roster.iter().map(|a| a.missions).max().unwrap_or(1).max(1);
     let graph = graph_of(snap);
     let alerts = alerts_of(snap);
+    let gates = snap
+        .gates
+        .iter()
+        .map(|g| GateDto {
+            task_id: g.task.id.clone(),
+            title: g.task.title.clone(),
+            state: g.state.clone(),
+        })
+        .collect();
 
     ArenaDto {
         workspace: workspace.display().to_string(),
@@ -550,6 +569,7 @@ pub fn build_arena_dto(snap: &Snapshot, workspace: &Path) -> ArenaDto {
         roster_max_missions,
         graph,
         alerts,
+        gates,
     }
 }
 
@@ -608,6 +628,7 @@ pub mod test_support {
             roster_max_missions: 0,
             graph: GraphDto { edges: Vec::new() },
             alerts: Vec::new(),
+            gates: vec![],
         }
     }
 }
@@ -1066,6 +1087,19 @@ mod tests {
             .tasks
             .iter()
             .any(|t| t.title.contains("cancel")));
+    }
+
+    #[test]
+    fn gates_project_open_dispatch_gates() {
+        let ws = seed_workspace();
+        let mut snap = fixture_snapshot();
+        let t = snap.tasks[0].clone();
+        snap.gates = vec![drover::store::GatePending { state: "held".into(), task: t.clone() }];
+        let dto = build_arena_dto(&snap, ws.path());
+        assert_eq!(dto.gates.len(), 1);
+        assert_eq!(dto.gates[0].task_id, t.id);
+        assert_eq!(dto.gates[0].title, t.title);
+        assert_eq!(dto.gates[0].state, "held");
     }
 
     #[test]
