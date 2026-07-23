@@ -67,14 +67,17 @@ existing `herd_action` funnel. The dispatch engine (P4b-2) is untouched.
 ## 3. Locked decisions (settled — do NOT relitigate)
 
 1. **Read seam = additive DTO projections; write seam = the existing `herd_action` funnel.** All new *state*
-   goes on `ArenaDto` through the one plumbing seam `Snapshot::load → build_arena_dto` (`watcher.rs:83-85` and
-   the identical `open_workspace` call `main.rs:380-382`). All new *writes* resolve an action KEY against the
-   `ALLOWED` table (`main.rs:531-544`) → argv via `std::process::Command` (no shell, no interpolation). **No new
+   is carried on **`Snapshot`** (populated in `Snapshot::load`, the one read that holds `&store` + `&workspace`
+   — `watcher.rs:83-85` / `main.rs:380-382`) and copied into `ArenaDto` by `build_arena_dto`, which stays a pure
+   snap→dto transform with **no `Store` handle**. All new *writes* resolve an action KEY against the `ALLOWED`
+   table (`main.rs:531-544`) → argv via `std::process::Command` (no shell, no interpolation). **No new
    `#[tauri::command]`, no new `api.ts` function** (write-pathway map).
-2. **Monitoring in the HUD overview, controls by scope.** The pending-gates tray and strand/parked alerts are
-   `.psec` blocks / `SystemAlerts` rows in `HudPanel` overview (read). Gate APPROVE/HOLD live on the
-   write-capable **Command Deck** (which already owns every write path). The dispatch-mode toggle lives on
-   **`MissionControlBar`** — dispatch mode is herd-wide durable state (it governs the whole herd's
+2. **Controls by scope; strand/parked alerts read-only in the HUD.** The HUD and the Command Deck are **separate
+   full-page views**, and `Deck.fire` lives only in the Deck. So the **pending-gates tray — with its APPROVE/HOLD
+   buttons — lives on the write-capable Command Deck** (in the `.dock` beside the Order Ledger), not split into
+   the read-only HUD. **Strand/parked alerts render read-only** as `SystemAlerts` rows (they flow through
+   `arena.alerts` automatically — zero frontend change). The dispatch-mode toggle lives on **`MissionControlBar`**
+   (rendered inside the Deck) — dispatch mode is herd-wide durable state (it governs the whole herd's
    auto-dispatch), so it sits with the herd-wide verbs (REDIRECT/COMPLETE), **not** the Deck's COMMAND/COMPOSE
    *view* toggle (which is a per-view UI mode; conflating a view-mode with a herd-state-mode would mislead).
 3. **Both writes are reversible → instant + ledgered, no confirm modal.** `gate hold` is the inverse of `gate
@@ -107,29 +110,31 @@ existing `herd_action` funnel. The dispatch engine (P4b-2) is untouched.
 ### Functional — read seam (additive `ArenaDto` projections)
 
 - **DSURF-F01** — `ArenaDto` **shall** gain `gates: Vec<GateDto>` where `GateDto { task_id, title, state }` and
-  `state ∈ {"required","held"}`, populated in `build_arena_dto` from a new read `store.open_gates()` — a
-  gate-meta scan (`SELECT key,value … WHERE key LIKE 'gate:%' AND value IN ('required','held')`) returning each
-  gate's **state paired with its task** (`TaskRecord` has **no** gate-state field, so the state must be carried
-  alongside, e.g. `Vec<(GateState, TaskRecord)>`); the `title` is read from the task record **per row** (there
-  is no gate↔title SQL join). An `approved` gate is **absent** (dec. 4). On a legacy/gate-free db the vector is
-  empty. The read is read-only (GUI holds no writable handle).
+  `state ∈ {"required","held"}`, **carried on `Snapshot`** (populated in `Snapshot::load` via a new read
+  `store.open_gates()`) and copied into `ArenaDto` by `build_arena_dto` (which has no `Store` handle).
+  `open_gates()` is a gate-meta scan (`SELECT key,value … WHERE key LIKE 'gate:%' AND value IN
+  ('required','held')`) returning each gate's **state paired with its task** (`TaskRecord` has **no** gate-state
+  field, so the state rides alongside — a `GatePending { state, task }` struct); the `title` is read from the
+  task record **per row** (there is no gate↔title SQL join). An `approved` gate is **absent** (dec. 4). On a
+  legacy/gate-free db the vector is empty. The read is read-only (GUI holds no writable handle).
 - **DSURF-F02** — `ArenaDto` **shall** gain `dispatch_mode: String` (∈ `{auto,gated,manual}`) and
-  `dispatch_mode_source: String` (the winning precedence tier), from `resolve_dispatch_mode(&store, workspace)
-  -> (String, ModeSource)` (`herd.rs:191-204`) — which **already returns both** mode and source, so the
-  projection reuses the precedence logic with zero re-implementation. It needs the workspace `&Path` (the
-  ProjectConfig tier reads `.drover/drover.yml` via `declared_dispatch_mode`), which `build_arena_dto` already
-  holds. **Distinct** from `ObjectiveDto.mode` (the goal mode). Default `auto` on any db.
-- **DSURF-F03** — `alerts_of` (`dto.rs:273-372`) **shall** gain two cases: a **strand** alert (WARN) per ready
-  pooled task with no idle role-match, naming the role — computed from current `Snapshot` state
-  (`snap.tasks.target_role` × `snap.agents` presence/role, the same join `agent_task` already does, matching
-  `drover dispatch status` at `main.rs:2622-2636`); and a **parked** alert (ERROR) **derived from `snap.events`
-  filtered on `kind == 'dispatch_parked'`** — the once-per-park `surface_once` signal (`herd.rs:1095`) already
-  in `recent_events` — mirroring the existing events-sourced `loop_break` case in `alerts_of`. Parked-by-event
-  is deliberate: neither `dispatch_attempts` (a meta counter) nor `max_dispatch_attempts` (a `Policy` field) is
-  on the read-only `Snapshot`, and `alerts_of(&Snapshot)`/`build_arena_dto` hold **no** `Store` handle — the
-  event is the only park signal reachable without new plumbing. Bounded by the `recent_events` window (a park
-  older than the window is not re-detected; each park surfaces once) — acceptable for a live current-alerts
-  tray; the durable-recompute path is the §13 growth seam.
+  `dispatch_mode_source: String` (the winning precedence tier), **carried on `Snapshot`** (populated in
+  `Snapshot::load` from `resolve_dispatch_mode(&store, workspace) -> (String, ModeSource)`, `herd.rs:191-204`,
+  which **already returns both** mode and source — `.label()` renders the source word) and copied into
+  `ArenaDto` by `build_arena_dto`. `Snapshot::load` holds the `&store` + `&workspace` this needs (the
+  ProjectConfig tier reads `.drover/drover.yml`). **Distinct** from `ObjectiveDto.mode` (the goal mode). Default
+  `auto` on any db.
+- **DSURF-F03** — `alerts_of` (`dto.rs:273-372`) **shall** gain two cases, **both derived from `snap.events`**
+  (mirroring the existing events-sourced `loop_break` case), deduped by `task_id`: a **strand** alert (WARN) per
+  `kind == 'dispatch_strand'` — naming the role parsed from the event `detail` (`"{role}#{attempts}"`,
+  `herd.rs:1210`); and a **parked** alert (ERROR/`danger`) per `kind == 'dispatch_parked'` (`herd.rs:1095`).
+  Event-derivation is deliberate for **both**: readiness (for a true strand) and `dispatch_attempts` /
+  `max_dispatch_attempts` (for a true park) are **not** on the read-only `Snapshot`, and
+  `alerts_of(&Snapshot)`/`build_arena_dto` hold **no** `Store` handle — the engine's `surface_once` events are
+  the only signals reachable without new plumbing, and they are **CLI-consistent** (the engine emits each
+  exactly when `drover dispatch status` would show it, having already computed readiness/attempts). Bounded by
+  the `recent_events` window (a condition older than the window is not re-detected; each surfaces once) —
+  acceptable for a live current-alerts tray; the durable-recompute path is the §13 growth seam.
 - **DSURF-F04** — `TaskNodeDto` (`dto.rs:157-162`) **shall** carry `target_role: Option<String>`, copied in
   `lane()` (`dto.rs:414-421`) from `snap.tasks`, and the frontend `TaskNode` type (`types.ts:79-83`) **shall**
   gain the field. It is read-only-tolerant via the existing `target_role_projection` (DISP-N02): a legacy db
@@ -137,15 +142,17 @@ existing `herd_action` funnel. The dispatch engine (P4b-2) is untouched.
 
 ### Functional — render (monitoring)
 
-- **DSURF-F05** — The HUD overview rail **shall** render a **pending-gates tray** — a new `.psec` block in
-  `HudPanel` (`HudPanel.tsx:46-64`) — headed with the count ("N gates awaiting you") and one row per
-  `arena.gates` entry (`task_id — title`, plus a HELD marker when `state="held"`), each row carrying an
-  **APPROVE** and a **HOLD** button (DSURF-F06). Empty `gates` → the tray is absent (no empty-state clutter).
-  It is a self-contained block a future questions tray can sit beside (§2, §3 principle).
-- **DSURF-F06** — Strand and parked alerts (DSURF-F03) **shall** render as `SystemAlerts` rows in
-  the `HudPanel` overview (WARN / ERROR), and the pooled `target_role` (DSURF-F04) **shall** render as a
-  "waiting for {role}" badge on the relevant `ObjectiveBoard` task node — both reusing existing components with
-  no new severity/render machinery.
+- **DSURF-F05** — The Command Deck **shall** render a **pending-gates tray** — a new `.psec`-style block in the
+  Deck's `.dock` (`Deck.tsx:134`, beside the Order Ledger, where `fire`/`onOrder` are reachable) — headed with
+  the count ("N gates awaiting you") and one row per `arena.gates` entry (`task_id — title`, plus a HELD marker
+  when `state="held"`), each row carrying an **APPROVE** and a **HOLD** button wired via `onOrder` (DSURF-F07).
+  Empty `gates` → the tray renders nothing (no empty-state clutter). It is a self-contained block a future
+  questions tray can sit beside (§2, §3 principle). (It lives on the Deck, not the read-only HUD, because the
+  buttons need `Deck.fire` — dec. 2.)
+- **DSURF-F06** — Strand and parked alerts (DSURF-F03) **shall** render **read-only** as `SystemAlerts` rows in
+  the `HudPanel` overview (WARN / `danger`) with **no frontend change** (they flow through `arena.alerts`
+  automatically), and the pooled `target_role` (DSURF-F04) **shall** render as a "⇢ {role}" badge on the
+  relevant `ObjectiveBoard` task node — both reusing existing components with no new severity/render machinery.
 
 ### Functional — control (token-free writes)
 
@@ -214,36 +221,42 @@ existing `herd_action` funnel. The dispatch engine (P4b-2) is untouched.
 
 ```
 drover herd.db (read-only)                         drover-gui
-  watcher tick (25ms/1s) ─► Snapshot::load ─► build_arena_dto:
-                                              │  DSURF-F01 gates   ← store.open_gates()
-                                              │  DSURF-F02 mode    ← resolve_dispatch_mode()
-                                              │  DSURF-F03 strand/parked → alerts_of()
-                                              │  DSURF-F04 target_role  ← snap.tasks (passthrough)
-                                              └► ArenaDto ──(snapshot IPC)──► zustand store ──► HUD / Deck / Board
+  watcher tick (25ms/1s) ─► Snapshot::load (holds &store,&ws)  [carries the new state]
+                              │  gates ← store.open_gates()   mode ← resolve_dispatch_mode(&store,&ws)
+                              └► build_arena_dto (pure snap→dto, NO Store handle):
+                                   │  DSURF-F01 ArenaDto.gates ← snap.gates
+                                   │  DSURF-F02 ArenaDto.dispatch_mode/source ← snap.dispatch_mode/source
+                                   │  DSURF-F03 strand/parked → alerts_of(snap.events)  [event-derived]
+                                   │  DSURF-F04 TaskNodeDto.target_role ← snap.tasks (passthrough)
+                                   └► ArenaDto ─(snapshot IPC)─► zustand ─► Deck (gates tray + mode) / HUD (alerts) / Board (badge)
 
-  operator clicks APPROVE / HOLD / mode ──► Deck.fire() ──► invoke herd_action(key,args)
-                                              │  std::process::Command "drover gate approve <id>" | "drover dispatch mode <m>"
-                                              │  (workspace cwd, no shell) ─► ActionOutcome{ok,code,stdout,stderr}
-                                              └► Order Ledger + toast; CLI bumps data_version ─► next tick repaints (no optimistic update)
+  operator clicks APPROVE / HOLD / mode ──► Deck.fire()/onOrder ──► invoke herd_action(key,args)
+                              │  std::process::Command "drover gate approve <id>" | "drover dispatch mode <m>"
+                              │  (workspace cwd, no shell) ─► ActionOutcome{ok,code,stdout,stderr}
+                              └► Order Ledger + toast; CLI bumps data_version ─► next tick repaints (no optimistic update)
 ```
 
 The webview stays a dumb renderer (`types.ts:5`): all dispatch state is projected server-side and all writes
 funnel through one shell-out. drover gains **one** read (`open_gates`) and **zero** new write paths; the GUI
-gains **zero** Tauri commands. Both the live-watcher path (`watcher.rs:83`) and the initial `open_workspace`
-path (`main.rs:380`) call `build_arena_dto`, so the projections appear on first paint and every tick.
+gains **zero** Tauri commands. `Snapshot::load` (which holds `&store` + `&workspace`) is where the two new reads
+run; `build_arena_dto` stays a pure snap→dto transform. Both the live-watcher path (`watcher.rs:83`) and the
+initial `open_workspace` path (`main.rs:380`) run `Snapshot::load → build_arena_dto`, so the projections appear
+on first paint and every tick.
 
 ## 7. Data model
 
 **No schema change.** All state read by P4c already exists:
 
 - **Gates** — `meta[gate:<task_id>] ∈ {required, approved, held}` (P4b-2). `open_gates()` is a new **read** over
-  this same meta, returning `{task_id, title, state}` for state ∈ {required, held} (dec. 4). No column, no write.
+  this same meta, returning `GatePending { state, task }` for state ∈ {required, held} (dec. 4), surfaced on
+  `Snapshot`. No column, no write.
 - **Dispatch mode** — resolved from `META_DISPATCH_MODE` (run-override) → `.drover/drover.yml` `dispatch.mode:`
-  → default `auto` by the existing `resolve_dispatch_mode` (`herd.rs:191`); P4c only reads it.
-- **Strand / parked** — strands recomputed from the ready-pooled × idle-agent sets on the `Snapshot` (as
-  `dispatch status` does, `main.rs:2622-2636`); **parked derived from the `dispatch_parked` event** in
-  `snap.events` (resolved in DSURF-F03) — the meta counter `dispatch_attempts:<id>` and the
-  `max_dispatch_attempts` `Policy` are **not** on the read-only `Snapshot`, so the event is the reachable signal.
+  → default `auto` by the existing `resolve_dispatch_mode` (`herd.rs:191`), called in `Snapshot::load`; P4c only
+  reads it.
+- **Strand / parked** — **both derived from their `dispatch_strand` / `dispatch_parked` events** in `snap.events`
+  (DSURF-F03). Readiness (for a true strand) and the `dispatch_attempts:<id>` counter / `max_dispatch_attempts`
+  `Policy` (for a true park) are **not** on the read-only `Snapshot`, so the engine's `surface_once` events are
+  the reachable, CLI-consistent signals.
 - **`target_role`** — already on `TaskRecord`/`snap.tasks` (`store.rs:78`), legacy-tolerant via
   `target_role_projection` (DISP-N02). Pure passthrough.
 
@@ -282,13 +295,14 @@ every write is an explicit operator click that maps 1:1 to a CLI verb the operat
 
 Every requirement gets ≥1 test; the read-only tolerance and write-binding seams get dedicated ones.
 
-- **DSURF-F01** (Rust) — `open_gates()` returns required+held (not approved), joined to titles; `build_arena_dto`
-  projects `gates` from a seeded store; empty on a gate-free db.
-- **DSURF-F02** (Rust) — `dispatch_mode`/`dispatch_mode_source` projected with correct precedence (meta >
-  config > default); distinct from goal mode.
-- **DSURF-F03** (Rust) — a seeded ready-pooled-no-idle `Snapshot` yields a strand alert naming the role
-  (matching `dispatch status`, DSURF-N07); a `Snapshot` whose `events` include a `dispatch_parked` entry yields
-  a parked ERROR alert and one without does not (the events-sourced path, mirroring the `loop_break` alert test).
+- **DSURF-F01** (Rust) — `open_gates()` returns required+held (not approved), each with its state, title read
+  per row; `Snapshot::load` carries them; `build_arena_dto` projects `gates`; empty on a gate-free db.
+- **DSURF-F02** (Rust) — `Snapshot::load` carries `dispatch_mode`/`dispatch_mode_source` with correct precedence
+  (meta > config > default) and source label; `build_arena_dto` projects them; distinct from goal mode.
+- **DSURF-F03** (Rust) — a `Snapshot` whose `events` include a `dispatch_strand` entry yields a strand WARN alert
+  naming the role parsed from the event detail; one with a `dispatch_parked` entry yields a parked
+  `danger` alert (and one without yields neither) — both events-sourced, mirroring the `loop_break` alert test;
+  `danger` sorts before `warn`.
 - **DSURF-F04** (Rust) — `TaskNodeDto.target_role` populated for a pooled task; `None` for a pinned one and for a
   legacy read-only db (the `answered_at`-class regression guard).
 - **DSURF-F07 / F08** (Rust) — the three new `ALLOWED` rows resolve to the correct argv (`deck_tests` guard,
@@ -304,19 +318,23 @@ Every requirement gets ≥1 test; the read-only tolerance and write-binding seam
 
 ## 12. Module layout
 
-- **`src/store.rs`** — `open_gates()` (the one new read: gate-meta scan `value IN ('required','held')`,
-  returning each gate's **state paired with its `TaskRecord`** — `TaskRecord` has no gate-state field — with the
-  title read per row, no gate↔title JOIN). The only drover-crate change.
-- **`gui/src-tauri/src/dto.rs`** — `GateDto` + `ArenaDto.gates`; `ArenaDto.dispatch_mode`/`dispatch_mode_source`;
-  two `alerts_of` cases (strand/parked); `TaskNodeDto.target_role` + the `lane()` copy. The projections in
-  `build_arena_dto`, each guarded per DSURF-N05.
+- **`src/store.rs`** — `GatePending { state, task }` + `open_gates()` (the one new read: gate-meta scan `value
+  IN ('required','held')`, returning each gate's **state paired with its `TaskRecord`** — `TaskRecord` has no
+  gate-state field — with the title read per row, no gate↔title JOIN).
+- **`src/snapshot.rs`** — the `Snapshot` gains `gates`, `dispatch_mode`, `dispatch_mode_source`; `Snapshot::load`
+  (which holds `&store` + `&workspace`) populates them via `store.open_gates()` + `resolve_dispatch_mode`. The
+  only other drover-crate change.
+- **`gui/src-tauri/src/dto.rs`** — `GateDto` + `ArenaDto.gates` (from `snap.gates`);
+  `ArenaDto.dispatch_mode`/`dispatch_mode_source` (from `snap`); two events-sourced `alerts_of` cases
+  (strand/parked); `TaskNodeDto.target_role` + the `lane()` copy. `build_arena_dto` stays a pure snap→dto
+  transform; `test_support::empty_arena` + the golden `arena.json` fixture updated in lockstep.
 - **`gui/src-tauri/src/main.rs`** — three `ALLOWED` rows (`gate_approve`, `gate_hold`, `dispatch_mode`) +
   `deck_tests` guards. **No `generate_handler!` edit.**
-- **`gui/ui/src/`** — `types.ts` (DTO field mirrors: `gates`, `dispatch_mode`, `dispatch_mode_source`,
-  `TaskNode.target_role`); `lib/actions.ts` (`ACTIONS` + `VERB_WORDS` entries for the three verbs); a
-  `GatesTray` `.psec` in `components/HudPanel.tsx`; the mode selector + indicator in
-  `components/MissionControlBar.tsx`; the `target_role` badge in `views/ObjectiveBoard.tsx`; the TopNav relabel
-  in `components/TopNav.tsx`; strand/parked flow through the existing `SystemAlerts`.
+- **`gui/ui/src/`** — `types.ts` (mirrors: `Gate`, `Arena.gates`, `Arena.dispatch_mode/source`,
+  `TaskNode.target_role`); `lib/actions.ts` (`ACTIONS` + `VERB_WORDS` entries for the three verbs); a new
+  `components/GatesTray.tsx` mounted in the Deck's `.dock` (`views/Deck.tsx`); the mode selector + indicator in
+  `components/MissionControlBar.tsx`; the `target_role` badge in `components/ObjectiveBoard.tsx`; the TopNav
+  relabel in `components/TopNav.tsx`; strand/parked flow through the existing `SystemAlerts` unchanged.
 
 **Resolved during spec verification (formerly the one open detail):**
 - **Parked read-source (DSURF-F03) — RESOLVED to the event source.** The parked alert derives from
@@ -331,12 +349,12 @@ Every requirement gets ≥1 test; the read-only tolerance and write-binding seam
   pre-migration db must tolerate a missing column/row — the exact `answered_at` GUI-regression class P4a
   shipped-then-fixed and P4b-2 guarded. DSURF-F04 reuses the existing `target_role_projection`; DSURF-N01's
   legacy-db test is mandatory, not optional.
-- **Projection ↔ CLI drift & the parked window.** If the **strand** projection recomputes state differently
-  from `dispatch status`, the deck lies — mitigated by DSURF-N07 (assert the projection matches the CLI read)
-  and dec. 7 (`dispatch status` authoritative). The **parked** alert instead mirrors the `dispatch_parked`
-  event and is bounded by the `recent_events` window: a park older than the window won't re-surface. Accepted
-  for a live current-alerts tray; the durable-recompute upgrade — surface `dispatch_attempts` + the
-  `max_dispatch_attempts` const onto `Snapshot` for a true `≥max` test — is the named YAGNI growth seam.
+- **The events-window bound on strand/parked.** Both alerts mirror their `dispatch_strand`/`dispatch_parked`
+  events (each fired once by `surface_once`) and are bounded by the `recent_events` window: a condition older
+  than the window won't re-surface. This keeps them **CLI-consistent** (the engine emits each exactly when
+  `dispatch status` would — DSURF-N07, dec. 7) at the cost of that staleness. Accepted for a live current-alerts
+  tray; the durable-recompute upgrade — surface readiness + `dispatch_attempts` + the `max_dispatch_attempts`
+  const onto `Snapshot` for a true always-recomputable test — is the named YAGNI growth seam.
 - **`MissionControlBar` scope legibility.** Putting the mode toggle there asserts it is herd-wide; if operators
   read it as per-session it could surprise. The resolved-mode indicator (mode + source) is the mitigation —
   it always shows the true current state.
