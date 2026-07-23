@@ -73,7 +73,9 @@ impl Snapshot {
             done_by_agent: store.completed_by_agent()?.into_iter().collect(),
             avg_delivery_ms: store.avg_delivery_ms()?,
             personas: crate::personas::load(workspace),
-            gates: store.open_gates()?,
+            // DSURF-N05: degrade to empty on a store error, never fail the whole
+            // snapshot build — parity with dispatch_mode's `.ok()` resilience.
+            gates: store.open_gates().unwrap_or_default(),
             dispatch_mode,
             dispatch_mode_source,
         })

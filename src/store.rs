@@ -3741,6 +3741,33 @@ mod store_dispatch_gate_tests {
     }
 
     #[test]
+    fn open_gates_skips_a_gate_whose_task_is_gone() {
+        // DSURF-N05 resilience: a dangling gate marker (its task row deleted out
+        // from under it) is silently skipped via the per-row `get_task` (which
+        // returns None) — never an error, so it cannot fail the snapshot build.
+        let s = gate_env();
+        let live = s
+            .create_task("orchestrator", "w1", "live-gate", "b", 1)
+            .unwrap();
+        let gone = s
+            .create_task("orchestrator", "w1", "doomed", "b", 1)
+            .unwrap();
+        s.set_gate(&live, "required").unwrap();
+        s.set_gate(&gone, "required").unwrap();
+        s.conn
+            .execute("DELETE FROM tasks WHERE id = ?1", [&gone])
+            .unwrap();
+
+        let ids: Vec<String> = s
+            .open_gates()
+            .unwrap()
+            .into_iter()
+            .map(|g| g.task.id)
+            .collect();
+        assert_eq!(ids, vec![live], "the dangling gate is skipped, not errored");
+    }
+
+    #[test]
     fn last_event_detail_for_task_keys_on_kind_and_task() {
         let s = gate_env();
         // Same kind, two tasks → each keeps its own newest detail.

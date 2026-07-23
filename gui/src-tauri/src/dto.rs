@@ -389,10 +389,13 @@ pub fn alerts_of(snap: &Snapshot) -> Vec<AlertDto> {
                     if seen.insert(id.as_str()) {
                         out.push(AlertDto {
                             severity: "danger".into(),
-                            agent: id.clone(),
+                            // Empty: a pooled task has no agent — the click-to-inspect
+                            // seam (SystemAlerts→onSelect) treats `agent` as a hero id,
+                            // so a task id here would misnavigate the inspector.
+                            agent: String::new(),
                             kind: "parked".into(),
                             head: "Task parked".into(),
-                            body: format!("{id} · hit max dispatch attempts · orchestrator pinged"),
+                            body: format!("{id} · hit max dispatch attempts"),
                         });
                     }
                 }
@@ -417,7 +420,8 @@ pub fn alerts_of(snap: &Snapshot) -> Vec<AlertDto> {
                             .unwrap_or("a worker");
                         out.push(AlertDto {
                             severity: "warn".into(),
-                            agent: id.clone(),
+                            // Empty: a pooled task has no agent (see the parked case).
+                            agent: String::new(),
                             kind: "strand".into(),
                             head: "Task stranded".into(),
                             body: format!("{id} · no idle {role}"),
@@ -1220,6 +1224,9 @@ mod tests {
             .expect("parked alert");
         assert_eq!(parked.severity, "danger");
         assert!(parked.body.contains("t-poison"));
+        // agentless: a pooled task has no hero to inspect, so the click seam
+        // must not misnavigate (whole-branch review fix).
+        assert_eq!(parked.agent, "", "parked alert carries no agent id");
         let strand = dto
             .alerts
             .iter()
@@ -1230,6 +1237,7 @@ mod tests {
             strand.body.contains("deployer"),
             "names the role parsed from the event detail"
         );
+        assert_eq!(strand.agent, "", "strand alert carries no agent id");
         // danger sorts before warn
         let pi = dto.alerts.iter().position(|a| a.kind == "parked").unwrap();
         let si = dto.alerts.iter().position(|a| a.kind == "strand").unwrap();

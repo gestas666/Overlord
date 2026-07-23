@@ -19,7 +19,10 @@ export default function SystemAlerts({
         <div
           className={`arow ${a.severity}`}
           key={`${a.agent}-${a.kind}-${i}`}
-          onClick={() => onSelect(a.agent)}
+          // Agentless alerts (strand/parked) point at a task, not a hero — don't
+          // route the click into the hero inspector.
+          style={{ cursor: a.agent ? "pointer" : "default" }}
+          onClick={() => a.agent && onSelect(a.agent)}
         >
           <span className="sv" />
           <span className="at">
