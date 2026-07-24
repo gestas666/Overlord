@@ -744,6 +744,13 @@ impl Herder {
                 if agent.id == SUPERVISOR_ID {
                     continue;
                 }
+                // P4d: an agent that asked the operator and is holding on
+                // `receive --wait` is legitimately quiet — never nudge/inject or
+                // loop-break it, or we corrupt the CLI mid-wait. It becomes
+                // nudgeable again the instant its question is answered.
+                if store.agent_has_open_question(&agent.id).unwrap_or(false) {
+                    continue;
+                }
                 let now = now_ms();
                 let Ok((last_nudge, nudges_since_seen, last_restart)) =
                     store.nudge_state(&agent.id)
@@ -890,6 +897,9 @@ impl Herder {
                         && counts.review == 0
                     {
                         if let Some(orchestrator) = self.find_by_role(store, "orchestrator") {
+                            if store.agent_has_open_question(&orchestrator).unwrap_or(false) {
+                                // P4d: don't nag an orchestrator waiting on an answer.
+                            } else {
                             let _ = store.send_message(
                                 SUPERVISOR_ID,
                                 &orchestrator,
@@ -898,6 +908,7 @@ impl Herder {
                                 None,
                                 None,
                             );
+                            }
                         }
                         let _ = store.log_event("herd_settled", None, None, None);
                         actions.push(
@@ -1032,6 +1043,9 @@ impl Herder {
         // Queue is loaded but nobody is claiming — prod the orchestrator.
         if orch_backlog > 0 && counts.claimed == 0 && now - last("momentum_orch_at") > cooldown_ms {
             if let Some(orch) = self.find_by_role(store, "orchestrator") {
+                if store.agent_has_open_question(&orch).unwrap_or(false) {
+                    // P4d: waiting on an answer — not a stalled bottleneck.
+                } else {
                 let _ = store.send_message(
                     SUPERVISOR_ID,
                     &orch,
@@ -1044,6 +1058,7 @@ impl Herder {
                 let _ = store.log_event("momentum", Some(&orch), None, Some("queued_unclaimed"));
                 actions
                     .push("%DROVER-5-MOMENTUM: queue unclaimed — prodded the orchestrator".into());
+                }
             }
         }
         // Only reviews left — prod the reviewer.
@@ -2619,6 +2634,28 @@ line one\nline two"
             "pinned task keeps requeue-to-self"
         );
         assert_eq!(p.status, "queued");
+    }
+
+    #[test]
+    fn a_waiting_orchestrator_with_an_open_question_is_not_nudged() {
+        let dir = std::env::temp_dir().join(format!("drover-qwait-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("herd.db");
+        let store = Store::open(&path).unwrap();
+        for (id, role) in [(SUPERVISOR_ID, "drover"), ("orchestrator", "orchestrator")] {
+            store.register_agent_unique(id, Some(role), None, None).unwrap();
+        }
+        // It asked, then went quiet — exactly the state the exemption protects.
+        store.insert_question("orchestrator", None, "rotate or slide?", Some("rotate")).unwrap();
+
+        let mut herder = Herder::new(&dir, None);
+        herder.policy.stale_after_ms = -1; // everyone is stale this tick
+        let _ = herder.tick(&store);
+
+        let nudges = store.recent_events(50).unwrap().into_iter()
+            .filter(|e| e.kind == "nudge" && e.agent.as_deref() == Some("orchestrator"))
+            .count();
+        assert_eq!(nudges, 0, "a waiting orchestrator must not be nudged");
     }
 
     /// A store with an orchestrator (task creator + ping target) and the
