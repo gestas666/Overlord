@@ -178,6 +178,12 @@ enum Command {
         /// and unverified, like every other agent-facing verb.
         #[arg(long = "as")]
         as_agent: Option<String>,
+        /// The recommended answer, so the operator can one-click Accept.
+        #[arg(long)]
+        default: Option<String>,
+        /// The backlog item this question is about (defaults to the active item).
+        #[arg(long)]
+        about: Option<String>,
     },
     /// All unread messages across the herd
     Pending,
@@ -563,7 +569,17 @@ fn main() -> Result<()> {
         Command::Stats { remote, since } => cmd_stats(remote, since),
         Command::Export { flush } => cmd_export(flush),
         Command::Digest => cmd_digest(),
-        Command::Ask { question, as_agent } => cmd_ask(&question.join(" "), as_agent.as_deref()),
+        Command::Ask {
+            question,
+            as_agent,
+            default,
+            about,
+        } => cmd_ask(
+            &question.join(" "),
+            as_agent.as_deref(),
+            default.as_deref(),
+            about.as_deref(),
+        ),
         Command::Pending => cmd_pending(),
         Command::Inbox { json } => cmd_inbox(json),
         Command::Reply { message_id, text } => cmd_reply(message_id, &text.join(" ")),
@@ -2380,7 +2396,7 @@ fn cmd_export(_flush: bool) -> Result<()> {
 ///
 /// `--as` is self-declared and unverified (D8a): drover has no ambient caller
 /// identity, so every agent-facing verb takes the caller explicitly.
-fn cmd_ask(question: &str, as_agent: Option<&str>) -> Result<()> {
+fn cmd_ask(question: &str, as_agent: Option<&str>, default: Option<&str>, about: Option<&str>) -> Result<()> {
     if question.trim().is_empty() {
         bail!("empty question. Usage: drover ask \"<question>\" [--as <agent>]");
     }
@@ -2434,15 +2450,13 @@ fn cmd_ask(question: &str, as_agent: Option<&str>) -> Result<()> {
     // exist before anything can be addressed to it (the same guard
     // send_prompt_directive uses, herd.rs:93).
     drover::herd::ensure_supervisor_registered(&store)?;
-    let id = store.send_message(
-        &asker,
-        drover::herd::SUPERVISOR_ID,
-        question,
-        drover::store::KIND_QUESTION,
-        None,
-        None,
-    )?;
-    store.log_event("question_asked", Some(asker.as_str()), None, Some(question))?;
+    // The active backlog item, unless the caller named one. A CACHE read
+    // (META_ACTIVE_ITEM), never the backlog lock — matches the tick's contract.
+    let item = about
+        .map(str::to_string)
+        .or_else(|| store.get_meta(drover::herd::META_ACTIVE_ITEM).ok().flatten());
+    let id = store.insert_question(&asker, item.as_deref(), question, default)?;
+    store.log_event("question_asked", Some(asker.as_str()), item.as_deref(), Some(question))?;
     println!("Asked the operator (question #{id}, from {asker}).");
     println!("Keep working — the answer arrives on your next `drover receive {asker}`.");
     Ok(())
@@ -2683,15 +2697,18 @@ fn cmd_gate(cmd: GateCommand) -> Result<()> {
 fn cmd_inbox(json: bool) -> Result<()> {
     let workspace = drover::find_workspace()?;
     let store = drover::open_store(&workspace)?;
-    let questions = store.questions_for_supervisor()?;
     if json {
         // JSONL, one object per line — the `task list --json` convention.
         // Gates are a human-readable surface only; the JSON stays questions-only.
+        // Stays on MessageRecord (via questions_for_supervisor) so the
+        // `inbox --json` schema (kind, to_agent, etc.) is byte-identical.
+        let questions = store.questions_for_supervisor()?;
         for question in &questions {
             println!("{}", serde_json::to_string(question)?);
         }
         return Ok(());
     }
+    let questions = store.open_questions()?;
     let gates = store.pending_gates()?;
     if questions.is_empty() && gates.is_empty() {
         println!("No open questions.");
@@ -2709,6 +2726,9 @@ fn cmd_inbox(json: bool) -> Result<()> {
             );
             for line in question.content.lines() {
                 println!("    {line}");
+            }
+            if let Some(def) = &question.default_answer {
+                println!("    recommended: {def}");
             }
         }
     }
