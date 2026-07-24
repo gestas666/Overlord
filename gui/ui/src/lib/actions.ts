@@ -22,6 +22,7 @@ export const ACTIONS = {
   RE_ARM_NOW:    { key: "respawn",      label: "RE-ARM NOW",    irreversible: true,  needsText: false },
   GATE_APPROVE:  { key: "gate_approve",  label: "APPROVE",  irreversible: false, needsText: false },
   GATE_HOLD:     { key: "gate_hold",     label: "HOLD",     irreversible: false, needsText: false },
+  REPLY:         { key: "reply",         label: "REPLY",    irreversible: false, needsText: false },
   DISPATCH_MODE: { key: "dispatch_mode", label: "DISPATCH", irreversible: false, needsText: false },
 } satisfies Record<string, ActionDef>;
 
@@ -36,7 +37,7 @@ export const VERB_WORDS: Record<string, string[]> = {
   goal_set: ["goal", "set"], goal_done: ["goal", "done"], plan: ["plan"], create: ["create"],
   prompt: ["prompt"], nudge: ["nudge"], respawn: ["respawn"], task_requeue: ["task", "requeue"],
   task_cancel: ["task", "cancel"], leave: ["leave"], up: ["up"], up_fresh: ["up", "--fresh"],
-  gate_approve: ["gate", "approve"], gate_hold: ["gate", "hold"], dispatch_mode: ["dispatch", "mode"],
+  gate_approve: ["gate", "approve"], gate_hold: ["gate", "hold"], reply: ["reply"], dispatch_mode: ["dispatch", "mode"],
 };
 
 /** The exact `drover …` string to surface + log (free text quoted). */

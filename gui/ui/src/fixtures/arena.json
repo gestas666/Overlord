@@ -457,6 +457,7 @@
     "text": "ship the arena hero-select",
     "total": 17
   },
+  "questions": [],
   "roster": [
     {
       "branch": "drover/orchestrator",

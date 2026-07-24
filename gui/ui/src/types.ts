@@ -39,6 +39,16 @@ export interface Gate {
   title: string;
   state: string;
 }
+/** Mirrors `QuestionDto` — a pending operator question (P4d). `id` is the
+ * MESSAGE id the reply is keyed on. */
+export interface Question {
+  id: number;
+  from_agent: string;
+  text: string;
+  ago: string;
+  item_id: string | null;
+  default_answer: string | null;
+}
 /** Mirrors `AgentTaskDto`. */
 export interface AgentTask { id: string; title: string; status: string; lease_pct: number | null; }
 /** Mirrors `CommDto`. */
@@ -151,6 +161,7 @@ export interface Arena {
   graph: Graph;
   alerts: Alert[];
   gates: Gate[];
+  questions: Question[];
   dispatch_mode: string;
   dispatch_mode_source: string;
 }

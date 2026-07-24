@@ -1780,6 +1780,44 @@ fn ask_defaults_to_the_online_orchestrator_and_errors_when_none_is() {
 }
 
 #[test]
+fn ask_records_default_and_inbox_shows_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "orch", "orchestrator");
+
+    drover(tmp.path())
+        .args([
+            "ask",
+            "rotate or slide?",
+            "--as",
+            "orch",
+            "--default",
+            "rotate-on-use",
+            "--about",
+            "auth-refresh",
+        ])
+        .assert()
+        .success();
+
+    // The stored question carries the item (task_id) and the default.
+    let store = drover::open_store(tmp.path()).unwrap();
+    let q = store
+        .open_questions()
+        .unwrap()
+        .pop()
+        .expect("one open question");
+    assert_eq!(q.item_id.as_deref(), Some("auth-refresh"));
+    assert_eq!(q.default_answer.as_deref(), Some("rotate-on-use"));
+
+    // inbox surfaces the recommended default to the operator.
+    drover(tmp.path())
+        .args(["inbox"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("rotate-on-use"));
+}
+
+#[test]
 fn inbox_lists_only_unanswered_questions_for_the_supervisor() {
     let tmp = tempfile::tempdir().unwrap();
     init_workspace(tmp.path());
@@ -2720,8 +2758,8 @@ fn join_warns_but_succeeds_when_the_backlog_is_unreadable() {
 fn version_and_dependency_surface_pinned() {
     assert_eq!(
         env!("CARGO_PKG_VERSION"),
-        "0.12.0",
-        "P4c ships as v0.12.0 (DSURF-N01) — bump [package] version in Cargo.toml"
+        "0.13.0",
+        "P4d ships as v0.13.0 (DSURF-N01) — bump [package] version in Cargo.toml"
     );
 
     let gui_manifest = include_str!("../gui/src-tauri/Cargo.toml");
@@ -2731,7 +2769,7 @@ fn version_and_dependency_surface_pinned() {
         .expect("gui/src-tauri/Cargo.toml declares a [package] version");
     assert_eq!(
         gui_version.trim().trim_matches('"'),
-        "0.12.0",
+        "0.13.0",
         "drover-gui moves with drover (it depends on drover by path) — \
          bump [package] version in gui/src-tauri/Cargo.toml"
     );

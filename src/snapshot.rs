@@ -38,6 +38,8 @@ pub struct Snapshot {
     pub personas: BTreeMap<String, Persona>,
     /// Un-cleared dispatch gates (required|held) for the GUI tray (P4c, DSURF-F01).
     pub gates: Vec<crate::store::GatePending>,
+    /// Open operator questions for the clarification tray (P4d).
+    pub questions: Vec<crate::store::QuestionRecord>,
     /// Resolved dispatch mode + the tier that answered (P4c, DSURF-F02).
     pub dispatch_mode: String,
     pub dispatch_mode_source: String,
@@ -76,6 +78,8 @@ impl Snapshot {
             // DSURF-N05: degrade to empty on a store error, never fail the whole
             // snapshot build — parity with dispatch_mode's `.ok()` resilience.
             gates: store.open_gates().unwrap_or_default(),
+            // Degrade to empty on a store error, never fail the snapshot (DSURF-N05).
+            questions: store.open_questions().unwrap_or_default(),
             dispatch_mode,
             dispatch_mode_source,
         })
@@ -147,7 +151,7 @@ pub fn event_severity(kind: &str) -> (i64, &'static str) {
     match kind {
         "task_fail" | "dispatch_parked" => (17, "ERROR"),
         "loop_break" | "lease_expired" | "dispatch_reclaim" | "gate_pending" | "gate_held"
-        | "dispatch_strand" => (13, "WARN"),
+        | "dispatch_strand" | "question_asked" => (13, "WARN"),
         _ => (9, "INFO"),
     }
 }
@@ -166,6 +170,8 @@ pub fn event_label(kind: &str) -> (&'static str, &'static str) {
         "gate_held" => ("GATE HELD", "v-amber"),
         "dispatch_strand" => ("STRANDED", "v-amber"),
         "dispatch_parked" => ("PARKED", "v-red"),
+        "question_asked" => ("QUESTION", "v-amber"),
+        "question_answered" => ("ANSWERED", "v-green"),
         _ => ("PULSE", "v-dim"),
     }
 }
@@ -338,5 +344,24 @@ mod tests {
         assert_eq!(model_tier(Some("haiku")), ("SCOUT", 1, "Rare"));
         assert_eq!(model_tier(None), ("STANDARD", 0, "Standard"));
         assert_eq!(model_tier(Some("gpt-9")), ("STANDARD", 0, "Standard"));
+    }
+
+    #[test]
+    fn snapshot_carries_open_questions() {
+        let dir = std::env::temp_dir().join(format!("drover-snapq-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("herd.db")).unwrap();
+        store
+            .register_agent_unique(crate::herd::SUPERVISOR_ID, Some("drover"), None, None)
+            .unwrap();
+        store
+            .register_agent_unique("orch", Some("orchestrator"), None, None)
+            .unwrap();
+        store
+            .insert_question("orch", Some("it-1"), "q?", Some("d"))
+            .unwrap();
+        let snap = Snapshot::load(&store, &dir).unwrap();
+        assert_eq!(snap.questions.len(), 1);
+        assert_eq!(snap.questions[0].default_answer.as_deref(), Some("d"));
     }
 }

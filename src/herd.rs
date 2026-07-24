@@ -217,7 +217,7 @@ pub fn ensure_supervisor_registered(store: &Store) -> Result<()> {
 /// Standing brief line (BACK-F15): the operator return path. Unconditional by
 /// design — an orchestrator briefed through `drover plan` must still know
 /// `drover ask` exists, or D6's return leg is dead for every non-backlog mission.
-const BRIEF_ASK_LINE: &str = "BLOCKED on a decision only the human can make? Ask directly: `drover ask \"<question>\" --as <your agent id>` — the answer lands in your inbox.";
+const BRIEF_ASK_LINE: &str = "BLOCKED on a decision only the human can make? `drover ask \"<question — include a recommended default>\" --as <your agent id> [--default \"<value>\"]`, then WAIT for the reply on `drover receive <you> --wait` before compiling further. Prefer a sensible default over asking; one question, one answer — re-ask for more.";
 
 /// Standing brief line (BACK-F15 / D8a): an item added without `--as` is
 /// recorded as the OPERATOR's, lands `pending`, and will auto-start unattended.
@@ -744,6 +744,13 @@ impl Herder {
                 if agent.id == SUPERVISOR_ID {
                     continue;
                 }
+                // P4d: an agent that asked the operator and is holding on
+                // `receive --wait` is legitimately quiet — never nudge/inject or
+                // loop-break it, or we corrupt the CLI mid-wait. It becomes
+                // nudgeable again the instant its question is answered.
+                if store.agent_has_open_question(&agent.id).unwrap_or(false) {
+                    continue;
+                }
                 let now = now_ms();
                 let Ok((last_nudge, nudges_since_seen, last_restart)) =
                     store.nudge_state(&agent.id)
@@ -890,7 +897,13 @@ impl Herder {
                         && counts.review == 0
                     {
                         if let Some(orchestrator) = self.find_by_role(store, "orchestrator") {
-                            let _ = store.send_message(
+                            if store
+                                .agent_has_open_question(&orchestrator)
+                                .unwrap_or(false)
+                            {
+                                // P4d: don't nag an orchestrator waiting on an answer.
+                            } else {
+                                let _ = store.send_message(
                                 SUPERVISOR_ID,
                                 &orchestrator,
                                 "Every task is settled. If the goal is met, run `drover goal done \"<summary>\"` — otherwise assign what's missing.",
@@ -898,17 +911,23 @@ impl Herder {
                                 None,
                                 None,
                             );
-                        }
-                        let _ = store.log_event("herd_settled", None, None, None);
-                        actions.push(
-                            "%DROVER-5-SETTLED: all tasks settled; asked orchestrator to close out the goal"
-                                .to_string(),
-                        );
-                        match active_item.as_ref() {
-                            Some((id, _)) => {
-                                let _ = store.set_meta(META_SETTLE_PRODDED_FOR, id);
+                                // P4d fix (whole-branch review): log/push/latch ONLY when the
+                                // prod actually fires. An exempt tick (orchestrator has an open
+                                // question) must NOT burn META_SETTLE_PRODDED_FOR, or the settle
+                                // reminder never re-fires after the answer releases the exemption.
+                                // Mirrors momentum_pass, whose set_meta sits inside its else.
+                                let _ = store.log_event("herd_settled", None, None, None);
+                                actions.push(
+                                    "%DROVER-5-SETTLED: all tasks settled; asked orchestrator to close out the goal"
+                                        .to_string(),
+                                );
+                                match active_item.as_ref() {
+                                    Some((id, _)) => {
+                                        let _ = store.set_meta(META_SETTLE_PRODDED_FOR, id);
+                                    }
+                                    None => self.settle_prodded_without_item = true,
+                                }
                             }
-                            None => self.settle_prodded_without_item = true,
                         }
                     }
                 }
@@ -1032,7 +1051,10 @@ impl Herder {
         // Queue is loaded but nobody is claiming — prod the orchestrator.
         if orch_backlog > 0 && counts.claimed == 0 && now - last("momentum_orch_at") > cooldown_ms {
             if let Some(orch) = self.find_by_role(store, "orchestrator") {
-                let _ = store.send_message(
+                if store.agent_has_open_question(&orch).unwrap_or(false) {
+                    // P4d: waiting on an answer — not a stalled bottleneck.
+                } else {
+                    let _ = store.send_message(
                     SUPERVISOR_ID,
                     &orch,
                     "Queue has work but nothing is claimed. Assign or re-assign now — keep the herd saturated.",
@@ -1040,10 +1062,13 @@ impl Herder {
                     None,
                     None,
                 );
-                let _ = store.set_meta("momentum_orch_at", &now.to_string());
-                let _ = store.log_event("momentum", Some(&orch), None, Some("queued_unclaimed"));
-                actions
-                    .push("%DROVER-5-MOMENTUM: queue unclaimed — prodded the orchestrator".into());
+                    let _ = store.set_meta("momentum_orch_at", &now.to_string());
+                    let _ =
+                        store.log_event("momentum", Some(&orch), None, Some("queued_unclaimed"));
+                    actions.push(
+                        "%DROVER-5-MOMENTUM: queue unclaimed — prodded the orchestrator".into(),
+                    );
+                }
             }
         }
         // Only reviews left — prod the reviewer.
@@ -2226,7 +2251,7 @@ mod herder_tests {
         let expected_plain = format!(
             "GOAL (plan mode): ship the thing\n\
 Team: orchestrator (orchestrator). PLAN MODE: materialize the COMPLETE roadmap first — `drover task create ... --after <prereq-ids>` for every step so dependencies are ENFORCED, not just noted — BEFORE any dispatch. `drover task ready` shows what is claimable now. Then assign it all and drive to completion without stopping.\n\
-BLOCKED on a decision only the human can make? Ask directly: `drover ask \"<question>\" --as <your agent id>` — the answer lands in your inbox.\n\
+BLOCKED on a decision only the human can make? `drover ask \"<question — include a recommended default>\" --as <your agent id> [--default \"<value>\"]`, then WAIT for the reply on `drover receive <you> --wait` before compiling further. Prefer a sensible default over asking; one question, one answer — re-ask for more.\n\
 Adding work to the backlog? Always pass `--as <your agent id>`: `drover backlog add \"<title>\" --file <path> --as <your agent id>`.\n\
 {BRIEF_DISPATCH_LINE}"
         );
@@ -2287,6 +2312,26 @@ line one\nline two"
         // The load-bearing tokens, not merely some prose: pooled create + gate.
         assert!(brief.contains("--role"), "{brief}");
         assert!(brief.contains("--gate"), "{brief}");
+    }
+
+    #[test]
+    fn brief_tells_the_orchestrator_to_wait_for_the_answer() {
+        let s = tmp_store();
+        s.register_agent_unique("orchestrator", Some("orchestrator"), None, None)
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("drover-brief-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        brief_orchestrator(&s, &dir, None, None).unwrap();
+        let brief = s.all_messages(Some("orchestrator")).unwrap().pop().unwrap();
+        assert!(
+            brief.content.contains("receive"),
+            "brief must point at the wait channel"
+        );
+        assert!(
+            brief.content.contains("wait for the reply") || brief.content.contains("--wait"),
+            "brief must tell it to WAIT, not fire-and-forget: {}",
+            brief.content
+        );
     }
 
     fn tmp_workspace() -> tempfile::TempDir {
@@ -2599,6 +2644,423 @@ line one\nline two"
             "pinned task keeps requeue-to-self"
         );
         assert_eq!(p.status, "queued");
+    }
+
+    #[test]
+    fn a_waiting_orchestrator_with_an_open_question_is_not_nudged() {
+        let dir = std::env::temp_dir().join(format!("drover-qwait-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("herd.db");
+        let store = Store::open(&path).unwrap();
+        for (id, role) in [(SUPERVISOR_ID, "drover"), ("orchestrator", "orchestrator")] {
+            store
+                .register_agent_unique(id, Some(role), None, None)
+                .unwrap();
+        }
+        // It asked, then went quiet — exactly the state the exemption protects.
+        store
+            .insert_question("orchestrator", None, "rotate or slide?", Some("rotate"))
+            .unwrap();
+
+        let mut herder = Herder::new(&dir, None);
+        herder.policy.stale_after_ms = -1; // everyone is stale this tick
+        let _ = herder.tick(&store);
+
+        let nudges = store
+            .recent_events(50)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == "nudge" && e.agent.as_deref() == Some("orchestrator"))
+            .count();
+        assert_eq!(nudges, 0, "a waiting orchestrator must not be nudged");
+    }
+
+    // --- P4d §8/§9: the open-question exemption gates ALL FOUR supervisor
+    //     actions (nudge, settle-prod, momentum, loop-break) and the active
+    //     item does not re-advance while a question is open. `..._is_not_nudged`
+    //     above covers the nudge path; these cover the other three plus §9.
+
+    /// Count of `kind` events currently in the store.
+    fn events_of_kind(store: &Store, kind: &str) -> usize {
+        store
+            .recent_events(1000)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == kind)
+            .count()
+    }
+
+    /// Whether any message addressed TO `to` contains `needle`.
+    fn msg_to_contains(store: &Store, to: &str, needle: &str) -> bool {
+        store
+            .all_messages(Some(to))
+            .unwrap()
+            .iter()
+            .any(|m| m.to_agent == to && m.content.contains(needle))
+    }
+
+    /// PaneHost that records every `inject` target so a test can assert an
+    /// exempt orchestrator's pane was never written to mid-`receive --wait`,
+    /// and hands back a fixed "stuck" tail so the loop-breaker would escalate
+    /// if it ever ran. `injected` is shared (Arc) so the caller keeps a handle
+    /// after the host is moved into the `Herder`.
+    struct InjectRecordingHost {
+        tail: String,
+        injected: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl PaneHost for InjectRecordingHost {
+        fn name(&self) -> &'static str {
+            "inject-recording-test-host"
+        }
+        fn spawn_agent(&self, _spec: &crate::host::SpawnSpec) -> Result<String> {
+            unimplemented!("not exercised by the exemption tests")
+        }
+        fn inject(&self, pane_id: &str, _text: &str) -> Result<()> {
+            self.injected.lock().unwrap().push(pane_id.to_string());
+            Ok(())
+        }
+        fn is_alive(&self, _pane_id: &str) -> Result<bool> {
+            Ok(true)
+        }
+        fn close(&self, _pane_id: &str) -> Result<()> {
+            Ok(())
+        }
+        fn read_tail(&self, _pane_id: &str, _lines: u32) -> Result<String> {
+            Ok(self.tail.clone())
+        }
+        fn is_ready(&self, _pane_id: &str) -> Result<bool> {
+            Ok(true)
+        }
+        fn attach_hint(&self) -> String {
+            String::new()
+        }
+    }
+
+    /// §8: the settle prod is one of the four gated actions. This is the
+    /// load-bearing regression for fix 0c15d4d — an exempt tick must NOT burn
+    /// `META_SETTLE_PRODDED_FOR`, or the prod never re-fires once the answer
+    /// releases the exemption. The post-answer re-fire is the teeth: it only
+    /// passes because the latch write now lives inside the `else`.
+    #[test]
+    fn settle_prod_exemption_defers_until_answer() {
+        let dir = std::env::temp_dir().join(format!("drover-settleq-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("herd.db")).unwrap();
+        for (id, role) in [
+            (SUPERVISOR_ID, "drover"),
+            ("orchestrator", "orchestrator"),
+            ("worker-1", "worker"),
+            ("reviewer-1", "reviewer"),
+        ] {
+            store
+                .register_agent_unique(id, Some(role), None, None)
+                .unwrap();
+        }
+
+        // A live, unfinished goal with an active backlog item.
+        store.set_goal("orchestrator", "ship it").unwrap();
+        let item = "b-item1";
+        store.set_meta(META_ACTIVE_ITEM, item).unwrap();
+        // `since = 1` counts every task created below toward this item's settle test.
+        store.set_meta(META_ACTIVE_ITEM_SINCE, "1").unwrap();
+
+        // Drive two tasks all the way to `done` so the item is fully settled
+        // (total > 0, queued == 0, claimed == 0, review == 0).
+        for _ in 0..2 {
+            let t = store
+                .create_task("orchestrator", "worker-1", "t", "b", 1)
+                .unwrap();
+            store.claim_task("worker-1", &t).unwrap();
+            store.finish_task("worker-1", &t, "done").unwrap();
+            store.pass_task("reviewer-1", &t, None).unwrap();
+        }
+        let counts = store.tasks_created_since(1).unwrap();
+        assert!(
+            counts.total > 0 && counts.queued == 0 && counts.claimed == 0 && counts.review == 0,
+            "precondition: the item must be fully settled, got {counts:?}"
+        );
+
+        // The orchestrator asked the operator and is waiting on the answer.
+        let qid = store
+            .insert_question(
+                "orchestrator",
+                Some(item),
+                "rotate or slide?",
+                Some("rotate"),
+            )
+            .unwrap();
+
+        let mut herder = Herder::new(&dir, None);
+
+        // --- Tick 1: exempt. The prod must NOT fire and must NOT burn the latch.
+        let _ = herder.tick(&store);
+        assert!(
+            !msg_to_contains(&store, "orchestrator", "Every task is settled"),
+            "an orchestrator waiting on an answer must not be settle-prodded"
+        );
+        assert_eq!(
+            events_of_kind(&store, "herd_settled"),
+            0,
+            "no herd_settled event while exempt"
+        );
+        assert_eq!(
+            store.get_meta(META_SETTLE_PRODDED_FOR).unwrap(),
+            None,
+            "the settle latch must NOT be burned on an exempt tick (fix 0c15d4d)"
+        );
+
+        // --- Answer the question, releasing the exemption.
+        let q = store.get_message(qid).unwrap().unwrap();
+        assert!(store.answer_question(&q, "rotate").unwrap());
+        assert!(!store.agent_has_open_question("orchestrator").unwrap());
+
+        // --- Tick 2: the prod now fires, precisely because the latch survived.
+        let _ = herder.tick(&store);
+        assert!(
+            msg_to_contains(&store, "orchestrator", "Every task is settled"),
+            "the settle prod must fire once the answer releases the exemption"
+        );
+        assert_eq!(
+            events_of_kind(&store, "herd_settled"),
+            1,
+            "herd_settled logged exactly once, post-answer"
+        );
+        assert_eq!(
+            store.get_meta(META_SETTLE_PRODDED_FOR).unwrap().as_deref(),
+            Some(item),
+            "the latch is set to the active item only when the prod actually fires"
+        );
+    }
+
+    /// §8: the momentum prod is gated too. The guard DEFERS (it does not kill):
+    /// the cooldown latch `momentum_orch_at` lives inside momentum's `else`, so
+    /// the prod fires on the very next tick after the answer.
+    #[test]
+    fn momentum_exemption_skips_a_waiting_orchestrator() {
+        let dir = std::env::temp_dir().join(format!("drover-momq-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("herd.db")).unwrap();
+        for (id, role) in [
+            (SUPERVISOR_ID, "drover"),
+            ("orchestrator", "orchestrator"),
+            ("worker-1", "worker"),
+        ] {
+            store
+                .register_agent_unique(id, Some(role), None, None)
+                .unwrap();
+        }
+        store.set_goal("orchestrator", "ship it").unwrap();
+        // A PINNED, unclaimed queued task → the saturate arm's condition
+        // (queued > 0, claimed == 0) on default `auto` dispatch.
+        store
+            .create_task("orchestrator", "worker-1", "t", "b", 1)
+            .unwrap();
+
+        let qid = store
+            .insert_question("orchestrator", None, "rotate or slide?", Some("rotate"))
+            .unwrap();
+
+        let mut herder = Herder::new(&dir, None);
+
+        // --- Tick 1: exempt. No prod, no event, cooldown latch not burned.
+        let _ = herder.tick(&store);
+        assert!(
+            !msg_to_contains(
+                &store,
+                "orchestrator",
+                "Queue has work but nothing is claimed"
+            ),
+            "a waiting orchestrator must not be momentum-prodded"
+        );
+        assert_eq!(
+            events_of_kind(&store, "momentum"),
+            0,
+            "no momentum event while exempt"
+        );
+        assert_eq!(
+            store.get_meta("momentum_orch_at").unwrap(),
+            None,
+            "the momentum cooldown latch must NOT be burned while exempt"
+        );
+
+        // --- Answer, then tick again — momentum fires (defer, not kill).
+        let q = store.get_message(qid).unwrap().unwrap();
+        assert!(store.answer_question(&q, "rotate").unwrap());
+        let _ = herder.tick(&store);
+        assert!(
+            msg_to_contains(
+                &store,
+                "orchestrator",
+                "Queue has work but nothing is claimed"
+            ),
+            "momentum must fire once the answer releases the exemption"
+        );
+        assert_eq!(
+            events_of_kind(&store, "momentum"),
+            1,
+            "momentum logged exactly once, post-answer"
+        );
+        assert!(
+            store.get_meta("momentum_orch_at").unwrap().is_some(),
+            "the momentum cooldown latch is set once the prod actually fires"
+        );
+    }
+
+    /// §8: the loop-breaker / pane-inject path is gated too — a stuck-BUT-waiting
+    /// orchestrator must not have its pane written to mid-`receive --wait`. The
+    /// state is primed exactly like `loop_break_escalates_once_per_fingerprint...`
+    /// so that, absent the guard, the tick WOULD escalate; the direct
+    /// `loop_break_check` at the end proves the primed state really does
+    /// escalate, so the tick's silence is the exemption and nothing else.
+    #[test]
+    fn loop_break_exemption_spares_a_waiting_orchestrator() {
+        let dir = std::env::temp_dir().join(format!("drover-loopq-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("herd.db");
+        let store = Store::open(&path).unwrap();
+        store
+            .register_agent_unique(SUPERVISOR_ID, Some("drover"), None, None)
+            .unwrap();
+        store
+            .register_agent_unique(
+                "orchestrator",
+                Some("orchestrator"),
+                None,
+                Some("orch-pane"),
+            )
+            .unwrap();
+
+        // Backdate last_seen (WAL-visible via a second connection) so the
+        // orchestrator is stale AND the two seeded nudges count as "since seen".
+        {
+            let raw = rusqlite::Connection::open(&path).unwrap();
+            raw.execute(
+                "UPDATE agents SET last_seen = ?1 WHERE id = ?2",
+                rusqlite::params![crate::util::now_ms() - 500_000, "orchestrator"],
+            )
+            .unwrap();
+        }
+
+        // Prime the loop-breaker: two prior nudges since last_seen, and a
+        // matching stuck-tail fingerprint (the exact shape the escalation test uses).
+        let stuck = "stuck output\n";
+        let fp = pane_fingerprint(stuck);
+        store
+            .log_event("nudge", Some("orchestrator"), None, None)
+            .unwrap();
+        store
+            .log_event("nudge", Some("orchestrator"), None, None)
+            .unwrap();
+        store
+            .log_event("nudge_fp", Some("orchestrator"), None, Some(&fp))
+            .unwrap();
+
+        // It asked the operator and is now waiting on the answer.
+        store
+            .insert_question("orchestrator", None, "rotate or slide?", Some("rotate"))
+            .unwrap();
+
+        let injected = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let host = InjectRecordingHost {
+            tail: stuck.to_string(),
+            injected: std::sync::Arc::clone(&injected),
+        };
+        let mut herder = Herder::new(&dir, Some(Box::new(host)));
+        // Ensure it is the EXEMPTION, not the nudge cooldown, that would stop the
+        // loop-break in the teeth scenario below.
+        herder.policy.nudge_cooldown_ms = 0;
+
+        let _ = herder.tick(&store);
+
+        assert_eq!(
+            events_of_kind(&store, "loop_break"),
+            0,
+            "a waiting orchestrator must not be loop-broken"
+        );
+        assert!(
+            injected.lock().unwrap().is_empty(),
+            "a waiting orchestrator's pane must not be injected"
+        );
+        assert_eq!(
+            events_of_kind(&store, "nudge"),
+            2,
+            "no NEW nudge event either — only the two seeded"
+        );
+
+        // Teeth: the ONLY thing that stopped the loop-break was the exemption.
+        // The very same primed state escalates the instant loop_break_check runs
+        // with the guard bypassed.
+        let host_ref = herder.host.as_deref().unwrap();
+        let escalated = herder.loop_break_check(
+            &store,
+            "orchestrator",
+            "orch-pane",
+            host_ref,
+            herder.policy.loop_break_after,
+        );
+        assert!(
+            escalated
+                .as_deref()
+                .is_some_and(|a| a.contains("escalated")),
+            "the primed state must escalate when the guard is bypassed: {escalated:?}"
+        );
+        assert_eq!(
+            events_of_kind(&store, "loop_break"),
+            1,
+            "the bypassed check logs exactly one loop_break — proving the tick's silence was the exemption"
+        );
+    }
+
+    /// §9 item 9: with a question open, the backlog must not start a new item or
+    /// re-advance the active one. Safe by construction today — `advance_backlog`
+    /// returns `Idle` while `goal_done_at` is unset — so this PINS the invariant.
+    #[test]
+    fn active_item_does_not_re_advance_while_a_question_is_open() {
+        let dir = std::env::temp_dir().join(format!("drover-advq-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("herd.db")).unwrap();
+        for (id, role) in [(SUPERVISOR_ID, "drover"), ("orchestrator", "orchestrator")] {
+            store
+                .register_agent_unique(id, Some(role), None, None)
+                .unwrap();
+        }
+        store.set_goal("orchestrator", "ship it").unwrap();
+        let item = "b-item1";
+        store.set_meta(META_ACTIVE_ITEM, item).unwrap();
+        store.set_meta(META_ACTIVE_ITEM_SINCE, "1").unwrap();
+        store
+            .insert_question(
+                "orchestrator",
+                Some(item),
+                "rotate or slide?",
+                Some("rotate"),
+            )
+            .unwrap();
+
+        let mut herder = Herder::new(&dir, None);
+        let _ = herder.tick(&store);
+
+        assert_eq!(
+            store.get_meta(META_ACTIVE_ITEM).unwrap().as_deref(),
+            Some(item),
+            "the active item must be unchanged while a question is open"
+        );
+        assert_eq!(
+            store.get_meta(META_ACTIVE_ITEM_SINCE).unwrap().as_deref(),
+            Some("1"),
+            "the active-item window must be unchanged too"
+        );
+        assert_eq!(
+            events_of_kind(&store, "backlog_item_start"),
+            0,
+            "no new item may be started while a question is open"
+        );
+        assert_eq!(
+            events_of_kind(&store, "backlog_item_done"),
+            0,
+            "the active item must not be settled/advanced while a question is open"
+        );
     }
 
     /// A store with an orchestrator (task creator + ping target) and the

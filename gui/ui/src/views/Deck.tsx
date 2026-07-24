@@ -14,6 +14,7 @@ import ActionRail from "../components/ActionRail";
 import OrderLedger from "../components/OrderLedger";
 import MissionControlBar from "../components/MissionControlBar";
 import GatesTray from "../components/GatesTray";
+import QuestionsTray from "../components/QuestionsTray";
 import TextEntry from "../components/TextEntry";
 import ConfirmModal from "../components/ConfirmModal";
 import LoadoutEditor from "../components/LoadoutEditor";
@@ -133,6 +134,7 @@ export default function Deck() {
                 onReArm={(card) => setEditorTarget({ cls: card.class, agentId: card.id })} />
             )} />
           <aside className="dock">
+            <QuestionsTray onReply={(a, id, text) => onOrder(a, [String(id), text])} />
             <GatesTray onGate={(a, id) => onOrder(a, [id])} />
             <OrderLedger />
           </aside>

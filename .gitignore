@@ -9,3 +9,6 @@ gui/design/personas
 
 # macOS Finder metadata — never track
 .DS_Store
+
+# transient visual-companion mockups
+.superpowers/brainstorm/

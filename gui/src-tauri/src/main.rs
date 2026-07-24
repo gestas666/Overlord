@@ -540,6 +540,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("task_cancel", &["task", "cancel"]),
     ("gate_approve", &["gate", "approve"]),
     ("gate_hold", &["gate", "hold"]),
+    ("reply", &["reply"]),
     ("dispatch_mode", &["dispatch", "mode"]),
     ("leave", &["leave"]),
     ("up", &["up"]),
@@ -1110,6 +1111,11 @@ mod deck_tests {
         // the bare verb stems are NOT keys — only the exact composed keys route.
         assert!(lookup_allowed("gate").is_none());
         assert!(lookup_allowed("dispatch").is_none());
+    }
+
+    #[test]
+    fn allow_list_includes_p4d_reply_verb() {
+        assert_eq!(lookup_allowed("reply"), Some(&["reply"][..]));
     }
 
     #[test]

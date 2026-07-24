@@ -7,6 +7,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
+import { hasNewQuestion, playQuestionChime } from "./lib/chime";
 import { useGui } from "./store";
 import type {
   ActionOutcome, AgentSpecJs, Announce, AnnouncerStatus, Arena, FeedItem, InitialPayload,
@@ -42,6 +43,7 @@ export async function initListeners(): Promise<() => void> {
     await listen<FeedItem[]>("events", (e) => {
       useGui.getState().appendEvents(e.payload);
       markLive();
+      if (!useGui.getState().voxMuted && hasNewQuestion(e.payload)) playQuestionChime();
     }),
   );
   unlisten.push(
