@@ -897,10 +897,13 @@ impl Herder {
                         && counts.review == 0
                     {
                         if let Some(orchestrator) = self.find_by_role(store, "orchestrator") {
-                            if store.agent_has_open_question(&orchestrator).unwrap_or(false) {
+                            if store
+                                .agent_has_open_question(&orchestrator)
+                                .unwrap_or(false)
+                            {
                                 // P4d: don't nag an orchestrator waiting on an answer.
                             } else {
-                            let _ = store.send_message(
+                                let _ = store.send_message(
                                 SUPERVISOR_ID,
                                 &orchestrator,
                                 "Every task is settled. If the goal is met, run `drover goal done \"<summary>\"` — otherwise assign what's missing.",
@@ -1046,7 +1049,7 @@ impl Herder {
                 if store.agent_has_open_question(&orch).unwrap_or(false) {
                     // P4d: waiting on an answer — not a stalled bottleneck.
                 } else {
-                let _ = store.send_message(
+                    let _ = store.send_message(
                     SUPERVISOR_ID,
                     &orch,
                     "Queue has work but nothing is claimed. Assign or re-assign now — keep the herd saturated.",
@@ -1054,10 +1057,12 @@ impl Herder {
                     None,
                     None,
                 );
-                let _ = store.set_meta("momentum_orch_at", &now.to_string());
-                let _ = store.log_event("momentum", Some(&orch), None, Some("queued_unclaimed"));
-                actions
-                    .push("%DROVER-5-MOMENTUM: queue unclaimed — prodded the orchestrator".into());
+                    let _ = store.set_meta("momentum_orch_at", &now.to_string());
+                    let _ =
+                        store.log_event("momentum", Some(&orch), None, Some("queued_unclaimed"));
+                    actions.push(
+                        "%DROVER-5-MOMENTUM: queue unclaimed — prodded the orchestrator".into(),
+                    );
                 }
             }
         }
@@ -2643,16 +2648,23 @@ line one\nline two"
         let path = dir.join("herd.db");
         let store = Store::open(&path).unwrap();
         for (id, role) in [(SUPERVISOR_ID, "drover"), ("orchestrator", "orchestrator")] {
-            store.register_agent_unique(id, Some(role), None, None).unwrap();
+            store
+                .register_agent_unique(id, Some(role), None, None)
+                .unwrap();
         }
         // It asked, then went quiet — exactly the state the exemption protects.
-        store.insert_question("orchestrator", None, "rotate or slide?", Some("rotate")).unwrap();
+        store
+            .insert_question("orchestrator", None, "rotate or slide?", Some("rotate"))
+            .unwrap();
 
         let mut herder = Herder::new(&dir, None);
         herder.policy.stale_after_ms = -1; // everyone is stale this tick
         let _ = herder.tick(&store);
 
-        let nudges = store.recent_events(50).unwrap().into_iter()
+        let nudges = store
+            .recent_events(50)
+            .unwrap()
+            .into_iter()
             .filter(|e| e.kind == "nudge" && e.agent.as_deref() == Some("orchestrator"))
             .count();
         assert_eq!(nudges, 0, "a waiting orchestrator must not be nudged");
