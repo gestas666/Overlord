@@ -115,6 +115,10 @@ pub struct Store {
     /// today — no DTO or UI surface reads the field — but a GUI surface that
     /// renders it would show a stale "unanswered" for the life of the session.
     messages_have_answered_at: bool,
+    /// Whether `messages.answer_default` (P4d) existed at open. Always true
+    /// through `Store::open`; probed in `open_read_only`. Same open-not-file
+    /// contract as `messages_have_answered_at` — see `answer_default_projection`.
+    messages_have_answer_default: bool,
     /// Whether `tasks.target_role` (DISP-N02) existed at open time — the exact
     /// analog of `messages_have_answered_at`. True through `Store::open` (which
     /// migrates it in); probed in `open_read_only` (which never migrates,
@@ -279,6 +283,10 @@ impl Store {
         // "not answered", which is the honest state for a question and inert
         // for every other kind.
         ensure_column(&conn, "messages", "answered_at", "INTEGER")?;
+        // A question's optional recommended answer (P4d). Additive/nullable:
+        // legacy rows and non-question messages read NULL honestly. Read on the
+        // GUI read-only path via `open_questions`, so it needs a projection.
+        ensure_column(&conn, "messages", "answer_default", "TEXT")?;
         // A pooled task's target worker role (DISP-N02). Additive, nullable, no
         // default — a legacy/pinned task's honest state is NULL and the dispatch
         // predicate keys on `target_role IS NOT NULL`.
@@ -286,6 +294,7 @@ impl Store {
         Ok(Self {
             conn,
             messages_have_answered_at: true,
+            messages_have_answer_default: true,
             tasks_have_target_role: true,
         })
     }
@@ -317,6 +326,9 @@ impl Store {
         let messages_have_answered_at = table_columns(&conn, "messages")?
             .iter()
             .any(|c| c == "answered_at");
+        let messages_have_answer_default = table_columns(&conn, "messages")?
+            .iter()
+            .any(|c| c == "answer_default");
         // Same detect-never-repair contract for `tasks.target_role`: a herd.db
         // last written by v0.10.0 lacks it, and this handle must not migrate the
         // operator's file (GUI-N01) — see `target_role_projection`.
@@ -326,6 +338,7 @@ impl Store {
         Ok(Self {
             conn,
             messages_have_answered_at,
+            messages_have_answer_default,
             tasks_have_target_role,
         })
     }
@@ -351,6 +364,14 @@ impl Store {
             "answered_at"
         } else {
             "NULL AS answered_at"
+        }
+    }
+
+    fn answer_default_projection(&self) -> &'static str {
+        if self.messages_have_answer_default {
+            "answer_default"
+        } else {
+            "NULL AS answer_default"
         }
     }
 
@@ -3016,6 +3037,19 @@ mod store_p4a_tests {
             answered.answered_at.is_some(),
             "a migrated db must report the real column, not a NULL placeholder"
         );
+    }
+
+    #[test]
+    fn answer_default_column_is_additive_and_probed_read_only() {
+        let dir = std::env::temp_dir().join(format!("drover-ansdef-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("herd.db");
+        // Open migrates it in; a second open is idempotent (no error).
+        let _s = Store::open(&path).unwrap();
+        let _s2 = Store::open(&path).unwrap();
+        // A read-only handle over a migrated db reports the column present.
+        let ro = Store::open_read_only(&path).unwrap();
+        assert_eq!(ro.answer_default_projection(), "answer_default");
     }
 }
 
