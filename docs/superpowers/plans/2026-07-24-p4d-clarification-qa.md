@@ -404,10 +404,12 @@ const BRIEF_ASK_LINE: &str = "BLOCKED on a decision only the human can make? `dr
 Run: `cargo test -p drover brief_tells_the_orchestrator_to_wait -- --nocapture`
 Expected: PASS.
 
-- [ ] **Step 6: Run the existing brief tests to catch a static-carrier regression**
+- [ ] **Step 6: Update the ONE test that pins the old brief text, in THIS SAME commit** *(GROUNDING BLOCKER — the plan previously only said "update any test" without naming it)*
+
+There is exactly one byte-for-byte pin: `brief_is_pinned_with_and_without_an_item` (herd.rs ~2208). Its `expected_plain` literal HARD-CODES the old ASK line as a **duplicate string** near herd.rs:2229 (ending `... the answer lands in your inbox.\n\`), NOT `{BRIEF_ASK_LINE}` interpolation — so Step 3's reword makes its `assert_eq!` fail and the gate goes red. Read herd.rs:2208-2260, locate the old ASK-line literal inside `expected_plain`, and replace it with text **CHARACTER-IDENTICAL** to the new `BRIEF_ASK_LINE` from Step 3 — preserving the `\"` escapes and the trailing `\n\` line-continuation exactly. (Grep-confirmed: the const at ~220 and this test literal at ~2229 are the only two occurrences; `brief_carries_the_dispatch_pooling_line` checks only `BRIEF_DISPATCH_LINE` and is unaffected.)
 
 Run: `cargo test -p drover brief -- --nocapture`
-Expected: PASS (any test pinning `BRIEF_ASK_LINE`'s old text must be updated to the new wording in the same commit).
+Expected: PASS. Any single wrong character/escape keeps it red.
 
 - [ ] **Step 7: Commit**
 
@@ -618,13 +620,9 @@ and, after `drover::herd::ensure_supervisor_registered(&store)?;`, replace the `
 
 (Delete the now-replaced `send_message` + old `log_event("question_asked", ..., None, ...)` lines.)
 
-- [ ] **Step 6: Show the default in `cmd_inbox`.** Swap `questions_for_supervisor()` for `open_questions()` and print the default. Replace the questions block (main.rs:2698 `let questions = store.questions_for_supervisor()?;` and the render loop):
+- [ ] **Step 6: Show the default in `cmd_inbox`'s TEXT render — keep the `--json` branch on `MessageRecord`** *(GROUNDING BLOCKER — a wholesale swap breaks two CLI tests)*
 
-```rust
-    let questions = store.open_questions()?;
-```
-
-and in the JSON branch and text render, use `QuestionRecord` fields; in the text loop add after the content lines:
+The single `let questions = store.questions_for_supervisor()?;` (actual line ~2686, not the cited 2698) feeds BOTH the `--json` branch and the text render. `open_questions()` returns `QuestionRecord`, which has NO `kind`/`to_agent` fields — swapping it wholesale breaks `inbox_lists_only_unanswered_questions_for_the_supervisor` (asserts `kind`/`to_agent` on the JSON) and `reply_threads_answers_and_refuses_everything_else` (asserts `kind`). So **DECOUPLE the branches**: leave the `--json` branch reading `store.questions_for_supervisor()?` (MessageRecord — the `inbox --json` schema stays byte-identical), and fetch `store.open_questions()?` **only** for the text render, adding the recommended-default line. Adapt to the real structure (move the fetch into each branch, or fetch `open_questions()` inside the text arm). In the text loop, after the content lines:
 
 ```rust
             for line in question.content.lines() {
@@ -635,7 +633,7 @@ and in the JSON branch and text render, use `QuestionRecord` fields; in the text
             }
 ```
 
-(`question.from_agent`, `question.id`, `question.created_at` are all present on `QuestionRecord`.)
+(`question.from_agent`, `question.id`, `question.created_at`, `question.content` are all present on `QuestionRecord`; the text loop works with it unchanged.)
 
 - [ ] **Step 7: Run test to verify it passes**
 
@@ -645,7 +643,7 @@ Expected: PASS.
 - [ ] **Step 8: Run the existing ask/inbox/reply CLI tests for regressions**
 
 Run: `cargo test -p drover --test cli ask_ && cargo test -p drover --test cli inbox_ && cargo test -p drover --test cli reply_`
-Expected: PASS (the phantom-supervisor + heartbeat + empty-input + reply-scope invariants still hold; `insert_question` keeps `ensure_supervisor_registered` above it and `touch_agent` unchanged).
+Expected: PASS — **because Step 6 kept the `--json` branch on `MessageRecord`**, `inbox_lists_only_unanswered_questions_for_the_supervisor` and `reply_threads_answers_and_refuses_everything_else` (which assert `kind`/`to_agent` on the JSON) still hold, as do the phantom-supervisor + heartbeat + empty-input + reply-scope invariants (`insert_question` keeps `ensure_supervisor_registered` above it and `touch_agent` unchanged).
 
 - [ ] **Step 9: Commit**
 
@@ -922,12 +920,9 @@ git commit -m "feat(p4d): allow-list the reply herd-action verb"
 **Interfaces:**
 - Produces: `interface Question { id: number; from_agent: string; text: string; ago: string; item_id: string | null; default_answer: string | null }`; `Arena.questions: Question[]`; `ACTIONS.REPLY = { key: "reply", label: "REPLY", irreversible: false, needsText: false }`. Consumed by Task 11.
 
-- [ ] **Step 1: Write the failing test** in a `gui/ui/src/lib/actions.test.ts`:
+- [ ] **Step 1: APPEND the failing test to the EXISTING `gui/ui/src/lib/actions.test.ts`** *(GROUNDING BLOCKER — the file already exists with a `describe("p4c dispatch write verbs", …)` block; do NOT overwrite it)*. The `import { ACTIONS, VERB_WORDS, commandLabel } from "./actions";` line is already at the top of the file — add ONLY the new `describe` block below the existing one (no new import line):
 
 ```ts
-import { describe, expect, it } from "vitest";
-import { ACTIONS, VERB_WORDS, commandLabel } from "./actions";
-
 describe("reply action", () => {
   it("renders drover reply <id> <text> with quoting", () => {
     expect(ACTIONS.REPLY.key).toBe("reply");
@@ -969,7 +964,7 @@ and add to `Arena` after `gates` (types.ts:154):
 
 ```ts
   GATE_HOLD:     { key: "gate_hold",     label: "HOLD",     irreversible: false, needsText: false },
-  REPLY:         { key: "reply",         label: "REPLY",    irreversible: false, needsText: true  },
+  REPLY:         { key: "reply",         label: "REPLY",    irreversible: false, needsText: false },
   DISPATCH_MODE: { key: "dispatch_mode", label: "DISPATCH", irreversible: false, needsText: false },
 ```
 
