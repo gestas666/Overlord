@@ -1,6 +1,6 @@
 [package]
 name = "drover-gui"
-version = "0.12.0"
+version = "0.13.0"
 edition = "2021"
 license = "MIT"
 description = "drover ARENA GUI — read-only hero-select over a live herd (P3a)"
