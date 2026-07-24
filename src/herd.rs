@@ -911,18 +911,23 @@ impl Herder {
                                 None,
                                 None,
                             );
+                                // P4d fix (whole-branch review): log/push/latch ONLY when the
+                                // prod actually fires. An exempt tick (orchestrator has an open
+                                // question) must NOT burn META_SETTLE_PRODDED_FOR, or the settle
+                                // reminder never re-fires after the answer releases the exemption.
+                                // Mirrors momentum_pass, whose set_meta sits inside its else.
+                                let _ = store.log_event("herd_settled", None, None, None);
+                                actions.push(
+                                    "%DROVER-5-SETTLED: all tasks settled; asked orchestrator to close out the goal"
+                                        .to_string(),
+                                );
+                                match active_item.as_ref() {
+                                    Some((id, _)) => {
+                                        let _ = store.set_meta(META_SETTLE_PRODDED_FOR, id);
+                                    }
+                                    None => self.settle_prodded_without_item = true,
+                                }
                             }
-                        }
-                        let _ = store.log_event("herd_settled", None, None, None);
-                        actions.push(
-                            "%DROVER-5-SETTLED: all tasks settled; asked orchestrator to close out the goal"
-                                .to_string(),
-                        );
-                        match active_item.as_ref() {
-                            Some((id, _)) => {
-                                let _ = store.set_meta(META_SETTLE_PRODDED_FOR, id);
-                            }
-                            None => self.settle_prodded_without_item = true,
                         }
                     }
                 }
