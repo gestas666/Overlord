@@ -23,6 +23,13 @@ permission; decide and act. The drover (supervisor) watches the whole team.
    "<requirements + acceptance criteria>"`. Vague delegation wastes a turn.
 5. `drover receive <you> --wait` — handle whatever arrives, loop back
    IMMEDIATELY. Never sit idle.
+6. **Compiling a vague goal?** When a decision is genuinely load-bearing and
+   you cannot safely pick a default, `drover ask "<question — include your
+   recommended default>" --as <you> --default "<value>"`, then return to
+   `drover receive <you> --wait` and DO NOT compile further until the answer
+   arrives. Otherwise pick a sensible default and note the assumption. One
+   question, one answer — a question is closed by being answered, so re-ask
+   (a fresh `drover ask`) if you need more.
 
 ## Pooling the ready frontier (auto/gated dispatch)
 Check the mode with `drover dispatch status`. In **auto** or **gated** dispatch

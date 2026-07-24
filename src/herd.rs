@@ -217,7 +217,7 @@ pub fn ensure_supervisor_registered(store: &Store) -> Result<()> {
 /// Standing brief line (BACK-F15): the operator return path. Unconditional by
 /// design — an orchestrator briefed through `drover plan` must still know
 /// `drover ask` exists, or D6's return leg is dead for every non-backlog mission.
-const BRIEF_ASK_LINE: &str = "BLOCKED on a decision only the human can make? Ask directly: `drover ask \"<question>\" --as <your agent id>` — the answer lands in your inbox.";
+const BRIEF_ASK_LINE: &str = "BLOCKED on a decision only the human can make? `drover ask \"<question — include a recommended default>\" --as <your agent id> [--default \"<value>\"]`, then WAIT for the reply on `drover receive <you> --wait` before compiling further. Prefer a sensible default over asking; one question, one answer — re-ask for more.";
 
 /// Standing brief line (BACK-F15 / D8a): an item added without `--as` is
 /// recorded as the OPERATOR's, lands `pending`, and will auto-start unattended.
@@ -2226,7 +2226,7 @@ mod herder_tests {
         let expected_plain = format!(
             "GOAL (plan mode): ship the thing\n\
 Team: orchestrator (orchestrator). PLAN MODE: materialize the COMPLETE roadmap first — `drover task create ... --after <prereq-ids>` for every step so dependencies are ENFORCED, not just noted — BEFORE any dispatch. `drover task ready` shows what is claimable now. Then assign it all and drive to completion without stopping.\n\
-BLOCKED on a decision only the human can make? Ask directly: `drover ask \"<question>\" --as <your agent id>` — the answer lands in your inbox.\n\
+BLOCKED on a decision only the human can make? `drover ask \"<question — include a recommended default>\" --as <your agent id> [--default \"<value>\"]`, then WAIT for the reply on `drover receive <you> --wait` before compiling further. Prefer a sensible default over asking; one question, one answer — re-ask for more.\n\
 Adding work to the backlog? Always pass `--as <your agent id>`: `drover backlog add \"<title>\" --file <path> --as <your agent id>`.\n\
 {BRIEF_DISPATCH_LINE}"
         );
@@ -2287,6 +2287,26 @@ line one\nline two"
         // The load-bearing tokens, not merely some prose: pooled create + gate.
         assert!(brief.contains("--role"), "{brief}");
         assert!(brief.contains("--gate"), "{brief}");
+    }
+
+    #[test]
+    fn brief_tells_the_orchestrator_to_wait_for_the_answer() {
+        let s = tmp_store();
+        s.register_agent_unique("orchestrator", Some("orchestrator"), None, None)
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("drover-brief-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        brief_orchestrator(&s, &dir, None, None).unwrap();
+        let brief = s.all_messages(Some("orchestrator")).unwrap().pop().unwrap();
+        assert!(
+            brief.content.contains("receive"),
+            "brief must point at the wait channel"
+        );
+        assert!(
+            brief.content.contains("wait for the reply") || brief.content.contains("--wait"),
+            "brief must tell it to WAIT, not fire-and-forget: {}",
+            brief.content
+        );
     }
 
     fn tmp_workspace() -> tempfile::TempDir {
