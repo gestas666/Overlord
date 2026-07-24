@@ -14,7 +14,11 @@ describe("ObjectiveBoard target_role badge", () => {
     const board = [
       {
         key: "queued", label: "Queued", color: "#888",
-        tasks: [{ id: "t-1", title: "leaf", assignee: null, target_role: "coder" }],
+        tasks: [{
+          id: "t-1", title: "leaf", assignee: null, target_role: "coder",
+          status: "queued", ready: true, blocked_by: [],
+          gate_held: false, awaiting_answer: false, stranded: false,
+        }],
       },
     ];
     useGui.setState({ arena: { ...base, board } });

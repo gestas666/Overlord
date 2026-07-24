@@ -97,6 +97,20 @@ export interface TaskNode {
   title: string;
   assignee: string | null;
   target_role: string | null;
+  status: string;
+  ready: boolean;
+  blocked_by: string[];
+  gate_held: boolean;
+  awaiting_answer: boolean;
+  stranded: boolean;
+}
+
+/** Mirrors `DepEdgeDto` — a task-dependency edge (P4e). `from` = prerequisite
+ * (arrow tail), `to` = dependent (arrow head); `satisfied` = prereq is done. */
+export interface DepEdge {
+  from: string;
+  to: string;
+  satisfied: boolean;
 }
 
 /** Mirrors `TaskLaneDto`. */
@@ -162,6 +176,7 @@ export interface Arena {
   alerts: Alert[];
   gates: Gate[];
   questions: Question[];
+  dep_edges: DepEdge[];
   dispatch_mode: string;
   dispatch_mode_source: string;
 }
