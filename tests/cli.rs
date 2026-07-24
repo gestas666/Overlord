@@ -1786,17 +1786,34 @@ fn ask_records_default_and_inbox_shows_it() {
     join(tmp.path(), "orch", "orchestrator");
 
     drover(tmp.path())
-        .args(["ask", "rotate or slide?", "--as", "orch", "--default", "rotate-on-use", "--about", "auth-refresh"])
-        .assert().success();
+        .args([
+            "ask",
+            "rotate or slide?",
+            "--as",
+            "orch",
+            "--default",
+            "rotate-on-use",
+            "--about",
+            "auth-refresh",
+        ])
+        .assert()
+        .success();
 
     // The stored question carries the item (task_id) and the default.
     let store = drover::open_store(tmp.path()).unwrap();
-    let q = store.open_questions().unwrap().pop().expect("one open question");
+    let q = store
+        .open_questions()
+        .unwrap()
+        .pop()
+        .expect("one open question");
     assert_eq!(q.item_id.as_deref(), Some("auth-refresh"));
     assert_eq!(q.default_answer.as_deref(), Some("rotate-on-use"));
 
     // inbox surfaces the recommended default to the operator.
-    drover(tmp.path()).args(["inbox"]).assert().success()
+    drover(tmp.path())
+        .args(["inbox"])
+        .assert()
+        .success()
         .stdout(predicate::str::contains("rotate-on-use"));
 }
 

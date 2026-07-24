@@ -2396,7 +2396,12 @@ fn cmd_export(_flush: bool) -> Result<()> {
 ///
 /// `--as` is self-declared and unverified (D8a): drover has no ambient caller
 /// identity, so every agent-facing verb takes the caller explicitly.
-fn cmd_ask(question: &str, as_agent: Option<&str>, default: Option<&str>, about: Option<&str>) -> Result<()> {
+fn cmd_ask(
+    question: &str,
+    as_agent: Option<&str>,
+    default: Option<&str>,
+    about: Option<&str>,
+) -> Result<()> {
     if question.trim().is_empty() {
         bail!("empty question. Usage: drover ask \"<question>\" [--as <agent>]");
     }
@@ -2452,11 +2457,19 @@ fn cmd_ask(question: &str, as_agent: Option<&str>, default: Option<&str>, about:
     drover::herd::ensure_supervisor_registered(&store)?;
     // The active backlog item, unless the caller named one. A CACHE read
     // (META_ACTIVE_ITEM), never the backlog lock — matches the tick's contract.
-    let item = about
-        .map(str::to_string)
-        .or_else(|| store.get_meta(drover::herd::META_ACTIVE_ITEM).ok().flatten());
+    let item = about.map(str::to_string).or_else(|| {
+        store
+            .get_meta(drover::herd::META_ACTIVE_ITEM)
+            .ok()
+            .flatten()
+    });
     let id = store.insert_question(&asker, item.as_deref(), question, default)?;
-    store.log_event("question_asked", Some(asker.as_str()), item.as_deref(), Some(question))?;
+    store.log_event(
+        "question_asked",
+        Some(asker.as_str()),
+        item.as_deref(),
+        Some(question),
+    )?;
     println!("Asked the operator (question #{id}, from {asker}).");
     println!("Keep working — the answer arrives on your next `drover receive {asker}`.");
     Ok(())
