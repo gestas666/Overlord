@@ -1652,6 +1652,12 @@ mod tests {
                 title: "Refactor the parser".into(),
                 assignee: Some("coder-1".into()),
                 target_role: None,
+                status: "queued".into(),
+                ready: true,
+                blocked_by: vec![],
+                gate_held: false,
+                awaiting_answer: false,
+                stranded: false,
             }],
         }];
         snapshot.roster = vec![

@@ -2758,8 +2758,8 @@ fn join_warns_but_succeeds_when_the_backlog_is_unreadable() {
 fn version_and_dependency_surface_pinned() {
     assert_eq!(
         env!("CARGO_PKG_VERSION"),
-        "0.13.0",
-        "P4d ships as v0.13.0 (DSURF-N01) — bump [package] version in Cargo.toml"
+        "0.14.0",
+        "P4e ships as v0.14.0 (DSURF-N01) — bump [package] version in Cargo.toml"
     );
 
     let gui_manifest = include_str!("../gui/src-tauri/Cargo.toml");
@@ -2769,7 +2769,7 @@ fn version_and_dependency_surface_pinned() {
         .expect("gui/src-tauri/Cargo.toml declares a [package] version");
     assert_eq!(
         gui_version.trim().trim_matches('"'),
-        "0.13.0",
+        "0.14.0",
         "drover-gui moves with drover (it depends on drover by path) — \
          bump [package] version in gui/src-tauri/Cargo.toml"
     );

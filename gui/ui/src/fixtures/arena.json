@@ -38,19 +38,37 @@
       "tasks": [
         {
           "assignee": "worker-1",
+          "awaiting_answer": false,
+          "blocked_by": [],
+          "gate_held": false,
           "id": "t-q00001",
+          "ready": true,
+          "status": "queued",
+          "stranded": false,
           "target_role": null,
           "title": "wire the watcher"
         },
         {
           "assignee": "worker-2",
+          "awaiting_answer": false,
+          "blocked_by": [],
+          "gate_held": false,
           "id": "t-q00002",
+          "ready": true,
+          "status": "queued",
+          "stranded": false,
           "target_role": null,
           "title": "draft the objective bar"
         },
         {
           "assignee": "coder-1",
+          "awaiting_answer": false,
+          "blocked_by": [],
+          "gate_held": false,
           "id": "t-q00003",
+          "ready": true,
+          "status": "queued",
+          "stranded": false,
           "target_role": null,
           "title": "seed the engine roster"
         }
@@ -63,19 +81,37 @@
       "tasks": [
         {
           "assignee": "worker-1",
+          "awaiting_answer": false,
+          "blocked_by": [],
+          "gate_held": false,
           "id": "t-c00001",
+          "ready": true,
+          "status": "claimed",
+          "stranded": false,
           "target_role": null,
           "title": "build persona cards"
         },
         {
           "assignee": "coder-2",
+          "awaiting_answer": false,
+          "blocked_by": [],
+          "gate_held": false,
           "id": "t-c00002",
+          "ready": true,
+          "status": "claimed",
+          "stranded": false,
           "target_role": null,
           "title": "port arena tokens"
         },
         {
           "assignee": "coder-1",
+          "awaiting_answer": false,
+          "blocked_by": [],
+          "gate_held": false,
           "id": "t-c00003",
+          "ready": true,
+          "status": "claimed",
+          "stranded": false,
           "target_role": null,
           "title": "assemble the roster rail"
         }
@@ -88,19 +124,37 @@
       "tasks": [
         {
           "assignee": "reviewer-1",
+          "awaiting_answer": false,
+          "blocked_by": [],
+          "gate_held": false,
           "id": "t-r00001",
+          "ready": true,
+          "status": "review",
+          "stranded": false,
           "target_role": null,
           "title": "review kanban lanes"
         },
         {
           "assignee": "reviewer-1",
+          "awaiting_answer": false,
+          "blocked_by": [],
+          "gate_held": false,
           "id": "t-r00002",
+          "ready": true,
+          "status": "review",
+          "stranded": false,
           "target_role": null,
           "title": "audit the honesty pins"
         },
         {
           "assignee": "orchestrator",
+          "awaiting_answer": false,
+          "blocked_by": [],
+          "gate_held": false,
           "id": "t-r00003",
+          "ready": true,
+          "status": "review",
+          "stranded": false,
           "target_role": null,
           "title": "Integrating reviewer-1's verdict"
         }
@@ -113,37 +167,73 @@
       "tasks": [
         {
           "assignee": "coder-1",
+          "awaiting_answer": false,
+          "blocked_by": [],
+          "gate_held": false,
           "id": "t-d00001",
+          "ready": true,
+          "status": "done",
+          "stranded": false,
           "target_role": null,
           "title": "scaffold the crate"
         },
         {
           "assignee": "coder-2",
+          "awaiting_answer": false,
+          "blocked_by": [],
+          "gate_held": false,
           "id": "t-d00002",
+          "ready": true,
+          "status": "done",
+          "stranded": false,
           "target_role": null,
           "title": "lift snapshot into the lib"
         },
         {
           "assignee": "coder-1",
+          "awaiting_answer": false,
+          "blocked_by": [],
+          "gate_held": false,
           "id": "t-d00003",
+          "ready": true,
+          "status": "done",
+          "stranded": false,
           "target_role": null,
           "title": "read-only store"
         },
         {
           "assignee": "coder-2",
+          "awaiting_answer": false,
+          "blocked_by": [],
+          "gate_held": false,
           "id": "t-d00004",
+          "ready": true,
+          "status": "done",
+          "stranded": false,
           "target_role": null,
           "title": "derive the level curve"
         },
         {
           "assignee": "worker-1",
+          "awaiting_answer": false,
+          "blocked_by": [],
+          "gate_held": false,
           "id": "t-d00005",
+          "ready": true,
+          "status": "done",
+          "stranded": false,
           "target_role": null,
           "title": "wire the palette hex"
         },
         {
           "assignee": "worker-2",
+          "awaiting_answer": false,
+          "blocked_by": [],
+          "gate_held": false,
           "id": "t-d00006",
+          "ready": true,
+          "status": "done",
+          "stranded": false,
           "target_role": null,
           "title": "map the squads"
         }
@@ -156,19 +246,32 @@
       "tasks": [
         {
           "assignee": "worker-1",
+          "awaiting_answer": false,
+          "blocked_by": [],
+          "gate_held": false,
           "id": "t-x00001",
+          "ready": true,
+          "status": "cancelled",
+          "stranded": false,
           "target_role": null,
           "title": "cancelled experiment"
         },
         {
           "assignee": "worker-2",
+          "awaiting_answer": false,
+          "blocked_by": [],
+          "gate_held": false,
           "id": "t-x00002",
+          "ready": true,
+          "status": "cancelled",
+          "stranded": false,
           "target_role": null,
           "title": "cancel the faked LV12"
         }
       ]
     }
   ],
+  "dep_edges": [],
   "dispatch_mode": "auto",
   "dispatch_mode_source": "default",
   "engines": {

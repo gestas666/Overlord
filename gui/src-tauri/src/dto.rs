@@ -19,6 +19,16 @@ use std::path::Path;
 
 pub const BACKFILL_CAP: i64 = 200;
 
+/// Per-node dependency state, computed once in build_arena_dto and looked up by
+/// `lane` for each TaskNodeDto (P4e).
+struct NodeMeta {
+    ready: bool,
+    blocked_by: Vec<String>,
+    gate_held: bool,
+    awaiting_answer: bool,
+    stranded: bool,
+}
+
 /// Roster rail squads (spec GUI-F07 role→squad map).
 fn squad_of(role: &str) -> &'static str {
     match canonical_role(role) {
@@ -162,6 +172,19 @@ pub struct TaskNodeDto {
     pub title: String,
     pub assignee: Option<String>,
     pub target_role: Option<String>,
+    /// Lifecycle status (queued|claimed|review|done|cancelled) — drives the DAG
+    /// node's primary color together with `ready` (P4e).
+    pub status: String,
+    /// Every prerequisite is done. Computed in Rust, never in the webview.
+    pub ready: bool,
+    /// The specific unsatisfied prereq ids (DEP-F07: name them, not a flag).
+    pub blocked_by: Vec<String>,
+    /// This task has an un-cleared dispatch gate (join on gate.task.id).
+    pub gate_held: bool,
+    /// An open operator question concerns this task (join on question.item_id).
+    pub awaiting_answer: bool,
+    /// Event-derived: poison-parked or stranded (dispatch_parked/strand).
+    pub stranded: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -276,6 +299,16 @@ pub struct GateDto {
     pub task_id: String,
     pub title: String,
     pub state: String,
+}
+
+/// A task-dependency edge for the ObjectiveBoard DAG (P4e). `from` is the
+/// prerequisite (arrow tail), `to` the dependent (arrow head) — the arrow points
+/// "must finish before". `satisfied` = the prereq is done (edge renders faded).
+#[derive(Debug, Clone, Serialize)]
+pub struct DepEdgeDto {
+    pub from: String,
+    pub to: String,
+    pub satisfied: bool,
 }
 
 /// A pending operator question for the clarification tray (P4d). `id` is the
@@ -472,6 +505,7 @@ pub struct ArenaDto {
     pub alerts: Vec<AlertDto>,
     pub gates: Vec<GateDto>,
     pub questions: Vec<QuestionDto>,
+    pub dep_edges: Vec<DepEdgeDto>,
     pub dispatch_mode: String,
     pub dispatch_mode_source: String,
 }
@@ -491,15 +525,30 @@ pub fn feed_item(ev: &EventRecord) -> FeedItemDto {
     }
 }
 
-fn lane(key: &str, label: &str, tasks: &[TaskRecord], now_status: &str) -> TaskLaneDto {
+fn lane(
+    key: &str,
+    label: &str,
+    tasks: &[TaskRecord],
+    now_status: &str,
+    node_meta: &std::collections::HashMap<String, NodeMeta>,
+) -> TaskLaneDto {
     let nodes = tasks
         .iter()
         .filter(|t| t.status == now_status)
-        .map(|t| TaskNodeDto {
-            id: t.id.clone(),
-            title: t.title.clone(),
-            assignee: t.assigned_to.clone(),
-            target_role: t.target_role.clone(),
+        .map(|t| {
+            let m = node_meta.get(&t.id);
+            TaskNodeDto {
+                id: t.id.clone(),
+                title: t.title.clone(),
+                assignee: t.assigned_to.clone(),
+                target_role: t.target_role.clone(),
+                status: t.status.clone(),
+                ready: m.map(|m| m.ready).unwrap_or(true),
+                blocked_by: m.map(|m| m.blocked_by.clone()).unwrap_or_default(),
+                gate_held: m.map(|m| m.gate_held).unwrap_or(false),
+                awaiting_answer: m.map(|m| m.awaiting_answer).unwrap_or(false),
+                stranded: m.map(|m| m.stranded).unwrap_or(false),
+            }
         })
         .collect();
     TaskLaneDto {
@@ -584,13 +633,91 @@ pub fn build_arena_dto(snap: &Snapshot, workspace: &Path) -> ArenaDto {
         })
         .collect();
 
+    // P4e: per-node readiness/blocker state, computed HERE in Rust (data honesty)
+    // from the flat task list + dependency edges + already-loaded gate/question/
+    // event signals — no new store calls. Mirrors Store::unsatisfied_deps'
+    // semantics: a blocker is a prereq that EXISTS and is not done (a dangling
+    // prereq id, absent from snap.tasks, is dropped, like the store's INNER JOIN).
+    use std::collections::{HashMap, HashSet};
+    let status_by_id: HashMap<&str, &str> = snap
+        .tasks
+        .iter()
+        .map(|t| (t.id.as_str(), t.status.as_str()))
+        .collect();
+    let mut deps_by_id: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (dependent, prereq) in &snap.dep_edges {
+        deps_by_id
+            .entry(dependent.as_str())
+            .or_default()
+            .push(prereq.as_str());
+    }
+    let gated: HashSet<&str> = snap.gates.iter().map(|g| g.task.id.as_str()).collect();
+    let awaiting: HashSet<&str> = snap
+        .questions
+        .iter()
+        .filter_map(|q| q.item_id.as_deref())
+        .collect();
+    let mut stranded_ids: HashSet<&str> = HashSet::new();
+    for e in &snap.events {
+        if e.kind == "dispatch_strand" || e.kind == "dispatch_parked" {
+            if let Some(id) = e.task_id.as_deref() {
+                stranded_ids.insert(id);
+            }
+        }
+    }
+    let node_meta: HashMap<String, NodeMeta> = snap
+        .tasks
+        .iter()
+        .map(|t| {
+            let blocked_by: Vec<String> = deps_by_id
+                .get(t.id.as_str())
+                .into_iter()
+                .flatten()
+                .filter(|p| {
+                    status_by_id
+                        .get(**p)
+                        .is_some_and(|s| *s != drover::store::TASK_DONE)
+                })
+                .map(|p| p.to_string())
+                .collect();
+            (
+                t.id.clone(),
+                NodeMeta {
+                    ready: blocked_by.is_empty(),
+                    blocked_by,
+                    gate_held: gated.contains(t.id.as_str()),
+                    awaiting_answer: awaiting.contains(t.id.as_str()),
+                    stranded: stranded_ids.contains(t.id.as_str()),
+                },
+            )
+        })
+        .collect();
+
     let board = vec![
-        lane("queued", "Queued", &snap.tasks, "queued"),
-        lane("claimed", "Claimed", &snap.tasks, "claimed"),
-        lane("review", "In Review", &snap.tasks, "review"),
-        lane("done", "Complete", &snap.tasks, "done"),
-        lane("cancelled", "Cancelled", &snap.tasks, "cancelled"),
+        lane("queued", "Queued", &snap.tasks, "queued", &node_meta),
+        lane("claimed", "Claimed", &snap.tasks, "claimed", &node_meta),
+        lane("review", "In Review", &snap.tasks, "review", &node_meta),
+        lane("done", "Complete", &snap.tasks, "done", &node_meta),
+        lane(
+            "cancelled",
+            "Cancelled",
+            &snap.tasks,
+            "cancelled",
+            &node_meta,
+        ),
     ];
+
+    let dep_edges: Vec<DepEdgeDto> = snap
+        .dep_edges
+        .iter()
+        .map(|(dependent, prereq)| DepEdgeDto {
+            from: prereq.clone(),
+            to: dependent.clone(),
+            satisfied: status_by_id
+                .get(prereq.as_str())
+                .is_some_and(|s| *s == drover::store::TASK_DONE),
+        })
+        .collect();
 
     let last_event_ts = snap.events.last().map(|e| e.ts);
     let roster_max_level = roster.iter().map(|a| a.level).max().unwrap_or(1).max(1);
@@ -656,6 +783,7 @@ pub fn build_arena_dto(snap: &Snapshot, workspace: &Path) -> ArenaDto {
         alerts,
         gates,
         questions,
+        dep_edges,
         dispatch_mode: snap.dispatch_mode.clone(),
         dispatch_mode_source: snap.dispatch_mode_source.clone(),
     }
@@ -718,6 +846,7 @@ pub mod test_support {
             alerts: Vec::new(),
             gates: vec![],
             questions: vec![],
+            dep_edges: vec![],
             dispatch_mode: "auto".into(),
             dispatch_mode_source: "default".into(),
         }
@@ -1040,6 +1169,7 @@ mod tests {
             personas: personas::defaults(),
             gates: vec![],
             questions: vec![],
+            dep_edges: vec![],
             dispatch_mode: "auto".into(),
             dispatch_mode_source: "default".into(),
         }
@@ -1351,6 +1481,91 @@ mod tests {
         // roster maxima are real, not the mockup's 12/6
         assert_eq!(dto.roster_max_missions, 6);
         assert_eq!(dto.roster_max_level, drover::snapshot::level_of(6));
+    }
+
+    #[test]
+    fn task_nodes_carry_readiness_and_blocker_state() {
+        use drover::store::{QuestionRecord, TaskRecord};
+        let ws = seed_workspace();
+        let mut snap = fixture_snapshot();
+        // a (queued, done), b (queued) depends on c (queued, NOT done) -> b blocked.
+        let mk = |id: &str, status: &str| TaskRecord {
+            id: id.into(),
+            title: id.into(),
+            body: "".into(),
+            created_by: "o".into(),
+            assigned_to: None,
+            status: status.into(),
+            priority: 1,
+            lease_expires_at: None,
+            attempts: 0,
+            result_summary: None,
+            review_note: None,
+            created_at: 0,
+            updated_at: 0,
+            completed_at: None,
+            target_role: None,
+        };
+        snap.tasks = vec![mk("a", "done"), mk("b", "queued"), mk("c", "queued")];
+        snap.dep_edges = vec![("b".into(), "c".into())]; // b depends on c
+        snap.gates = vec![]; // (a GatePending needs a whole TaskRecord; test gate via id below)
+        snap.questions = vec![QuestionRecord {
+            id: 1,
+            from_agent: "orchestrator".into(),
+            content: "?".into(),
+            created_at: 0,
+            item_id: Some("a".into()),
+            default_answer: None,
+        }];
+        snap.events = vec![]; // stranded covered by Task-2 events; keep this test focused
+
+        let dto = build_arena_dto(&snap, ws.path());
+        let node = |id: &str| {
+            dto.board
+                .iter()
+                .flat_map(|l| &l.tasks)
+                .find(|n| n.id == id)
+                .unwrap()
+        };
+        assert!(node("a").ready && node("a").blocked_by.is_empty());
+        assert!(
+            node("a").awaiting_answer,
+            "question.item_id == a -> awaiting"
+        );
+        assert!(!node("b").ready);
+        assert_eq!(node("b").blocked_by, vec!["c".to_string()]);
+        assert_eq!(node("b").status, "queued");
+    }
+
+    #[test]
+    fn dep_edges_project_prereq_to_dependent_with_satisfied() {
+        use drover::store::TaskRecord;
+        let ws = seed_workspace();
+        let mut snap = fixture_snapshot();
+        let mk = |id: &str, status: &str| TaskRecord {
+            id: id.into(),
+            title: id.into(),
+            body: "".into(),
+            created_by: "o".into(),
+            assigned_to: None,
+            status: status.into(),
+            priority: 1,
+            lease_expires_at: None,
+            attempts: 0,
+            result_summary: None,
+            review_note: None,
+            created_at: 0,
+            updated_at: 0,
+            completed_at: None,
+            target_role: None,
+        };
+        snap.tasks = vec![mk("a", "done"), mk("b", "queued")];
+        snap.dep_edges = vec![("b".into(), "a".into())]; // b depends on a (a is done)
+        let dto = build_arena_dto(&snap, ws.path());
+        assert_eq!(dto.dep_edges.len(), 1);
+        assert_eq!(dto.dep_edges[0].from, "a"); // prereq = arrow tail
+        assert_eq!(dto.dep_edges[0].to, "b"); // dependent = arrow head
+        assert!(dto.dep_edges[0].satisfied, "prereq a is done -> satisfied");
     }
 
     /// Asserts the committed golden fixture the Vitest suites render from is current

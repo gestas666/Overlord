@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { render, screen, within } from "@testing-library/react";
+import { render, screen } from "@testing-library/react";
 import arenaFixture from "../fixtures/arena.json";
 import type { Arena, FeedItem } from "../types";
 import { useGui } from "../store";
@@ -57,10 +57,8 @@ describe("arena", () => {
     expect(document.querySelector(".v-red")).toBeTruthy();
   });
 
-  it("objective board keeps cancelled as its own muted lane", () => {
-    render(<ObjectiveBoard />);
-    const done = screen.getByText("Complete").closest(".lane")!;
-    expect(within(done as HTMLElement).queryByText(/cancelled/i)).toBeNull();
-    expect(screen.getByText("Cancelled")).toBeInTheDocument();
+  it("objective board renders cancelled tasks as their own muted DAG node", () => {
+    const { container } = render(<ObjectiveBoard />);
+    expect(container.querySelector(".dag-node.st-cancel")).toBeTruthy();
   });
 });
