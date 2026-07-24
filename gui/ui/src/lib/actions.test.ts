@@ -12,3 +12,12 @@ describe("p4c dispatch write verbs", () => {
     expect(ACTIONS.GATE_APPROVE.needsText).toBe(false);
   });
 });
+
+describe("reply action", () => {
+  it("renders drover reply <id> <text> with quoting", () => {
+    expect(ACTIONS.REPLY.key).toBe("reply");
+    expect(VERB_WORDS.reply).toEqual(["reply"]);
+    expect(commandLabel(ACTIONS.REPLY, ["4127", "back-fill sessions"]))
+      .toBe('drover reply 4127 "back-fill sessions"');
+  });
+});
