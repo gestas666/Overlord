@@ -118,6 +118,12 @@ pub struct Store {
     /// Whether `messages.answer_default` (P4d) existed at open. Always true
     /// through `Store::open`; probed in `open_read_only`. Same open-not-file
     /// contract as `messages_have_answered_at` — see `answer_default_projection`.
+    ///
+    /// TODO(P4d Task 3): drop `#[allow(dead_code)]` once `open_questions` reads
+    /// this field via `answer_default_projection` — until the consumer lands,
+    /// the only reader is a `#[cfg(test)]` test, so the lib target (compiled
+    /// without cfg(test)) sees it as dead and `-D warnings` fails the gate.
+    #[allow(dead_code)]
     messages_have_answer_default: bool,
     /// Whether `tasks.target_role` (DISP-N02) existed at open time — the exact
     /// analog of `messages_have_answered_at`. True through `Store::open` (which
@@ -367,6 +373,10 @@ impl Store {
         }
     }
 
+    // TODO(P4d Task 3): drop `#[allow(dead_code)]` once `open_questions`
+    // composes this projection into its message SELECT; until then the only
+    // caller is a `#[cfg(test)]` test and the lib target sees it as unused.
+    #[allow(dead_code)]
     fn answer_default_projection(&self) -> &'static str {
         if self.messages_have_answer_default {
             "answer_default"
