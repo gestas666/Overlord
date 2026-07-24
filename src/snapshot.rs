@@ -376,11 +376,17 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("drover-snapdep-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(dir.join(".drover")).unwrap();
         let store = crate::store::Store::open(&dir.join(".drover").join("herd.db")).unwrap();
-        store.register_agent_unique("orchestrator", Some("orchestrator"), None, None).unwrap();
-        store.register_agent_unique("w1", Some("worker"), None, None).unwrap();
-        let a = store.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        store
+            .register_agent_unique("orchestrator", Some("orchestrator"), None, None)
+            .unwrap();
+        store
+            .register_agent_unique("w1", Some("worker"), None, None)
+            .unwrap();
+        let a = store
+            .create_task("orchestrator", "w1", "a", "b", 1)
+            .unwrap();
         let b = store
-            .create_task_with_deps("orchestrator", "w1", "b", "b", 1, &vec![a.clone()])
+            .create_task_with_deps("orchestrator", "w1", "b", "b", 1, std::slice::from_ref(&a))
             .unwrap();
 
         let snap = Snapshot::load(&store, &dir).unwrap();

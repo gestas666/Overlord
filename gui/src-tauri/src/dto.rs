@@ -639,15 +639,24 @@ pub fn build_arena_dto(snap: &Snapshot, workspace: &Path) -> ArenaDto {
     // semantics: a blocker is a prereq that EXISTS and is not done (a dangling
     // prereq id, absent from snap.tasks, is dropped, like the store's INNER JOIN).
     use std::collections::{HashMap, HashSet};
-    let status_by_id: HashMap<&str, &str> =
-        snap.tasks.iter().map(|t| (t.id.as_str(), t.status.as_str())).collect();
+    let status_by_id: HashMap<&str, &str> = snap
+        .tasks
+        .iter()
+        .map(|t| (t.id.as_str(), t.status.as_str()))
+        .collect();
     let mut deps_by_id: HashMap<&str, Vec<&str>> = HashMap::new();
     for (dependent, prereq) in &snap.dep_edges {
-        deps_by_id.entry(dependent.as_str()).or_default().push(prereq.as_str());
+        deps_by_id
+            .entry(dependent.as_str())
+            .or_default()
+            .push(prereq.as_str());
     }
     let gated: HashSet<&str> = snap.gates.iter().map(|g| g.task.id.as_str()).collect();
-    let awaiting: HashSet<&str> =
-        snap.questions.iter().filter_map(|q| q.item_id.as_deref()).collect();
+    let awaiting: HashSet<&str> = snap
+        .questions
+        .iter()
+        .filter_map(|q| q.item_id.as_deref())
+        .collect();
     let mut stranded_ids: HashSet<&str> = HashSet::new();
     for e in &snap.events {
         if e.kind == "dispatch_strand" || e.kind == "dispatch_parked" {
@@ -664,7 +673,11 @@ pub fn build_arena_dto(snap: &Snapshot, workspace: &Path) -> ArenaDto {
                 .get(t.id.as_str())
                 .into_iter()
                 .flatten()
-                .filter(|p| status_by_id.get(**p).is_some_and(|s| *s != drover::store::TASK_DONE))
+                .filter(|p| {
+                    status_by_id
+                        .get(**p)
+                        .is_some_and(|s| *s != drover::store::TASK_DONE)
+                })
                 .map(|p| p.to_string())
                 .collect();
             (
@@ -685,7 +698,13 @@ pub fn build_arena_dto(snap: &Snapshot, workspace: &Path) -> ArenaDto {
         lane("claimed", "Claimed", &snap.tasks, "claimed", &node_meta),
         lane("review", "In Review", &snap.tasks, "review", &node_meta),
         lane("done", "Complete", &snap.tasks, "done", &node_meta),
-        lane("cancelled", "Cancelled", &snap.tasks, "cancelled", &node_meta),
+        lane(
+            "cancelled",
+            "Cancelled",
+            &snap.tasks,
+            "cancelled",
+            &node_meta,
+        ),
     ];
 
     let dep_edges: Vec<DepEdgeDto> = snap
@@ -1471,24 +1490,48 @@ mod tests {
         let mut snap = fixture_snapshot();
         // a (queued, done), b (queued) depends on c (queued, NOT done) -> b blocked.
         let mk = |id: &str, status: &str| TaskRecord {
-            id: id.into(), title: id.into(), body: "".into(), created_by: "o".into(),
-            assigned_to: None, status: status.into(), priority: 1, lease_expires_at: None,
-            attempts: 0, result_summary: None, review_note: None, created_at: 0, updated_at: 0,
-            completed_at: None, target_role: None,
+            id: id.into(),
+            title: id.into(),
+            body: "".into(),
+            created_by: "o".into(),
+            assigned_to: None,
+            status: status.into(),
+            priority: 1,
+            lease_expires_at: None,
+            attempts: 0,
+            result_summary: None,
+            review_note: None,
+            created_at: 0,
+            updated_at: 0,
+            completed_at: None,
+            target_role: None,
         };
         snap.tasks = vec![mk("a", "done"), mk("b", "queued"), mk("c", "queued")];
         snap.dep_edges = vec![("b".into(), "c".into())]; // b depends on c
         snap.gates = vec![]; // (a GatePending needs a whole TaskRecord; test gate via id below)
         snap.questions = vec![QuestionRecord {
-            id: 1, from_agent: "orchestrator".into(), content: "?".into(), created_at: 0,
-            item_id: Some("a".into()), default_answer: None,
+            id: 1,
+            from_agent: "orchestrator".into(),
+            content: "?".into(),
+            created_at: 0,
+            item_id: Some("a".into()),
+            default_answer: None,
         }];
         snap.events = vec![]; // stranded covered by Task-2 events; keep this test focused
 
         let dto = build_arena_dto(&snap, ws.path());
-        let node = |id: &str| dto.board.iter().flat_map(|l| &l.tasks).find(|n| n.id == id).unwrap();
+        let node = |id: &str| {
+            dto.board
+                .iter()
+                .flat_map(|l| &l.tasks)
+                .find(|n| n.id == id)
+                .unwrap()
+        };
         assert!(node("a").ready && node("a").blocked_by.is_empty());
-        assert!(node("a").awaiting_answer, "question.item_id == a -> awaiting");
+        assert!(
+            node("a").awaiting_answer,
+            "question.item_id == a -> awaiting"
+        );
         assert!(!node("b").ready);
         assert_eq!(node("b").blocked_by, vec!["c".to_string()]);
         assert_eq!(node("b").status, "queued");
@@ -1500,10 +1543,21 @@ mod tests {
         let ws = seed_workspace();
         let mut snap = fixture_snapshot();
         let mk = |id: &str, status: &str| TaskRecord {
-            id: id.into(), title: id.into(), body: "".into(), created_by: "o".into(),
-            assigned_to: None, status: status.into(), priority: 1, lease_expires_at: None,
-            attempts: 0, result_summary: None, review_note: None, created_at: 0, updated_at: 0,
-            completed_at: None, target_role: None,
+            id: id.into(),
+            title: id.into(),
+            body: "".into(),
+            created_by: "o".into(),
+            assigned_to: None,
+            status: status.into(),
+            priority: 1,
+            lease_expires_at: None,
+            attempts: 0,
+            result_summary: None,
+            review_note: None,
+            created_at: 0,
+            updated_at: 0,
+            completed_at: None,
+            target_role: None,
         };
         snap.tasks = vec![mk("a", "done"), mk("b", "queued")];
         snap.dep_edges = vec![("b".into(), "a".into())]; // b depends on a (a is done)
