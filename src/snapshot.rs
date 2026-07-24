@@ -151,7 +151,7 @@ pub fn event_severity(kind: &str) -> (i64, &'static str) {
     match kind {
         "task_fail" | "dispatch_parked" => (17, "ERROR"),
         "loop_break" | "lease_expired" | "dispatch_reclaim" | "gate_pending" | "gate_held"
-        | "dispatch_strand" => (13, "WARN"),
+        | "dispatch_strand" | "question_asked" => (13, "WARN"),
         _ => (9, "INFO"),
     }
 }
@@ -170,6 +170,8 @@ pub fn event_label(kind: &str) -> (&'static str, &'static str) {
         "gate_held" => ("GATE HELD", "v-amber"),
         "dispatch_strand" => ("STRANDED", "v-amber"),
         "dispatch_parked" => ("PARKED", "v-red"),
+        "question_asked" => ("QUESTION", "v-amber"),
+        "question_answered" => ("ANSWERED", "v-green"),
         _ => ("PULSE", "v-dim"),
     }
 }

@@ -40,6 +40,8 @@ fn verb_of(kind: &str) -> (&'static str, &'static str) {
         "nudge" => ("NUDGE", "v-amber"),
         "agent_join" => ("DEPLOYED", "v-green"),
         "task_review" => ("REVIEW", "v-magenta"),
+        "question_asked" => ("QUESTION", "v-amber"),
+        "question_answered" => ("ANSWERED", "v-green"),
         _ => snapshot::event_label(kind), // dispatch kinds + heartbeat/PULSE default
     }
 }
@@ -276,6 +278,18 @@ pub struct GateDto {
     pub state: String,
 }
 
+/// A pending operator question for the clarification tray (P4d). `id` is the
+/// MESSAGE id — the reply is keyed on it, never on `from_agent`.
+#[derive(Debug, Clone, Serialize)]
+pub struct QuestionDto {
+    pub id: i64,
+    pub from_agent: String,
+    pub text: String,
+    pub ago: String,
+    pub item_id: Option<String>,
+    pub default_answer: Option<String>,
+}
+
 const LEASE_WARN_MS: i64 = 3 * 60_000; // surface a lease within 3 min of expiry
 const REVIEW_BOTTLENECK: usize = 2; // >=2 review-lane tasks on one reviewer
 
@@ -457,6 +471,7 @@ pub struct ArenaDto {
     pub graph: GraphDto,
     pub alerts: Vec<AlertDto>,
     pub gates: Vec<GateDto>,
+    pub questions: Vec<QuestionDto>,
     pub dispatch_mode: String,
     pub dispatch_mode_source: String,
 }
@@ -591,6 +606,18 @@ pub fn build_arena_dto(snap: &Snapshot, workspace: &Path) -> ArenaDto {
             state: g.state.clone(),
         })
         .collect();
+    let questions = snap
+        .questions
+        .iter()
+        .map(|q| QuestionDto {
+            id: q.id,
+            from_agent: q.from_agent.clone(),
+            text: q.content.clone(),
+            ago: fmt_ago(q.created_at, snap.now),
+            item_id: q.item_id.clone(),
+            default_answer: q.default_answer.clone(),
+        })
+        .collect();
 
     ArenaDto {
         workspace: workspace.display().to_string(),
@@ -628,6 +655,7 @@ pub fn build_arena_dto(snap: &Snapshot, workspace: &Path) -> ArenaDto {
         graph,
         alerts,
         gates,
+        questions,
         dispatch_mode: snap.dispatch_mode.clone(),
         dispatch_mode_source: snap.dispatch_mode_source.clone(),
     }
@@ -689,6 +717,7 @@ pub mod test_support {
             graph: GraphDto { edges: Vec::new() },
             alerts: Vec::new(),
             gates: vec![],
+            questions: vec![],
             dispatch_mode: "auto".into(),
             dispatch_mode_source: "default".into(),
         }
@@ -1010,6 +1039,7 @@ mod tests {
             avg_delivery_ms: Some(84.0),
             personas: personas::defaults(),
             gates: vec![],
+            questions: vec![],
             dispatch_mode: "auto".into(),
             dispatch_mode_source: "default".into(),
         }
@@ -1165,6 +1195,36 @@ mod tests {
         assert_eq!(dto.gates[0].task_id, t.id);
         assert_eq!(dto.gates[0].title, t.title);
         assert_eq!(dto.gates[0].state, "held");
+    }
+
+    #[test]
+    fn questions_project_open_operator_questions() {
+        use drover::store::QuestionRecord;
+        let ws = seed_workspace();
+        let mut snap = fixture_snapshot();
+        snap.questions = vec![QuestionRecord {
+            id: 4127,
+            from_agent: "orchestrator".into(),
+            content: "rotate or slide?".into(),
+            created_at: snap.now - 5000,
+            item_id: Some("auth-refresh".into()),
+            default_answer: Some("rotate-on-use".into()),
+        }];
+        let dto = build_arena_dto(&snap, ws.path());
+        assert_eq!(dto.questions.len(), 1);
+        assert_eq!(dto.questions[0].id, 4127);
+        assert_eq!(dto.questions[0].text, "rotate or slide?");
+        assert_eq!(dto.questions[0].item_id.as_deref(), Some("auth-refresh"));
+        assert_eq!(
+            dto.questions[0].default_answer.as_deref(),
+            Some("rotate-on-use")
+        );
+    }
+
+    #[test]
+    fn question_events_have_chronicle_verbs() {
+        assert_eq!(verb_of("question_asked").0, "QUESTION");
+        assert_eq!(verb_of("question_answered").0, "ANSWERED");
     }
 
     #[test]
