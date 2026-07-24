@@ -1561,3 +1561,31 @@ button.es:hover{color:var(--amber)}
   margin-left: auto; font-size: 10px; letter-spacing: 0.03em; padding: 1px 6px;
   border: 1px dashed var(--cyan, #39c5cf); border-radius: 10px; color: var(--cyan, #39c5cf); opacity: 0.9;
 }
+
+/* P4e — ObjectiveBoard dependency DAG */
+#board .dag { min-width: 100%; }
+.dag-empty { color: var(--dim, #94a3b8); font-family: var(--mono, monospace); font-size: 12px; padding: 18px; }
+.dag-edges { position: absolute; inset: 0; pointer-events: none; overflow: visible; }
+.dag-edge { stroke: rgba(130,148,170,.55); stroke-width: 1.8px; }
+.dag-edge.sat { stroke: rgba(74,222,128,.32); stroke-dasharray: 4 4; }
+.dag-edge.dim { opacity: .18; }
+.dag-node { position: absolute; box-sizing: border-box; background: #0d1420; border: 1px solid var(--line2, #2a2f3a);
+  border-left-width: 3px; border-radius: 8px; padding: 7px 9px; cursor: pointer; z-index: 1;
+  font-family: var(--mono, monospace); transition: opacity .12s, box-shadow .12s; }
+.dag-node.dim { opacity: .3; }
+.dag-node.sel { box-shadow: 0 0 0 2px rgba(34,211,238,.5); }
+.dag-node.st-done { border-left-color: var(--ok, #4ade80); opacity: .8; }
+.dag-node.st-active { border-left-color: var(--cyan, #22d3ee); }
+.dag-node.st-ready { border-left-color: var(--ok, #4ade80); }
+.dag-node.st-blocked { border-left-color: var(--red, #f87171); }
+.dag-node.st-cancel { border-left-color: var(--ghost, #6b7a90); opacity: .55; }
+.dn-title { font-size: 12px; color: var(--ink, #e2e8f0); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dn-meta { font-size: 10px; margin-top: 2px; }
+.dn-owner { color: var(--cyan, #22d3ee); } .dn-pool { color: var(--cyan, #22d3ee); opacity: .8; }
+.dn-badges { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 5px; }
+.dn-badges .badge { font-size: 8.5px; letter-spacing: .04em; font-weight: 700; padding: 1px 5px; border-radius: 9px; border: 1px solid; }
+.badge.b-block { color: var(--red, #f87171); border-color: rgba(248,113,113,.5); }
+.badge.b-gate  { color: var(--amber, #f59e0b); border-color: rgba(245,158,11,.5); }
+.badge.b-ask   { color: var(--amber, #f59e0b); border-color: rgba(245,158,11,.5); }
+.badge.b-park  { color: var(--red, #f87171); border-color: rgba(248,113,113,.6); background: rgba(248,113,113,.1); }
+.badge.b-ready { color: var(--ok, #4ade80); border-color: rgba(74,222,128,.5); }
