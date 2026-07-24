@@ -1007,7 +1007,12 @@ impl Store {
         )?;
         let id = self.conn.last_insert_rowid();
         let preview: String = content.chars().take(120).collect();
-        self.log_event("send", Some(from), item_id, Some(&format!("→ {}: {preview}", crate::herd::SUPERVISOR_ID)))?;
+        self.log_event(
+            "send",
+            Some(from),
+            item_id,
+            Some(&format!("→ {}: {preview}", crate::herd::SUPERVISOR_ID)),
+        )?;
         Ok(id)
     }
 
@@ -3172,10 +3177,19 @@ mod store_p4a_tests {
     #[test]
     fn insert_question_and_open_questions_carry_item_and_default() {
         let s = open_tmp();
-        s.register_agent_unique(SUPERVISOR_ID, Some("drover"), None, None).unwrap();
-        s.register_agent_unique("orch", Some("orchestrator"), None, None).unwrap();
+        s.register_agent_unique(SUPERVISOR_ID, Some("drover"), None, None)
+            .unwrap();
+        s.register_agent_unique("orch", Some("orchestrator"), None, None)
+            .unwrap();
 
-        let id = s.insert_question("orch", Some("auth-refresh"), "rotate or slide?", Some("rotate-on-use")).unwrap();
+        let id = s
+            .insert_question(
+                "orch",
+                Some("auth-refresh"),
+                "rotate or slide?",
+                Some("rotate-on-use"),
+            )
+            .unwrap();
 
         let open = s.open_questions().unwrap();
         assert_eq!(open.len(), 1);
@@ -3186,7 +3200,8 @@ mod store_p4a_tests {
         assert_eq!(open[0].default_answer.as_deref(), Some("rotate-on-use"));
 
         // A question with no default/item is still listed, both fields None.
-        s.insert_question("orch", None, "clean or backfill?", None).unwrap();
+        s.insert_question("orch", None, "clean or backfill?", None)
+            .unwrap();
         let open = s.open_questions().unwrap();
         assert_eq!(open.len(), 2);
         assert!(open[1].item_id.is_none() && open[1].default_answer.is_none());
