@@ -1040,6 +1040,7 @@ mod tests {
             personas: personas::defaults(),
             gates: vec![],
             questions: vec![],
+            dep_edges: vec![],
             dispatch_mode: "auto".into(),
             dispatch_mode_source: "default".into(),
         }

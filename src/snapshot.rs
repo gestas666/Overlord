@@ -40,6 +40,9 @@ pub struct Snapshot {
     pub gates: Vec<crate::store::GatePending>,
     /// Open operator questions for the clarification tray (P4d).
     pub questions: Vec<crate::store::QuestionRecord>,
+    /// Task-dependency edges as (dependent_id, prereq_id) for the ObjectiveBoard
+    /// DAG (P4e). Degrade-to-empty on a store error or a legacy table-less db.
+    pub dep_edges: Vec<(String, String)>,
     /// Resolved dispatch mode + the tier that answered (P4c, DSURF-F02).
     pub dispatch_mode: String,
     pub dispatch_mode_source: String,
@@ -80,6 +83,8 @@ impl Snapshot {
             gates: store.open_gates().unwrap_or_default(),
             // Degrade to empty on a store error, never fail the snapshot (DSURF-N05).
             questions: store.open_questions().unwrap_or_default(),
+            // P4e: empty on a store error OR a legacy db with no task_deps table.
+            dep_edges: store.all_task_deps().unwrap_or_default(),
             dispatch_mode,
             dispatch_mode_source,
         })
@@ -172,6 +177,7 @@ pub fn event_label(kind: &str) -> (&'static str, &'static str) {
         "dispatch_parked" => ("PARKED", "v-red"),
         "question_asked" => ("QUESTION", "v-amber"),
         "question_answered" => ("ANSWERED", "v-green"),
+        "task_unblocked" => ("UNBLOCKED", "v-green"),
         _ => ("PULSE", "v-dim"),
     }
 }
@@ -363,5 +369,26 @@ mod tests {
         let snap = Snapshot::load(&store, &dir).unwrap();
         assert_eq!(snap.questions.len(), 1);
         assert_eq!(snap.questions[0].default_answer.as_deref(), Some("d"));
+    }
+
+    #[test]
+    fn snapshot_carries_dep_edges() {
+        let dir = std::env::temp_dir().join(format!("drover-snapdep-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join(".drover")).unwrap();
+        let store = crate::store::Store::open(&dir.join(".drover").join("herd.db")).unwrap();
+        store.register_agent_unique("orchestrator", Some("orchestrator"), None, None).unwrap();
+        store.register_agent_unique("w1", Some("worker"), None, None).unwrap();
+        let a = store.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        let b = store
+            .create_task_with_deps("orchestrator", "w1", "b", "b", 1, &vec![a.clone()])
+            .unwrap();
+
+        let snap = Snapshot::load(&store, &dir).unwrap();
+        assert_eq!(snap.dep_edges, vec![(b, a)]); // (dependent, prereq)
+    }
+
+    #[test]
+    fn task_unblocked_gets_a_chronicle_label_not_pulse() {
+        assert_eq!(event_label("task_unblocked"), ("UNBLOCKED", "v-green"));
     }
 }
