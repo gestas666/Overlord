@@ -1195,6 +1195,22 @@ impl Store {
         Ok(messages)
     }
 
+    /// True iff `agent_id` has at least one unanswered question outstanding —
+    /// the "blocked on a human" predicate, derived from the same `answered_at`
+    /// latch `questions_for_supervisor` uses. The supervisor tick reads it to
+    /// exempt a legitimately-waiting agent from the nudge/prod passes (P4d):
+    /// an agent that asked and is holding on `receive --wait` must not be
+    /// pane-injected. Read on the read-write tick path only — no projection.
+    pub fn agent_has_open_question(&self, agent_id: &str) -> Result<bool> {
+        let n: i64 = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages \
+             WHERE from_agent = ?1 AND answered_at IS NULL AND kind = ?2)",
+            params![agent_id, KIND_QUESTION],
+            |row| row.get(0),
+        )?;
+        Ok(n == 1)
+    }
+
     /// One message by row id, or `None` when there is no such row.
     ///
     /// Deliberately NOT kind-scoped or recipient-scoped: `drover reply` has to
@@ -3060,6 +3076,35 @@ mod store_p4a_tests {
         // A read-only handle over a migrated db reports the column present.
         let ro = Store::open_read_only(&path).unwrap();
         assert_eq!(ro.answer_default_projection(), "answer_default");
+    }
+
+    #[test]
+    fn agent_has_open_question_tracks_unanswered_questions() {
+        let s = open_tmp();
+        s.register_agent_unique(SUPERVISOR_ID, Some("drover"), None, None)
+            .unwrap();
+        s.register_agent_unique("orch", Some("orchestrator"), None, None)
+            .unwrap();
+        assert!(!s.agent_has_open_question("orch").unwrap(), "none yet");
+
+        let id = s
+            .send_message(
+                "orch",
+                SUPERVISOR_ID,
+                "flag or block?",
+                KIND_QUESTION,
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(s.agent_has_open_question("orch").unwrap(), "open question");
+
+        let q = s.get_message(id).unwrap().unwrap();
+        assert!(s.answer_question(&q, "flag").unwrap());
+        assert!(
+            !s.agent_has_open_question("orch").unwrap(),
+            "answered → cleared"
+        );
     }
 }
 
