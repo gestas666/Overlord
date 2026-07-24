@@ -140,6 +140,13 @@ pub struct Store {
     /// GUI-N01) and consumed by `target_role_projection` so a v0.10.0 herd.db
     /// reads the field as NULL rather than failing the whole snapshot.
     tasks_have_target_role: bool,
+    /// Whether the `task_deps` table (P4b-1) existed at open. Always true through
+    /// `Store::open` (the migration creates it); probed in `open_read_only`, which
+    /// never migrates (GUI-N01). A pre-v0.10 herd.db opened by the GUI watcher
+    /// lacks it, so `all_task_deps` short-circuits to empty rather than erroring.
+    /// A property of the OPEN, not the file — the long-lived read-only handle
+    /// keeps its open-time value, exactly like `tasks_have_target_role`.
+    task_deps_table_exists: bool,
 }
 
 /// BEGIN IMMEDIATE transaction guard: takes the write lock up front so
@@ -311,6 +318,7 @@ impl Store {
             messages_have_answered_at: true,
             messages_have_answer_default: true,
             tasks_have_target_role: true,
+            task_deps_table_exists: true,
         })
     }
 
@@ -350,11 +358,15 @@ impl Store {
         let tasks_have_target_role = table_columns(&conn, "tasks")?
             .iter()
             .any(|c| c == "target_role");
+        // Whole-table probe: PRAGMA table_info on a missing table returns zero
+        // rows without erroring, so a non-empty column list means the table exists.
+        let task_deps_table_exists = !table_columns(&conn, "task_deps")?.is_empty();
         Ok(Self {
             conn,
             messages_have_answered_at,
             messages_have_answer_default,
             tasks_have_target_role,
+            task_deps_table_exists,
         })
     }
 
@@ -1569,6 +1581,26 @@ impl Store {
         Ok(ids)
     }
 
+    /// All dependency edges as `(dependent_task_id, prerequisite_task_id)` pairs —
+    /// one bulk read for the GUI dep-render (P4e), replacing N+1 per-task
+    /// `task_deps` calls. Read-only-safe (GUI-N01): a pre-v0.10 db has no
+    /// `task_deps` table, so short-circuit to empty rather than SELECTing from a
+    /// missing table. Ordered for a stable projection/golden fixture.
+    pub fn all_task_deps(&self) -> Result<Vec<(String, String)>> {
+        if !self.task_deps_table_exists {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT task_id, depends_on_id FROM task_deps ORDER BY task_id, depends_on_id",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     /// The task_ids that depend on this task (its dependents / reverse edges).
     pub fn task_dependents(&self, task_id: &str) -> Result<Vec<String>> {
         let mut stmt = self
@@ -2757,6 +2789,34 @@ mod task_dep_tests {
         assert!(
             !unblocked_ids(&s).contains(&b),
             "a cancelled dependent must not get a spurious task_unblocked"
+        );
+    }
+
+    #[test]
+    fn all_task_deps_returns_every_edge_dependent_then_prereq() {
+        let s = dep_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        let b = s
+            .create_task_with_deps("orchestrator", "w2", "b", "b", 1, std::slice::from_ref(&a))
+            .unwrap();
+        // (dependent, prereq)
+        assert_eq!(s.all_task_deps().unwrap(), vec![(b.clone(), a.clone())]);
+    }
+
+    #[test]
+    fn all_task_deps_tolerates_a_read_only_db_with_no_task_deps_table() {
+        let dir = std::env::temp_dir().join(format!("drover-nodeps-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("herd.db");
+        {
+            let s = Store::open(&path).unwrap();
+            // Simulate a pre-v0.10 db: the P4b-1 table never existed.
+            s.conn.execute("DROP TABLE task_deps", []).unwrap();
+        }
+        let ro = Store::open_read_only(&path).unwrap();
+        assert!(
+            ro.all_task_deps().unwrap().is_empty(),
+            "a table-less db must degrade to empty, not error"
         );
     }
 }
