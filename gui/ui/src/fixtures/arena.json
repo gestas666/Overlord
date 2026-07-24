@@ -271,6 +271,7 @@
       ]
     }
   ],
+  "dep_edges": [],
   "dispatch_mode": "auto",
   "dispatch_mode_source": "default",
   "engines": {
