@@ -100,6 +100,13 @@ pub enum AddDepOutcome {
     AlreadyPresent,
 }
 
+/// Result of `remove_task_dep`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoveDepOutcome {
+    Removed,
+    NotPresent,
+}
+
 /// A still-open dispatch gate for the operator's tray (P4c, DSURF-F01): a task
 /// whose `meta[gate:<id>]` is `required` OR `held` (not yet `approved`), paired
 /// with its state — `TaskRecord` carries no gate field, so the state rides
@@ -1675,6 +1682,37 @@ impl Store {
         Ok(outcome)
     }
 
+    /// Remove prerequisite `depends_on_id` from `task_id`. Operator verb; requires
+    /// `task_id` queued (D2 — editing a claimed/terminal task's prereqs is a lie).
+    /// Read INSIDE the `BEGIN IMMEDIATE` guard (`requeue_task`, store.rs:1933) so a
+    /// task claimed concurrently cannot have an edge removed out from under it.
+    pub fn remove_task_dep(&self, task_id: &str, depends_on_id: &str) -> Result<RemoveDepOutcome> {
+        let now = now_ms();
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let task = self.require_task(task_id)?;
+        if task.status != TASK_QUEUED {
+            bail!(
+                "task {task_id} is already {}; prerequisites only affect queued tasks",
+                task.status
+            );
+        }
+        let deleted = self.conn.execute(
+            "DELETE FROM task_deps WHERE task_id = ?1 AND depends_on_id = ?2",
+            params![task_id, depends_on_id],
+        )?;
+        let outcome = if deleted > 0 {
+            self.conn.execute(
+                "INSERT INTO events (ts, kind, agent, task_id, detail) VALUES (?1, 'task_dep_removed', NULL, ?2, ?3)",
+                params![now, task_id, format!("dep on {depends_on_id} removed")],
+            )?;
+            RemoveDepOutcome::Removed
+        } else {
+            RemoveDepOutcome::NotPresent
+        };
+        tx.commit()?;
+        Ok(outcome)
+    }
+
     /// All dependency edges as `(dependent_task_id, prerequisite_task_id)` pairs —
     /// one bulk read for the GUI dep-render (P4e), replacing N+1 per-task
     /// `task_deps` calls. Read-only-safe (GUI-N01): a pre-v0.10 db has no
@@ -3014,6 +3052,66 @@ mod task_dep_tests {
             "must name the whole transitive chain, not just the endpoints: {trans}"
         );
         assert!(s.task_deps(&c).unwrap().is_empty(), "no edge was written");
+    }
+
+    #[test]
+    fn unblock_removes_edge_and_flips_readiness_live() {
+        let s = dep_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        let b = s.create_task("orchestrator", "w2", "b", "b", 1).unwrap();
+        s.add_task_dep(&b, &a).unwrap();
+        assert!(!s.task_ready(&b).unwrap(), "b blocked on a");
+
+        assert_eq!(
+            s.remove_task_dep(&b, &a).unwrap(),
+            RemoveDepOutcome::Removed
+        );
+        assert!(s.task_deps(&b).unwrap().is_empty(), "edge gone");
+        assert!(s.task_ready(&b).unwrap(), "b ready again, live");
+        assert_eq!(event_count(&s, "task_dep_removed"), 1);
+    }
+
+    #[test]
+    fn unblock_absent_edge_is_noop() {
+        let s = dep_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        let b = s.create_task("orchestrator", "w2", "b", "b", 1).unwrap();
+        assert_eq!(
+            s.remove_task_dep(&b, &a).unwrap(),
+            RemoveDepOutcome::NotPresent
+        );
+        assert_eq!(
+            event_count(&s, "task_dep_removed"),
+            0,
+            "no event for a no-op"
+        );
+    }
+
+    #[test]
+    fn unblock_refuses_non_queued_task() {
+        let s = dep_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        let b = s.create_task("orchestrator", "w2", "b", "b", 1).unwrap();
+        s.add_task_dep(&b, &a).unwrap();
+        // `claim_task` enforces the DEP-F04 dependency gate (store.rs:1717-1726):
+        // `b` cannot be claimed while `a` is unsatisfied. Drive `a` to done first —
+        // the (b→a) edge stays in `task_deps`, now satisfied, which is exactly the
+        // state D2 must still refuse to edit.
+        drive_to_done(&s, "w1", &a);
+        s.claim_task("w2", &b).unwrap();
+        assert_eq!(
+            s.task_deps(&b).unwrap(),
+            vec![a.clone()],
+            "edge still there"
+        );
+
+        let err = s.remove_task_dep(&b, &a).unwrap_err().to_string();
+        assert!(err.contains("already claimed"), "must name status: {err}");
+        assert_eq!(
+            s.task_deps(&b).unwrap(),
+            vec![a.clone()],
+            "refusal left the edge"
+        );
     }
 }
 
