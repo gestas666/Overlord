@@ -38,6 +38,9 @@ export const VERB_WORDS: Record<string, string[]> = {
   prompt: ["prompt"], nudge: ["nudge"], respawn: ["respawn"], task_requeue: ["task", "requeue"],
   task_cancel: ["task", "cancel"], leave: ["leave"], up: ["up"], up_fresh: ["up", "--fresh"],
   gate_approve: ["gate", "approve"], gate_hold: ["gate", "hold"], reply: ["reply"], dispatch_mode: ["dispatch", "mode"],
+  // P4f dep-edit verbs: mirrored for the 1:1 ALLOWED invariant. Fired directly via
+  // herdAction() from the ObjectiveBoard, so they intentionally have no ACTIONS entry.
+  task_block: ["task", "block"], task_unblock: ["task", "unblock"],
 };
 
 /** The exact `drover …` string to surface + log (free text quoted). */

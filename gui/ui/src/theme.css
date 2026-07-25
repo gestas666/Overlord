@@ -1589,3 +1589,37 @@ button.es:hover{color:var(--amber)}
 .badge.b-ask   { color: var(--amber, #f59e0b); border-color: rgba(245,158,11,.5); }
 .badge.b-park  { color: var(--red, #f87171); border-color: rgba(248,113,113,.6); background: rgba(248,113,113,.1); }
 .badge.b-ready { color: var(--ok, #4ade80); border-color: rgba(74,222,128,.5); }
+
+/* P4f — post-hoc prereq editing: the selected node's edit rail + pick-mode.
+   The rail is `position:absolute; top:100%` INSIDE the node so it is anchored to
+   it (spec §4d) WITHOUT growing the node box — nodes are absolutely positioned on
+   a fixed 74px row stride (dag.ts ROW_H), so an in-flow rail would be painted
+   over by the next row's node (later in DOM, same z-index:1) and its ✕ / +
+   buttons would be unclickable. `.dag-node.sel` gets a z-index so the rail paints
+   above its neighbours; `width:max-content` escapes the 150px node width. */
+.dag-node.sel { z-index: 6; }
+.dn-edit { position: absolute; top: 100%; left: -1px; margin-top: 4px; z-index: 2;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 5px; width: max-content;
+  min-width: 100%; max-width: 240px; box-sizing: border-box; padding: 5px 7px;
+  border-radius: 8px; background: var(--panel-solid, #0c1220);
+  border: 1px solid var(--line2, rgba(148,163,184,.26)); cursor: default; }
+.dn-prereqs { display: flex; flex-wrap: wrap; gap: 4px; }
+.pchip { display: inline-flex; align-items: center; gap: 3px; font-size: 9.5px; letter-spacing: .03em;
+  padding: 1px 5px; border-radius: 9px; border: 1px solid var(--line2, rgba(148,163,184,.26));
+  color: var(--dim, #94a3b8); }
+.pchip button { background: none; border: none; padding: 0 1px; line-height: 1; cursor: pointer;
+  font-size: 9.5px; color: var(--danger, #f87171); }
+.addprereq { background: none; cursor: pointer; font-family: var(--mono, monospace); font-size: 9.5px;
+  padding: 1px 6px; border-radius: 9px; border: 1px dashed var(--cyan, #22d3ee); color: var(--cyan, #22d3ee); }
+.dn-ro { font-size: 9.5px; color: var(--ghost, #72839a); }
+.ederr { font-size: 9.5px; color: var(--danger, #f87171); width: 100%; }
+/* Must be `.dag-node.inelig` and must come AFTER .dag-node.dim (:1575),
+   .st-done (:1577, opacity .8) and .st-cancel (:1581, opacity .55) — equal
+   specificity, later wins. A bare `.inelig` (0,1,0) loses to all three.
+   `pointer-events` MUST stay `auto`: the node has to remain the browser's
+   hit-test target so its own `if (pickable) …; return;` guard swallows the click.
+   With `pointer-events:none` the click falls THROUGH to `.dag`, whose handler is
+   the empty-canvas exit — silently dropping pick-mode AND the selection, closing
+   the rail the operator was working in. jsdom does no hit-testing, so the vitest
+   suite cannot see that difference; only a real browser can. */
+.dag-node.inelig { opacity: .16; cursor: not-allowed; }

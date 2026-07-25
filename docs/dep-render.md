@@ -32,10 +32,15 @@ several at once (e.g. blocked ×1 **and** awaiting an answer):
 
 ## Acting on the board
 
-The DAG is **read-only visualization**. To act, use the Command Deck's existing trays —
-approve/hold a gate, or answer a question in the clarification tray. On the next snapshot
-the node's badge clears. Clicking a node selects and emphasizes it (and its edges); this
-selection seam is where inline actions may be added in a later slice.
+Clicking a node selects and emphasizes it (and its edges). As of **v0.15.0 (P4f)** that
+selection seam carries real actions: a selected **queued** node opens an edit rail where you
+can drop a prerequisite (`✕`) or add one by clicking a second node — see
+[dep-editing.md](dep-editing.md). A selected non-queued node shows the same rail read-only,
+because a prerequisite can only withhold a task that has not started.
+
+Everything else on the board remains read-only visualization. To clear a gate or answer a
+question, use the Command Deck's existing trays — approve/hold a gate, or reply in the
+clarification tray. On the next snapshot the node's badge clears.
 
 ## Degradation
 

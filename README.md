@@ -429,8 +429,9 @@ screen is hand-authored — the mockup's illustrative values are not reproduced.
 unchanged 25 ms watcher) — the observer never opens a writable/schema-migrating
 DB handle. Deck actions that affect the herd or DB **shell out** to an
 allow-listed set of token-free supervisor verbs (`goal set`/`goal done`, `plan`,
-`create`, `prompt`, `nudge`, `respawn`, `task requeue`/`task cancel`, `leave`,
-`up [--fresh]`) — never `send`/`receive` or `task claim`/`done`/`pass`/`fail` —
+`create`, `prompt`, `nudge`, `respawn`, `task requeue`/`task cancel`,
+`task block`/`task unblock`, `leave`, `up [--fresh]`) — never `send`/`receive`
+or `task claim`/`done`/`pass`/`fail` —
 while team + loadout files are authored through the crate's own in-proc writers
 (`teams::save_team`, `loadout::save`). Worktree isolation and the
 orchestrator-sole-integrator invariant stay intact.

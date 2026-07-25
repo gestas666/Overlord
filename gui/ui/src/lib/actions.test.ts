@@ -21,3 +21,10 @@ describe("reply action", () => {
       .toBe('drover reply 4127 "back-fill sessions"');
   });
 });
+
+describe("p4f dep-edit verbs", () => {
+  it("mirrors the Rust ALLOWED argv prefixes", () => {
+    expect(VERB_WORDS.task_block).toEqual(["task", "block"]);
+    expect(VERB_WORDS.task_unblock).toEqual(["task", "unblock"]);
+  });
+});

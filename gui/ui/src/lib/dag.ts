@@ -72,3 +72,21 @@ export function layoutDag(nodes: TaskNode[], edges: DepEdge[]): DagLayout {
   const height = PAD * 2 + Math.max(1, ...Array.from(rowInLayer.values())) * ROW_H;
   return { positioned, edges: laid, width, height };
 }
+
+/** True iff adding "`dependent` depends on `prereq`" would close a dependency
+ * cycle — i.e. `prereq` already reaches `dependent` by following prerequisite
+ * edges. Mirrors the Rust `dep_cycle_path` guard (the store is authoritative;
+ * this only dims illegal picks in the board's pick-mode). Visited-set bounded. */
+export function wouldCycle(edges: DepEdge[], dependent: string, prereq: string): boolean {
+  const visited = new Set<string>();
+  const stack: string[] = [prereq];
+  while (stack.length > 0) {
+    const id = stack.pop() as string;
+    if (id === dependent) return true;
+    if (visited.has(id)) continue;
+    visited.add(id);
+    // prerequisites of `id` are the tails of edges whose head is `id`.
+    for (const e of edges) if (e.to === id) stack.push(e.from);
+  }
+  return false;
+}

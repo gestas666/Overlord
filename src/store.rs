@@ -93,6 +93,20 @@ pub struct TaskRecord {
     pub target_role: Option<String>,
 }
 
+/// Result of `add_task_dep` — honest about whether a row was actually written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddDepOutcome {
+    Added,
+    AlreadyPresent,
+}
+
+/// Result of `remove_task_dep`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoveDepOutcome {
+    Removed,
+    NotPresent,
+}
+
 /// A still-open dispatch gate for the operator's tray (P4c, DSURF-F01): a task
 /// whose `meta[gate:<id>]` is `required` OR `held` (not yet `approved`), paired
 /// with its state — `TaskRecord` carries no gate field, so the state rides
@@ -1453,8 +1467,11 @@ impl Store {
              WHERE id = ?3 AND status = ?4 AND assigned_to IS NULL
                AND NOT EXISTS (
                     SELECT 1 FROM tasks
-                    WHERE assigned_to = ?1 AND status IN (?4, ?5))",
-            params![agent_id, now, task_id, TASK_QUEUED, TASK_CLAIMED],
+                    WHERE assigned_to = ?1 AND status IN (?4, ?5))
+               AND NOT EXISTS (
+                    SELECT 1 FROM task_deps d JOIN tasks p ON p.id = d.depends_on_id
+                    WHERE d.task_id = ?3 AND p.status != ?6)",
+            params![agent_id, now, task_id, TASK_QUEUED, TASK_CLAIMED, TASK_DONE],
         )?;
         if updated == 0 {
             // Lost the task-side or agent-side guard: write nothing. Dropping
@@ -1581,6 +1598,160 @@ impl Store {
         Ok(ids)
     }
 
+    /// If adding `task_id → depends_on_id` would close a cycle, return the
+    /// offending path — `depends_on_id` back to `task_id` along prerequisite edges
+    /// — so the refusal can NAME it (spec D4); `None` when the edge is safe.
+    /// Breadth-first with a parent map, so the path returned is the SHORTEST one.
+    /// Visited-set bounded, so even a hand-corrupted cyclic `task_deps` still
+    /// terminates (the DEP-N06 pattern, `transitive_dependents_including`).
+    fn dep_cycle_path(&self, task_id: &str, depends_on_id: &str) -> Result<Option<Vec<String>>> {
+        // prereq → the node that discovered it, for path reconstruction.
+        let mut parent: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        let mut visited = std::collections::HashSet::new();
+        let mut queue = std::collections::VecDeque::new();
+        visited.insert(depends_on_id.to_string());
+        queue.push_back(depends_on_id.to_string());
+        while let Some(id) = queue.pop_front() {
+            if id == task_id {
+                // Walk the parent chain back to `depends_on_id`, then flip it: the
+                // path reads forward along prerequisite edges and ENDS at `task_id`,
+                // so prefixing `task_id` yields the closed loop.
+                let mut path = Vec::new();
+                let mut cursor = Some(id);
+                while let Some(node) = cursor {
+                    cursor = parent.get(&node).cloned();
+                    path.push(node);
+                }
+                path.reverse();
+                return Ok(Some(path));
+            }
+            for prereq in self.task_deps(&id)? {
+                if visited.insert(prereq.clone()) {
+                    parent.insert(prereq.clone(), id.clone());
+                    queue.push_back(prereq);
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Add prerequisite `depends_on_id` to `task_id` (A depends on B) post-hoc.
+    /// Operator verb — no agent lease. EVERY rule (existence, self-edge,
+    /// queued-only D2, cancelled-prereq D5, cycle-freedom D4) is checked INSIDE
+    /// the `BEGIN IMMEDIATE` guard — the `create_task_with_deps` and
+    /// `requeue_task` pattern — because post-hoc editing *can* close a cycle: two
+    /// concurrent supervisors validating outside the write lock could each see a
+    /// cycle-free graph and together commit one. A refused edit `bail!`s while
+    /// `tx` is alive, so Drop ROLLBACKs and the store is left byte-for-byte
+    /// unchanged.
+    ///
+    /// What this transaction does **not** do is stop a concurrent CLAIM. `BEGIN
+    /// IMMEDIATE` serialises *writers*, but a claim whose readiness read happened
+    /// **before** this transaction still commits **after** it, so the D2 check
+    /// here cannot see it coming: on this lock alone the claim would land on top
+    /// of the brand-new edge and a blocked task would reach `claimed`. That half
+    /// of the race is closed on the other side — `claim_task` takes its own
+    /// `ImmediateTx` and re-asserts readiness inside its guarded UPDATE, so the
+    /// claim is the one that loses. The two are a pair; neither is sufficient
+    /// alone.
+    pub fn add_task_dep(&self, task_id: &str, depends_on_id: &str) -> Result<AddDepOutcome> {
+        let now = now_ms();
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let task = self.require_task(task_id)?;
+        let prereq = self.require_task(depends_on_id)?;
+        if task_id == depends_on_id {
+            bail!("a task cannot depend on itself ({task_id})");
+        }
+        if task.status != TASK_QUEUED {
+            bail!(
+                "task {task_id} is already {}; prerequisites only affect queued tasks",
+                task.status
+            );
+        }
+        if prereq.status == TASK_CANCELLED {
+            bail!("cannot depend on cancelled task {depends_on_id}");
+        }
+        if let Some(path) = self.dep_cycle_path(task_id, depends_on_id)? {
+            bail!(
+                "that edge would create a dependency cycle: {task_id} → {}",
+                path.join(" → ")
+            );
+        }
+        let inserted = self.conn.execute(
+            "INSERT OR IGNORE INTO task_deps (task_id, depends_on_id) VALUES (?1, ?2)",
+            params![task_id, depends_on_id],
+        )?;
+        let outcome = if inserted > 0 {
+            self.conn.execute(
+                "INSERT INTO events (ts, kind, agent, task_id, detail) VALUES (?1, 'task_blocked', NULL, ?2, ?3)",
+                params![now, task_id, format!("blocked on {depends_on_id}")],
+            )?;
+            // A ROUTED task that drover already dispatched is still `queued` with an
+            // assignee (`dispatch_ready` sets only `assigned_to`), so D2 accepts it —
+            // but `dispatchable_tasks` requires `assigned_to IS NULL`, so once blocked
+            // it leaves the frontier for good and the dispatch-pass reclaim only fires
+            // for a STALE assignee. Return it to the pool in this same transaction so
+            // the tick after the prereq lands re-dispatches it and the live agent's
+            // WIP=1 slot is freed now. Deliberately NOT via `return_to_pool`: that
+            // bumps `dispatch_attempts` and would let repeated operator holds
+            // poison-park the task. Skipped when the edge changed nothing (a D5
+            // already-`done` prereq leaves the task ready) and for PINNED tasks,
+            // whose assignee IS the operator's routing choice.
+            if task.target_role.is_some()
+                && task.assigned_to.is_some()
+                && !self.unsatisfied_deps(task_id)?.is_empty()
+            {
+                let prev = task.assigned_to.as_deref().unwrap_or_default();
+                self.conn.execute(
+                    "UPDATE tasks SET assigned_to = NULL, updated_at = ?1
+                     WHERE id = ?2 AND status = ?3 AND assigned_to = ?4",
+                    params![now, task_id, TASK_QUEUED, prev],
+                )?;
+                self.conn.execute(
+                    "INSERT INTO events (ts, kind, agent, task_id, detail) VALUES (?1, 'dispatch_reclaim', ?2, ?3, ?4)",
+                    params![now, prev, task_id, "operator hold — returned to the pool"],
+                )?;
+            }
+            AddDepOutcome::Added
+        } else {
+            AddDepOutcome::AlreadyPresent
+        };
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    /// Remove prerequisite `depends_on_id` from `task_id`. Operator verb; requires
+    /// `task_id` queued (D2 — editing a claimed/terminal task's prereqs is a lie).
+    /// Read INSIDE the `BEGIN IMMEDIATE` guard (`requeue_task`, store.rs:1933) so a
+    /// task claimed concurrently cannot have an edge removed out from under it.
+    pub fn remove_task_dep(&self, task_id: &str, depends_on_id: &str) -> Result<RemoveDepOutcome> {
+        let now = now_ms();
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let task = self.require_task(task_id)?;
+        if task.status != TASK_QUEUED {
+            bail!(
+                "task {task_id} is already {}; prerequisites only affect queued tasks",
+                task.status
+            );
+        }
+        let deleted = self.conn.execute(
+            "DELETE FROM task_deps WHERE task_id = ?1 AND depends_on_id = ?2",
+            params![task_id, depends_on_id],
+        )?;
+        let outcome = if deleted > 0 {
+            self.conn.execute(
+                "INSERT INTO events (ts, kind, agent, task_id, detail) VALUES (?1, 'task_dep_removed', NULL, ?2, ?3)",
+                params![now, task_id, format!("dep on {depends_on_id} removed")],
+            )?;
+            RemoveDepOutcome::Removed
+        } else {
+            RemoveDepOutcome::NotPresent
+        };
+        tx.commit()?;
+        Ok(outcome)
+    }
+
     /// All dependency edges as `(dependent_task_id, prerequisite_task_id)` pairs —
     /// one bulk read for the GUI dep-render (P4e), replacing N+1 per-task
     /// `task_deps` calls. Read-only-safe (GUI-N01): a pre-v0.10 db has no
@@ -1627,8 +1798,10 @@ impl Store {
     }
 
     /// A task is ready iff every prerequisite is `done`. Readiness is computed, not
-    /// stored (no cache to drift). Monotonic once true: a `done` task is terminal
-    /// (cancel/requeue refuse it), so a ready task stays ready.
+    /// stored (no cache to drift). NOT monotonic: a `done` prereq cannot un-complete
+    /// (cancel/requeue refuse it), but `add_task_dep` (P4f) can add a fresh
+    /// unsatisfied prereq to any queued task — so every readiness check taken
+    /// outside a write lock MUST be re-asserted by the write it guards.
     pub fn task_ready(&self, task_id: &str) -> Result<bool> {
         Ok(self.unsatisfied_deps(task_id)?.is_empty())
     }
@@ -1715,8 +1888,12 @@ impl Store {
             );
         }
         // Dependency gate (DEP-F04): a task cannot start until every prerequisite
-        // is done. Readiness is monotonic-once-true, so this pre-check needs no
-        // extra lock — a prereq cannot un-complete between here and the UPDATE.
+        // is done. Readiness is NOT monotonic as of P4f — `add_task_dep` can give a
+        // queued task a fresh unsatisfied prereq — so the check must be taken under
+        // the write lock and re-asserted by the guarded UPDATE, or a `task block`
+        // committing between the two would let a blocked task reach `claimed`.
+        let now = now_ms();
+        let tx = ImmediateTx::begin(&self.conn)?;
         let blockers = self.unsatisfied_deps(task_id)?;
         if !blockers.is_empty() {
             bail!(
@@ -1724,17 +1901,20 @@ impl Store {
                 blockers.join(", ")
             );
         }
-        let now = now_ms();
-        let updated = self.conn.execute(
+        let updated = tx.execute(
             "UPDATE tasks SET status = ?1, lease_expires_at = ?2, updated_at = ?3
-             WHERE id = ?4 AND status = ?5 AND assigned_to = ?6",
+             WHERE id = ?4 AND status = ?5 AND assigned_to = ?6
+               AND NOT EXISTS (
+                    SELECT 1 FROM task_deps d JOIN tasks p ON p.id = d.depends_on_id
+                    WHERE d.task_id = ?4 AND p.status != ?7)",
             params![
                 TASK_CLAIMED,
                 now + TASK_LEASE_MS,
                 now,
                 task_id,
                 TASK_QUEUED,
-                agent_id
+                agent_id,
+                TASK_DONE
             ],
         )?;
         ensure_updated(updated, task_id)?;
@@ -1744,6 +1924,7 @@ impl Store {
             Some(task_id),
             Some(&task.title),
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -2165,6 +2346,37 @@ impl Store {
             "SELECT COUNT(*) FROM tasks
              WHERE status = 'queued' AND assigned_to IS NOT NULL AND target_role IS NULL",
             [],
+            |row| row.get(0),
+        )?;
+        Ok(n)
+    }
+
+    /// Queued tasks that are actually claimable — the readiness predicate of
+    /// `ready_tasks` as a COUNT (no TaskRecord allocation on the tick path). A
+    /// deliberately-held task is NOT backlog: `claim_task` refuses it and
+    /// `dispatchable_tasks` excludes it, so nobody can act on it.
+    pub fn ready_queued_count(&self) -> Result<i64> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM tasks
+             WHERE status = ?1 AND NOT EXISTS (
+                 SELECT 1 FROM task_deps d JOIN tasks p ON p.id = d.depends_on_id
+                 WHERE d.task_id = tasks.id AND p.status != ?2)",
+            params![TASK_QUEUED, TASK_DONE],
+            |row| row.get(0),
+        )?;
+        Ok(n)
+    }
+
+    /// `pinned_queued_count` restricted to READY tasks — the portion of the pinned
+    /// queue the orchestrator can genuinely move.
+    pub fn pinned_ready_queued_count(&self) -> Result<i64> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM tasks
+             WHERE status = ?1 AND assigned_to IS NOT NULL AND target_role IS NULL
+               AND NOT EXISTS (
+                 SELECT 1 FROM task_deps d JOIN tasks p ON p.id = d.depends_on_id
+                 WHERE d.task_id = tasks.id AND p.status != ?2)",
+            params![TASK_QUEUED, TASK_DONE],
             |row| row.get(0),
         )?;
         Ok(n)
@@ -2818,6 +3030,339 @@ mod task_dep_tests {
             ro.all_task_deps().unwrap().is_empty(),
             "a table-less db must degrade to empty, not error"
         );
+    }
+
+    /// How many events of `kind` the store has logged.
+    fn event_count(s: &Store, kind: &str) -> i64 {
+        s.conn
+            .query_row("SELECT COUNT(*) FROM events WHERE kind = ?1", [kind], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn block_adds_edge_and_flips_readiness_live() {
+        let s = dep_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        let b = s.create_task("orchestrator", "w2", "b", "b", 1).unwrap();
+        assert!(s.task_ready(&b).unwrap(), "b starts ready (no deps)");
+
+        assert_eq!(s.add_task_dep(&b, &a).unwrap(), AddDepOutcome::Added);
+        assert_eq!(s.task_deps(&b).unwrap(), vec![a.clone()]);
+        assert!(!s.task_ready(&b).unwrap(), "b now waits on a");
+
+        drive_to_done(&s, "w1", &a);
+        assert!(s.task_ready(&b).unwrap(), "a done → b ready again, live");
+    }
+
+    #[test]
+    fn block_is_idempotent() {
+        let s = dep_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        let b = s.create_task("orchestrator", "w2", "b", "b", 1).unwrap();
+        assert_eq!(s.add_task_dep(&b, &a).unwrap(), AddDepOutcome::Added);
+        assert_eq!(
+            s.add_task_dep(&b, &a).unwrap(),
+            AddDepOutcome::AlreadyPresent
+        );
+        assert_eq!(s.task_deps(&b).unwrap(), vec![a.clone()], "still one edge");
+        assert_eq!(
+            event_count(&s, "task_blocked"),
+            1,
+            "only the real insert emits an event"
+        );
+    }
+
+    #[test]
+    fn block_refuses_self_missing_and_cancelled_prereq() {
+        let s = dep_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+
+        let self_err = s.add_task_dep(&a, &a).unwrap_err().to_string();
+        assert!(self_err.contains("itself"), "self-edge: {self_err}");
+
+        let missing = s.add_task_dep(&a, "t-nope00").unwrap_err().to_string();
+        assert!(missing.contains("t-nope00"), "missing prereq: {missing}");
+        // BOTH sides (spec §6): pins that `require_task(task_id)` is called at all.
+        let absent = s.add_task_dep("t-nope00", &a).unwrap_err().to_string();
+        assert!(absent.contains("t-nope00"), "missing dependent: {absent}");
+
+        let c = s.create_task("orchestrator", "w2", "c", "b", 1).unwrap();
+        s.cancel_task(&c).unwrap();
+        let refused = s.add_task_dep(&a, &c).unwrap_err().to_string();
+        assert!(refused.contains("cancelled"), "names the reason: {refused}");
+        assert!(s.task_deps(&a).unwrap().is_empty(), "no edge was written");
+    }
+
+    #[test]
+    fn block_refuses_non_queued_task() {
+        let s = dep_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        let b = s.create_task("orchestrator", "w2", "b", "b", 1).unwrap();
+        s.claim_task("w2", &b).unwrap(); // b has no deps yet, so the claim is allowed
+        let err = s.add_task_dep(&b, &a).unwrap_err().to_string();
+        assert!(err.contains("already claimed"), "must name status: {err}");
+        assert!(s.task_deps(&b).unwrap().is_empty(), "no edge was written");
+    }
+
+    #[test]
+    fn block_refuses_direct_and_transitive_cycle() {
+        let s = dep_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        let b = s.create_task("orchestrator", "w2", "b", "b", 1).unwrap();
+        let c = s.create_task("orchestrator", "w1", "c", "b", 1).unwrap();
+        // a depends on b, b depends on c.
+        s.add_task_dep(&a, &b).unwrap();
+        s.add_task_dep(&b, &c).unwrap();
+
+        // direct: b after a would close a → b → a (task_deps(a) already == [b]).
+        let direct = s.add_task_dep(&b, &a).unwrap_err().to_string();
+        assert!(direct.contains("cycle"), "names the cycle: {direct}");
+        // D4: the refusal NAMES the offending path, not just the two endpoints.
+        assert!(
+            direct.contains(&format!("{b} → {a} → {b}")),
+            "must name the closed loop: {direct}"
+        );
+        // transitive: c after a closes a → b → c → a.
+        let trans = s.add_task_dep(&c, &a).unwrap_err().to_string();
+        assert!(trans.contains("cycle"), "names the cycle: {trans}");
+        assert!(
+            trans.contains(&format!("{c} → {a} → {b} → {c}")),
+            "must name the whole transitive chain, not just the endpoints: {trans}"
+        );
+        assert!(s.task_deps(&c).unwrap().is_empty(), "no edge was written");
+    }
+
+    #[test]
+    fn unblock_removes_edge_and_flips_readiness_live() {
+        let s = dep_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        let b = s.create_task("orchestrator", "w2", "b", "b", 1).unwrap();
+        s.add_task_dep(&b, &a).unwrap();
+        assert!(!s.task_ready(&b).unwrap(), "b blocked on a");
+
+        assert_eq!(
+            s.remove_task_dep(&b, &a).unwrap(),
+            RemoveDepOutcome::Removed
+        );
+        assert!(s.task_deps(&b).unwrap().is_empty(), "edge gone");
+        assert!(s.task_ready(&b).unwrap(), "b ready again, live");
+        assert_eq!(event_count(&s, "task_dep_removed"), 1);
+    }
+
+    #[test]
+    fn unblock_absent_edge_is_noop() {
+        let s = dep_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        let b = s.create_task("orchestrator", "w2", "b", "b", 1).unwrap();
+        assert_eq!(
+            s.remove_task_dep(&b, &a).unwrap(),
+            RemoveDepOutcome::NotPresent
+        );
+        assert_eq!(
+            event_count(&s, "task_dep_removed"),
+            0,
+            "no event for a no-op"
+        );
+    }
+
+    #[test]
+    fn unblock_refuses_non_queued_task() {
+        let s = dep_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        let b = s.create_task("orchestrator", "w2", "b", "b", 1).unwrap();
+        s.add_task_dep(&b, &a).unwrap();
+        // `claim_task` enforces the DEP-F04 dependency gate (store.rs:1717-1726):
+        // `b` cannot be claimed while `a` is unsatisfied. Drive `a` to done first —
+        // the (b→a) edge stays in `task_deps`, now satisfied, which is exactly the
+        // state D2 must still refuse to edit.
+        drive_to_done(&s, "w1", &a);
+        s.claim_task("w2", &b).unwrap();
+        assert_eq!(
+            s.task_deps(&b).unwrap(),
+            vec![a.clone()],
+            "edge still there"
+        );
+
+        let err = s.remove_task_dep(&b, &a).unwrap_err().to_string();
+        assert!(err.contains("already claimed"), "must name status: {err}");
+        assert_eq!(
+            s.task_deps(&b).unwrap(),
+            vec![a.clone()],
+            "refusal left the edge"
+        );
+    }
+
+    /// D5's ALLOW half: every non-`cancelled` prereq is legal. A `done` prereq is a
+    /// satisfied-from-birth edge (the task stays ready); `claimed`/`review` are
+    /// normal pending prereqs. Pins the guard as `== TASK_CANCELLED`, not
+    /// `!= TASK_QUEUED` — a one-token over-tightening the rest of the suite misses.
+    #[test]
+    fn block_accepts_done_claimed_and_review_prereqs() {
+        let s = dep_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        let d = s.create_task("orchestrator", "w1", "d", "b", 1).unwrap();
+        drive_to_done(&s, "w1", &d);
+        assert_eq!(s.add_task_dep(&a, &d).unwrap(), AddDepOutcome::Added);
+        assert!(
+            s.task_ready(&a).unwrap(),
+            "a done prereq is satisfied from birth (D5)"
+        );
+
+        let c = s.create_task("orchestrator", "w2", "c", "b", 1).unwrap();
+        s.claim_task("w2", &c).unwrap();
+        assert_eq!(s.add_task_dep(&a, &c).unwrap(), AddDepOutcome::Added);
+        assert!(!s.task_ready(&a).unwrap(), "a claimed prereq is pending");
+
+        let r = s.create_task("orchestrator", "w2", "r", "b", 1).unwrap();
+        s.claim_task("w2", &r).unwrap();
+        s.finish_task("w2", &r, "x").unwrap();
+        assert_eq!(s.get_task(&r).unwrap().unwrap().status, TASK_REVIEW);
+        assert_eq!(s.add_task_dep(&a, &r).unwrap(), AddDepOutcome::Added);
+        // `unsatisfied_deps` is id-ordered, not insertion-ordered.
+        let mut want = vec![c, r];
+        want.sort();
+        assert_eq!(s.task_blockers(&a).unwrap(), want);
+    }
+
+    /// A ROUTED task drover already dispatched is still `queued` + assigned, so D2
+    /// accepts a post-hoc hold — but `dispatchable_tasks` requires `assigned_to IS
+    /// NULL`, so without a pool-return the hold wedges it out of the frontier for
+    /// good (the reclaim pass only fires for a STALE assignee). Blocking must
+    /// re-pool it and free the live agent's WIP=1 slot immediately.
+    #[test]
+    fn block_returns_a_dispatched_pooled_task_to_the_pool() {
+        let s = dep_env();
+        let t = s
+            .create_pooled_task_with_deps("orchestrator", "worker", "leaf", "b", 1, &[])
+            .unwrap();
+        let prereq = s
+            .create_task("orchestrator", "w2", "schema", "b", 1)
+            .unwrap();
+        assert!(s.dispatch_ready(&t, "w1").unwrap(), "dispatch wins");
+        assert_eq!(
+            s.get_task(&t).unwrap().unwrap().assigned_to.as_deref(),
+            Some("w1")
+        );
+
+        assert_eq!(s.add_task_dep(&t, &prereq).unwrap(), AddDepOutcome::Added);
+        let task = s.get_task(&t).unwrap().unwrap();
+        assert_eq!(task.assigned_to, None, "an operator hold re-pools the task");
+        assert_eq!(task.status, TASK_QUEUED);
+        assert_eq!(
+            s.dispatch_attempts(&t).unwrap(),
+            0,
+            "an operator hold is not a poison cycle — attempts must not bump"
+        );
+        assert!(
+            s.idle_agents(60_000).unwrap().iter().any(|a| a.id == "w1"),
+            "the assignee's WIP=1 slot is freed on the spot"
+        );
+        assert!(
+            s.dispatchable_tasks().unwrap().is_empty(),
+            "still blocked, so not yet dispatchable"
+        );
+
+        drive_to_done(&s, "w2", &prereq);
+        assert!(
+            s.dispatchable_tasks().unwrap().iter().any(|x| x.id == t),
+            "back in the frontier the tick after the prereq lands"
+        );
+    }
+
+    /// The pool-return is narrow: a PINNED task's assignee is the operator's own
+    /// routing choice, and a D5 already-`done` prereq changes nothing.
+    #[test]
+    fn block_leaves_a_pinned_assignee_and_a_satisfied_edge_alone() {
+        let s = dep_env();
+        let pinned = s
+            .create_task("orchestrator", "w1", "pinned", "b", 1)
+            .unwrap();
+        let prereq = s
+            .create_task("orchestrator", "orchestrator", "schema", "b", 1)
+            .unwrap();
+        assert_eq!(
+            s.add_task_dep(&pinned, &prereq).unwrap(),
+            AddDepOutcome::Added
+        );
+        assert_eq!(
+            s.get_task(&pinned).unwrap().unwrap().assigned_to.as_deref(),
+            Some("w1"),
+            "a pinned assignee survives a hold"
+        );
+
+        let routed = s
+            .create_pooled_task_with_deps("orchestrator", "worker", "leaf", "b", 1, &[])
+            .unwrap();
+        let satisfied = s
+            .create_task("orchestrator", "w2", "landed", "b", 1)
+            .unwrap();
+        drive_to_done(&s, "w2", &satisfied);
+        assert!(s.dispatch_ready(&routed, "w2").unwrap());
+        assert_eq!(
+            s.add_task_dep(&routed, &satisfied).unwrap(),
+            AddDepOutcome::Added
+        );
+        assert_eq!(
+            s.get_task(&routed).unwrap().unwrap().assigned_to.as_deref(),
+            Some("w2"),
+            "a satisfied-from-birth edge leaves the live dispatch intact"
+        );
+    }
+
+    /// A `task block` racing a `task claim` must never produce a `claimed` task
+    /// carrying an unsatisfied prereq — the state D2 declares impossible and that
+    /// no operator verb can undo (`unblock` refuses a non-queued task). Two
+    /// connections = two processes; barrier-synchronised. Cannot flake once the
+    /// readiness check is taken under the write lock: the assertion is an
+    /// invariant, so a green run is a real green.
+    #[test]
+    fn block_racing_a_claim_never_lands_claimed_and_blocked() {
+        let dir = std::env::temp_dir().join(format!("drover-race-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("herd.db");
+        let s = Store::open(&db).unwrap();
+        for (id, role) in [("orchestrator", "orchestrator"), ("w1", "worker")] {
+            s.register_agent_unique(id, Some(role), None, None).unwrap();
+        }
+        let mut ids = Vec::new();
+        for i in 0..40 {
+            let t = s
+                .create_task("orchestrator", "w1", &format!("t{i}"), "b", 1)
+                .unwrap();
+            let p = s
+                .create_task("orchestrator", "orchestrator", &format!("p{i}"), "b", 1)
+                .unwrap();
+            ids.push((t, p));
+        }
+        for (t, p) in &ids {
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let (b1, b2) = (barrier.clone(), barrier);
+            let (db1, db2) = (db.clone(), db.clone());
+            let (t1, p1) = (t.clone(), p.clone());
+            let t2 = t.clone();
+            let claimer = std::thread::spawn(move || {
+                let s = Store::open(&db1).unwrap();
+                b1.wait();
+                let _ = s.claim_task("w1", &t1);
+            });
+            let blocker = std::thread::spawn(move || {
+                let s = Store::open(&db2).unwrap();
+                b2.wait();
+                let _ = s.add_task_dep(&t2, &p1);
+            });
+            claimer.join().unwrap();
+            blocker.join().unwrap();
+            let task = s.get_task(t).unwrap().unwrap();
+            if task.status == TASK_CLAIMED {
+                assert!(
+                    s.task_blockers(t).unwrap().is_empty(),
+                    "task {t} is CLAIMED while blocked on {:?} — D2 says this is impossible",
+                    s.task_blockers(t).unwrap()
+                );
+            }
+        }
     }
 }
 
@@ -3505,6 +4050,55 @@ mod store_dispatch_ready_tests {
             s.register_agent_unique(id, Some(role), None, None).unwrap();
         }
         s
+    }
+
+    /// P4f made readiness NON-monotonic, so the frontier read (`dispatchable_tasks`,
+    /// taken with no lock one loop earlier in `dispatch_pass`) can be stale by the
+    /// time the CAS runs. The guarded UPDATE must re-assert readiness itself, or a
+    /// task the operator just held gets an assignee, an assign message and a
+    /// `task_dispatch` chronicle line it never earned.
+    #[test]
+    fn dispatch_ready_refuses_a_task_blocked_after_the_frontier_read() {
+        let s = dispatch_env();
+        let t = s
+            .create_pooled_task_with_deps("orchestrator", "worker", "leaf", "b", 1, &[])
+            .unwrap();
+        let prereq = s
+            .create_task("orchestrator", "w2", "schema", "b", 1)
+            .unwrap();
+        let frontier = s.dispatchable_tasks().unwrap();
+        assert!(
+            frontier.iter().any(|x| x.id == t),
+            "ready ⇒ in the frontier"
+        );
+
+        // The operator holds it between the frontier read and the CAS.
+        assert_eq!(s.add_task_dep(&t, &prereq).unwrap(), AddDepOutcome::Added);
+
+        assert!(
+            !s.dispatch_ready(&t, "w1").unwrap(),
+            "the CAS must lose: the task is no longer ready"
+        );
+        let task = s.get_task(&t).unwrap().unwrap();
+        assert_eq!(task.assigned_to, None, "no phantom assignment");
+        assert_eq!(
+            s.recent_messages(100)
+                .unwrap()
+                .iter()
+                .filter(|m| m.kind == KIND_TASK_ASSIGNED && m.task_id.as_deref() == Some(t.as_str()))
+                .count(),
+            0,
+            "no phantom assign message"
+        );
+        assert_eq!(
+            s.recent_events(100)
+                .unwrap()
+                .iter()
+                .filter(|e| e.kind == "task_dispatch" && e.task_id.as_deref() == Some(t.as_str()))
+                .count(),
+            0,
+            "no false task_dispatch chronicle entry"
+        );
     }
 
     /// DISP-F05: a win sets `assigned_to`, emits exactly one KIND_TASK_ASSIGNED

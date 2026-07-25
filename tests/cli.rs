@@ -2758,8 +2758,8 @@ fn join_warns_but_succeeds_when_the_backlog_is_unreadable() {
 fn version_and_dependency_surface_pinned() {
     assert_eq!(
         env!("CARGO_PKG_VERSION"),
-        "0.14.0",
-        "P4e ships as v0.14.0 (DSURF-N01) — bump [package] version in Cargo.toml"
+        "0.15.0",
+        "P4f ships as v0.15.0 — bump [package] version in Cargo.toml"
     );
 
     let gui_manifest = include_str!("../gui/src-tauri/Cargo.toml");
@@ -2769,7 +2769,7 @@ fn version_and_dependency_surface_pinned() {
         .expect("gui/src-tauri/Cargo.toml declares a [package] version");
     assert_eq!(
         gui_version.trim().trim_matches('"'),
-        "0.14.0",
+        "0.15.0",
         "drover-gui moves with drover (it depends on drover by path) — \
          bump [package] version in gui/src-tauri/Cargo.toml"
     );
@@ -2996,6 +2996,347 @@ fn task_cancel_cascade_message_names_dependents_not_root_dep_f07_c() {
         .assert()
         .success()
         .stdout(predicate::str::contains("Nothing to cancel"));
+}
+
+#[test]
+fn task_block_and_unblock_edit_prereqs() {
+    // No git repo and no `drover up`: `task block/unblock/show/ready/claim` need
+    // only a drover workspace plus the agents named in `task create`
+    // (`require_active_agent`, store.rs:1375-1376; `check_session`, main.rs:3033).
+    // Same shape as `full_task_lifecycle_pass` (tests/cli.rs:167).
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    init_workspace(d);
+    join(d, "orchestrator", "orchestrator");
+    join(d, "w1", "worker");
+
+    let a = create_task(d, "orchestrator", "w1", "alpha");
+    let b = create_task(d, "orchestrator", "w1", "bravo");
+    let c = create_task(d, "orchestrator", "w1", "charlie");
+
+    // --- success lines (spec §6) ---
+    drover(d)
+        .args(["task", "block", &a, "--after", &b])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!("Blocked {a} on {b}")));
+
+    // Live readiness with zero engine change: the new edge drops `a` out of the
+    // claimable frontier on the very next read (`ready_tasks` is SQL NOT EXISTS).
+    drover(d)
+        .args(["task", "ready"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(a.as_str()).not())
+        .stdout(predicate::str::contains(b.as_str()));
+
+    // Re-adding the same edge is honest and still exit 0 (D6).
+    drover(d)
+        .args(["task", "block", &a, "--after", &b])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "{a} already blocked on {b}"
+        )));
+
+    // `task show` renders the post-hoc edge as a real, unsatisfied prereq.
+    drover(d)
+        .args(["task", "show", &a])
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains(format!("after: {b}"))
+                .and(predicate::str::contains("blocked")),
+        );
+
+    drover(d)
+        .args(["task", "unblock", &a, "--after", &b])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!("Unblocked {a} from {b}")));
+    drover(d)
+        .args(["task", "ready"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(a.as_str()));
+    // Removing an absent edge is a no-op, not an error (D6).
+    drover(d)
+        .args(["task", "unblock", &a, "--after", &b])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "{a} was not blocked on {b}"
+        )));
+
+    // multi-prereq in ONE comma-delimited `--after` (spec §6): a line per edge.
+    // This is the only assertion in the repo that exercises `value_delimiter`.
+    drover(d)
+        .args(["task", "block", &a, "--after", &format!("{b},{c}")])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!("Blocked {a} on {b}")))
+        .stdout(predicate::str::contains(format!("Blocked {a} on {c}")));
+
+    // --- every refusal: message on stderr + non-zero exit (spec §6) ---
+    // cycle (D4): a depends on b, so b-after-a would close a → b → a.
+    drover(d)
+        .args(["task", "block", &b, "--after", &a])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("cycle"));
+    drover(d)
+        .args(["task", "block", &a, "--after", &a])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("itself"));
+    drover(d)
+        .args(["task", "block", &a, "--after", "t-nope00"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("t-nope00"));
+    // empty `--after` on BOTH verbs (guards a silent exit-0 no-op).
+    drover(d)
+        .args(["task", "block", &a])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("at least one prerequisite"));
+    drover(d)
+        .args(["task", "unblock", &a])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("at least one prerequisite"));
+
+    // A BLANK `--after` segment is refused by name, before the store is touched:
+    // `value_delimiter = ','` turns `--after ""` and a trailing comma into empty
+    // ids, which used to reach `require_task` and come back as the invisible
+    // `task  does not exist`. BOTH verbs, both shapes.
+    for verb in ["block", "unblock"] {
+        drover(d)
+            .args(["task", verb, &a, "--after", ""])
+            .assert()
+            .failure()
+            .stderr(
+                predicate::str::contains("--after").and(predicate::str::contains("blank task id")),
+            );
+        drover(d)
+            .args(["task", verb, &a, "--after", &format!("{b},")])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("blank task id"));
+    }
+    // The blank check runs BEFORE any store write, so the `unblock --after "{b},"`
+    // refusal above did NOT strip the `b` edge on its way to the bad segment —
+    // both prereqs from the multi-prereq block are still there.
+    drover(d)
+        .args(["task", "show", &a])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(b.as_str()))
+        .stdout(predicate::str::contains(c.as_str()))
+        .stdout(predicate::str::contains("blocked on"));
+
+    // cancelled prereq refused (D5). `delta` has no dependents, so `task cancel`
+    // cannot cascade into a/b/c (`cancel_task` cascades, store.rs:2079).
+    let f = create_task(d, "orchestrator", "w1", "delta");
+    drover(d).args(["task", "cancel", &f]).assert().success();
+    drover(d)
+        .args(["task", "block", &a, "--after", &f])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("cannot depend on cancelled task"));
+
+    // non-queued refused (D2) — BOTH verbs, on a freshly claimed task.
+    let e = create_task(d, "orchestrator", "w1", "echo");
+    drover(d)
+        .args(["task", "claim", "w1", &e])
+        .assert()
+        .success();
+    drover(d)
+        .args(["task", "block", &e, "--after", &b])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "prerequisites only affect queued tasks",
+        ));
+    drover(d)
+        .args(["task", "unblock", &e, "--after", &b])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "prerequisites only affect queued tasks",
+        ));
+
+    // Both edits are chronicled under their own kinds (`tail` prints raw kinds).
+    drover(d)
+        .args(["tail", "--limit", "50"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("task_blocked"))
+        .stdout(predicate::str::contains("task_dep_removed"));
+}
+
+#[test]
+fn task_block_names_applied_and_unattempted_ids_on_a_mid_list_failure() {
+    // `--after` is per-edge and deliberately NON-atomic (spec §4b), unlike
+    // `task create --after`, which validates the whole list under one write lock.
+    // So a mid-list refusal KEEPS the earlier edges and never even attempts the
+    // later ids — and the operator used to be told about neither half. The
+    // refusal must name both, keep the per-edge success lines verbatim, and still
+    // exit non-zero carrying the store's own error. Same setup shape as
+    // `task_block_and_unblock_edit_prereqs`.
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    init_workspace(d);
+    join(d, "orchestrator", "orchestrator");
+    join(d, "w1", "worker");
+
+    let a = create_task(d, "orchestrator", "w1", "alpha");
+    let b = create_task(d, "orchestrator", "w1", "bravo");
+    let c = create_task(d, "orchestrator", "w1", "charlie");
+
+    // b commits · t-nope00 refuses · c is never attempted.
+    drover(d)
+        .args(["task", "block", &a, "--after", &format!("{b},t-nope00,{c}")])
+        .assert()
+        .failure()
+        // the store's original error is still what drives the non-zero exit
+        .stderr(predicate::str::contains("t-nope00"))
+        .stderr(predicate::str::contains(format!(
+            "already applied before t-nope00 failed (and kept): {b}"
+        )))
+        .stderr(predicate::str::contains(format!(
+            "never attempted because t-nope00 failed: {c}"
+        )))
+        // the per-edge success line for the committed edge is unchanged
+        .stdout(predicate::str::contains(format!("Blocked {a} on {b}")));
+
+    // The accounting is TRUE, not decorative: b really is a prereq now and c is
+    // really absent.
+    drover(d)
+        .args(["task", "show", &a])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!("after: {b}")))
+        .stdout(predicate::str::contains(c.as_str()).not());
+
+    // Failure on the LAST id: say so, rather than leaving the operator to wonder
+    // whether something was skipped.
+    drover(d)
+        .args(["task", "block", &a, "--after", &format!("{c},t-nope00")])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(format!(
+            "already applied before t-nope00 failed (and kept): {c}"
+        )))
+        .stderr(predicate::str::contains(
+            "was the last id — nothing was skipped",
+        ));
+
+    // Failure on the FIRST of several: nothing was applied, the rest was skipped.
+    drover(d)
+        .args(["task", "block", &a, "--after", &format!("t-nope00,{b}")])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "nothing was applied before t-nope00 failed",
+        ))
+        .stderr(predicate::str::contains(format!(
+            "never attempted because t-nope00 failed: {b}"
+        )));
+
+    // A single-id `--after` cannot be partial, so it stays as terse as it was —
+    // the refusal alone says everything.
+    drover(d)
+        .args(["task", "block", &a, "--after", "t-nope00"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("t-nope00"))
+        .stderr(predicate::str::contains("note:").not());
+
+    // `unblock` shares the same reporting helper. Its only reachable mid-list
+    // failure is a concurrent claim flipping the task out of `queued` (D2)
+    // BETWEEN two edges — `remove_task_dep` never validates the prereq id, so a
+    // bogus one is a no-op `NotPresent` at exit 0. That race cannot be staged
+    // deterministically from the CLI, so what is pinned here is the no-op
+    // half: nothing is reported when nothing was skipped.
+    drover(d)
+        .args(["task", "unblock", &a, "--after", &format!("{b},t-nope00")])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!("Unblocked {a} from {b}")))
+        .stdout(predicate::str::contains(format!(
+            "{a} was not blocked on t-nope00"
+        )))
+        .stderr(predicate::str::contains("note:").not());
+}
+
+#[test]
+fn task_block_notes_an_existing_assignee_once() {
+    // Review minor 9: the board renders the owner chip 27 lines above the edit
+    // rail, but a CLI operator saw nothing — and an assignee that already
+    // consumed its assign message gets no stand-down from a hold. One `note:`
+    // line after the loop. Deliberately NOT a message to the assignee:
+    // `send_message` calls `require_active_agent`, which would make `task block`
+    // hard-fail and roll the edge back whenever the assignee has gone inactive.
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    init_workspace(d);
+    join(d, "orchestrator", "orchestrator");
+    join(d, "w1", "worker");
+
+    let prereq = create_task(d, "orchestrator", "w1", "schema");
+    let pinned = create_task(d, "orchestrator", "w1", "held");
+
+    drover(d)
+        .args(["task", "block", &pinned, "--after", &prereq])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "Blocked {pinned} on {prereq}"
+        )))
+        .stdout(predicate::str::contains(format!(
+            "note: {pinned} is assigned to w1"
+        )));
+
+    // `unblock` carries no note — removing a prereq cannot leave a worker
+    // pointed at forbidden work.
+    drover(d)
+        .args(["task", "unblock", &pinned, "--after", &prereq])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("note:").not());
+
+    // The note DISCRIMINATES: a pooled task has no assignee yet, so there is
+    // nobody to name and no note is printed.
+    let out = drover(d)
+        .args([
+            "task",
+            "create",
+            "orchestrator",
+            "--role",
+            "coder",
+            "--title",
+            "pooled",
+            "--body",
+            "body",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let pooled = stdout
+        .split_whitespace()
+        .find(|w| w.starts_with("t-"))
+        .expect("pooled task id in output")
+        .to_string();
+    drover(d)
+        .args(["task", "block", &pooled, "--after", &prereq])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "Blocked {pooled} on {prereq}"
+        )))
+        .stdout(predicate::str::contains("note:").not());
 }
 
 #[test]

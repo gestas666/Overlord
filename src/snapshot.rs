@@ -178,6 +178,8 @@ pub fn event_label(kind: &str) -> (&'static str, &'static str) {
         "question_asked" => ("QUESTION", "v-amber"),
         "question_answered" => ("ANSWERED", "v-green"),
         "task_unblocked" => ("UNBLOCKED", "v-green"),
+        "task_blocked" => ("BLOCKED", "v-amber"),
+        "task_dep_removed" => ("EDGE −", "v-cyan"),
         _ => ("PULSE", "v-dim"),
     }
 }
@@ -396,5 +398,14 @@ mod tests {
     #[test]
     fn task_unblocked_gets_a_chronicle_label_not_pulse() {
         assert_eq!(event_label("task_unblocked"), ("UNBLOCKED", "v-green"));
+    }
+
+    #[test]
+    fn task_block_edits_get_distinct_chronicle_labels() {
+        assert_eq!(event_label("task_blocked"), ("BLOCKED", "v-amber"));
+        assert_eq!(event_label("task_dep_removed"), ("EDGE −", "v-cyan"));
+        // Never the PULSE fallback (would read as noise, not an operator edit).
+        assert_ne!(event_label("task_blocked").1, "v-dim");
+        assert_ne!(event_label("task_dep_removed").1, "v-dim");
     }
 }
