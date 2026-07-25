@@ -93,6 +93,13 @@ pub struct TaskRecord {
     pub target_role: Option<String>,
 }
 
+/// Result of `add_task_dep` — honest about whether a row was actually written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddDepOutcome {
+    Added,
+    AlreadyPresent,
+}
+
 /// A still-open dispatch gate for the operator's tray (P4c, DSURF-F01): a task
 /// whose `meta[gate:<id>]` is `required` OR `held` (not yet `approved`), paired
 /// with its state — `TaskRecord` carries no gate field, so the state rides
@@ -1581,6 +1588,93 @@ impl Store {
         Ok(ids)
     }
 
+    /// If adding `task_id → depends_on_id` would close a cycle, return the
+    /// offending path — `depends_on_id` back to `task_id` along prerequisite edges
+    /// — so the refusal can NAME it (spec D4); `None` when the edge is safe.
+    /// Breadth-first with a parent map, so the path returned is the SHORTEST one.
+    /// Visited-set bounded, so even a hand-corrupted cyclic `task_deps` still
+    /// terminates (the DEP-N06 pattern, `transitive_dependents_including`).
+    fn dep_cycle_path(&self, task_id: &str, depends_on_id: &str) -> Result<Option<Vec<String>>> {
+        // prereq → the node that discovered it, for path reconstruction.
+        let mut parent: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        let mut visited = std::collections::HashSet::new();
+        let mut queue = std::collections::VecDeque::new();
+        visited.insert(depends_on_id.to_string());
+        queue.push_back(depends_on_id.to_string());
+        while let Some(id) = queue.pop_front() {
+            if id == task_id {
+                // Walk the parent chain back to `depends_on_id`, then flip it: the
+                // path reads forward along prerequisite edges and ENDS at `task_id`,
+                // so prefixing `task_id` yields the closed loop.
+                let mut path = Vec::new();
+                let mut cursor = Some(id);
+                while let Some(node) = cursor {
+                    cursor = parent.get(&node).cloned();
+                    path.push(node);
+                }
+                path.reverse();
+                return Ok(Some(path));
+            }
+            for prereq in self.task_deps(&id)? {
+                if visited.insert(prereq.clone()) {
+                    parent.insert(prereq.clone(), id.clone());
+                    queue.push_back(prereq);
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Add prerequisite `depends_on_id` to `task_id` (A depends on B) post-hoc.
+    /// Operator verb — no agent lease. EVERY rule (existence, self-edge,
+    /// queued-only D2, cancelled-prereq D5, cycle-freedom D4) is checked INSIDE
+    /// the `BEGIN IMMEDIATE` guard — the `create_task_with_deps` and
+    /// `requeue_task` pattern — because post-hoc editing *can* close a cycle: two
+    /// concurrent supervisors validating outside the write lock could each see a
+    /// cycle-free graph and together commit one, and a task can be claimed between
+    /// a D2 check and the write. A refused edit `bail!`s while `tx` is alive, so
+    /// Drop ROLLBACKs and the store is left byte-for-byte unchanged.
+    pub fn add_task_dep(&self, task_id: &str, depends_on_id: &str) -> Result<AddDepOutcome> {
+        let now = now_ms();
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let task = self.require_task(task_id)?;
+        let prereq = self.require_task(depends_on_id)?;
+        if task_id == depends_on_id {
+            bail!("a task cannot depend on itself ({task_id})");
+        }
+        if task.status != TASK_QUEUED {
+            bail!(
+                "task {task_id} is already {}; prerequisites only affect queued tasks",
+                task.status
+            );
+        }
+        if prereq.status == TASK_CANCELLED {
+            bail!("cannot depend on cancelled task {depends_on_id}");
+        }
+        if let Some(path) = self.dep_cycle_path(task_id, depends_on_id)? {
+            bail!(
+                "that edge would create a dependency cycle: {task_id} → {}",
+                path.join(" → ")
+            );
+        }
+        let inserted = self.conn.execute(
+            "INSERT OR IGNORE INTO task_deps (task_id, depends_on_id) VALUES (?1, ?2)",
+            params![task_id, depends_on_id],
+        )?;
+        let outcome = if inserted > 0 {
+            self.conn.execute(
+                "INSERT INTO events (ts, kind, agent, task_id, detail) VALUES (?1, 'task_blocked', NULL, ?2, ?3)",
+                params![now, task_id, format!("blocked on {depends_on_id}")],
+            )?;
+            AddDepOutcome::Added
+        } else {
+            AddDepOutcome::AlreadyPresent
+        };
+        tx.commit()?;
+        Ok(outcome)
+    }
+
     /// All dependency edges as `(dependent_task_id, prerequisite_task_id)` pairs —
     /// one bulk read for the GUI dep-render (P4e), replacing N+1 per-task
     /// `task_deps` calls. Read-only-safe (GUI-N01): a pre-v0.10 db has no
@@ -2818,6 +2912,108 @@ mod task_dep_tests {
             ro.all_task_deps().unwrap().is_empty(),
             "a table-less db must degrade to empty, not error"
         );
+    }
+
+    /// How many events of `kind` the store has logged.
+    fn event_count(s: &Store, kind: &str) -> i64 {
+        s.conn
+            .query_row("SELECT COUNT(*) FROM events WHERE kind = ?1", [kind], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn block_adds_edge_and_flips_readiness_live() {
+        let s = dep_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        let b = s.create_task("orchestrator", "w2", "b", "b", 1).unwrap();
+        assert!(s.task_ready(&b).unwrap(), "b starts ready (no deps)");
+
+        assert_eq!(s.add_task_dep(&b, &a).unwrap(), AddDepOutcome::Added);
+        assert_eq!(s.task_deps(&b).unwrap(), vec![a.clone()]);
+        assert!(!s.task_ready(&b).unwrap(), "b now waits on a");
+
+        drive_to_done(&s, "w1", &a);
+        assert!(s.task_ready(&b).unwrap(), "a done → b ready again, live");
+    }
+
+    #[test]
+    fn block_is_idempotent() {
+        let s = dep_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        let b = s.create_task("orchestrator", "w2", "b", "b", 1).unwrap();
+        assert_eq!(s.add_task_dep(&b, &a).unwrap(), AddDepOutcome::Added);
+        assert_eq!(
+            s.add_task_dep(&b, &a).unwrap(),
+            AddDepOutcome::AlreadyPresent
+        );
+        assert_eq!(s.task_deps(&b).unwrap(), vec![a.clone()], "still one edge");
+        assert_eq!(
+            event_count(&s, "task_blocked"),
+            1,
+            "only the real insert emits an event"
+        );
+    }
+
+    #[test]
+    fn block_refuses_self_missing_and_cancelled_prereq() {
+        let s = dep_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+
+        let self_err = s.add_task_dep(&a, &a).unwrap_err().to_string();
+        assert!(self_err.contains("itself"), "self-edge: {self_err}");
+
+        let missing = s.add_task_dep(&a, "t-nope00").unwrap_err().to_string();
+        assert!(missing.contains("t-nope00"), "missing prereq: {missing}");
+        // BOTH sides (spec §6): pins that `require_task(task_id)` is called at all.
+        let absent = s.add_task_dep("t-nope00", &a).unwrap_err().to_string();
+        assert!(absent.contains("t-nope00"), "missing dependent: {absent}");
+
+        let c = s.create_task("orchestrator", "w2", "c", "b", 1).unwrap();
+        s.cancel_task(&c).unwrap();
+        let refused = s.add_task_dep(&a, &c).unwrap_err().to_string();
+        assert!(refused.contains("cancelled"), "names the reason: {refused}");
+        assert!(s.task_deps(&a).unwrap().is_empty(), "no edge was written");
+    }
+
+    #[test]
+    fn block_refuses_non_queued_task() {
+        let s = dep_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        let b = s.create_task("orchestrator", "w2", "b", "b", 1).unwrap();
+        s.claim_task("w2", &b).unwrap(); // b has no deps yet, so the claim is allowed
+        let err = s.add_task_dep(&b, &a).unwrap_err().to_string();
+        assert!(err.contains("already claimed"), "must name status: {err}");
+        assert!(s.task_deps(&b).unwrap().is_empty(), "no edge was written");
+    }
+
+    #[test]
+    fn block_refuses_direct_and_transitive_cycle() {
+        let s = dep_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        let b = s.create_task("orchestrator", "w2", "b", "b", 1).unwrap();
+        let c = s.create_task("orchestrator", "w1", "c", "b", 1).unwrap();
+        // a depends on b, b depends on c.
+        s.add_task_dep(&a, &b).unwrap();
+        s.add_task_dep(&b, &c).unwrap();
+
+        // direct: b after a would close a → b → a (task_deps(a) already == [b]).
+        let direct = s.add_task_dep(&b, &a).unwrap_err().to_string();
+        assert!(direct.contains("cycle"), "names the cycle: {direct}");
+        // D4: the refusal NAMES the offending path, not just the two endpoints.
+        assert!(
+            direct.contains(&format!("{b} → {a} → {b}")),
+            "must name the closed loop: {direct}"
+        );
+        // transitive: c after a closes a → b → c → a.
+        let trans = s.add_task_dep(&c, &a).unwrap_err().to_string();
+        assert!(trans.contains("cycle"), "names the cycle: {trans}");
+        assert!(
+            trans.contains(&format!("{c} → {a} → {b} → {c}")),
+            "must name the whole transitive chain, not just the endpoints: {trans}"
+        );
+        assert!(s.task_deps(&c).unwrap().is_empty(), "no edge was written");
     }
 }
 
