@@ -350,6 +350,53 @@ mod doctor_tests {
         );
     }
 
+    /// THE HOLDS-CASE THAT MATTERS for check (3): an ACTIVE agent holding a
+    /// live lease on the task it is working is the steady state of every
+    /// working herd. Without this test the `status != "archived"` guard can be
+    /// deleted with the suite still green, and `doctor --herd` would then emit
+    /// `archived agent w1 holds a live lease on ...` — a factually false
+    /// advisory — for every worker with work in flight, on every run.
+    #[test]
+    fn archived_live_lease_ignores_an_active_agent_holding_its_own_lease() {
+        let (s, _path) = doctor_env();
+        let id = s.create_task("orchestrator", "w1", "work", "b", 1).unwrap();
+        s.claim_task("w1", &id).unwrap();
+        // Deliberately NO unregister_agent: w1 stays `active`.
+
+        let checks = herd_checks(&s).unwrap();
+        assert!(
+            find(&checks, "archived-live-lease").violations.is_empty(),
+            "an active agent's own live lease is the normal healthy state"
+        );
+    }
+
+    /// The other half of C4's "a LIVE lease, not merely a held task": once the
+    /// 15-minute lease has expired the reclaim paths can see the task again, so
+    /// the state has self-healed and the advisory must fall silent. Expiry
+    /// cannot be reached in-test by waiting, so the lease is backdated through
+    /// a second connection.
+    #[test]
+    fn archived_live_lease_ignores_an_expired_lease() {
+        let (s, path) = doctor_env();
+        let id = s.create_task("orchestrator", "w1", "work", "b", 1).unwrap();
+        s.claim_task("w1", &id).unwrap();
+        s.unregister_agent("w1").unwrap();
+
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET lease_expires_at = ?1 WHERE id = ?2",
+                rusqlite::params![now_ms() - 1, id],
+            )
+            .unwrap();
+
+        let checks = herd_checks(&s).unwrap();
+        assert!(
+            find(&checks, "archived-live-lease").violations.is_empty(),
+            "an expired lease has already self-healed — nothing to advise"
+        );
+    }
+
     /// An archived agent holding a QUEUED task has `lease_expires_at IS NULL` —
     /// that is the neighbouring orphan advisory's business, not this check's.
     /// This is why (3) is strictly NARROWER than main.rs:3004, not a
