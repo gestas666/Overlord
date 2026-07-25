@@ -45,6 +45,7 @@ pub fn herd_checks(store: &Store) -> Result<Vec<HerdCheck>> {
         check_started_work_ready(store)?,
         check_agent_wip(store)?,
         check_archived_live_lease(store)?,
+        check_routed_wedge(store)?,
     ])
 }
 
@@ -147,6 +148,51 @@ fn check_archived_live_lease(store: &Store) -> Result<HerdCheck> {
         name: "archived-live-lease",
         severity: HerdSeverity::Warn,
         ok: "no archived agent holds a live lease".to_string(),
+        violations,
+    })
+}
+
+/// (4) FAIL — no ROUTED task is simultaneously assigned and blocked.
+///
+/// The exact P4F-I2 wedge (`2ae806f`): `dispatchable_tasks` requires
+/// `assigned_to IS NULL`, so once a dispatched pooled task is blocked it leaves
+/// the frontier for good, and the dispatch-pass reclaim only fires for a STALE
+/// assignee — meanwhile it holds a live agent's WIP slot. Invisible on every
+/// surface drover has.
+///
+/// Scoped `target_role IS NOT NULL` because a **pinned** assigned-and-blocked
+/// task is legal (`store.rs:3285-3293` asserts it) — the assignee IS the
+/// operator's routing choice. Scoped to `queued` because that is what the wedge
+/// *is*: `claimed`/`review` + blocked is check (1)'s FAIL, and `done`/
+/// `cancelled` are terminal and out of the frontier. The two checks together
+/// cover every non-terminal status with no gap and no overlap.
+///
+/// `add_task_dep` already re-pools such a task inside its own write transaction
+/// (`store.rs:1701-1715`); D14 closed the one remaining writer,
+/// `requeue_task --to`. This check is the standing proof that both hold.
+fn check_routed_wedge(store: &Store) -> Result<HerdCheck> {
+    let mut violations = Vec::new();
+    for task in store.list_tasks(None, Some(TASK_QUEUED))? {
+        if task.target_role.is_none() {
+            continue;
+        }
+        let Some(agent) = task.assigned_to.as_deref() else {
+            continue;
+        };
+        let blockers = store.task_blockers(&task.id)?;
+        if !blockers.is_empty() {
+            violations.push(format!(
+                "routed task {} is assigned to {} but blocked on {} — wedged out of the dispatch frontier",
+                task.id,
+                agent,
+                blockers.join(", ")
+            ));
+        }
+    }
+    Ok(HerdCheck {
+        name: "routed-wedge",
+        severity: HerdSeverity::Fail,
+        ok: "no routed task is both assigned and blocked".to_string(),
         violations,
     })
 }
@@ -409,5 +455,119 @@ mod doctor_tests {
 
         let checks = herd_checks(&s).unwrap();
         assert!(find(&checks, "archived-live-lease").violations.is_empty());
+    }
+
+    /// (4) FAIL — the P4F-I2 wedge (fixed in 2ae806f), invisible on every
+    /// surface. A routed task that is queued, assigned AND blocked is excluded
+    /// from `dispatchable_tasks` (which needs `assigned_to IS NULL`) while
+    /// reclaim fires only for a STALE assignee — so it leaves the frontier for
+    /// good and leaks the agent's WIP slot. `add_task_dep` now re-pools such a
+    /// task in the same transaction, so the state is forced with raw SQL.
+    #[test]
+    fn routed_wedge_catches_an_assigned_blocked_routed_task() {
+        let (s, path) = doctor_env();
+        let prereq = s
+            .create_task("orchestrator", "w1", "prereq", "b", 1)
+            .unwrap();
+        let routed = s
+            .create_pooled_task_with_deps(
+                "orchestrator",
+                "worker",
+                "routed",
+                "b",
+                1,
+                std::slice::from_ref(&prereq),
+            )
+            .unwrap();
+
+        // A blocked pooled task is never dispatched, and add_task_dep re-pools an
+        // already-dispatched one — so plant the assignee directly.
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET assigned_to = 'w2' WHERE id = ?1",
+                rusqlite::params![routed],
+            )
+            .unwrap();
+
+        let checks = herd_checks(&s).unwrap();
+        let c = find(&checks, "routed-wedge");
+        assert_eq!(c.severity, HerdSeverity::Fail);
+        assert_eq!(c.violations.len(), 1, "{:?}", c.violations);
+        assert!(
+            c.violations[0].contains(&routed)
+                && c.violations[0].contains("w2")
+                && c.violations[0].contains(&prereq),
+            "names the task, its assignee and its blocker: {}",
+            c.violations[0]
+        );
+    }
+
+    /// A PINNED assigned-and-blocked task is entirely legal — that is the normal
+    /// shape of `task create <agent> --after <id>`, and a shipped store test
+    /// asserts it. A naively-written check that omitted the `target_role`
+    /// scope would fail every ordinary herd.
+    #[test]
+    fn routed_wedge_ignores_a_pinned_assigned_blocked_task() {
+        let (s, _path) = doctor_env();
+        let prereq = s
+            .create_task("orchestrator", "w1", "prereq", "b", 1)
+            .unwrap();
+        s.create_task_with_deps("orchestrator", "w2", "pinned", "b", 1, &[prereq])
+            .unwrap();
+
+        let checks = herd_checks(&s).unwrap();
+        assert!(find(&checks, "routed-wedge").violations.is_empty());
+    }
+
+    /// THE HOLDS-CASE THAT MATTERS: a freshly dispatched pooled task is routed
+    /// AND assigned AND queued — everything (4) looks for except blocked. It is
+    /// the steady state of every working auto-dispatch herd. Without this test,
+    /// dropping the `if !blockers.is_empty()` guard leaves the suite green while
+    /// `doctor --herd` exits non-zero the moment drover dispatches anything.
+    #[test]
+    fn routed_wedge_ignores_a_freshly_dispatched_pooled_task() {
+        let (s, _path) = doctor_env();
+        let id = s
+            .create_pooled_task_with_deps("orchestrator", "worker", "routed", "b", 1, &[])
+            .unwrap();
+        assert!(s.dispatch_ready(&id, "w1").unwrap(), "guarded assign to w1");
+
+        let t = s.get_task(&id).unwrap().unwrap();
+        assert_eq!(t.target_role.as_deref(), Some("worker"), "still routed");
+        assert_eq!(t.assigned_to.as_deref(), Some("w1"), "and assigned");
+        assert_eq!(t.status, TASK_QUEUED, "and still queued");
+
+        let checks = herd_checks(&s).unwrap();
+        assert!(
+            find(&checks, "routed-wedge").violations.is_empty(),
+            "a dispatched pooled task is not a wedge — it is the whole point"
+        );
+    }
+
+    /// D14's payoff: `requeue --to` clears `target_role`, so the one supported
+    /// operator verb that could otherwise produce (4)'s state now produces a
+    /// plain pinned task instead. Without D14 this check could not be a FAIL.
+    #[test]
+    fn routed_wedge_stays_silent_after_a_requeue_to_an_agent() {
+        let (s, _path) = doctor_env();
+        let prereq = s
+            .create_task("orchestrator", "w1", "prereq", "b", 1)
+            .unwrap();
+        let routed = s
+            .create_pooled_task_with_deps("orchestrator", "worker", "routed", "b", 1, &[prereq])
+            .unwrap();
+
+        s.requeue_task(&routed, Some("w2")).unwrap();
+
+        let t = s.get_task(&routed).unwrap().unwrap();
+        assert_eq!(t.target_role, None, "D14: an explicit --to is a pin");
+        assert_eq!(t.assigned_to.as_deref(), Some("w2"));
+
+        let checks = herd_checks(&s).unwrap();
+        assert!(
+            find(&checks, "routed-wedge").violations.is_empty(),
+            "a pinned assigned-and-blocked task is legal"
+        );
     }
 }
