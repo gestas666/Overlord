@@ -7,7 +7,9 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use drover::backlog::{self, Item, Status};
-use drover::store::{MessageRecord, Store, KIND_NUDGE, KIND_TASK_ASSIGNED};
+use drover::store::{
+    AddDepOutcome, MessageRecord, RemoveDepOutcome, Store, KIND_NUDGE, KIND_TASK_ASSIGNED,
+};
 use drover::util::{fmt_ago, fmt_clock, fmt_duration, fmt_rfc3339, now_ms, parse_since_ms};
 use drover::watch;
 
@@ -313,6 +315,20 @@ enum TaskCommand {
     },
     /// Show one task in full
     Show { task_id: String },
+    /// Add prerequisite edge(s) to a queued task (post-hoc `--after`).
+    Block {
+        task_id: String,
+        /// Prerequisite task ids to add — this task waits until each is done.
+        #[arg(long, value_delimiter = ',')]
+        after: Vec<String>,
+    },
+    /// Remove prerequisite edge(s) from a queued task.
+    Unblock {
+        task_id: String,
+        /// Prerequisite task ids to remove.
+        #[arg(long, value_delimiter = ',')]
+        after: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1623,6 +1639,34 @@ fn cmd_task(task: TaskCommand) -> Result<()> {
                 );
                 if !blockers.is_empty() {
                     println!("  blocked on: {}", blockers.join(", "));
+                }
+            }
+            Ok(())
+        }
+        TaskCommand::Block { task_id, after } => {
+            if after.is_empty() {
+                bail!("pass at least one prerequisite: --after <id,...>");
+            }
+            for dep in &after {
+                match store.add_task_dep(&task_id, dep)? {
+                    AddDepOutcome::Added => println!("Blocked {task_id} on {dep}"),
+                    AddDepOutcome::AlreadyPresent => {
+                        println!("{task_id} already blocked on {dep}")
+                    }
+                }
+            }
+            Ok(())
+        }
+        TaskCommand::Unblock { task_id, after } => {
+            if after.is_empty() {
+                bail!("pass at least one prerequisite: --after <id,...>");
+            }
+            for dep in &after {
+                match store.remove_task_dep(&task_id, dep)? {
+                    RemoveDepOutcome::Removed => println!("Unblocked {task_id} from {dep}"),
+                    RemoveDepOutcome::NotPresent => {
+                        println!("{task_id} was not blocked on {dep}")
+                    }
                 }
             }
             Ok(())
