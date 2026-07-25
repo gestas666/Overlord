@@ -90,10 +90,25 @@ fi
 # mid-loop with agent_name_taken. Note `herdr agent list` exits 1 when the
 # server is down (missing socket), which means "no agents", not a failure.
 existing="$(herdr agent list 2>/dev/null || true)"
-# Whole-name match on the first column. An unanchored substring test would
-# refuse to start because of an unrelated agent called `my-worker-1x`, and no
-# flag could override it.
-existing_names=" $(printf '%s\n' "$existing" | awk 'NF {print $1}' | tr '\n' ' ') "
+# `herdr agent list` prints ONE LINE of JSON —
+#   {"id":"cli:agent:list","result":{"agents":[{…,"name":"orchestrator",…}],…}}
+# — so there is no first column to read: `awk '{print $1}'` returns the whole
+# blob and the whole-name `case` below could never match, silently disabling
+# this guard. (Proven: with a live `orchestrator` agent the awk form never
+# fired, `up` then spawned dash + orchestrator + worker-1 before dying on
+# `agent_name_taken` — two live `claude` panes' worth of tokens burned by the
+# check that exists to spend none.) Parse the JSON; python3 is required above.
+# Whole-name match, still: an unanchored substring test would refuse to start
+# because of an unrelated agent called `my-worker-1x`, with no flag to override.
+existing_names=" $(printf '%s' "$existing" | python3 -c '
+import json, sys
+try:
+    doc = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+agents = doc.get("result", {}).get("agents", []) if isinstance(doc, dict) else []
+print(" ".join(a.get("name", "") for a in agents if isinstance(a, dict)))
+' 2>/dev/null || true) "
 for id in $TEAM_IDS dash; do
   case "$existing_names" in
     *" $id "*)
@@ -102,6 +117,11 @@ for id in $TEAM_IDS dash; do
       exit 1 ;;
   esac
 done
+# Deliberately the RAW envelope, not `$existing_names`: this warns that the
+# SERVER is up (spec 4d ①), which is true with zero agents too — pane env still
+# comes from the server's environment. `herdr agent list` exits 1 and prints
+# NOTHING when the socket is missing (verified: rc=1, empty stdout, the error on
+# stderr), so non-empty stdout is exactly "the server answered".
 if [ -n "$existing" ]; then
   echo "   ! herdr server is already up — pane env comes from the SERVER's"
   echo "     environment, not from this shell (host.rs:156-168 passes no --env)."
@@ -197,10 +217,33 @@ fi
 # herdr pane spawn, a real CLI per pane, the /drover inject, wait_ready, join.
 echo ">>    drover up --team live (no --goal) …"
 up_start="$(date +%s)"
-"$DROVER_BIN" up --team live --no-attach
+# `tee`, NOT lib::report_cmd: report_cmd captures into a variable, so the
+# operator watching a 10-minute token-spending run would see NOTHING for its
+# whole duration. But the terminal alone is not evidence — spec 5 OBSERVED wants
+# `up`'s per-agent join times and whether the first inject or the 45s re-inject
+# landed, and spec 1(b) names that inject → slash-command → join chain as the
+# never-witnessed claim this whole run exists to prove. So: both.
+# ${PIPESTATUS[0]} is drover's own status, not tee's; `set +e` around the
+# pipeline because errexit would kill the run before the log reached the report.
+UP_LOG="$WS/.drover/up.log"      # inside .drover/, which `drover init` gitignores
+set +e
+"$DROVER_BIN" up --team live --no-attach 2>&1 | tee "$UP_LOG"
+up_rc=${PIPESTATUS[0]}
+set -e
 up_elapsed=$(( $(date +%s) - up_start ))
-lib::report_section "BEAT 2 — up"
+lib::report_section "BEAT 2 — drover up (exit $up_rc)"
 lib::report_line "\`drover up\` wall clock: ${up_elapsed}s (bounded by 4 x (90s wait_ready + 120s join), sequential)"
+lib::report_line "Per-agent \`✓ <id> joined (role: …) (N ms)\` lines below ARE the join times; N > 45000 means the 45s re-inject is what landed, and a \`spawned but has not joined yet\` line is a \`join_pending\`."
+lib::report_code "$(cat "$UP_LOG" 2>/dev/null || echo 'up.log unavailable')"
+# A failed launch used to die under `set -e` with no ASSERTED table and no
+# verdict — the same silent-abort shape B3 exists to prevent. Report it.
+if [ "$up_rc" -ne 0 ]; then
+  echo "FAIL: \`drover up\` exited $up_rc — there is no herd to prove anything about" >&2
+  lib::report_section "BEAT 2 — HARNESS FAIL"
+  lib::report_line "\`drover up --team live --no-attach\` exited $up_rc after ${up_elapsed}s"
+  lib::dump_forensics
+  exit 1
+fi
 
 # ---------------------------------------------------------------- beat 3 ---
 echo ">> 3. wait for the roster, then seed the DAG"
@@ -417,10 +460,33 @@ lib::report_code "$(sqlite3 -readonly "$db" \
   echo 'unavailable')"
 lib::report_line "(columns: id · status · assignee · task_create ts · task_dispatch ts, 0 = never dispatched)"
 lib::report_line "UC-1 reads on T1/T1b: two \`dispatched\` stamps a few ms apart = ONE pass loaded both workers; ~3000ms apart = two passes."
+# The GAP, not COUNT(DISTINCT ts). `ts` is a per-EVENT millisecond stamp
+# (store.rs:618-619 logs now_ms() per row), never a per-pass identifier, so one
+# dispatch pass that loads both workers routinely writes two stamps 1ms apart
+# and the distinct-count printed 2 — contradicting the raw table directly above
+# it, on the one use case the two extra seeded tasks exist to demonstrate.
+# MIN(ts) per task mirrors the table above, so a re-dispatch cannot skew it.
 lib::report_code "$(sqlite3 -readonly "$db" \
-  "SELECT COUNT(DISTINCT ts) FROM events
-    WHERE kind='task_dispatch' AND task_id IN ('$T1','$T1B');" 2>/dev/null || echo '?')"
-lib::report_line "(distinct dispatch timestamps across T1+T1b — 1 means a single pass filled both)"
+  "WITH d AS (SELECT task_id, MIN(ts) AS ts FROM events
+               WHERE kind='task_dispatch' AND task_id IN ('$T1','$T1B')
+               GROUP BY task_id)
+   SELECT COUNT(*) || ' of 2 dispatched; first-dispatch gap: ' ||
+          COALESCE(CAST(MAX(ts) - MIN(ts) AS TEXT), 'n/a') || ' ms' FROM d;" 2>/dev/null || echo '?')"
+lib::report_line "(gap under a few hundred ms = ONE dispatch pass filled both workers, i.e. UC-1 self-saturation; a gap near the 3000ms herder tick = two passes. Fewer than 2 dispatched makes the question unanswerable — read the table above.)"
+# Spec 5 OBSERVED, two rows that were missing: how many `nudge` events, and
+# whether the orchestrator pooled or compiled anything of its own (D8's separate
+# claim) beyond the four the script seeded.
+lib::report_section "OBSERVED — supervisor prods"
+lib::report_code "$(sqlite3 -readonly "$db" \
+  "SELECT kind, COUNT(*) FROM events WHERE kind LIKE 'nudge%' GROUP BY kind;" 2>/dev/null ||
+  echo 'unavailable')"
+lib::report_line "(empty = the herd was never nudged)"
+lib::report_section "OBSERVED — did the orchestrator pool or compile on its own (D8)"
+lib::report_code "$(sqlite3 -readonly "$db" \
+  "SELECT id, status, COALESCE(target_role,'-'), title FROM tasks
+    WHERE created_by='orchestrator'
+      AND id NOT IN ('$T1','$T1B','$T2','$T3');" 2>/dev/null || echo 'unavailable')"
+lib::report_line "(orchestrator-authored tasks BEYOND the seeded four — empty = it worked the board as given)"
 lib::report_section "C2 doctrine gap"
 lib::report_line "\`task block\`/\`unblock\` appears in ZERO model-facing text — not JOIN_BODY, not any src/roles/*.md. A live orchestrator cannot use v0.15.0's flagship feature. Reported, not fixed (spec §7)."
 
