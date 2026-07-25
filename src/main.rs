@@ -669,9 +669,25 @@ fn main() -> Result<()> {
 // --- command impls ---
 
 fn cmd_init(refresh_roles: bool) -> Result<()> {
-    let workspace = std::env::current_dir()?;
+    // An agent's pane cwd is its worktree, which lives INSIDE the herd's own
+    // `.drover/` (herd.rs:1796-1807). Join doctrine tells every agent to run
+    // `drover init` (setup.rs:46), so a plain `current_dir()` init there would
+    // create a NESTED workspace with its own empty herd.db — and every later
+    // command stops at the nearest `.drover` (lib.rs:33-43), so the agent joins
+    // a database nobody is watching and `up`'s poll times out.
+    //
+    // Narrow on purpose: only a cwd *inside* `<ws>/.drover/` resolves outward.
+    // A plain sibling subdirectory still gets its own workspace, so subproject
+    // herds keep working. (`find_workspace().or_else(current_dir)` would be
+    // wrong: a stray `~/.drover` would then capture every future `init` under
+    // $HOME.)
+    let cwd = std::env::current_dir()?;
+    let workspace = match drover::find_workspace_from(&cwd) {
+        Ok(ws) if cwd.starts_with(ws.join(".drover")) => ws,
+        _ => cwd,
+    };
     drover::init::init_workspace(&workspace, refresh_roles)?;
-    println!("Initialized drover workspace.");
+    println!("Initialized drover workspace at {}.", workspace.display());
     let updated = drover::setup::check_and_update_commands();
     for (name, path) in &updated {
         println!(

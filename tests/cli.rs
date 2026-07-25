@@ -3812,3 +3812,55 @@ fn dispatch_race_child() {
         }
     }
 }
+
+/// D13 / blocker B1: join doctrine orders EVERY agent to run `drover init`, and
+/// a worker's pane cwd is its worktree — which lives inside the herd's own
+/// `.drover/`. A plain `current_dir()` init there creates a nested workspace
+/// with its own empty herd.db, `find_workspace` then stops at the nearest one,
+/// and the agent registers into a database nobody is watching. Both workers
+/// would fail to join and `up` would time out.
+#[test]
+fn init_inside_the_dot_drover_subtree_refreshes_the_enclosing_workspace() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    let ws = std::fs::canonicalize(tmp.path()).unwrap();
+
+    // Exactly the shape `herd.rs:1796-1807` hands a writing agent.
+    let worktree = ws.join(".drover").join("worktrees").join("worker-1");
+    std::fs::create_dir_all(&worktree).unwrap();
+
+    drover(&worktree)
+        .arg("init")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(ws.display().to_string()));
+
+    assert!(
+        !worktree.join(".drover").exists(),
+        "a nested workspace inside .drover/ would split the herd"
+    );
+}
+
+/// D13 is narrowly scoped on purpose: a plain SIBLING subdirectory is not inside
+/// the herd's `.drover/`, so it still gets its own workspace and subproject
+/// herds keep working.
+#[test]
+fn init_in_a_plain_subdirectory_still_creates_its_own_workspace() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    let ws = std::fs::canonicalize(tmp.path()).unwrap();
+
+    let sub = ws.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+
+    drover(&sub)
+        .arg("init")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(sub.display().to_string()));
+
+    assert!(
+        sub.join(".drover").exists(),
+        "a subproject directory still gets its own workspace"
+    );
+}
