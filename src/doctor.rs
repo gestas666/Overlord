@@ -46,6 +46,7 @@ pub fn herd_checks(store: &Store) -> Result<Vec<HerdCheck>> {
         check_agent_wip(store)?,
         check_archived_live_lease(store)?,
         check_routed_wedge(store)?,
+        check_dep_cycles(store)?,
     ])
 }
 
@@ -195,6 +196,111 @@ fn check_routed_wedge(store: &Store) -> Result<HerdCheck> {
         ok: "no routed task is both assigned and blocked".to_string(),
         violations,
     })
+}
+
+/// (5) FAIL — no cycle in `task_deps`.
+///
+/// **Honest caveat: unreachable through the API, so this is an `fsck`-style
+/// corruption detector, not a regression guard.** At task birth cycles were
+/// impossible by construction (edges only ever pointed newer → older); P4f's
+/// post-hoc editing can close one, and `add_task_dep` refuses it inside the
+/// write transaction. This is the standing proof.
+///
+/// C5: no whole-graph detector existed to reuse — `dep_cycle_path` answers a
+/// hypothetical about ONE candidate edge. New iterative three-colour DFS.
+fn check_dep_cycles(store: &Store) -> Result<HerdCheck> {
+    let mut violations = Vec::new();
+    for cycle in find_cycles(&store.all_task_deps()?) {
+        violations.push(format!(
+            "dependency cycle (each task depends on the next): {} → {}",
+            cycle.join(" → "),
+            cycle[0]
+        ));
+    }
+    Ok(HerdCheck {
+        name: "dep-cycles",
+        severity: HerdSeverity::Fail,
+        ok: "no dependency cycles".to_string(),
+        violations,
+    })
+}
+
+/// Every distinct cycle in a `(dependent, prerequisite)` edge list — `.0`
+/// depends on `.1` — each reported ONCE by its canonical rotation, so one cycle
+/// is not reported once per member.
+///
+/// Iterative three-colour DFS with an explicit stack, never recursion: a corrupt
+/// graph could be arbitrarily deep and a stack overflow is not a diagnostic.
+/// White (0) = unvisited, grey (1) = on the current path, black (2) = finished;
+/// an edge into a grey node is a back edge, and the cycle is the tail of the
+/// current path from that node onward.
+fn find_cycles(edges: &[(String, String)]) -> Vec<Vec<String>> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let mut adj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (dependent, prereq) in edges {
+        adj.entry(dependent.as_str())
+            .or_default()
+            .push(prereq.as_str());
+        adj.entry(prereq.as_str()).or_default();
+    }
+
+    let mut color: BTreeMap<&str, u8> = adj.keys().map(|k| (*k, 0u8)).collect();
+    let mut found: BTreeSet<Vec<String>> = BTreeSet::new();
+
+    for root in adj.keys().copied().collect::<Vec<&str>>() {
+        if color[root] != 0 {
+            continue;
+        }
+        color.insert(root, 1);
+        // (node, index of the next child to visit)
+        let mut stack: Vec<(&str, usize)> = vec![(root, 0)];
+        let mut path: Vec<&str> = vec![root];
+        while let Some((node, child_idx)) = stack.pop() {
+            let children = &adj[node];
+            if child_idx >= children.len() {
+                color.insert(node, 2);
+                path.pop();
+                continue;
+            }
+            stack.push((node, child_idx + 1));
+            let next = children[child_idx];
+            match color[next] {
+                0 => {
+                    color.insert(next, 1);
+                    path.push(next);
+                    stack.push((next, 0));
+                }
+                1 => {
+                    if let Some(start) = path.iter().position(|n| *n == next) {
+                        found.insert(canonical_rotation(&path[start..]));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    found.into_iter().collect()
+}
+
+/// The same cycle reached from different entry points must read as ONE cycle:
+/// rotate so the smallest id comes first.
+fn canonical_rotation(cycle: &[&str]) -> Vec<String> {
+    if cycle.is_empty() {
+        return Vec::new();
+    }
+    let mut start = 0;
+    for (i, id) in cycle.iter().enumerate() {
+        if *id < cycle[start] {
+            start = i;
+        }
+    }
+    cycle[start..]
+        .iter()
+        .chain(&cycle[..start])
+        .map(|s| s.to_string())
+        .collect()
 }
 
 #[cfg(test)]
@@ -569,5 +675,90 @@ mod doctor_tests {
             find(&checks, "routed-wedge").violations.is_empty(),
             "a pinned assigned-and-blocked task is legal"
         );
+    }
+
+    #[test]
+    fn dep_cycles_holds_on_an_acyclic_graph() {
+        let (s, _path) = doctor_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        let b = s
+            .create_task_with_deps("orchestrator", "w1", "b", "b", 1, std::slice::from_ref(&a))
+            .unwrap();
+        s.create_task_with_deps("orchestrator", "w2", "c", "b", 1, &[b])
+            .unwrap();
+
+        let checks = herd_checks(&s).unwrap();
+        let c = find(&checks, "dep-cycles");
+        assert_eq!(c.severity, HerdSeverity::Fail);
+        assert!(c.violations.is_empty(), "{:?}", c.violations);
+    }
+
+    /// TWO DISJOINT cycles, each reported exactly ONCE. A DFS that reported a
+    /// cycle per entry point would emit each of these three (and two) times.
+    /// `add_task_dep` refuses cycles, so the edges go in with raw SQL — this is
+    /// an fsck-class corruption detector, not a regression guard.
+    #[test]
+    fn dep_cycles_reports_two_disjoint_cycles_once_each() {
+        let (s, path) = doctor_env();
+        let ids: Vec<String> = ["a", "b", "c", "d", "e"]
+            .iter()
+            .map(|t| s.create_task("orchestrator", "w1", t, "b", 1).unwrap())
+            .collect();
+
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        // a -> b -> c -> a  and  d -> e -> d   (arrow = "depends on")
+        for (dependent, prereq) in [(0, 1), (1, 2), (2, 0), (3, 4), (4, 3)] {
+            raw.execute(
+                "INSERT INTO task_deps (task_id, depends_on_id) VALUES (?1, ?2)",
+                rusqlite::params![ids[dependent], ids[prereq]],
+            )
+            .unwrap();
+        }
+        drop(raw);
+
+        let checks = herd_checks(&s).unwrap();
+        let c = find(&checks, "dep-cycles");
+        assert_eq!(
+            c.violations.len(),
+            2,
+            "one line per cycle, not one per member: {:?}",
+            c.violations
+        );
+        assert!(
+            c.violations
+                .iter()
+                .all(|v| v.contains("depends on the next")),
+            "the message must say which way the arrow points: {:?}",
+            c.violations
+        );
+        let three = c
+            .violations
+            .iter()
+            .find(|v| v.contains(&ids[2]))
+            .expect("the three-cycle is reported");
+        // Rendered as a closed chain: the entry id appears at both ends.
+        assert_eq!(
+            three.matches(" → ").count(),
+            3,
+            "a 3-cycle renders as x → y → z → x: {three}"
+        );
+    }
+
+    /// A self-edge is refused by `add_task_dep`, but a corrupt db can hold one
+    /// and the walk must terminate rather than spin.
+    #[test]
+    fn dep_cycles_handles_a_self_edge() {
+        let (s, path) = doctor_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(
+                "INSERT INTO task_deps (task_id, depends_on_id) VALUES (?1, ?1)",
+                rusqlite::params![a],
+            )
+            .unwrap();
+
+        let checks = herd_checks(&s).unwrap();
+        assert_eq!(find(&checks, "dep-cycles").violations.len(), 1);
     }
 }
