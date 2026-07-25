@@ -538,6 +538,8 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("respawn", &["respawn"]),
     ("task_requeue", &["task", "requeue"]),
     ("task_cancel", &["task", "cancel"]),
+    ("task_block", &["task", "block"]),
+    ("task_unblock", &["task", "unblock"]),
     ("gate_approve", &["gate", "approve"]),
     ("gate_hold", &["gate", "hold"]),
     ("reply", &["reply"]),
@@ -1116,6 +1118,17 @@ mod deck_tests {
     #[test]
     fn allow_list_includes_p4d_reply_verb() {
         assert_eq!(lookup_allowed("reply"), Some(&["reply"][..]));
+    }
+
+    #[test]
+    fn task_block_verbs_map_to_cli() {
+        assert_eq!(lookup_allowed("task_block"), Some(&["task", "block"][..]));
+        assert_eq!(
+            lookup_allowed("task_unblock"),
+            Some(&["task", "unblock"][..])
+        );
+        // the bare stem is NOT a key — only the exact composed keys route (spec §6).
+        assert!(lookup_allowed("task").is_none());
     }
 
     #[test]
