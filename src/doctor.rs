@@ -15,7 +15,8 @@
 
 use anyhow::Result;
 
-use crate::store::{Store, TASK_CLAIMED, TASK_REVIEW};
+use crate::store::{Store, TASK_CLAIMED, TASK_QUEUED, TASK_REVIEW};
+use crate::util::{fmt_rfc3339, now_ms};
 
 /// Severity decides the exit code, not just the printed prefix (§4b).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,7 +41,11 @@ pub struct HerdCheck {
 /// Every herd-state check, in a fixed order. `Ok` even when checks are
 /// violated — only an I/O failure is an `Err`.
 pub fn herd_checks(store: &Store) -> Result<Vec<HerdCheck>> {
-    Ok(vec![check_started_work_ready(store)?])
+    Ok(vec![
+        check_started_work_ready(store)?,
+        check_agent_wip(store)?,
+        check_archived_live_lease(store)?,
+    ])
 }
 
 /// (1) FAIL — no task in `claimed`/`review` has an unsatisfied prerequisite.
@@ -70,6 +75,78 @@ fn check_started_work_ready(store: &Store) -> Result<HerdCheck> {
         name: "started-work-ready",
         severity: HerdSeverity::Fail,
         ok: "no started task has an unsatisfied prerequisite".to_string(),
+        violations,
+    })
+}
+
+/// (2) WARN — no agent holds two open (`queued`|`claimed`) tasks.
+///
+/// C8: WIP=1 binds only the auto-dispatch ACQUISITION path — `dispatch_ready`'s
+/// CAS (`store.rs:1465-1475`) and `idle_agents` (`:957-973`), both documented as
+/// auto-assignment eligibility. `create_task_with_deps`, `claim_task` and
+/// `requeue_task` never inspect the assignee's load, and `orchestrator.md:22`
+/// *instructs* the pinned form. Asserting this would exit non-zero on a
+/// doctrine-sanctioned herd, so it is a health signal, not an invariant.
+/// `review` is excluded on purpose — the two eligibility predicates above count
+/// only `queued`|`claimed`.
+fn check_agent_wip(store: &Store) -> Result<HerdCheck> {
+    let mut violations = Vec::new();
+    for agent in store.list_agents(true)? {
+        let open: Vec<String> = store
+            .list_tasks(Some(&agent.id), None)?
+            .into_iter()
+            .filter(|t| t.status == TASK_QUEUED || t.status == TASK_CLAIMED)
+            .map(|t| t.id)
+            .collect();
+        if open.len() > 1 {
+            violations.push(format!(
+                "agent {} holds {} open tasks (WIP=1 is a dispatch policy, not a rule): {}",
+                agent.id,
+                open.len(),
+                open.join(", ")
+            ));
+        }
+    }
+    Ok(HerdCheck {
+        name: "agent-wip",
+        severity: HerdSeverity::Warn,
+        ok: "no agent holds more than one open task".to_string(),
+        violations,
+    })
+}
+
+/// (3) WARN — no live lease on an archived agent.
+///
+/// C9: produced by the first-class `drover leave` verb (`main.rs:1046-1052` →
+/// `unregister_agent` `store.rs:798-803`), which flips status to `archived`
+/// without requeuing the agent's `claimed` task, and by `Herder::respawn`'s
+/// archive-then-spawn window. Self-heals at lease expiry (15 min,
+/// `store.rs:24`). Richer than the neighbouring orphan advisory — a LIVE lease,
+/// not merely a held task — and strictly narrower than it, not a generalisation
+/// (C4): a `queued`/`review` task on an archived agent has no lease at all.
+fn check_archived_live_lease(store: &Store) -> Result<HerdCheck> {
+    let now = now_ms();
+    let mut violations = Vec::new();
+    for agent in store.list_agents(true)? {
+        if agent.status != "archived" {
+            continue;
+        }
+        for task in store.list_tasks(Some(&agent.id), None)? {
+            match task.lease_expires_at {
+                Some(expires) if expires > now => violations.push(format!(
+                    "archived agent {} holds a live lease on {} — no reclaim until {}",
+                    agent.id,
+                    task.id,
+                    fmt_rfc3339(expires)
+                )),
+                _ => {}
+            }
+        }
+    }
+    Ok(HerdCheck {
+        name: "archived-live-lease",
+        severity: HerdSeverity::Warn,
+        ok: "no archived agent holds a live lease".to_string(),
         violations,
     })
 }
@@ -202,5 +279,88 @@ mod doctor_tests {
             find(&checks, "started-work-ready").violations.is_empty(),
             "a claimed task with satisfied prereqs is the normal healthy state"
         );
+    }
+
+    /// C8 — the single most important regression guard in this module. WIP=1 is
+    /// an auto-dispatch ELIGIBILITY POLICY, guarded only on the acquisition path
+    /// (dispatch_ready's CAS, idle_agents). Pinned `task create` is unguarded
+    /// and orchestrator.md INSTRUCTS it. So two open tasks on one agent must
+    /// WARN, and must never affect the exit code.
+    #[test]
+    fn agent_wip_warns_on_two_pinned_open_tasks_and_stays_advisory() {
+        let (s, _path) = doctor_env();
+        let a = s.create_task("orchestrator", "w1", "one", "b", 1).unwrap();
+        let b = s.create_task("orchestrator", "w1", "two", "b", 1).unwrap();
+
+        let checks = herd_checks(&s).unwrap();
+        let c = find(&checks, "agent-wip");
+        assert_eq!(
+            c.severity,
+            HerdSeverity::Warn,
+            "C8: WIP=1 is a dispatch policy, not a store invariant"
+        );
+        assert_eq!(c.violations.len(), 1, "{:?}", c.violations);
+        assert!(
+            c.violations[0].contains(&a) && c.violations[0].contains(&b),
+            "the violation names the offending tasks: {}",
+            c.violations[0]
+        );
+        assert!(
+            checks
+                .iter()
+                .filter(|k| k.severity == HerdSeverity::Fail)
+                .all(|k| k.violations.is_empty()),
+            "a WARN state must leave every FAIL-tier check clean"
+        );
+    }
+
+    /// `review` is deliberately NOT "open": dispatch_ready and idle_agents both
+    /// count only `queued`|`claimed`, so a review+queued pair is one open task.
+    #[test]
+    fn agent_wip_does_not_count_a_task_in_review() {
+        let (s, _path) = doctor_env();
+        let in_review = s.create_task("orchestrator", "w1", "one", "b", 1).unwrap();
+        s.claim_task("w1", &in_review).unwrap();
+        s.finish_task("w1", &in_review, "done").unwrap();
+        s.create_task("orchestrator", "w1", "two", "b", 1).unwrap();
+
+        let checks = herd_checks(&s).unwrap();
+        assert!(find(&checks, "agent-wip").violations.is_empty());
+    }
+
+    /// C9 — `drover leave` archives an agent WITHOUT requeuing its claimed task,
+    /// leaving a live 15-minute lease no reclaim path sees until expiry. Reached
+    /// here entirely through first-class verbs: no raw SQL, which is precisely
+    /// why it cannot be a FAIL.
+    #[test]
+    fn archived_live_lease_warns_after_a_plain_drover_leave() {
+        let (s, _path) = doctor_env();
+        let id = s.create_task("orchestrator", "w1", "work", "b", 1).unwrap();
+        s.claim_task("w1", &id).unwrap();
+        s.unregister_agent("w1").unwrap();
+
+        let checks = herd_checks(&s).unwrap();
+        let c = find(&checks, "archived-live-lease");
+        assert_eq!(c.severity, HerdSeverity::Warn);
+        assert_eq!(c.violations.len(), 1, "{:?}", c.violations);
+        assert!(
+            c.violations[0].contains("w1") && c.violations[0].contains(&id),
+            "names the agent and the leased task: {}",
+            c.violations[0]
+        );
+    }
+
+    /// An archived agent holding a QUEUED task has `lease_expires_at IS NULL` —
+    /// that is the neighbouring orphan advisory's business, not this check's.
+    /// This is why (3) is strictly NARROWER than main.rs:3004, not a
+    /// generalisation of it (C4).
+    #[test]
+    fn archived_live_lease_ignores_an_unclaimed_task() {
+        let (s, _path) = doctor_env();
+        s.create_task("orchestrator", "w1", "work", "b", 1).unwrap();
+        s.unregister_agent("w1").unwrap();
+
+        let checks = herd_checks(&s).unwrap();
+        assert!(find(&checks, "archived-live-lease").violations.is_empty());
     }
 }
