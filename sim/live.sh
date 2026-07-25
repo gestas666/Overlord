@@ -231,9 +231,10 @@ set +e
 up_rc=${PIPESTATUS[0]}
 set -e
 up_elapsed=$(( $(date +%s) - up_start ))
+up_done="$(date +%s)"   # the spec anchors MAX_S here, not at beat 5
 lib::report_section "BEAT 2 — drover up (exit $up_rc)"
 lib::report_line "\`drover up\` wall clock: ${up_elapsed}s (bounded by 4 x (90s wait_ready + 120s join), sequential)"
-lib::report_line "Per-agent \`✓ <id> joined (role: …) (N ms)\` lines below ARE the join times; N > 45000 means the 45s re-inject is what landed, and a \`spawned but has not joined yet\` line is a \`join_pending\`."
+lib::report_line "Per-agent \`✓ <id> joined (role: …) (N ms)\` lines below ARE the join times; N > 45000 means the 45s re-inject had already fired before the join was observed — WHICH of the two injects the model acted on is not measurable from here, and a \`spawned but has not joined yet\` line is a \`join_pending\`."
 lib::report_code "$(cat "$UP_LOG" 2>/dev/null || echo 'up.log unavailable')"
 # A failed launch used to die under `set -e` with no ASSERTED table and no
 # verdict — the same silent-abort shape B3 exists to prevent. Report it.
@@ -342,13 +343,19 @@ lib::report_line "gate_pending observed for $T3, then approved"
 
 # ---------------------------------------------------------------- beat 5 ---
 echo ">> 5. wait for quiescence (no retry loop, ever)"
-VERDICT="$(lib::wait_quiescent "$QUIET_S" "$MAX_S")"
+# MAX_S is measured FROM WHEN `up` RETURNED (spec 4d beat 5), so the roster
+# wait, the DAG seeding and the gate wait all spend it. Charging the clock only
+# from here would let a live run hold four claude panes for ROSTER_WAIT_S +
+# GATE_WAIT_S beyond the documented cap.
+quiesce_budget=$(( MAX_S - ( $(date +%s) - up_done ) ))
+[ "$quiesce_budget" -lt 0 ] && quiesce_budget=0
+VERDICT="$(lib::wait_quiescent "$QUIET_S" "$quiesce_budget")"
 echo "   terminator: $VERDICT"
 
 # ---------------------------------------------------------------- beat 6 ---
 echo ">> 6. assert · observe · report"
 lib::report_section "BEAT 5 — terminator"
-lib::report_line "terminated by: **$VERDICT** (QUIET_S=$QUIET_S MAX_S=$MAX_S, measured from when \`up\` returned)"
+lib::report_line "terminated by: **$VERDICT** (QUIET_S=$QUIET_S, MAX_S=$MAX_S measured from when \`up\` returned — ${quiesce_budget}s of that budget was left when the quiescence watch began)"
 
 # The assertion step captures doctor's exit code rather than propagating it, so
 # a violation is recorded as a failed ASSERT rather than aborting the reporting
@@ -384,8 +391,19 @@ crashed=""
 if [ "$LIVE_RUNTIME" = "claude" ]; then
   for pane in $(sqlite3 -readonly "$db" \
       "SELECT pane_id FROM agents WHERE pane_id IS NOT NULL;" 2>/dev/null || true); do
+    # The REAL is_ready predicate (host.rs:203-221), not a substring test for
+    # the key name: a pane sitting at a bare shell HAS `foreground_processes`
+    # and is exactly the dead state this assert exists to catch.
     info="$(herdr pane process-info --pane "$pane" 2>/dev/null || true)"
-    case "$info" in *foreground_processes*) : ;; *) crashed="$crashed $pane" ;; esac
+    alive="$(printf '%s' "$info" | python3 -c 'import json,sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print("no"); sys.exit(0)
+ps = d.get("result", {}).get("process_info", {}).get("foreground_processes") or []
+dead = ("", "bash", "zsh", "sh", "fish", "login")
+print("yes" if any((p.get("name") or "") not in dead for p in ps) else "no")' 2>/dev/null || echo no)"
+    [ "$alive" = "yes" ] || crashed="$crashed $pane"
   done
 fi
 
@@ -492,8 +510,28 @@ lib::report_line "\`task block\`/\`unblock\` appears in ZERO model-facing text �
 
 echo
 echo "LIVE RUN COMPLETE — verdict: $VERDICT, doctor --herd exit $doctor_rc"
-[ "$doctor_rc" -eq 0 ]   || echo "   ⚠ ASSERT FAILED: doctor --herd exited $doctor_rc"
-[ "$isolation_rc" -eq 0 ] || echo "   ⚠ ASSERT FAILED: root tree dirty outside the noise allow-list, or UNMEASURABLE — see the verbatim git status section"
+# The ASSERT rows are drover's own guarantee, so a failed one fails the run.
+# Reporting still completes: every assert is recorded above, the EXIT trap
+# still captures panes and preserves the workspace, and only the exit code
+# changes. (Harness refusals in beats 1 and 4 exit 1 for a different reason —
+# there the run could not happen at all.)
+assert_failures=0
+[ "$doctor_rc" -eq 0 ]    || assert_failures=$((assert_failures + 1))
+[ "$isolation_rc" -eq 0 ] || assert_failures=$((assert_failures + 1))
+[ -z "$panic_panes" ]     || assert_failures=$((assert_failures + 1))
+[ -z "$crashed" ]         || assert_failures=$((assert_failures + 1))
+[ "$frontier_ok" -eq 1 ]  || assert_failures=$((assert_failures + 1))
+case "$uc2" in PASS) : ;; *) assert_failures=$((assert_failures + 1)) ;; esac
+[ "$doctor_rc" -eq 0 ]    || echo "   ⚠ ASSERT FAILED: doctor --herd exited $doctor_rc"
+[ "$isolation_rc" -eq 0 ] || echo "   ⚠ ASSERT FAILED: root tree dirty or UNMEASURABLE outside the noise allow-list"
 [ -z "$panic_panes" ]     || echo "   ⚠ ASSERT FAILED: panic in pane(s):$panic_panes"
 [ -z "$crashed" ]         || echo "   ⚠ ASSERT FAILED: dead pane(s):$crashed"
 [ "$frontier_ok" -eq 1 ]  || echo "   ⚠ ASSERT FAILED: ready pooled task(s) neither assigned nor stranded:$unaccounted"
+case "$uc2" in PASS) : ;; *) echo "   ⚠ ASSERT FAILED: UC-2 gate ordering — $uc2" ;; esac
+
+if [ "$assert_failures" -eq 0 ]; then
+  echo "LIVE PASS: drover's guarantees held ($VERDICT)"
+else
+  echo "LIVE FAIL: $assert_failures of drover's own guarantees did not hold — see the report"
+  exit 1
+fi

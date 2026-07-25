@@ -160,14 +160,33 @@ lib::wait_quiescent() { # QUIET_S MAX_S
 # and RECORD which source produced the text and how many lines. A pane whose
 # capture is empty is reported `capture unavailable` — never silently counted as
 # evidence of anything (the "no panic" assert only counts non-empty captures).
+
+# `herdr agent read` prints a single-line JSON ENVELOPE on stdout, not the pane
+# text: {"id":"cli:agent:read","result":{"read":{…,"text":"<escaped>",…}}}.
+# Reading it raw is worse than useless — the envelope is non-empty for ANY live
+# agent even when `text` is "", so the `--source visible` fallback below would be
+# dead code, `wc -l` would always report 1, and a pane with zero scrollback would
+# be counted as "no panic" evidence. A real `claude` TUI on the alternate screen
+# produces exactly that empty `text`, so in the live tier the flagship assert
+# would print PASS over nothing. Decode first; empty decode means unavailable.
+lib::pane_text() { # AGENT_ID SOURCE LINES
+  herdr agent read "$1" --source "$2" --lines "$3" 2>/dev/null |
+    python3 -c 'import json,sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+sys.stdout.write(d.get("result", {}).get("read", {}).get("text", "") or "")' 2>/dev/null || true
+}
+
 lib::capture_panes() { # AGENT_IDS...
   local lines="${PANE_LINES:-200}" id text src n
   for id in "$@"; do
     src="recent-unwrapped"
-    text="$(herdr agent read "$id" --source recent-unwrapped --lines "$lines" 2>/dev/null || true)"
+    text="$(lib::pane_text "$id" recent-unwrapped "$lines")"
     if [ -z "$text" ]; then
       src="visible"
-      text="$(herdr agent read "$id" --source visible --lines "$lines" 2>/dev/null || true)"
+      text="$(lib::pane_text "$id" visible "$lines")"
     fi
     if [ -z "$text" ]; then
       lib::report_section "pane $id — capture unavailable"
@@ -186,15 +205,28 @@ lib::capture_panes() { # AGENT_IDS...
   done
 }
 
+# Close by NAME as well as by recorded pane id. `drover up` writes
+# `agents.pane_id` only on the join branch (herd.rs:1857, inside `if joined`);
+# an agent that spawned but never joined logs its pane into an event detail and
+# nowhere else, and a late `drover join` cannot repair it either
+# (register_agent_unique passes pane_id = None). So a DB-only sweep leaks a live
+# `claude` process — and because herdr agent names are a GLOBAL namespace, that
+# leaked pane then wedges the next run against this harness's own B3 pre-flight.
 lib::close_herdr_panes() {
-  local db="${WS:-}/.drover/herd.db" panes p
+  local db="${WS:-}/.drover/herd.db" panes p id
   [ -n "${WS:-}" ] || return 0
-  [ -f "$db" ] || return 0
-  panes="$(sqlite3 -readonly "$db" \
-    "SELECT pane_id FROM agents WHERE pane_id IS NOT NULL
-     UNION SELECT value FROM meta WHERE key = 'dash_pane';" 2>/dev/null || true)"
-  for p in $panes; do
-    herdr pane close "$p" >/dev/null 2>&1 || true
+  if [ -f "$db" ]; then
+    panes="$(sqlite3 -readonly "$db" \
+      "SELECT pane_id FROM agents WHERE pane_id IS NOT NULL
+       UNION SELECT value FROM meta WHERE key = 'dash_pane';" 2>/dev/null || true)"
+    for p in $panes; do
+      herdr pane close "$p" >/dev/null 2>&1 || true
+    done
+  fi
+  # Belt and braces: herdr targets accept unique agent NAMES, so this reaches
+  # the spawned-but-never-joined panes the DB never learned about.
+  for id in ${TEAM_IDS:-} dash; do
+    herdr pane close "$id" >/dev/null 2>&1 || true
   done
 }
 

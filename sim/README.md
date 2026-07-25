@@ -38,6 +38,15 @@ Requires an interactive `y/N` confirmation, or `LIVE_CONFIRM=1`.
 workers — model is a per-*class* loadout field) · `LIVE_MODEL_REVIEWER` ·
 `PANE_LINES`.
 
+### Exit codes
+
+`live.sh` prints `LIVE PASS:` and exits 0 only when every ASSERT row held. A
+failed assert prints `LIVE FAIL:` and exits **1** — but the report is written and
+the workspace preserved either way, because the asserts are recorded rather than
+propagated (D10). Beats ① and ④ also exit 1, for a different reason: there the
+run could not happen at all. `simup.sh` uses the same convention with its own
+`SIM PASS:` sentinel.
+
 ### The evidence
 
 `sim/reports/<ts>-live.md` — the resolved config, the assert/observe table,
@@ -47,9 +56,10 @@ forensic dump, and per-pane scrollback with its capture source and line count.
 
 ## Prerequisites
 
-Both tiers: `git`, `python3` + `pyyaml`, `sqlite3`, and a release build
+Both tiers: `git`, `python3` + `pyyaml`, and a release build
 (`cargo build --release` — the harness asserts the binary's version matches
-`Cargo.toml`). `simup.sh` also needs `tmux`; `live.sh` needs `herdr`, and the
+`Cargo.toml`). `simup.sh` also needs `tmux`; `live.sh` needs `herdr` and
+`sqlite3` (it reads the event cursor directly — no CLI exposes one), and the
 live tier additionally needs the `claude` CLI **and `drover` installed on
 `PATH`** (`cargo install --path .`) — every line of join doctrine shells `drover`
 bare, and only the dashboard pane gets an absolute path.

@@ -181,7 +181,19 @@ fn check_routed_wedge(store: &Store) -> Result<HerdCheck> {
             continue;
         };
         let blockers = store.task_blockers(&task.id)?;
+        // The row and its edges are two separate autocommit reads, so a
+        // concurrent `task block` landing between them would otherwise make a
+        // FAIL-tier check fire on a herd that is legal at every instant — the
+        // exact failure mode C8/C9 exist to prevent. Re-read and only report a
+        // state that is still simultaneously routed, assigned and queued.
         if !blockers.is_empty() {
+            match store.get_task(&task.id)? {
+                Some(fresh)
+                    if fresh.target_role.is_some()
+                        && fresh.assigned_to.is_some()
+                        && fresh.status == TASK_QUEUED => {}
+                _ => continue,
+            }
             violations.push(format!(
                 "routed task {} is assigned to {} but blocked on {} — wedged out of the dispatch frontier",
                 task.id,
@@ -225,9 +237,17 @@ fn check_dep_cycles(store: &Store) -> Result<HerdCheck> {
     })
 }
 
-/// Every distinct cycle in a `(dependent, prerequisite)` edge list — `.0`
-/// depends on `.1` — each reported ONCE by its canonical rotation, so one cycle
-/// is not reported once per member.
+/// Cycles in a `(dependent, prerequisite)` edge list — `.0` depends on `.1` —
+/// each reported ONCE by its canonical rotation, so one cycle is not reported
+/// once per member.
+///
+/// **Not an exhaustive enumeration, deliberately.** This reports one cycle per
+/// DFS back edge, which is at least one per cyclic component but fewer than the
+/// elementary cycles a graph can hold: a cycle closing into an already-finished
+/// (black) node is not surfaced. The FAIL verdict is therefore sound — a cyclic
+/// graph always produces at least one violation — while the repair inventory
+/// may be partial, so re-run after fixing what is reported. Exhaustive
+/// enumeration is exponential and this is a one-shot diagnostic.
 ///
 /// Iterative three-colour DFS with an explicit stack, never recursion: a corrupt
 /// graph could be arbitrarily deep and a stack overflow is not a diagnostic.
