@@ -2120,10 +2120,24 @@ impl Store {
         let assignee = new_assignee
             .map(str::to_string)
             .or(task.assigned_to.clone());
-        let updated = tx.execute(
+        // An explicit `--to` IS a pin (orchestrator.md:82-83), so the routed
+        // marker must not survive it — otherwise a requeued routed task can sit
+        // assigned AND blocked, wedged out of `dispatchable_tasks` (which needs
+        // `assigned_to IS NULL`) with reclaim firing only for a STALE assignee.
+        // The `--to`-less form is the supervisor's lease-expiry path and stays
+        // exactly as it was. Two literals rather than one composed string, to
+        // mirror `fail_task`'s routed/pinned split (store.rs:2049-2057).
+        let sql = if new_assignee.is_some() {
+            "UPDATE tasks SET assigned_to = ?1, status = ?2, lease_expires_at = NULL,
+                    result_summary = NULL, target_role = NULL, updated_at = ?3
+             WHERE id = ?4 AND status = ?5 AND updated_at = ?6"
+        } else {
             "UPDATE tasks SET assigned_to = ?1, status = ?2, lease_expires_at = NULL,
                     result_summary = NULL, updated_at = ?3
-             WHERE id = ?4 AND status = ?5 AND updated_at = ?6",
+             WHERE id = ?4 AND status = ?5 AND updated_at = ?6"
+        };
+        let updated = tx.execute(
+            sql,
             params![
                 assignee,
                 TASK_QUEUED,
@@ -4651,5 +4665,80 @@ mod store_dispatch_gate_tests {
                 .unwrap(),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod store_p5_requeue_tests {
+    use super::*;
+
+    /// Tmp store with the agents the requeue tests move work between.
+    fn requeue_env() -> Store {
+        let dir = std::env::temp_dir().join(format!("drover-p5rq-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = Store::open(&dir.join("herd.db")).unwrap();
+        for (id, role) in [
+            ("orchestrator", "orchestrator"),
+            ("w1", "worker"),
+            ("w2", "worker"),
+        ] {
+            s.register_agent_unique(id, Some(role), None, None).unwrap();
+        }
+        s
+    }
+
+    /// D14: `task requeue <id> --to <agent>` IS a pin, so the routed marker must
+    /// not survive it. Without this, a routed task can be left simultaneously
+    /// assigned and (later) blocked — the P4F-I2 wedge — through a supported
+    /// operator verb, and doctor check (4) could not honestly be a FAIL.
+    #[test]
+    fn requeue_with_an_explicit_to_clears_target_role() {
+        let s = requeue_env();
+        let id = s
+            .create_pooled_task_with_deps("orchestrator", "worker", "t", "b", 1, &[])
+            .unwrap();
+        assert!(s.dispatch_ready(&id, "w1").unwrap(), "guarded assign to w1");
+
+        s.requeue_task(&id, Some("w2")).unwrap();
+
+        let t = s.get_task(&id).unwrap().unwrap();
+        assert_eq!(
+            t.assigned_to.as_deref(),
+            Some("w2"),
+            "an explicit --to pins the task to that agent"
+        );
+        assert_eq!(
+            t.target_role, None,
+            "a pinned task carries no routed marker — D14"
+        );
+        assert_eq!(t.status, TASK_QUEUED);
+    }
+
+    /// The `--to`-less requeue is the supervisor's lease-expiry path for a
+    /// PINNED task; it must be untouched, so a routed task requeued without an
+    /// assignee stays routed.
+    #[test]
+    fn requeue_without_to_leaves_target_role_intact() {
+        let s = requeue_env();
+        let id = s
+            .create_pooled_task_with_deps("orchestrator", "worker", "t", "b", 1, &[])
+            .unwrap();
+        assert!(s.dispatch_ready(&id, "w1").unwrap(), "guarded assign to w1");
+        s.claim_task("w1", &id).unwrap();
+
+        s.requeue_task(&id, None).unwrap();
+
+        let t = s.get_task(&id).unwrap().unwrap();
+        assert_eq!(
+            t.target_role.as_deref(),
+            Some("worker"),
+            "a --to-less requeue is not a pin — the routed marker survives"
+        );
+        assert_eq!(
+            t.assigned_to.as_deref(),
+            Some("w1"),
+            "and the existing assignee is preserved"
+        );
+        assert_eq!(t.status, TASK_QUEUED);
     }
 }
