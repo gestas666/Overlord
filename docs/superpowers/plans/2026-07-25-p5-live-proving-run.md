@@ -1829,7 +1829,7 @@ create it.** Neither does `sim/reports/`.
 | `lib::close_herdr_panes` | closes every pane id in the db, plus the dash pane |
 | `lib::teardown` | trap body: capture → close → print the preserved workspace |
 | `lib::dump_forensics` | goal · agents · task list · digest · dispatch status · tail · `doctor --herd` |
-| `lib::assert_worker_isolation` | root tree clean modulo the documented noise allow-list; sets `ISOLATION_RAW` |
+| `lib::assert_worker_isolation` | root tree clean modulo the documented noise allow-list; sets `ISOLATION_RAW`. Returns **1, never 0, when the measurement itself could not run** (git non-zero, `WS` unset) — an assert that could not run must never read as satisfied |
 | `lib::report_open PATH TITLE` / `lib::report_section H` / `lib::report_line TEXT` / `lib::report_code TEXT` / `lib::report_cmd LABEL CMD…` | markdown report writer; **all no-op when `REPORT` is unset** |
 
 **Verified environment facts baked into this file.** `meta` is `(key TEXT PRIMARY KEY, value TEXT NOT
@@ -2146,9 +2146,40 @@ lib::dump_forensics() {
 # REQUIRED to mutate that tree (`git checkout main && git merge --ff-only`,
 # orchestrator.md:58). A worker dropping a source file in the root still fails.
 # Sets ISOLATION_RAW to the unfiltered porcelain, which the report prints verbatim.
+#
+# AN ASSERT THAT COULD NOT RUN MUST NEVER READ AS SATISFIED. `git status` is
+# checked for its EXIT CODE, not merely its output: a bare
+# `ISOLATION_RAW="$(git ...)"` yields "" on failure, "" survives the filter, and
+# `[ -z "$filtered" ]` then returns 0 = ISOLATED — laundering "could not
+# measure" into "measured clean" while a leaked file sits in the tree. Errexit
+# cannot save it, because the call site is `if lib::assert_worker_isolation;`
+# and bash suspends `set -e` for the whole function body in a tested context.
+# `require_bin git` closes only the git-missing path; a removed/corrupted .git,
+# a reaped TMPDIR workspace and a `safe.directory` dubious-ownership refusal all
+# keep git on PATH and still exit non-zero. So an unmeasurable tree returns 1.
+#
+# stderr goes to a temp file rather than `2>&1`, so the success path's
+# ISOLATION_RAW stays byte-exact porcelain — a git warning printed alongside a
+# rc=0 status would otherwise miss the noise allow-list and fake a FAIL. The
+# temp file is in TMPDIR, never in $WS: writing into the tree under measurement
+# would dirty the very thing being asserted.
 lib::assert_worker_isolation() {
-  ISOLATION_RAW="$(git -C "$WS" status --porcelain)"
-  local filtered
+  local git_rc=0 err_file err_txt filtered
+  # `${WS:-}`: unset is unmeasurable too, and under `set -u` a bare "$WS" would
+  # kill the command-substitution subshell instead of reporting anything.
+  if [ -z "${WS:-}" ]; then
+    ISOLATION_RAW="<UNMEASURABLE: WS is unset — no workspace to measure>"
+    return 1
+  fi
+  err_file="$(mktemp "${TMPDIR:-/tmp}/drover-isolation-err.XXXXXX")" || err_file=/dev/null
+  ISOLATION_RAW="$(git -C "$WS" status --porcelain 2>"$err_file")" || git_rc=$?
+  err_txt="$(cat "$err_file" 2>/dev/null || true)"
+  [ "$err_file" = /dev/null ] || rm -f "$err_file"
+  if [ "$git_rc" -ne 0 ]; then
+    ISOLATION_RAW="<UNMEASURABLE: \`git -C $WS status --porcelain\` exited $git_rc>
+$err_txt"
+    return 1
+  fi
   filtered="$(printf '%s\n' "$ISOLATION_RAW" |
     grep -Ev '(^[[:space:]]*$|__pycache__/|\.pytest_cache/|\.pyc$|\.orig$)' || true)"
   [ -z "$filtered" ]
@@ -2722,7 +2753,7 @@ lib::report_line "\`task block\`/\`unblock\` appears in ZERO model-facing text �
 echo
 echo "LIVE RUN COMPLETE — verdict: $VERDICT, doctor --herd exit $doctor_rc"
 [ "$doctor_rc" -eq 0 ]   || echo "   ⚠ ASSERT FAILED: doctor --herd exited $doctor_rc"
-[ "$isolation_rc" -eq 0 ] || echo "   ⚠ ASSERT FAILED: root tree dirty outside the noise allow-list"
+[ "$isolation_rc" -eq 0 ] || echo "   ⚠ ASSERT FAILED: root tree dirty outside the noise allow-list, or UNMEASURABLE — see the verbatim git status section"
 [ -z "$panic_panes" ]     || echo "   ⚠ ASSERT FAILED: panic in pane(s):$panic_panes"
 [ -z "$crashed" ]         || echo "   ⚠ ASSERT FAILED: dead pane(s):$crashed"
 [ "$frontier_ok" -eq 1 ]  || echo "   ⚠ ASSERT FAILED: ready pooled task(s) neither assigned nor stranded:$unaccounted"
