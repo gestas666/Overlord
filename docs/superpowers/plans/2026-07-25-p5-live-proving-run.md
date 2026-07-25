@@ -47,7 +47,11 @@ Every task's requirements implicitly include this section.
   its **own private fixture**. There is no shared test helper; `tmp_db()` is private to
   `mod store_p3a_tests`. New test modules declare their own fixture.
 - **Per-task `cargo test` runs neither clippy nor fmt** (the P4e lesson). After **every** Rust task run
-  `cargo clippy --all-targets --features telemetry -- -D warnings` and `cargo fmt --check`.
+  `cargo fmt`, then `cargo clippy --all-targets --features telemetry -- -D warnings` and
+  `cargo fmt --check`. **The Rust snippets in this plan are hand-written and are NOT
+  rustfmt-normalised** — run `cargo fmt` first and commit its output; do not hand-fight the formatter.
+  This plan's own test code was caught by `clippy::cloned_ref_to_slice_refs` in review, which is the
+  third slice running where plan-authored test code would have failed the gate.
 - **`gui/src-tauri` is a standalone crate** with its own `Cargo.lock` — `cargo test -p drover-gui` from
   the repo root fails. Run its checks from inside `gui/src-tauri`. P5 touches no GUI source, but the
   version bump touches its manifests.
@@ -286,7 +290,7 @@ Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>"
 
 ### Task 2: D13 — `drover init` inside a workspace's `.drover/` subtree refreshes that workspace
 
-Blocker **B1**: `JOIN_BODY` step 1 (`setup.rs:45`) orders *every* joining agent to run `drover init`;
+Blocker **B1**: `JOIN_BODY` step 1 (`setup.rs:46`) orders *every* joining agent to run `drover init`;
 `cmd_init` uses `std::env::current_dir()` unconditionally; a worker's pane cwd **is** its worktree
 (`<ws>/.drover/worktrees/<id>`). So a compliant worker creates a nested `.drover/`, `find_workspace`
 stops at the nearest one, `drover join` registers into a different database, and `up`'s 120 s poll times
@@ -384,7 +388,7 @@ In `src/main.rs`, replace the body of `cmd_init` (`:671-684`) with:
 fn cmd_init(refresh_roles: bool) -> Result<()> {
     // An agent's pane cwd is its worktree, which lives INSIDE the herd's own
     // `.drover/` (herd.rs:1796-1807). Join doctrine tells every agent to run
-    // `drover init` (setup.rs:45), so a plain `current_dir()` init there would
+    // `drover init` (setup.rs:46), so a plain `current_dir()` init there would
     // create a NESTED workspace with its own empty herd.db — and every later
     // command stops at the nearest `.drover` (lib.rs:33-43), so the agent joins
     // a database nobody is watching and `up`'s poll times out.
@@ -436,7 +440,7 @@ git add src/main.rs tests/cli.rs
 git commit -m "fix(p5): drover init inside .drover/ refreshes the enclosing workspace (D13)
 
 Blocker B1. Join doctrine orders every agent to run \`drover init\`
-(setup.rs:45) and a writing agent's pane cwd IS its worktree, which lives
+(setup.rs:46) and a writing agent's pane cwd IS its worktree, which lives
 under the herd's own .drover/. A plain current_dir() init there created a
 nested workspace with its own empty herd.db; find_workspace then stopped
 at the nearest one, so \`drover join\` registered into a database nobody
@@ -479,9 +483,19 @@ unit-tested; `main.rs` has exactly one `#[test]`, over a pure helper. The preced
   - test fixture `fn doctor_env() -> (Store, std::path::PathBuf)` in `mod doctor_tests`
   - test helper `fn find<'a>(checks: &'a [HerdCheck], name: &str) -> &'a HerdCheck`
 
-- [ ] **Step 1: Write the failing test**
+- [ ] **Step 1: Wire the module, then write the failing test**
 
-Create `src/doctor.rs` containing **only** the test module for now (the implementation lands in Step 3):
+**Wire it FIRST.** An undeclared file in `src/` is simply not compiled — if you create `src/doctor.rs`
+without touching `lib.rs`, Step 2 does not fail, it reports `running 0 tests` and exits 0, and the red
+phase for the most important check in this slice is vacuous. So add to `src/lib.rs` as the **new line
+4**, keeping the list alphabetical (`backlog, config, digest, doctor, gitspace, herd, …`):
+
+```rust
+pub mod doctor;
+```
+
+Then create `src/doctor.rs` containing **only** the test module for now (the implementation lands in
+Step 3):
 
 ```rust
 #[cfg(test)]
@@ -533,7 +547,14 @@ mod doctor_tests {
         let (s, path) = doctor_env();
         let prereq = s.create_task("orchestrator", "w1", "prereq", "b", 1).unwrap();
         let blocked = s
-            .create_task_with_deps("orchestrator", "w2", "blocked", "b", 1, &[prereq.clone()])
+            .create_task_with_deps(
+                "orchestrator",
+                "w2",
+                "blocked",
+                "b",
+                1,
+                std::slice::from_ref(&prereq),
+            )
             .unwrap();
 
         // claim_task would refuse this, so force it through a second connection.
@@ -567,26 +588,55 @@ mod doctor_tests {
         let checks = herd_checks(&s).unwrap();
         assert!(find(&checks, "started-work-ready").violations.is_empty());
     }
+
+    /// THE HOLDS-CASE THAT MATTERS: a claimed task whose prerequisites are all
+    /// `done` is the single most common state of a healthy herd with work in
+    /// flight. Without this test, dropping the `if !blockers.is_empty()` guard
+    /// leaves the whole suite green while making `doctor --herd` exit non-zero
+    /// on every working herd — a FAIL-tier check that fires on success is worse
+    /// than no check at all.
+    #[test]
+    fn started_work_ready_ignores_a_claimed_task_whose_prereqs_are_done() {
+        let (s, _path) = doctor_env();
+        let prereq = s.create_task("orchestrator", "w1", "prereq", "b", 1).unwrap();
+        s.claim_task("w1", &prereq).unwrap();
+        s.finish_task("w1", &prereq, "done").unwrap();
+        s.pass_task("orchestrator", &prereq, None).unwrap();
+
+        let dependent = s
+            .create_task_with_deps(
+                "orchestrator",
+                "w2",
+                "dependent",
+                "b",
+                1,
+                std::slice::from_ref(&prereq),
+            )
+            .unwrap();
+        s.claim_task("w2", &dependent).unwrap();
+
+        let checks = herd_checks(&s).unwrap();
+        assert!(
+            find(&checks, "started-work-ready").violations.is_empty(),
+            "a claimed task with satisfied prereqs is the normal healthy state"
+        );
+    }
 }
 ```
 
 - [ ] **Step 2: Run the test to verify it fails**
 
 Run: `cargo test --lib doctor_tests`
-Expected: **compile error** — `error[E0432]: unresolved import` / `cannot find function \`herd_checks\``,
-because `src/doctor.rs` is not yet declared in `lib.rs` and contains no implementation.
+Expected: **a real compile error** — `cannot find function \`herd_checks\` in this scope`, plus
+`cannot find type \`HerdCheck\`` and `cannot find type \`HerdSeverity\``, because the module is now in
+the tree but has no implementation.
+
+**If you instead see `running 0 tests` / `test result: ok`, you skipped the `lib.rs` line in Step 1** —
+the file is not being compiled at all and this red phase proves nothing. Go back and add it.
 
 - [ ] **Step 3: Write the implementation**
 
-Add to `src/lib.rs` as the **new line 4**, keeping the list alphabetical:
-
-```rust
-pub mod doctor;
-```
-
-so the head of the file reads `backlog, config, digest, doctor, gitspace, herd, …`.
-
-Then prepend to `src/doctor.rs`, **above** the `#[cfg(test)]` module:
+Prepend to `src/doctor.rs`, **above** the `#[cfg(test)]` module:
 
 ```rust
 //! Herd-state checks for `drover doctor --herd` (P5).
@@ -669,7 +719,7 @@ fn check_started_work_ready(store: &Store) -> Result<HerdCheck> {
 - [ ] **Step 4: Run the tests to verify they pass**
 
 Run: `cargo test --lib doctor_tests`
-Expected: `test result: ok. 3 passed`
+Expected: `test result: ok. 4 passed`
 
 - [ ] **Step 5: Lint and format**
 
@@ -818,7 +868,7 @@ Append inside `mod doctor_tests` in `src/doctor.rs`:
 
 Run: `cargo test --lib doctor_tests`
 Expected: the four new tests **FAIL** with `no check named agent-wip` / `no check named
-archived-live-lease` (the `find` helper panics). The three Task 3 tests still pass.
+archived-live-lease` (the `find` helper panics). The four Task 3 tests still pass.
 
 - [ ] **Step 3: Write the implementation**
 
@@ -920,7 +970,7 @@ fn check_archived_live_lease(store: &Store) -> Result<HerdCheck> {
 - [ ] **Step 4: Run the tests to verify they pass**
 
 Run: `cargo test --lib doctor_tests`
-Expected: `test result: ok. 7 passed`
+Expected: `test result: ok. 8 passed`
 
 - [ ] **Step 5: Lint and format**
 
@@ -998,7 +1048,14 @@ Append inside `mod doctor_tests` in `src/doctor.rs`:
         let (s, path) = doctor_env();
         let prereq = s.create_task("orchestrator", "w1", "prereq", "b", 1).unwrap();
         let routed = s
-            .create_pooled_task_with_deps("orchestrator", "worker", "routed", "b", 1, &[prereq.clone()])
+            .create_pooled_task_with_deps(
+                "orchestrator",
+                "worker",
+                "routed",
+                "b",
+                1,
+                std::slice::from_ref(&prereq),
+            )
             .unwrap();
 
         // A blocked pooled task is never dispatched, and add_task_dep re-pools an
@@ -1039,6 +1096,31 @@ Append inside `mod doctor_tests` in `src/doctor.rs`:
         assert!(find(&checks, "routed-wedge").violations.is_empty());
     }
 
+    /// THE HOLDS-CASE THAT MATTERS: a freshly dispatched pooled task is routed
+    /// AND assigned AND queued — everything (4) looks for except blocked. It is
+    /// the steady state of every working auto-dispatch herd. Without this test,
+    /// dropping the `if !blockers.is_empty()` guard leaves the suite green while
+    /// `doctor --herd` exits non-zero the moment drover dispatches anything.
+    #[test]
+    fn routed_wedge_ignores_a_freshly_dispatched_pooled_task() {
+        let (s, _path) = doctor_env();
+        let id = s
+            .create_pooled_task_with_deps("orchestrator", "worker", "routed", "b", 1, &[])
+            .unwrap();
+        assert!(s.dispatch_ready(&id, "w1").unwrap(), "guarded assign to w1");
+
+        let t = s.get_task(&id).unwrap().unwrap();
+        assert_eq!(t.target_role.as_deref(), Some("worker"), "still routed");
+        assert_eq!(t.assigned_to.as_deref(), Some("w1"), "and assigned");
+        assert_eq!(t.status, TASK_QUEUED, "and still queued");
+
+        let checks = herd_checks(&s).unwrap();
+        assert!(
+            find(&checks, "routed-wedge").violations.is_empty(),
+            "a dispatched pooled task is not a wedge — it is the whole point"
+        );
+    }
+
     /// D14's payoff: `requeue --to` clears `target_role`, so the one supported
     /// operator verb that could otherwise produce (4)'s state now produces a
     /// plain pinned task instead. Without D14 this check could not be a FAIL.
@@ -1067,7 +1149,7 @@ Append inside `mod doctor_tests` in `src/doctor.rs`:
 - [ ] **Step 2: Run the tests to verify they fail**
 
 Run: `cargo test --lib doctor_tests`
-Expected: the three new tests **FAIL** with `no check named routed-wedge`. The seven earlier tests pass.
+Expected: the four new tests **FAIL** with `no check named routed-wedge`. The eight earlier tests pass.
 
 - [ ] **Step 3: Write the implementation**
 
@@ -1137,7 +1219,7 @@ Use whichever passes `clippy -D warnings` cleanly; prefer the second if the firs
 - [ ] **Step 4: Run the tests to verify they pass**
 
 Run: `cargo test --lib doctor_tests`
-Expected: `test result: ok. 10 passed`
+Expected: `test result: ok. 12 passed`
 
 - [ ] **Step 5: Lint and format**
 
@@ -1199,7 +1281,7 @@ Append inside `mod doctor_tests` in `src/doctor.rs`:
         let (s, _path) = doctor_env();
         let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
         let b = s
-            .create_task_with_deps("orchestrator", "w1", "b", "b", 1, &[a.clone()])
+            .create_task_with_deps("orchestrator", "w1", "b", "b", 1, std::slice::from_ref(&a))
             .unwrap();
         s.create_task_with_deps("orchestrator", "w2", "c", "b", 1, &[b])
             .unwrap();
@@ -1396,13 +1478,15 @@ fn canonical_rotation(cycle: &[&str]) -> Vec<String> {
 
 **Why the stack and `path` stay in step:** the stack is LIFO, so the deepest grey node is always both
 the last pushed and the last element of `path`. When a node exhausts its children it is the top of
-`path`, so `path.pop()` removes exactly that node. The `.collect::<Vec<&str>>()` on the root loop is
-required — `adj.keys()` borrows `adj` immutably for the loop body, and the body indexes `adj` again.
+`path`, so `path.pop()` removes exactly that node. The `.collect::<Vec<&str>>()` on the root loop is **not**
+a borrow-checker requirement — two shared borrows of `adj` coexist perfectly well. It is there only to
+fix the root iteration order independently of `adj`, so the set of cycles found never depends on
+traversal order. Keep it for that reason, or drop it and iterate `adj.keys().copied()` directly.
 
 - [ ] **Step 4: Run the tests to verify they pass**
 
 Run: `cargo test --lib doctor_tests`
-Expected: `test result: ok. 13 passed`
+Expected: `test result: ok. 15 passed`
 
 - [ ] **Step 5: Run the whole lib suite and lint**
 
@@ -1475,8 +1559,19 @@ fn doctor_herd_narrows_output_and_succeeds_on_a_clean_workspace() {
         .assert()
         .success()
         .stdout(predicate::str::contains("HERD"))
+        // Spec section 6 requires this test to prove EVERY OK: line prints,
+        // so assert all five rather than a sample.
         .stdout(predicate::str::contains(
             "OK: no started task has an unsatisfied prerequisite",
+        ))
+        .stdout(predicate::str::contains(
+            "OK: no agent holds more than one open task",
+        ))
+        .stdout(predicate::str::contains(
+            "OK: no archived agent holds a live lease",
+        ))
+        .stdout(predicate::str::contains(
+            "OK: no routed task is both assigned and blocked",
         ))
         .stdout(predicate::str::contains("OK: no dependency cycles"))
         .stdout(predicate::str::contains("RUNTIME CAPABILITIES").not());
@@ -1764,7 +1859,7 @@ check() { # LABEL EXPECTED ACTUAL
 }
 
 # session_name mirrors src/lib.rs:62-78 exactly.
-WS=/tmp/drover-sim.AbC123      ; check "plain basename"  "drover-drover-sim.AbC123" "x"
+WS=/tmp/drover-sim.AbC123      ; check "plain basename"  "drover-drover-sim-AbC123" "x"
 WS=/tmp/plain                  ; check "plain"           "drover-plain"      "$(lib::session_name)"
 WS=/tmp/my.proj                ; check "dot to dash"     "drover-my-proj"    "$(lib::session_name)"
 WS=/tmp/a_b-c                  ; check "underscore kept" "drover-a_b-c"      "$(lib::session_name)"
@@ -1920,7 +2015,9 @@ lib::session_name() {
 # invariant verdict; supervisor noise about a stuck herd must not stop the
 # harness declaring it stuck.
 lib::events_max_id() {
-  local db="$WS/.drover/herd.db"
+  # `${WS:-}`, not `$WS`: the EXIT trap can fire from a pre-flight refusal
+  # before make_workspace ever ran, and `set -u` would kill the trap itself.
+  local db="${WS:-}/.drover/herd.db"
   [ -f "$db" ] || {
     printf '0'
     return 0
@@ -1980,12 +2077,19 @@ lib::capture_panes() { # AGENT_IDS...
     n="$(printf '%s\n' "$text" | wc -l | tr -d ' ')"
     lib::report_section "pane $id (source: $src, $n lines)"
     lib::report_code "$text"
+    # Persist the EXACT bytes the report shows, so the "no panic" assert scans
+    # them rather than issuing a second, differently-sourced read — a re-read
+    # with only `recent-unwrapped` would come back empty for any pane that only
+    # yielded to `visible`, and silently launder it into "no panic".
+    mkdir -p "$WS/.drover/panes"
+    printf '%s\n' "$text" >"$WS/.drover/panes/$id.txt"
     PANES_CAPTURED="${PANES_CAPTURED:-} $id"
   done
 }
 
 lib::close_herdr_panes() {
-  local db="$WS/.drover/herd.db" panes p
+  local db="${WS:-}/.drover/herd.db" panes p
+  [ -n "${WS:-}" ] || return 0
   [ -f "$db" ] || return 0
   panes="$(sqlite3 -readonly "$db" \
     "SELECT pane_id FROM agents WHERE pane_id IS NOT NULL
@@ -1999,6 +2103,12 @@ lib::close_herdr_panes() {
 # the only evidence a live run has.
 lib::teardown() {
   set +e
+  # A beat-1 pre-flight refusal exits before make_workspace, so there is no
+  # workspace, no panes and no report — say so and get out without shelling to
+  # herdr four times.
+  if [ -z "${WS:-}" ]; then
+    return 0
+  fi
   # Only if the run did not already capture them itself — live.sh captures early
   # so its "no panic" assert can read the scrollback, and a second read after
   # the panes are gone would overwrite good captures with empty ones.
@@ -2085,9 +2195,14 @@ lib::report_cmd() { # LABEL CMD...
   [ -n "${REPORT:-}" ] || return 0
   local label="$1"
   shift
-  local out rc
-  out="$("$@" 2>&1)"
-  rc=$?
+  local out rc=0
+  # `out=$(...)` on its own line, then `rc=$?`, would abort the WHOLE script
+  # under `set -e` the instant the recorded command failed — i.e. exactly when
+  # the forensics matter. An `||` list is exempt from errexit, so a failing
+  # command becomes DATA. This is also what carries spec 4c's
+  # `doctor --herd || true` and beat 2's `drover doctor || true`: evidence,
+  # never a gate. After Task 7, `doctor --herd` exits non-zero by design.
+  out="$("$@" 2>&1)" || rc=$?
   lib::report_section "$label (exit $rc)"
   lib::report_code "$out"
 }
@@ -2104,7 +2219,7 @@ Expected: exit 0, no output. If `shellcheck` is installed, also run
 In `sim/lib_selftest.sh`, replace the first `check` line with:
 
 ```bash
-WS=/tmp/drover-sim.AbC123      ; check "plain basename"  "drover-drover-sim.AbC123" "$(lib::session_name)"
+WS=/tmp/drover-sim.AbC123      ; check "plain basename"  "drover-drover-sim-AbC123" "$(lib::session_name)"
 ```
 
 Run: `./sim/lib_selftest.sh`
@@ -2207,13 +2322,15 @@ REPO_ROOT="$(cd "$HERE/.." && pwd)"
 
 LIVE_RUNTIME="${LIVE_RUNTIME:-claude}"
 HOST=herdr                          # both tiers, so the fake tier rehearses herdr too
-MAX_S="${MAX_S:-600}"
-GATE_WAIT_S="${GATE_WAIT_S:-30}"
-ROSTER_WAIT_S="${ROSTER_WAIT_S:-540}"
+# Tier defaults FIRST, then the operator's environment overrides them — the
+# other order makes the fake tier's budgets dead code and silently discards an
+# explicit GATE_WAIT_S.
 if [ "$LIVE_RUNTIME" = "fake" ]; then
-  QUIET_S="${QUIET_S:-5}"; GATE_WAIT_S="${GATE_WAIT_S_FAKE:-10}"; MAX_S="${MAX_S:-180}"
+  QUIET_S="${QUIET_S:-5}"; GATE_WAIT_S="${GATE_WAIT_S:-10}"
+  MAX_S="${MAX_S:-180}";   ROSTER_WAIT_S="${ROSTER_WAIT_S:-120}"
 else
-  QUIET_S="${QUIET_S:-45}"
+  QUIET_S="${QUIET_S:-45}"; GATE_WAIT_S="${GATE_WAIT_S:-30}"
+  MAX_S="${MAX_S:-600}";    ROSTER_WAIT_S="${ROSTER_WAIT_S:-540}"
 fi
 SIM_DEADLINE=$((MAX_S + 60))        # the stand-in's 120s default is 5x shorter than MAX_S
 SIM_RECV_TIMEOUT="${SIM_RECV_TIMEOUT:-5}"
@@ -2268,10 +2385,16 @@ fi
 # mid-loop with agent_name_taken. Note `herdr agent list` exits 1 when the
 # server is down (missing socket), which means "no agents", not a failure.
 existing="$(herdr agent list 2>/dev/null || true)"
+# Whole-name match on the first column. An unanchored substring test would
+# refuse to start because of an unrelated agent called `my-worker-1x`, and no
+# flag could override it.
+existing_names=" $(printf '%s\n' "$existing" | awk 'NF {print $1}' | tr '\n' ' ') "
 for id in $TEAM_IDS dash; do
-  case "$existing" in
-    *"$id"*) echo "FAIL: a herdr agent named '$id' already exists — close it first" >&2
-             echo "      herdr agent list" >&2; exit 1 ;;
+  case "$existing_names" in
+    *" $id "*)
+      echo "FAIL: a herdr agent named '$id' already exists — close it first" >&2
+      echo "      herdr agent list   # then: herdr pane close <pane_id>" >&2
+      exit 1 ;;
   esac
 done
 if [ -n "$existing" ]; then
@@ -2392,7 +2515,27 @@ while :; do
 done
 lib::report_section "BEAT 3 — roster"
 lib::report_line "agents not active at seed time:${missing:- none}"
+# The next beat creates every task AS the orchestrator (task create requires a
+# live joined creator, main.rs:1444). If it never joined, seeding dies under
+# `set -e` with no forensics, no ASSERTED table and no verdict — so refuse here,
+# loudly, with the dump.
+case " $missing " in
+  *" orchestrator "*)
+    echo "FAIL: orchestrator never joined within ${ROSTER_WAIT_S}s — cannot seed the DAG" >&2
+    lib::report_section "BEAT 3 — HARNESS FAIL"
+    lib::report_line "orchestrator never reached \`active\` within ${ROSTER_WAIT_S}s"
+    lib::dump_forensics
+    exit 1 ;;
+esac
 lib::report_cmd "agents --all at seed time" "$DROVER_BIN" agents --all
+# UC-1's STATED PRECONDITION (spec 4d beat 3): each worker's open-task count
+# immediately before seeding. Without it, "one pass filled both workers" is
+# unfalsifiable — a worker that was already loaded proves nothing.
+db="$WS/.drover/herd.db"
+lib::report_section "BEAT 3 — open-task counts immediately before seeding (UC-1 precondition)"
+lib::report_code "$(sqlite3 -readonly "$db" \
+  "SELECT COALESCE(assigned_to,'<pooled>'), COUNT(*) FROM tasks
+    WHERE status IN ('queued','claimed') GROUP BY assigned_to;" 2>/dev/null || echo 'none')"
 
 # `task create` requires a live joined creator (main.rs:1444), so the script
 # seeds AS THE ORCHESTRATOR — that IS the operator path, and the tasks then read
@@ -2430,7 +2573,6 @@ echo ">> 4. publish the mission, then play the operator"
 # pass ever evaluated T3. The gate_pending EVENT is emitted by dispatch_pass's
 # Gated arm via surface_once, BEFORE pick_agent, so it fires even with zero idle
 # workers and proves a real pass saw T3 and withheld it.
-db="$WS/.drover/herd.db"
 gate_deadline=$(( $(date +%s) + GATE_WAIT_S ))
 gate_seen=""
 while [ "$(date +%s)" -lt "$gate_deadline" ]; do
@@ -2480,8 +2622,11 @@ lib::capture_panes $TEAM_IDS
 # evidence that nothing crashed.
 panic_panes=""
 for id in ${PANES_CAPTURED:-}; do
-  text="$(herdr agent read "$id" --source recent-unwrapped --lines "${PANE_LINES:-200}" 2>/dev/null || true)"
-  case "$text" in *"panicked at"*) panic_panes="$panic_panes $id" ;; esac
+  # The saved capture, NOT a fresh read — same bytes as the report, and a pane
+  # reported `capture unavailable` never made it into PANES_CAPTURED at all.
+  if grep -q "panicked at" "$WS/.drover/panes/$id.txt" 2>/dev/null; then
+    panic_panes="$panic_panes $id"
+  fi
 done
 
 # "No crashed pane" is LIVE-TIER ONLY: the fake stand-in exits by design — its
@@ -2513,6 +2658,22 @@ for tid in $unaccounted; do
   case "$stranded_out" in *"$tid"*) : ;; *) frontier_ok=0 ;; esac
 done
 
+# UC-2's whole claim: gate_pending < gate_approved < task_dispatch, strictly
+# increasing, with no task_dispatch earlier than gate_approved. Requiring
+# gate_pending is what makes this non-vacuous — an ordering assert alone would
+# pass just as reliably against an engine with gating deleted, or one left in
+# `auto` mode where the --gate flag is merely advisory.
+gate_order="$(sqlite3 -readonly "$db" \
+  "SELECT kind FROM events
+    WHERE task_id='$T3' AND kind IN ('gate_pending','gate_approved','task_dispatch')
+    ORDER BY id;" 2>/dev/null || true)"
+gate_flat="$(printf '%s' "$gate_order" | tr '\n' ',')"
+case "$gate_flat" in
+  "gate_pending,gate_approved,task_dispatch"*) uc2=PASS ;;
+  "gate_pending,gate_approved"*) uc2="INCOMPLETE (withheld and released, never dispatched)" ;;
+  *) uc2="**FAIL** ($gate_flat)" ;;
+esac
+
 verdict() { [ "$1" -eq 0 ] && echo PASS || echo "**FAIL**"; }
 
 lib::report_section "ASSERTED — drover's own guarantee"
@@ -2523,27 +2684,12 @@ lib::report_line "| no writing agent wrote outside its worktree | $(verdict "$is
 lib::report_line "| no panic in any captured pane | $( [ -z "$panic_panes" ] && echo PASS || echo "**FAIL** ($panic_panes)") |"
 lib::report_line "| no crashed pane at teardown | $( [ "$LIVE_RUNTIME" != "claude" ] && echo "n/a (fake tier)" || { [ -z "$crashed" ] && echo PASS || echo "**FAIL** ($crashed)"; }) |"
 lib::report_line "| every ready pooled task assigned or reported stranded | $( [ "$frontier_ok" -eq 1 ] && echo PASS || echo "**FAIL** ($unaccounted)") |"
+lib::report_line "| UC-2 gate ordering for $T3 | $uc2 |"
 lib::report_line "| panes captured | ${PANES_CAPTURED:-none} |"
 lib::report_section "doctor --herd (exit $doctor_rc)"
 lib::report_code "$doctor_out"
 lib::report_section "git status --porcelain (verbatim, unfiltered)"
 lib::report_code "${ISOLATION_RAW:-<clean>}"
-
-# UC-2's whole claim: gate_pending < gate_approved < task_dispatch, strictly
-# increasing, with no task_dispatch earlier than gate_approved. Requiring
-# gate_pending is what makes this non-vacuous — an ordering assert alone would
-# pass just as reliably against an engine with gating deleted.
-gate_order="$(sqlite3 -readonly "$db" \
-  "SELECT kind FROM events
-    WHERE task_id='$T3' AND kind IN ('gate_pending','gate_approved','task_dispatch')
-    ORDER BY id;" 2>/dev/null || true)"
-gate_flat="$(printf '%s' "$gate_order" | tr '\n' ',')"
-case "$gate_flat" in
-  "gate_pending,gate_approved,task_dispatch,"*) uc2=PASS ;;
-  "gate_pending,gate_approved,") uc2="INCOMPLETE (withheld and released, never dispatched)" ;;
-  *) uc2="**FAIL** ($gate_flat)" ;;
-esac
-lib::report_line "| UC-2 gate ordering for $T3 | $uc2 |"
 
 lib::report_section "OBSERVED — model competence, never asserted"
 lib::report_cmd "goal" "$DROVER_BIN" goal
@@ -2552,13 +2698,24 @@ lib::report_cmd "dispatch status" "$DROVER_BIN" dispatch status
 lib::report_cmd "task list" "$DROVER_BIN" task list
 lib::report_cmd "tail" "$DROVER_BIN" tail --limit 200
 lib::report_section "UC-1 — pooled self-saturation"
+# RAW dispatch timestamps, not gaps: the question two seeded tasks exist to
+# answer is whether ONE dispatch pass loaded BOTH workers, and only the absolute
+# times can answer it. The herder ticks every 3s, so two dispatch stamps within
+# a few ms came from one pass; ~3000ms apart means two passes and no saturation.
 lib::report_code "$(sqlite3 -readonly "$db" \
   "SELECT t.id, t.status, COALESCE(t.assigned_to,'-'),
-          (SELECT MIN(e2.ts) FROM events e2 WHERE e2.task_id=t.id AND e2.kind='task_dispatch')
-        - (SELECT MIN(e1.ts) FROM events e1 WHERE e1.task_id=t.id AND e1.kind='task_create')
-     FROM tasks t WHERE t.id IN ('$T1','$T1B','$T2','$T3');" 2>/dev/null ||
+          (SELECT MIN(e1.ts) FROM events e1 WHERE e1.task_id=t.id AND e1.kind='task_create')
+            AS created,
+          COALESCE((SELECT MIN(e2.ts) FROM events e2
+                     WHERE e2.task_id=t.id AND e2.kind='task_dispatch'), 0) AS dispatched
+     FROM tasks t WHERE t.id IN ('$T1','$T1B','$T2','$T3') ORDER BY dispatched;" 2>/dev/null ||
   echo 'unavailable')"
-lib::report_line "(last column = task_create → task_dispatch gap in ms; 0 = clean t0 fan-out)"
+lib::report_line "(columns: id · status · assignee · task_create ts · task_dispatch ts, 0 = never dispatched)"
+lib::report_line "UC-1 reads on T1/T1b: two \`dispatched\` stamps a few ms apart = ONE pass loaded both workers; ~3000ms apart = two passes."
+lib::report_code "$(sqlite3 -readonly "$db" \
+  "SELECT COUNT(DISTINCT ts) FROM events
+    WHERE kind='task_dispatch' AND task_id IN ('$T1','$T1B');" 2>/dev/null || echo '?')"
+lib::report_line "(distinct dispatch timestamps across T1+T1b — 1 means a single pass filled both)"
 lib::report_section "C2 doctrine gap"
 lib::report_line "\`task block\`/\`unblock\` appears in ZERO model-facing text — not JOIN_BODY, not any src/roles/*.md. A live orchestrator cannot use v0.15.0's flagship feature. Reported, not fixed (spec §7)."
 
@@ -2730,7 +2887,11 @@ for _ in $(seq 1 150); do
 done
 if [ -z "$done" ]; then
   echo "FAIL: goal never completed within 150s"
+  # Every lib::report_* writer is a no-op while REPORT is unset, so open one
+  # here (and cat it) or lib::dump_forensics silently does nothing at all.
+  lib::report_open "$(mktemp "${TMPDIR:-/tmp}/drover-simup-forensics.XXXXXX")" "simup failure forensics"
   lib::dump_forensics
+  cat "$REPORT"
   "$DROVER_BIN" goal            || true
   "$DROVER_BIN" agents --all    || true
   "$DROVER_BIN" task list       || true
@@ -2778,7 +2939,9 @@ echo "SIM PASS: isolation + integration verified"
 verdict: the build step now asserts the binary's version against `Cargo.toml` (it previously only
 tested `-x`, and a five-minors-stale binary would have passed), and the failure path now also writes
 `lib::dump_forensics` (which additionally runs `dispatch status` and `doctor --herd`) before the
-original five dumps. `lib::teardown` replaces the old `cleanup` trap and does the same
+original five dumps. **`dump_forensics` writes through the report writers, which are a no-op while
+`REPORT` is unset** — so the failure branch opens a temp report first and `cat`s it; otherwise the
+whole call does nothing and the improvement would be imaginary. `lib::teardown` replaces the old `cleanup` trap and does the same
 `tmux kill-session`, plus printing the preserved workspace path.
 
 - [ ] **Step 3: Syntax-check**
@@ -2812,7 +2975,9 @@ orchestrator is doctrinally required to mutate the root tree).
 
 Two honest deltas, both improvements: the build step now asserts the
 binary's version against Cargo.toml rather than merely testing -x, and
-the failure path also dumps dispatch status and doctor --herd.
+the failure path also dumps dispatch status and doctor --herd — through a
+temp report it opens first, since the report writers are a no-op while
+REPORT is unset and the call would otherwise be silently empty.
 
 Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>"
 ```
@@ -3116,7 +3281,7 @@ While you are there, fix the **stale doc comment at `tests/cli.rs:2741`**, which
 
 - [ ] **Step 2: Verify nothing was missed**
 
-Run: `grep -rn "0\.15\.0" . --exclude-dir=target --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=docs`
+Run: `grep -rn "0\.15\.0" . --exclude-dir=target --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=docs --exclude-dir=reports`
 Expected: only the three lockfile lines (`Cargo.lock:482`, `gui/src-tauri/Cargo.lock:646`, `:659`) and
 `CHANGELOG.md` prose about the 0.15.0 release. **No hits in `Cargo.toml`, `tests/cli.rs`, `gui/`.**
 (`docs/` is excluded because past specs and plans are the historical record and must not be edited.)
