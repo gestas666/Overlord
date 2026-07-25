@@ -67,4 +67,12 @@ describe("wouldCycle", () => {
   it("flags the self case", () => {
     expect(wouldCycle([], "a", "a")).toBe(true);
   });
+
+  it("terminates on an already-cyclic edge set (a hand-corrupted task_deps)", () => {
+    // The visited set is the only thing standing between a corrupt `task_deps` and
+    // a frozen webview: pick-mode calls wouldCycle once per candidate node.
+    const cyclic = [E("b", "a"), E("a", "b")];
+    expect(wouldCycle(cyclic, "c", "a")).toBe(false);
+    expect(wouldCycle(cyclic, "a", "b")).toBe(true);
+  });
 });

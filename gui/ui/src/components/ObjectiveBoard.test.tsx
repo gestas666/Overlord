@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import ObjectiveBoard from "./ObjectiveBoard";
 import { useGui } from "../store";
 import type { Arena, DepEdge, TaskNode } from "../types";
@@ -102,12 +102,36 @@ describe("ObjectiveBoard prereq editing (P4f)", () => {
     expect(api.herdAction).toHaveBeenCalledWith("task_unblock", ["A", "--after", "B"]);
   });
 
-  it("does not offer edit controls on a non-queued node", () => {
-    seed([node("A", { status: "claimed", assignee: "w1" })]);
-    render(<ObjectiveBoard />);
+  it("shows a non-queued node's prereqs read-only — chips, no ✕/+ (spec §4d)", () => {
+    // Seeded WITH an edge: the load-bearing half of D2's read-only rail is that the
+    // prereqs are still SHOWN (so the board keeps explaining why the task waited),
+    // just without the ✕. Without an edge here the test can only prove the `+` is
+    // gone, and hoisting the chip block under `editable` stays green.
+    seed([node("A", { status: "claimed", assignee: "w1", ready: false, blocked_by: ["B"] }), node("B")],
+      [{ from: "B", to: "A", satisfied: false }]);
+    const { container } = render(<ObjectiveBoard />);
     fireEvent.click(screen.getByText("A"));
+    const chip = container.querySelector(".pchip");
+    expect(chip).toBeTruthy();
+    expect(chip?.textContent ?? "").toContain("B");
+    expect(screen.queryByRole("button", { name: /remove B/i })).toBeNull();
     expect(screen.queryByRole("button", { name: /prerequisite/i })).toBeNull();
     expect(screen.getByText(/read-only once claimed/i)).toBeInTheDocument();
+  });
+
+  it("disarms pick-mode when the selected task is claimed mid-pick", () => {
+    seed([node("A"), node("B")]);
+    const { container } = render(<ObjectiveBoard />);
+    fireEvent.click(screen.getByText("A"));
+    fireEvent.click(screen.getByRole("button", { name: /prerequisite/i }));
+    expect(screen.getByRole("button", { name: /pick a prerequisite/i })).toBeInTheDocument();
+    // The watcher re-projects: a worker claimed A while the operator deliberated.
+    act(() => seed([node("A", { status: "claimed", assignee: "w1" }), node("B")]));
+    expect(screen.getByText(/read-only once claimed/i)).toBeInTheDocument();
+    expect(container.querySelector(".dag-node[data-id='B'].inelig")).toBeNull();
+    fireEvent.click(screen.getByText("B"));
+    // Must NOT fire a `task_block` the store is certain to refuse; a plain select.
+    expect(api.herdAction).not.toHaveBeenCalled();
   });
 
   it("does not offer an ineligible pick and surfaces the store's refusal", async () => {
@@ -150,14 +174,19 @@ describe("ObjectiveBoard prereq editing (P4f)", () => {
     fireEvent.click(screen.getByText("A"));
     fireEvent.click(screen.getByRole("button", { name: /prerequisite/i }));
     // The dependent carries the edit rail, so it stays BRIGHT rather than
-    // `.inelig` — `.dag-node.inelig` is `pointer-events:none`, which would make
-    // its own ✕ / `+ prerequisite` unclickable and trap the operator in
-    // pick-mode. Its honest ineligibility (spec §4d "self") is that clicking it
-    // fires no self-edge; it just leaves pick-mode.
+    // `.inelig` — `.inelig` is `opacity:.16`, which the rail (a CHILD of the node)
+    // would inherit, making its own ✕ / `+ prerequisite` illegible. Its honest
+    // ineligibility (spec §4d "self") is that clicking it fires no self-edge and
+    // cancels pick-mode, Esc-style, keeping the rail open.
     expect(container.querySelector(".dag-node[data-id='A'].inelig")).toBeNull();
     fireEvent.click(screen.getByText("A"));
     expect(api.herdAction).not.toHaveBeenCalled();
     expect(screen.queryByRole("button", { name: /pick a prerequisite/i })).toBeNull();
+    // Esc semantics: a self-click CANCELS pick-mode without dropping the selection,
+    // so the rail is still there to act on (the operator does not have to re-find A).
+    expect(container.querySelector(".dag-node[data-id='A'].sel")).toBeTruthy();
+    expect(container.querySelector(".dn-edit")).toBeTruthy();
+    expect(screen.getByRole("button", { name: /^\+ prerequisite$/ })).toBeInTheDocument();
   });
 
   it("dims a node that is already a prerequisite and refuses the pick", () => {
@@ -173,6 +202,15 @@ describe("ObjectiveBoard prereq editing (P4f)", () => {
     expect(container.querySelector(".dag-node[data-id='C'].inelig")).toBeNull();
     fireEvent.click(container.querySelector(".dag-node[data-id='B']") as HTMLElement);
     expect(api.herdAction).not.toHaveBeenCalled();
+    // An ineligible click is INERT: the rail, the selection and pick-mode all
+    // survive. `.inelig` must therefore keep `pointer-events: auto` — with
+    // `pointer-events:none` a real browser routes the click to `.dag`, whose
+    // handler is the empty-canvas exit and would tear all three down. jsdom cannot
+    // see that (it ignores pointer-events), so these are the only assertions that
+    // encode the intended behaviour at all.
+    expect(container.querySelector(".dn-edit")).toBeTruthy();
+    expect(container.querySelector(".dag-node[data-id='A'].sel")).toBeTruthy();
+    expect(screen.getByRole("button", { name: /pick a prerequisite/i })).toBeInTheDocument();
   });
 
   it("dims terminal (done/cancelled) nodes in pick-mode and refuses the pick", () => {

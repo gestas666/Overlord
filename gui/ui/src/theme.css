@@ -1615,5 +1615,11 @@ button.es:hover{color:var(--amber)}
 .ederr { font-size: 9.5px; color: var(--danger, #f87171); width: 100%; }
 /* Must be `.dag-node.inelig` and must come AFTER .dag-node.dim (:1575),
    .st-done (:1577, opacity .8) and .st-cancel (:1581, opacity .55) — equal
-   specificity, later wins. A bare `.inelig` (0,1,0) loses to all three. */
-.dag-node.inelig { opacity: .16; pointer-events: none; }
+   specificity, later wins. A bare `.inelig` (0,1,0) loses to all three.
+   `pointer-events` MUST stay `auto`: the node has to remain the browser's
+   hit-test target so its own `if (pickable) …; return;` guard swallows the click.
+   With `pointer-events:none` the click falls THROUGH to `.dag`, whose handler is
+   the empty-canvas exit — silently dropping pick-mode AND the selection, closing
+   the rail the operator was working in. jsdom does no hit-testing, so the vitest
+   suite cannot see that difference; only a real browser can. */
+.dag-node.inelig { opacity: .16; cursor: not-allowed; }

@@ -1042,11 +1042,18 @@ impl Herder {
         // mode) keeps DISP-N06 true: an all-pinned project on default `auto`
         // gets today's stuck-queue prod unchanged. A count error degrades to the
         // global queued count — prod-if-in-doubt, never drop throughput.
+        // P4f: a queued task the operator HELD (`task block`) is not backlog —
+        // `claim_task` refuses it and `dispatchable_tasks` excludes it, so neither
+        // the orchestrator nor a worker can act on it. Count only READY queued
+        // tasks, or the drover prods the orchestrator to "assign or re-assign"
+        // work the operator deliberately withheld. Errors still degrade to the
+        // unfiltered count — prod-if-in-doubt, never drop throughput.
         let dispatch_mode = resolve_dispatch_mode(store, &self.workspace).0;
+        let ready_queued = store.ready_queued_count().unwrap_or(counts.queued);
         let orch_backlog = if dispatch_mode == "manual" {
-            counts.queued
+            ready_queued
         } else {
-            store.pinned_queued_count().unwrap_or(counts.queued)
+            store.pinned_ready_queued_count().unwrap_or(ready_queued)
         };
         // Queue is loaded but nobody is claiming — prod the orchestrator.
         if orch_backlog > 0 && counts.claimed == 0 && now - last("momentum_orch_at") > cooldown_ms {
@@ -1072,9 +1079,11 @@ impl Herder {
             }
         }
         // Only reviews left — prod the reviewer.
+        // `ready_queued`, not `counts.queued`: a held task must not suppress the
+        // prod to the ONE party who can release it by passing the prereq.
         if counts.review > 0
             && counts.claimed == 0
-            && counts.queued == 0
+            && ready_queued == 0
             && now - last("momentum_rev_at") > cooldown_ms
         {
             if let Some(rev) = self.find_by_role(store, "reviewer") {

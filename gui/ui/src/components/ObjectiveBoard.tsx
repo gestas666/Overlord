@@ -1,9 +1,12 @@
 // The ObjectiveBoard as a dependency DAG (P4e): nodes laid out by dependency
 // depth (layoutDag), edges drawn via the tracks.ts bezier engine (faded when the
-// prereq is done), each node carrying its unified blocker badges. Read-only:
-// clicking a node selects/emphasizes it (the seam a later slice hangs inline
-// actions on). Positions are computed (layoutDag), not DOM-measured, so it
-// renders correctly under jsdom with no layout.
+// prereq is done), each node carrying its unified blocker badges. WRITE-CAPABLE
+// since P4f: selecting a `queued` node opens an edit rail — prereq chips with ✕ →
+// `task_unblock`, `[+ prerequisite]` arms click-two-nodes pick-mode → `task_block`
+// — both shelled through the `herd_action` funnel, so Rust re-validates every edit
+// and the snapshot watcher re-projects it (no optimistic edge). A non-`queued`
+// node's rail is read-only (D2). Positions are computed (layoutDag), not
+// DOM-measured, so it renders correctly under jsdom with no layout.
 
 import { useEffect, useMemo, useState, type CSSProperties } from "react";
 import { useGui } from "../store";
@@ -92,6 +95,16 @@ export default function ObjectiveBoard() {
     return () => window.removeEventListener("keydown", onKey);
   }, [picking]);
 
+  // A snapshot can claim the selected task mid-pick (the watcher re-projects every
+  // ~1s): `editable` flips false and the rail correctly goes read-only per spec
+  // §4d, so pick-mode MUST disarm too or the board asserts "read-only" while its
+  // bright nodes still fire a `task_block` the store is certain to refuse.
+  // `editErr` is deliberately NOT cleared — a refusal that landed just before the
+  // claim snapshot has to stay readable.
+  useEffect(() => {
+    if (!editable) setPicking(false);
+  }, [editable]);
+
   if (nodes.length === 0) {
     return (
       <div className="scroller" id="board">
@@ -152,7 +165,17 @@ export default function ObjectiveBoard() {
               }
               style={style}
               onClick={() => {
-                if (picking && selected != null && n.id !== selected) {
+                if (picking && selected != null) {
+                  // Clicking the node being edited is a pick-mode CANCEL with Esc's
+                  // semantics — it must not also drop the selection and close the
+                  // rail (the anchor node is the largest hit target on screen and
+                  // is deliberately never dimmed, since `.inelig` would disable the
+                  // rail's own ✕ / + buttons).
+                  if (n.id === selected) {
+                    setPicking(false);
+                    setEditErr(null);
+                    return;
+                  }
                   if (pickable) void edit("task_block", n.id);
                   return;
                 }
@@ -198,7 +221,7 @@ export default function ObjectiveBoard() {
                   ) : (
                     <span className="dn-ro">prereqs are read-only once {n.status}</span>
                   )}
-                  {editErr ? <span className="ederr">{editErr}</span> : null}
+                  {editErr ? <span className="ederr" role="alert">{editErr}</span> : null}
                 </div>
               ) : null}
             </div>
