@@ -1,6 +1,7 @@
 pub mod backlog;
 pub mod config;
 pub mod digest;
+pub mod doctor;
 pub mod gitspace;
 pub mod herd;
 pub mod host;
