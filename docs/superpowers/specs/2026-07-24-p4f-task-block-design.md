@@ -32,9 +32,41 @@ a task. This slice makes the DAG the operator just gained the ability to *see* i
 **Readiness is computed, not stored** — `ready_tasks` (`store.rs:1645`), `dispatchable_tasks`
 (`store.rs:1667`), `task_ready`/`task_blockers`/`unsatisfied_deps` (`store.rs:1618-1641`) are all SQL
 `NOT EXISTS` over `task_deps` joined live to `tasks.status`, read fresh every scheduling tick. There
-is "no cache to drift." Therefore **an edited edge is honored on the next tick with zero
-engine/scheduler changes** — the same "emergent, no new engine state" property that made P4d and P4e
-clean. The scheduler already does the right thing the instant a row appears in or leaves `task_deps`.
+is "no cache to drift." Therefore **readiness *computation* needs no change: an edited edge is honored
+by every read projection on the next tick, with no new engine state** — the same "emergent" property
+that made P4d and P4e clean. Every readiness *read* already returns the right answer the instant a row
+appears in or leaves `task_deps`.
+
+But **every readiness-consuming WRITE must re-validate readiness under its own lock**, because P4f is
+the first writer in drover's history that can make an already-**ready** task **un-ready**. Live SQL is
+free for a projection and worthless for a decision: a write that reads readiness in one statement and
+acts on it in another has a window a `task block` can commit inside. Re-check it *in the same
+transaction that acts on it*.
+
+> **Amended 2026-07-25 after the whole-branch review.** This section originally read: "an edited edge
+> is honored on the next tick with **zero engine/scheduler changes**." That claim was wrong — the
+> implementation did not deviate from it, it faithfully implemented it — and it was over-broad by
+> exactly one word: *scheduler*. It produced three of the review's five Important-or-worse findings,
+> because three consumers of readiness were built on its monotonicity and several carried a code
+> comment naming that monotonicity as the reason they omitted a lock:
+>
+> - **`claim_task`** (CRITICAL) — read `unsatisfied_deps` in autocommit, then ran an UPDATE with no
+>   dependency predicate, justified verbatim by "readiness is monotonic-once-true." A `task block`
+>   committing in between let a **blocked task reach `claimed`** — the state D2 declares impossible —
+>   reproduced at 340/400 and 400/400 in two independent two-process races. Now takes its own
+>   `ImmediateTx` and re-asserts readiness inside the guarded UPDATE.
+> - **`dispatch_ready`** (IMPORTANT) — its CAS guarded the task side and the agent side but not
+>   readiness, so a task blocked after `dispatchable_tasks` read the frontier was dispatched anyway
+>   (assignee set, a real assign message sent, a false `task_dispatch` chronicle line). Now carries the
+>   same `NOT EXISTS` clause; rowcount 0 falls into the existing lost-race path.
+> - **the momentum/backlog counts** (`pinned_queued_count`/`task_counts`, consumed by
+>   `momentum_pass`) — not readiness-filtered, so a deliberately-held task read as claimable backlog:
+>   the drover prodded the orchestrator to "assign or re-assign" work `claim_task` refuses, and that
+>   same row failed the review arm's `queued == 0` gate, silencing the prod to the one party who could
+>   release the hold. Now counted through `ready_queued_count`/`pinned_ready_queued_count`.
+>
+> The seam really is emergent for reads. It is not emergent for writes, and no per-task verification
+> can catch that, because each task was correct against its brief.
 
 So the slice is purely additive on four already-proven seams:
 

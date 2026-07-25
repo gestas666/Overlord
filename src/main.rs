@@ -1376,6 +1376,54 @@ fn validate_pooled_role(workspace: &Path, role: &str) -> Result<String> {
     Ok(canon.to_string())
 }
 
+/// Validate an `--after` list for `task block`/`unblock` BEFORE touching the
+/// store. `value_delimiter = ','` turns `--after ""` and a trailing comma into
+/// blank segments, which used to reach the store and come back as the invisible
+/// `task  does not exist` — an error message with a hole where the id should be.
+/// Name the flag instead, the way `create_pooled_task_with_deps` does
+/// (`store.rs`: "no task with id {dep} to depend on (--after)").
+fn check_after_ids(after: &[String]) -> Result<()> {
+    if after.is_empty() {
+        bail!("pass at least one prerequisite: --after <id,...>");
+    }
+    if after.iter().any(|id| id.trim().is_empty()) {
+        bail!(
+            "--after contains a blank task id (an empty value or a stray comma): --after <id,...>"
+        );
+    }
+    Ok(())
+}
+
+/// Report the honest state of a partially-applied `--after` list. `block` and
+/// `unblock` are per-edge and deliberately NON-atomic (spec §4b), unlike
+/// `task create --after`, which validates the whole list under one write lock.
+/// So a mid-list store refusal leaves every earlier edge **committed** and never
+/// even attempts the later ids — and until this note existed the operator was
+/// told about neither half. Printed on stderr beside the refusal itself; the
+/// caller still exits non-zero with the store's original error, unchanged.
+fn report_partial_after(applied: &[String], failed: &str, pending: &[String]) {
+    if applied.is_empty() && pending.is_empty() {
+        // A single-id `--after` cannot be partial — the refusal says it all.
+        return;
+    }
+    if applied.is_empty() {
+        eprintln!("note: nothing was applied before {failed} failed");
+    } else {
+        eprintln!(
+            "note: already applied before {failed} failed (and kept): {}",
+            applied.join(", ")
+        );
+    }
+    if pending.is_empty() {
+        eprintln!("note: {failed} was the last id — nothing was skipped");
+    } else {
+        eprintln!(
+            "note: never attempted because {failed} failed: {}",
+            pending.join(", ")
+        );
+    }
+}
+
 fn cmd_task(task: TaskCommand) -> Result<()> {
     let workspace = drover::find_workspace()?;
     let store = drover::open_store(&workspace)?;
@@ -1644,28 +1692,43 @@ fn cmd_task(task: TaskCommand) -> Result<()> {
             Ok(())
         }
         TaskCommand::Block { task_id, after } => {
-            if after.is_empty() {
-                bail!("pass at least one prerequisite: --after <id,...>");
-            }
-            for dep in &after {
-                match store.add_task_dep(&task_id, dep)? {
-                    AddDepOutcome::Added => println!("Blocked {task_id} on {dep}"),
-                    AddDepOutcome::AlreadyPresent => {
+            check_after_ids(&after)?;
+            for (i, dep) in after.iter().enumerate() {
+                match store.add_task_dep(&task_id, dep) {
+                    Ok(AddDepOutcome::Added) => println!("Blocked {task_id} on {dep}"),
+                    Ok(AddDepOutcome::AlreadyPresent) => {
                         println!("{task_id} already blocked on {dep}")
                     }
+                    Err(e) => {
+                        report_partial_after(&after[..i], dep, &after[i + 1..]);
+                        return Err(e);
+                    }
                 }
+            }
+            // Courtesy note (review minor 9): the board renders the owner chip
+            // right above the edit rail, but a CLI operator sees nothing — and an
+            // assignee that already consumed its assign message gets no
+            // stand-down from a hold. Read AFTER the loop so a routed task that
+            // `add_task_dep` just returned to the pool prints no stale owner.
+            let owner = store.get_task(&task_id)?.and_then(|t| t.assigned_to);
+            if let Some(owner) = owner {
+                println!(
+                    "note: {task_id} is assigned to {owner} — they were not notified of the hold"
+                );
             }
             Ok(())
         }
         TaskCommand::Unblock { task_id, after } => {
-            if after.is_empty() {
-                bail!("pass at least one prerequisite: --after <id,...>");
-            }
-            for dep in &after {
-                match store.remove_task_dep(&task_id, dep)? {
-                    RemoveDepOutcome::Removed => println!("Unblocked {task_id} from {dep}"),
-                    RemoveDepOutcome::NotPresent => {
+            check_after_ids(&after)?;
+            for (i, dep) in after.iter().enumerate() {
+                match store.remove_task_dep(&task_id, dep) {
+                    Ok(RemoveDepOutcome::Removed) => println!("Unblocked {task_id} from {dep}"),
+                    Ok(RemoveDepOutcome::NotPresent) => {
                         println!("{task_id} was not blocked on {dep}")
+                    }
+                    Err(e) => {
+                        report_partial_after(&after[..i], dep, &after[i + 1..]);
+                        return Err(e);
                     }
                 }
             }

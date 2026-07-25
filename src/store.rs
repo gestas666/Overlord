@@ -1642,9 +1642,19 @@ impl Store {
     /// the `BEGIN IMMEDIATE` guard — the `create_task_with_deps` and
     /// `requeue_task` pattern — because post-hoc editing *can* close a cycle: two
     /// concurrent supervisors validating outside the write lock could each see a
-    /// cycle-free graph and together commit one, and a task can be claimed between
-    /// a D2 check and the write. A refused edit `bail!`s while `tx` is alive, so
-    /// Drop ROLLBACKs and the store is left byte-for-byte unchanged.
+    /// cycle-free graph and together commit one. A refused edit `bail!`s while
+    /// `tx` is alive, so Drop ROLLBACKs and the store is left byte-for-byte
+    /// unchanged.
+    ///
+    /// What this transaction does **not** do is stop a concurrent CLAIM. `BEGIN
+    /// IMMEDIATE` serialises *writers*, but a claim whose readiness read happened
+    /// **before** this transaction still commits **after** it, so the D2 check
+    /// here cannot see it coming: on this lock alone the claim would land on top
+    /// of the brand-new edge and a blocked task would reach `claimed`. That half
+    /// of the race is closed on the other side — `claim_task` takes its own
+    /// `ImmediateTx` and re-asserts readiness inside its guarded UPDATE, so the
+    /// claim is the one that loses. The two are a pair; neither is sufficient
+    /// alone.
     pub fn add_task_dep(&self, task_id: &str, depends_on_id: &str) -> Result<AddDepOutcome> {
         let now = now_ms();
         let tx = ImmediateTx::begin(&self.conn)?;
