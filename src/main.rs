@@ -222,8 +222,12 @@ enum Command {
     Teams,
     /// Show a team template
     Team { name: String },
-    /// Diagnostics: templates, hosts, orphaned work
-    Doctor,
+    /// Diagnostics: templates, hosts, herd state
+    Doctor {
+        /// Only the herd-state checks (invariants + advisories)
+        #[arg(long)]
+        herd: bool,
+    },
     /// Install the /drover slash command for AI CLIs
     Setup {
         /// Platform name (claude|gemini|codex|opencode); omit to auto-detect
@@ -641,7 +645,7 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        Command::Doctor => cmd_doctor(),
+        Command::Doctor { herd } => cmd_doctor(herd),
         Command::Setup { platform, list } => cmd_setup(platform.as_deref(), list),
         Command::Clean { force } => cmd_clean(force),
         Command::Cleanup => {
@@ -2980,43 +2984,46 @@ fn cmd_history(
     Ok(())
 }
 
-fn cmd_doctor() -> Result<()> {
+fn cmd_doctor(herd_only: bool) -> Result<()> {
     let workspace = drover::find_workspace()?;
     let store = drover::open_store(&workspace)?;
 
-    let home = std::path::PathBuf::from(std::env::var("HOME").context("HOME not set")?);
-    let installed: Vec<&drover::setup::Platform> = drover::setup::PLATFORMS
-        .iter()
-        .filter(|p| drover::setup::is_installed(p.binary))
-        .collect();
-    for line in drover::setup::diagnose_templates_for_platforms(&installed, &home)? {
-        println!("{line}");
+    if !herd_only {
+        let home = std::path::PathBuf::from(std::env::var("HOME").context("HOME not set")?);
+        let installed: Vec<&drover::setup::Platform> = drover::setup::PLATFORMS
+            .iter()
+            .filter(|p| drover::setup::is_installed(p.binary))
+            .collect();
+        for line in drover::setup::diagnose_templates_for_platforms(&installed, &home)? {
+            println!("{line}");
+        }
+
+        println!("RUNTIME CAPABILITIES");
+        for bin in drover::loadout::KNOWN_RUNTIMES {
+            let caps = drover::loadout::cli_caps(bin);
+            println!(
+                "  {:<10} installed: {:<5} model_flag: {:<8} mcp: {}",
+                bin,
+                drover::setup::is_installed(bin),
+                caps.model_flag.unwrap_or("-"),
+                caps.mcp
+            );
+        }
+
+        if drover::host::HerdrHost::available() {
+            println!("OK: herdr server is running (pane host)");
+        } else if drover::host::HerdrHost::binary_installed() {
+            println!("OK: herdr installed; server down — `drover up` boots it automatically");
+        } else if drover::host::TmuxHost::available() {
+            println!(
+                "WARN: herdr not installed (https://herdr.dev) — only `--host tmux` (legacy) will work"
+            );
+        } else {
+            println!("WARN: no pane host — install herdr (https://herdr.dev) for `drover up`");
+        }
     }
 
-    println!("RUNTIME CAPABILITIES");
-    for bin in drover::loadout::KNOWN_RUNTIMES {
-        let caps = drover::loadout::cli_caps(bin);
-        println!(
-            "  {:<10} installed: {:<5} model_flag: {:<8} mcp: {}",
-            bin,
-            drover::setup::is_installed(bin),
-            caps.model_flag.unwrap_or("-"),
-            caps.mcp
-        );
-    }
-
-    if drover::host::HerdrHost::available() {
-        println!("OK: herdr server is running (pane host)");
-    } else if drover::host::HerdrHost::binary_installed() {
-        println!("OK: herdr installed; server down — `drover up` boots it automatically");
-    } else if drover::host::TmuxHost::available() {
-        println!(
-            "WARN: herdr not installed (https://herdr.dev) — only `--host tmux` (legacy) will work"
-        );
-    } else {
-        println!("WARN: no pane host — install herdr (https://herdr.dev) for `drover up`");
-    }
-
+    println!("HERD");
     let mut orphaned = false;
     for agent in store.list_agents(true)? {
         if agent.status != "archived" {
@@ -3043,8 +3050,31 @@ fn cmd_doctor() -> Result<()> {
     if !orphaned {
         println!("OK: no orphaned tasks on archived agents");
     }
+
+    // Payload-only checks: severity decides both the prefix and the exit code.
+    // The module returns lines; this function owns every `println!` — the
+    // `setup::diagnose_templates_for_platforms` split, one layer stricter
+    // (those strings are self-prefixed; these are not).
+    let mut failures = 0usize;
+    for check in drover::doctor::herd_checks(&store)? {
+        if check.violations.is_empty() {
+            println!("OK: {}", check.ok);
+            continue;
+        }
+        let prefix = match check.severity {
+            drover::doctor::HerdSeverity::Fail => "FAIL",
+            drover::doctor::HerdSeverity::Warn => "WARN",
+        };
+        if check.severity == drover::doctor::HerdSeverity::Fail {
+            failures += check.violations.len();
+        }
+        for violation in &check.violations {
+            println!("{prefix}: {violation}");
+        }
+    }
+
     #[cfg(feature = "telemetry")]
-    {
+    if !herd_only {
         let cfg = drover::config::load(&workspace);
         println!("\nTELEMETRY");
         println!("  enabled:   {}", cfg.telemetry.enabled);
@@ -3068,6 +3098,12 @@ fn cmd_doctor() -> Result<()> {
                 }
             );
         }
+    }
+
+    if failures > 0 {
+        bail!(
+            "{failures} herd invariant violation(s) — the herd is in a state drover's own rules say is impossible"
+        );
     }
     Ok(())
 }

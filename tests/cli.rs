@@ -577,6 +577,128 @@ fn doctor_prints_runtime_capability_table() {
         .stdout(predicate::str::contains("claude"));
 }
 
+/// `doctor --herd` narrows to the herd-state section and exits 0 on a clean
+/// workspace. It must print every OK: line and none of the environment sections.
+#[test]
+fn doctor_herd_narrows_output_and_succeeds_on_a_clean_workspace() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    drover(tmp.path())
+        .args(["doctor", "--herd"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("HERD"))
+        // Spec section 6 requires this test to prove EVERY OK: line prints,
+        // so assert all five rather than a sample.
+        .stdout(predicate::str::contains(
+            "OK: no started task has an unsatisfied prerequisite",
+        ))
+        .stdout(predicate::str::contains(
+            "OK: no agent holds more than one open task",
+        ))
+        .stdout(predicate::str::contains(
+            "OK: no archived agent holds a live lease",
+        ))
+        .stdout(predicate::str::contains(
+            "OK: no routed task is both assigned and blocked",
+        ))
+        .stdout(predicate::str::contains("OK: no dependency cycles"))
+        .stdout(predicate::str::contains("RUNTIME CAPABILITIES").not());
+}
+
+/// Plain `doctor` is unchanged: it still prints the environment sections and
+/// still succeeds.
+#[test]
+fn plain_doctor_still_prints_the_environment_sections() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    drover(tmp.path())
+        .args(["doctor"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("RUNTIME CAPABILITIES"))
+        .stdout(predicate::str::contains("HERD"));
+}
+
+/// A FAIL-tier violation exits NON-ZERO with the FAIL: line on stdout and the
+/// summary on stderr. This is new behaviour — before P5 no logical check in the
+/// codebase could produce a non-zero exit.
+#[test]
+fn doctor_herd_exits_non_zero_on_a_fail_tier_violation() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "orchestrator", "orchestrator");
+    join(tmp.path(), "worker-1", "worker");
+
+    let prereq = create_task(tmp.path(), "orchestrator", "worker-1", "prereq");
+    let out = drover(tmp.path())
+        .args([
+            "task",
+            "create",
+            "orchestrator",
+            "worker-1",
+            "--title",
+            "blocked",
+            "--body",
+            "b",
+            "--after",
+            &prereq,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "create failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let blocked = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .find(|w| w.starts_with("t-"))
+        .expect("task id in output")
+        .to_string();
+
+    // claim_task refuses a blocked claim, so force the illegal state directly.
+    let store = drover::open_store(tmp.path()).unwrap();
+    drop(store);
+    let db = tmp.path().join(".drover").join("herd.db");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'claimed' WHERE id = ?1",
+            rusqlite::params![blocked],
+        )
+        .unwrap();
+
+    drover(tmp.path())
+        .args(["doctor", "--herd"])
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains(format!("FAIL: task {blocked}")))
+        .stderr(predicate::str::contains("herd invariant violation"));
+}
+
+/// C8's regression guard at the CLI boundary: two tasks pinned to one agent is
+/// a doctrine-sanctioned state (orchestrator.md instructs the pinned form), so
+/// it prints WARN: and STILL EXITS 0. If this ever fails, someone has promoted
+/// a WARN to the FAIL tier and `doctor --herd` now refuses a legitimate herd.
+#[test]
+fn doctor_herd_warns_but_still_succeeds_on_two_tasks_pinned_to_one_agent() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "orchestrator", "orchestrator");
+    join(tmp.path(), "worker-1", "worker");
+    create_task(tmp.path(), "orchestrator", "worker-1", "one");
+    create_task(tmp.path(), "orchestrator", "worker-1", "two");
+
+    drover(tmp.path())
+        .args(["doctor", "--herd"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "WARN: agent worker-1 holds 2 open tasks",
+        ));
+}
+
 #[test]
 fn loadout_subagent_add_rm_roundtrip() {
     let dir = tempfile::tempdir().unwrap();
