@@ -1,5 +1,41 @@
 # Changelog
 
+## [0.16.0] — 2026-07-25 — P5 live proving run + `doctor --herd`
+
+- **drover can now check its own herd.** `drover doctor --herd` runs five
+  herd-state checks and **exits non-zero** when any of the three FAIL-tier ones
+  is violated — the first logical check in drover that can fail a script. It
+  catches a started task with an unsatisfied prerequisite (the permanent guard
+  for the v0.15.0 claim race), a routed task left both assigned and blocked and
+  therefore wedged out of the dispatch frontier, and a dependency cycle.
+- **Two checks ship as advisories on purpose, and that line is the design.** "No
+  agent holds two open tasks" is an auto-dispatch *eligibility policy*, not a
+  store rule — it binds only the acquisition path, while pinned `task create` is
+  unguarded and the orchestrator brief instructs exactly that form. "No archived
+  agent holds a live lease" is produced by the first-class `drover leave` verb
+  and self-heals at lease expiry. Both would exit non-zero on a herd that
+  followed drover's own doctrine, so both `WARN` and neither touches the exit
+  code. A check that can fire on a compliant herd is not an invariant.
+- **`drover init` inside a workspace's `.drover/` now refreshes that workspace**
+  instead of creating a nested one. Join doctrine orders every agent to run
+  `drover init`, and a writing agent's pane cwd *is* its worktree — which lives
+  under the herd's own `.drover/`. The nested workspace got its own empty
+  database, `drover join` registered into it, and the agent was invisible to the
+  herd. Narrowly scoped: a plain sibling subdirectory still gets its own
+  workspace, so subproject herds keep working, and `init` now prints the
+  workspace it touched.
+- **`drover task requeue <id> --to <agent>` clears `target_role`.** An explicit
+  `--to` *is* a pin, so the routed marker should not survive it — and it was the
+  one remaining supported verb that could leave a task both routed and assigned.
+- **A repeatable live proving tier.** `sim/live.sh` drives four real `claude`
+  agents through pooled fan-out and a gated pause in a throwaway repo and writes
+  an evidence report; `LIVE_RUNTIME=fake` runs the identical harness against the
+  scripted stand-ins at zero token cost, so a live failure is known to be drover
+  or the model rather than the harness. `sim/simup.sh` moved onto the same
+  `sim/lib.sh`, so the two tiers cannot drift. Neither is in `gate.sh`, and
+  neither should be.
+- Docs: [`docs/doctor.md`](docs/doctor.md).
+
 ## [0.15.0] — 2026-07-25 — P4f post-hoc dependency editing
 
 - **The plan is now editable while it runs.** `drover task block <id> --after
