@@ -1,5 +1,106 @@
 # Changelog
 
+## [0.15.0] — 2026-07-25 — P4f post-hoc dependency editing
+
+- **The plan is now editable while it runs.** `drover task block <id> --after
+  <ids>` and `drover task unblock <id> --after <ids>` add and remove
+  prerequisite edges *after* a task exists — the write complement to v0.14.0's
+  read-only DAG. On the ObjectiveBoard, selecting a queued node opens an edit
+  rail: drop a prerequisite with `✕`, or add one by clicking a second node.
+  Before this, expressing a dependency meant cancelling and re-creating the task.
+- **Zero scheduler change, because readiness is computed.** `ready_tasks`,
+  `dispatchable_tasks` and `task_ready` are live SQL `NOT EXISTS` over
+  `task_deps`, re-read every tick, so an edited edge is honored on the next one.
+- **Every rule is enforced inside the write transaction**, so a refused edit
+  leaves the store byte-for-byte unchanged and two concurrent supervisors cannot
+  each pass the cycle check and together commit a cycle. Edits require the task
+  to be `queued` (a prerequisite cannot withhold work that has already started —
+  allowing it would put a lie on the board), a `cancelled` prerequisite is
+  refused (it can never satisfy), re-adding an edge is idempotent and removing an
+  absent one is a no-op, and **cycles are now refused explicitly** — at birth
+  they were impossible by construction, but post-hoc editing can close one. The
+  refusal names the *entire* closing chain (`c → a → b → c`), because on a
+  transitive cycle the two ids you typed tell you nothing.
+- **Readiness stopped being monotonic, so every consumer of it now
+  re-validates.** This is the first writer in drover's history that can make an
+  already-ready task un-ready, and three places had assumed otherwise:
+  `claim_task` took its dependency check without a lock (a `task block` landing
+  mid-claim let a blocked task reach `claimed`, handing a worker the work you had
+  just forbidden); `dispatch_ready`'s compare-and-swap never re-checked readiness
+  (a task blocked after the frontier read was assigned anyway, with a real
+  work-assignment message); and holding an already-dispatched pooled task wedged
+  it out of the frontier for good while leaking its agent's WIP slot — it now
+  returns to the pool in the same transaction. Backlog/momentum counts are
+  readiness-filtered too, so a deliberately-held task no longer reads as
+  claimable work and no longer silences the prod aimed at whoever can release it.
+- **New chronicle verbs `task_blocked` and `task_dep_removed`**, distinct from
+  the automatic `task_unblocked`, both agentless — the chronicle reads truthfully
+  about *who* changed the graph. Idempotent and no-op edits emit nothing.
+- Docs: [`docs/dep-editing.md`](docs/dep-editing.md).
+
+## [0.14.0] — 2026-07-24 — P4e GUI dep-render (ObjectiveBoard DAG)
+
+- **The dependency graph became visible.** The P4b-1 task DAG now renders on the
+  ObjectiveBoard (Arena tab): nodes coloured by lifecycle *and* readiness,
+  prerequisite→dependent edges drawn through the existing `tracks.ts` bezier
+  engine and faded once satisfied, and one unified blocker pill per node that
+  stacks every reason a task is not moving — unmet prerequisites, a held gate, an
+  open clarification, or a stranded dispatch.
+- **An additive read-projection, no engine change.** `store.all_task_deps()` (one
+  bulk `SELECT`, guarded by a `task_deps` table probe so a pre-v0.10 read-only db
+  degrades to an empty graph instead of erroring the snapshot) →
+  `Snapshot.dep_edges` → per-node `ready`/`blocked_by`/`gate_held`/
+  `awaiting_answer`/`stranded` → an enriched `TaskNodeDto` plus a new
+  `DepEdgeDto`/`ArenaDto.dep_edges`.
+- **Data honesty: state in Rust, placement in JS.** Every per-node state is
+  computed in `build_arena_dto` from the snapshot the engine already produced;
+  the TypeScript `layoutDag` is a pure, cycle-safe layered layout that decides
+  x/y and nothing else. The board cannot show a readiness the engine does not
+  believe.
+- **`task_unblocked` got a real chronicle verb** instead of falling through to the
+  generic pulse.
+- The DAG was **read-only visualization** in this release — acting still went
+  through the Command Deck's trays. The node-click select seam it introduced is
+  what 0.15.0 builds on.
+
+## [0.13.0] — 2026-07-24 — P4d clarification Q&A
+
+- **The orchestrator can stop and ask.** Mid-compile it may pause, put a question
+  to the operator, block on `drover receive --wait`, and resume the moment the
+  answer arrives. The pause is **emergent** — the orchestrator is already a
+  persistent CLI looping on `receive --wait`, so "pause" is just blocking there
+  and "resume" is the threaded answer waking it. No new engine state.
+- **The correctness fix: a waiting agent is not a stalled agent.**
+  `store.agent_has_open_question()` now exempts an agent with an open question
+  from the nudge path, the loop-break, the settle-prod and the momentum prod —
+  all four gated and tested. Without it a blocked `receive --wait` was
+  nudge-injected past its 120 s grace window, and an exempt tick could burn
+  `META_SETTLE_PRODDED_FOR` so a resumed orchestrator was never reminded to close
+  the goal.
+- **`drover ask --about <task> --default <answer>`** — a question can name the
+  backlog item it concerns (scoped through the existing `task_id` column) and
+  carry a default, so the operator can wave it through. `answer_default` is the
+  one genuinely new column.
+- **An immersive QuestionsTray on the Command Deck**, with `reply` keyed on the
+  **message** id rather than the agent (the P4c misnavigation lesson), a `reply`
+  allow-list verb on the existing write funnel, question chronicle verbs, and a
+  VOX hail chime.
+
+## [0.12.0] — 2026-07-23 — P4c dispatch & gate GUI command surface
+
+- **The 0.11.0 scheduler became operable from the GUI.** A pending-gates tray on
+  the Command Deck with **APPROVE**/**HOLD**, a dispatch-mode indicator and
+  selector on the mission-control bar, strand and parked alerts in the HUD,
+  `target_role` badges on pooled tasks, and the TopNav objective relabelled
+  "Goal".
+- **Read seam: additive projections only.** `open_gates`,
+  `resolve_dispatch_mode`, event-derived strand/parked and a `target_role`
+  passthrough, all loaded through the existing `Snapshot::load` — and all
+  degrading to empty rather than failing the whole snapshot build.
+- **Write seam: three rows on the existing funnel.** GUI writes shell out to the
+  CLI through `herd_action` — no new Tauri command, no optimistic domain
+  mutation, and fresh state arrives from the independent snapshot watcher.
+
 ## [0.11.0] — 2026-07-22 — P4b-2 auto-dispatch & gate-aware scheduling
 
 - **drover schedules the ready frontier itself.** A new tick pass matches every
