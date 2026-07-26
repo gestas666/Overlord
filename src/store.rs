@@ -1388,10 +1388,76 @@ impl Store {
     /// exempt a legitimately-waiting agent from the nudge/prod passes (P4d):
     /// an agent that asked and is holding on `receive --wait` must not be
     /// pane-injected. Read on the read-write tick path only — no projection.
+    ///
+    /// ⚠ SUPERSEDED by [`Store::agent_is_awaiting_answer`], which adds the two
+    /// clauses whose absence here turns the exemption into a permanent stall
+    /// (the asker being `active`, and the question belonging to the asker's
+    /// CURRENT registration). Every exemption site moves to that fn and this
+    /// one goes with the last of them; it survives only until they have.
     pub fn agent_has_open_question(&self, agent_id: &str) -> Result<bool> {
         let n: i64 = self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM messages \
              WHERE from_agent = ?1 AND answered_at IS NULL AND kind = ?2)",
+            params![agent_id, KIND_QUESTION],
+            |row| row.get(0),
+        )?;
+        Ok(n == 1)
+    }
+
+    /// True iff `agent_id` is **actually** waiting on an operator: it is
+    /// `active` AND holds an unanswered `KIND_QUESTION` asked during its
+    /// CURRENT registration. This is the predicate the supervisor's four
+    /// exemption sites are keyed on to decide that a silent agent is
+    /// legitimately blocked rather than stuck: `herd.rs:Herder::tick`'s
+    /// expired-lease arm, its `stale_agents` nudge/loop-break arm, its
+    /// settle-prod arm, and `herd.rs:Herder::momentum_pass` — a SEPARATE fn, so
+    /// a reader grepping `Herder::tick` finds only three of the four.
+    ///
+    /// Each clause closes a permanent herd stall that the naive predicate
+    /// [`Store::agent_has_open_question`] — which asks only *"does an
+    /// unanswered question exist?"* — left open:
+    ///
+    /// * **`status = 'active'`.** An archived agent cannot read an answer, so
+    ///   its dangling question exempted its EXPIRED lease from reclaim forever:
+    ///   the task stayed `claimed` by an agent that no longer exists, while an
+    ///   identical task held by a non-asking agent self-healed. The producers
+    ///   are `herd.rs:Herder::respawn` and `herd.rs:up`, whose
+    ///   [`Store::unregister_agent`] archival is permanent on their error
+    ///   paths, and `herd.rs:retire_herd` skips non-active rows — so once the
+    ///   strand existed, not even `drover down` could clear it.
+    /// * **`created_at >= joined_at`.** [`Store::register_agent_unique`]
+    ///   rewrites `joined_at` on every reactivation and [`Store::retire_agent`]
+    ///   never touches `messages`, so the documented `drover down` → `drover
+    ///   up` cycle handed the NEW incarnation of the same id the OLD one's
+    ///   exemption — permanently, on the strength of a question it never asked
+    ///   and no longer has a process to receive.
+    ///
+    /// ⚠ `>=`, not `>`, and the difference is load-bearing. `util.rs:now_ms` is
+    /// millisecond-resolution and `register_agent_unique` and
+    /// [`Store::insert_question`] stamp it independently, so an agent that
+    /// joins and immediately asks stamps both in the SAME millisecond.
+    /// Tightening this to `>` would exempt nobody in the ordinary case the
+    /// exemption exists for, and would break the three shipped tests that pin
+    /// it (`herd.rs:a_waiting_orchestrator_with_an_open_question_is_not_nudged`,
+    /// `herd.rs:settle_prod_exemption_defers_until_answer`,
+    /// `herd.rs:an_expired_lease_is_not_requeued_while_its_owner_awaits_an_answer`).
+    ///
+    /// One statement, so "active" and "unanswered" cannot drift apart between
+    /// two reads. The `agents` probe is a correlated `EXISTS` and not a join
+    /// because both tables carry an `id` column and a joined projection fails
+    /// at runtime with *"ambiguous column name: id"*.
+    ///
+    /// Returns `Result` so the tick sites keep their `.unwrap_or(false)`
+    /// legacy-db degradation: a store too old to answer must exempt nobody.
+    /// Read on the read-write tick path only — no projection.
+    pub fn agent_is_awaiting_answer(&self, agent_id: &str) -> Result<bool> {
+        let n: i64 = self.conn.query_row(
+            "SELECT EXISTS(\
+               SELECT 1 FROM messages m \
+                WHERE m.from_agent = ?1 AND m.answered_at IS NULL AND m.kind = ?2 \
+                  AND EXISTS(SELECT 1 FROM agents a \
+                              WHERE a.id = ?1 AND a.status = 'active' \
+                                AND m.created_at >= a.joined_at))",
             params![agent_id, KIND_QUESTION],
             |row| row.get(0),
         )?;
@@ -5266,5 +5332,143 @@ mod store_p7_retire_tests {
         let after_refusal = s.get_task(&id).unwrap().unwrap();
         assert_eq!(after_refusal.updated_at, after_first.updated_at);
         assert_eq!(after_refusal.status, after_first.status);
+    }
+}
+
+#[cfg(test)]
+mod store_p8_awaiting_tests {
+    use super::*;
+    use crate::herd::SUPERVISOR_ID;
+
+    /// A registered supervisor (without it `insert_question` refuses) and one
+    /// worker to do the asking. The PATH comes back with the store because
+    /// every incarnation test has to backdate a message through a second
+    /// connection — see `backdate_question`.
+    fn awaiting_env() -> (Store, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("drover-p8await-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("herd.db");
+        let s = Store::open(&path).unwrap();
+        s.register_agent_unique(SUPERVISOR_ID, Some("drover"), None, None)
+            .unwrap();
+        s.register_agent_unique("w1", Some("worker"), None, None)
+            .unwrap();
+        (s, path)
+    }
+
+    /// Force a question BEHIND the asker's current `joined_at`.
+    ///
+    /// Not optional decoration: `util.rs:now_ms` is millisecond-resolution and
+    /// `insert_question` and `register_agent_unique` stamp it independently, so
+    /// an ask→archive→rejoin sequence lands `created_at >= joined_at` the large
+    /// majority of the time. A test that built the "question from a previous
+    /// incarnation" state by sequencing alone would therefore pass against a
+    /// CORRECT implementation most runs and fail the rest — the flake would be
+    /// blamed on the `>=`, and tightening it to `>` breaks the three shipped
+    /// exemption tests in `herd.rs` (register and ask land in the same
+    /// millisecond too). The skew is forced instead. Same idiom as
+    /// `doctor.rs:archived_live_lease_ignores_an_expired_lease` backdating a
+    /// lease.
+    fn backdate_question(path: &std::path::Path, id: i64) {
+        rusqlite::Connection::open(path)
+            .unwrap()
+            .execute(
+                "UPDATE messages SET created_at = created_at - 5000 WHERE id = ?1",
+                rusqlite::params![id],
+            )
+            .unwrap();
+    }
+
+    /// The ordinary case the exemption exists for: an agent that asked and is
+    /// holding on `receive --wait` must not be nudged, prodded or reclaimed.
+    #[test]
+    fn a_live_asker_with_a_current_question_is_awaiting_an_answer() {
+        let (s, _path) = awaiting_env();
+        assert!(
+            !s.agent_is_awaiting_answer("w1").unwrap(),
+            "nothing asked yet"
+        );
+
+        s.insert_question("w1", None, "flag or block?", None)
+            .unwrap();
+
+        assert!(s.agent_is_awaiting_answer("w1").unwrap());
+    }
+
+    /// STALL B's predicate half. An ARCHIVED agent cannot read an answer, so
+    /// its open question must not exempt it from lease-expiry reclaim — that
+    /// exemption is what left `w1`'s task `claimed` forever while `w2`, which
+    /// had asked nothing, self-healed.
+    #[test]
+    fn an_archived_asker_is_not_awaiting_an_answer() {
+        let (s, _path) = awaiting_env();
+        s.insert_question("w1", None, "flag or block?", None)
+            .unwrap();
+
+        s.unregister_agent("w1").unwrap();
+
+        assert!(
+            !s.agent_is_awaiting_answer("w1").unwrap(),
+            "an archived agent is waiting for nothing — nobody can deliver to it"
+        );
+    }
+
+    /// STALL B′, the one P7 made more reachable: `down` archives every agent
+    /// and never touches `messages`, `up` re-registers the SAME ids, so the new
+    /// incarnation inherited the old one's exemption — forever, on the strength
+    /// of a question a process that no longer exists asked.
+    #[test]
+    fn a_question_from_a_previous_registration_does_not_exempt_the_new_one() {
+        let (s, path) = awaiting_env();
+        let id = s
+            .insert_question("w1", None, "flag or block?", None)
+            .unwrap();
+
+        // The production shape of `down` → `up` for one agent.
+        s.unregister_agent("w1").unwrap();
+        s.register_agent_unique("w1", Some("worker"), None, None)
+            .unwrap();
+        backdate_question(&path, id);
+
+        assert!(
+            !s.agent_is_awaiting_answer("w1").unwrap(),
+            "this incarnation has never seen that question"
+        );
+    }
+
+    /// P4d's latch still clears the moment the answer is delivered — the
+    /// exemption is not permanent for a live agent either.
+    #[test]
+    fn an_answered_question_ends_the_wait() {
+        let (s, _path) = awaiting_env();
+        let id = s
+            .insert_question("w1", None, "flag or block?", None)
+            .unwrap();
+        let q = s.get_message(id).unwrap().unwrap();
+
+        assert!(s.answer_question(&q, "flag").unwrap());
+
+        assert!(!s.agent_is_awaiting_answer("w1").unwrap(), "answered");
+    }
+
+    /// The incarnation clause must not strand a LIVE waiter: an agent that
+    /// rejoined carrying an unanswerable leftover and then asked a real
+    /// question of its own is genuinely blocked, and one fresh question is
+    /// enough. The stale row is backdated, or this test asserts nothing.
+    #[test]
+    fn a_fresh_question_outranks_a_leftover_from_a_previous_registration() {
+        let (s, path) = awaiting_env();
+        let stale = s
+            .insert_question("w1", None, "old and unanswerable", None)
+            .unwrap();
+        backdate_question(&path, stale);
+
+        s.insert_question("w1", None, "asked just now", None)
+            .unwrap();
+
+        assert!(
+            s.agent_is_awaiting_answer("w1").unwrap(),
+            "a live agent with a current question is waiting, leftovers or not"
+        );
     }
 }
