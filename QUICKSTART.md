@@ -247,10 +247,17 @@ New role = new file: create `.drover/roles/researcher.md`, then
 | herdr server won't boot | check `~/.config/herdr/herdr-server.log`; `herdr status` |
 | "Session replaced" in an agent pane | another terminal took that id — rejoin as `<id>-2` |
 | agent ignores everything | select it in the dash, press `n`; the drover escalates to respawn on its own |
-| start over completely | `drover clean` (wipes DB + sessions; roles/teams/loadouts survive) |
+| stop the herd | `drover down` — closes every pane, keeps every byte of state; `drover up` resumes |
+| start over completely | `drover down`, then `drover clean` (wipes DB + sessions; roles/teams/loadouts survive) |
+| `clean` refuses: "agent pane(s) still running" | that is the point — run `drover down` first, or `drover clean --orphan-panes` to wipe anyway and leave them running |
+| `up` fails instantly: "`drover` is not on PATH" | preflight caught it before spawning — `cargo install --path .` (without it every agent burns its 120 s join deadline) |
+| `up` exits non-zero: "no agent joined" | the herd is not live; read the panes, then `drover down` before retrying |
 | herd idle with items still queued | `drover backlog status` — `manual` mode waits for `drover backlog next` |
 | an item stuck `active`, nothing advances | you retargeted the goal by hand; `drover backlog release <id>` requeues it |
 | slash command outdated | `drover setup` (also auto-refreshed by `drover up`) |
+
+Full lifecycle reference (`up` → `down` → `up` → `clean`, and what each one
+keeps): `docs/lifecycle.md`.
 
 ## 11. Cheat sheet
 
@@ -258,7 +265,8 @@ New role = new file: create `.drover/roles/researcher.md`, then
 drover up --goal "…"        launch everything        drover dash        mission control
 herdr                       attach to the panes      :  then sh ag      palette: show agents
 a                           armory (loadouts)        drover stats       how fast are we
-drover goal done "…"        declare victory          drover clean       hard reset
+drover goal done "…"        declare victory          drover down        stop the herd
+drover clean                hard reset (after down)
 drover backlog add "…"      queue work               drover backlog next   advance one item
 drover inbox                questions for you        drover backlog status mode + active item
 ```
