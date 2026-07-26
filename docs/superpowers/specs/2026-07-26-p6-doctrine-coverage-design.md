@@ -106,41 +106,88 @@ pub enum Audience {
 | `task pass`, `task fail` | reviewer (+ orchestrator for `fail`) | `reviewer.md:19-20`; `orchestrator.md:61` tells the orchestrator to `task fail` a hairy conflict back. |
 | `task create`, `task ready`, `task requeue`, `goal done`, `dispatch status`, `digest`, `backlog show` | orchestrator | `orchestrator.md:11,22,35,76,81,83` and `README.md:275-279` (`backlog show` is the documented post-respawn plan-recovery route). |
 
-**Operator-only paths — 48.** Each carries a one-line `reason` in the inventory. Representative
-entries (the full 48 are enumerated in the plan):
+**Operator-only paths — 48, enumerated here in full.** Each `reason` below is the literal string the
+inventory carries; the implementer copies them, and **must not invent one** — if a verb is missing a
+reason, amend this section rather than improvising at the keyboard. (An earlier draft listed only
+representative entries and delegated "the full 48" to the plan, while the plan said "copied from spec
+§3" — a circular delegation the pre-code review caught. The reasons are pairwise distinct and each
+carries a `file:line`, both machine-asserted.)
 
 | verb | reason |
 |---|---|
 | `up` | Attaches a TTY and spawns the whole roster's panes — an agent running it forks a second herd (`herd.rs:1918-1921`). |
 | `dash` | Full-screen ratatui TUI in raw mode; an agent has no terminal to render into (`tui/mod.rs:99`). |
-| `herd` | Launches the supervisor loop; agents are its subjects, not its callers (`herd.rs:1936-1941`). |
-| `plan`, `create`, `prompt` | Set the goal *as the supervisor* and brief the orchestrator — the recipient cannot be the caller (`herd.rs:346,457`). |
+| `herd` | Launches the supervisor loop itself; agents are its subjects, not its callers (`herd.rs:1936-1941`). |
+| `plan` | Sets the goal as the supervisor and briefs the orchestrator — its recipient cannot be its caller (`herd.rs:346`). |
+| `create` | Same `cmd_goal_mode` pathway as `plan`, differing only in the mode string (`main.rs:564`). |
+| `prompt` | Sends a scoped directive *to* the orchestrator from the supervisor (`herd.rs:457`). |
 | `goal set` | Hardcodes `"human"` provenance; an agent calling it forges operator attribution (`main.rs:1792`). **See §6.4.** |
-| `gate approve`, `gate hold` | The human checkpoint. Approving your own gate voids the gate's purpose (`docs/dispatch.md:134-135`). |
+| `gate approve` | The human checkpoint — approving your own gate voids the gate's entire purpose (`docs/dispatch.md:134-135`). |
+| `gate hold` | Inverse of `gate approve`; the same human-checkpoint authority (`main.rs:397-398`). |
 | `dispatch mode` | Run-wide scheduling policy; the orchestrator is doctrinally a *reader* of the mode (`orchestrator.md:35`). |
-| `task block`, `task unblock` | *"Both new verbs are agentless: no agent did this, you did."* (`docs/dep-editing.md:89`). **C1.** |
-| `task cancel` | Destructive **and cascading** (cancels dependents) with no caller identity (`main.rs:1603-1607`). |
+| `task block` | Agentless by design: *"no agent did this, you did"* (`docs/dep-editing.md:89`). **C1.** |
+| `task unblock` | The inverse edit, equally agentless; `task_dep_removed` records that an operator removed it (`docs/dep-editing.md:86`). |
+| `task cancel` | Destructive **and cascading** (it cancels dependents) with no caller identity (`main.rs:1603-1607`). |
 | `reply` | Hard-refuses any message not addressed to the supervisor, precisely so it cannot forge agent mail (`main.rs:2901-2907`). |
 | `inbox` | *"The operator's inbox"* (`main.rs:2836`) — the destination of `ask`, not a herd-side read. |
 | `clean` | Deletes `herd.db` and every session token, invalidating all agents **including the caller** (`main.rs:3182`). |
+| `cleanup` | Uninstaller for `setup`; removes the slash-command files from the operator's `$HOME` (`main.rs:244-245`). |
 | `setup` | Writes the slash-command doctrine into the operator's `$HOME` — it is the verb that *creates* agent doctrine (`setup.rs:17`). |
-| `backlog list/rm/move/hold/resume/release/status/mode/next` | Backlog **curation** — the operator's queue. `resume` is the explicit human gate on agent-queued work (`docs/backlog.md:146-147`). |
-| all 11 `loadout` leaves | Class-scoped **pre-spawn** configuration; perks are injected *into* agents at join, so their author is by definition not an agent (`main.rs:814-816`). |
+| `config` | Dumps the project config `.drover/drover.yml`; zero args, zero caller identity (`main.rs:217-218`). |
+| `doctor` | Host-machine and herd diagnostics with an exit-code contract written for a human or CI (`docs/doctor.md:9-14`). |
+| `export` | Telemetry plumbing; also runs automatically each herder tick, so an agent invoking it adds nothing (`README.md:379-380`). |
+| `stats` | Operator reporting over the whole herd; no caller identity and no per-agent scope (`main.rs:158-166`). |
+| `tail` | The operator's chronicle view — named in-code as an operator surface (`main.rs:2241-2243`). |
+| `leave` | Archives an agent by id with no caller identity and no session check (`main.rs:1066-1073`); the positional is the *target*, not the caller. See §7. |
+| `nudge` | Injects text into another agent's pane from the supervisor; the positional is the target (`herd.rs:1483,1486`). |
+| `respawn` | Requires a pane host and re-arms a pane — impossible and meaningless from inside one (`herd.rs:1511-1512`). |
+| `team` | Selects a pre-spawn roster template by name; a spawn-time concern with no caller (`main.rs:223-224`). |
+| `teams` | Lists the roster templates `up --team` selects from — pre-spawn configuration (`main.rs:221-222`). |
+| `backlog list` | Backlog curation: the operator's queue view, including items no agent may start (`main.rs:2126`). |
+| `backlog rm` | Destructively drops a queued item; curation authority over work the herd did not create. |
+| `backlog move` | Reorders the queue — order in the file IS the priority (`README.md:149`). |
+| `backlog hold` | Parks an item out of the queue; the operator's steering lever over what runs next. |
+| `backlog resume` | The explicit human gate that promotes agent-queued (`held`) work to `pending` (`docs/backlog.md:146-147`). |
+| `backlog release` | Returns a retargeted item to the queue; printed to agents labelled "(operator: …)" (`main.rs:778`). |
+| `backlog status` | Reports the effective mode and its source — operator instructions, not herd state (`main.rs:2126,2129`). |
+| `backlog mode` | Sets the run or project feed mode, `--project` editing `.drover/drover.yml` (`main.rs:2152-2153`). |
+| `backlog next` | Settles the active item and starts exactly one more — the manual-mode override of the supervisor's own pass (`herd/backlog.rs:181`). |
+| `loadout list` | Class-scoped pre-spawn configuration; the CLI itself points at `drover dash`'s armory to edit it (`main.rs:824`). |
+| `loadout show` | Reads a **class**'s loadout, not an agent's — there is no agent-scoped form (`main.rs:416-417`). |
+| `loadout set` | Rewrites what a whole class spawns with, before any agent of it exists (`main.rs:418-442`). |
+| `loadout perk-add` | Perks are prompt text injected *into* agents at join, so their author is by definition not an agent (`main.rs:814-816`). |
+| `loadout perk-rm` | Removes an injected perk by index — the same pre-spawn authorship as `perk-add` (`main.rs:445-446`). |
+| `loadout gear-add` | Reads the operator's own `~/.claude.json` — a host-machine resource, not a herd one (`main.rs:942-961`). |
+| `loadout gear-rm` | Removes host-machine gear from a class; same host-side authority as `gear-add` (`main.rs:449-450`). |
+| `loadout gear` | Lists the operator's available host gear; no args, no herd scope at all (`main.rs:451-452`). |
+| `loadout subagent-add` | Adds a subagent definition the spawned CLI receives at launch — pre-spawn only (`main.rs:453-454`). |
+| `loadout subagent-rm` | Removes a pre-spawn subagent definition from a class (`main.rs:455-456`). |
+| `loadout subagents` | Lists the bundled subagent definitions available to spawn with; no args (`main.rs:457-458`). |
 
 **Namespace parents — 6:** `backlog`, `dispatch`, `gate`, `goal`, `loadout`, `task`. Excluded from the
 doctrine obligation. `orchestrator.md:80` says *"`drover task …` for all tracked work"* — a bare
 namespace mention that teaches no leaf, and must not score as coverage.
 
-**Not in the clap tree, but invocable — 2 (`EXTRA_INVOCABLE_FORMS`).** Both verified absent from
-`get_subcommands()`:
+**Invocable forms clap alone cannot produce — 2 (`EXTRA_INVOCABLE_FORMS`).** ⚠ An earlier draft said
+"both verified absent from `get_subcommands()`" and had the parity test compare
+`clap_paths` against `inventory − EXTRA_INVOCABLE_FORMS`. **That was factually wrong and is corrected
+here** (the pre-code review proved it with a probe): `goal` *is* in the clap tree — it is one of the six
+namespace parents. What is extra is the bare *invocation*, not the path.
 
-1. **Bare `drover goal`** — an argv rewrite *outside* clap (`main.rs:489-494`), so `goal show` is
-   legitimately taught as `drover goal` (`orchestrator.md:8`, `setup.rs:62`).
-2. **`drover <role>`** — `#[command(external_subcommand)]` (`main.rs:247`, handled `:668`); `drover cto`
-   joins as a CTO. An alias of `join`, carrying no separate obligation.
+1. **Bare `drover goal`** — the clap path `goal` is a namespace parent that requires a subcommand; the
+   bare form works only because of an argv rewrite *outside* clap (`main.rs:489-494`) that appends
+   `show` before parsing. So `goal show` is legitimately taught as `drover goal`
+   (`orchestrator.md:8`, `setup.rs:62`), and carries `goal` as a **terminal alias** (§5.4).
+2. **`drover <role>`** — `#[command(external_subcommand)]` (`main.rs:246-247`, handled `:668`);
+   `drover cto` joins as a CTO. Genuinely absent from `get_subcommands()`. An alias of `join`, carrying
+   no separate doctrine obligation.
 
-They exist in the inventory as explicit, commented entries so the parity test (§5.2) compares
-`clap_paths` against `inventory − EXTRA_INVOCABLE_FORMS` and neither escape can drift unnoticed.
+**`ALL_VERBS` holds exactly the 78 clap paths and nothing else.** `EXTRA_INVOCABLE_FORMS` is a
+*separate* const that documents these two escapes; the parity test is plain set equality (78 == 78)
+with **no subtraction**. To keep the const from shipping inert, §5.2's test also asserts that bare
+`drover goal` still fails to parse without the rewrite — if that ever starts parsing, the rewrite has
+become dead code. (Both escapes additionally have live behavioural pins today: `tests/cli.rs:113`
+covers `drover cto`, `tests/cli.rs:286` covers bare `drover goal`.)
 
 ---
 
@@ -149,6 +196,16 @@ They exist in the inventory as explicit, commented entries so the parity test (�
 R2 is the sharpest risk grounding raised: *an invariant whose assertions already pass measures nothing,
 and this repo has been burned by exactly that shape.* So the spec states the failing set **up front and
 by measurement**, not by hope.
+
+**One more compiled-in carrier exists, and is deliberately excluded.** `init::DROVER_AGENT_INSTRUCTIONS`
+(`src/init.rs:65-71`) is appended to `CLAUDE.md` / `AGENTS.md` / `GEMINI.md` at `drover init`
+(`init.rs:57-60`), and every agent CLI loads those files automatically — so it genuinely reaches every
+model, and it names `drover send`, `drover receive`, `drover task` and `drover help`. It is **not** part
+of the coverage corpus because it is role-agnostic (it cannot satisfy a per-role obligation) and,
+once written, it lives in the user's own repo files where they are free to edit it — the same reason
+loadout perks are excluded. Counting it would let a verb be "covered" by text drover no longer controls.
+It is written by `append_section_if_missing`, so like the on-disk briefs it is never updated after the
+first init (§8).
 
 Coverage predicate, per role R:
 
@@ -183,7 +240,7 @@ classifying it fails `gate.sh`.
 ### 5.1 `src/verbs.rs` — the inventory (new lib module, `pub mod verbs;` in `src/lib.rs`, **ungated**)
 
 Const data plus the matcher. It must compile under `cargo build --no-default-features`
-(`gate.sh:9`), therefore:
+(`gate.sh:10`), therefore:
 
 - ❌ no `clap` — that would break the lib-alone build;
 - ❌ no `#[cfg(feature = "cli")]` on the module or the table — the data would silently vanish from the
@@ -207,9 +264,10 @@ fn walk(cmd: &clap::Command, prefix: &str, out: &mut Vec<String>) { … }
 **211**, because clap injects 133 auto-generated `help` paths (`help`, `help task block`, `task help`,
 …). The test asserts no path contains a `help` segment, and pins the count at 78.
 
-The test asserts set equality both ways: every clap path is inventoried (a new verb fails the build
-until it is classified) **and** every inventoried path exists in clap (a removed verb fails until it is
-delisted), modulo `EXTRA_INVOCABLE_FORMS`.
+The test asserts set equality both ways, with **no subtraction**: every clap path is inventoried (a new
+verb fails the build until it is classified) **and** every inventoried path exists in clap (a removed
+verb fails until it is delisted). It also pins the two `EXTRA_INVOCABLE_FORMS` escapes (§3) so neither
+can quietly become dead code.
 
 ### 5.3 The coverage test — `src/verbs.rs`'s own `#[cfg(test)] mod`
 
@@ -221,13 +279,28 @@ the role, and the file that should have taught it.
 The matcher **is** the invariant, so it gets its own unit tests using the exact strings grounding
 measured:
 
-- **Word boundary, mandatory.** A naive `contains("drover nudge")` matches `worker.md:4` — *"The drover
-  **nudges** you if you stall."* Prose, not a verb. A `(?![A-Za-z0-9-])` terminator drops the false
-  positive (28 naive → 27 strict).
+The matcher is hand-rolled string scanning — **there is no `regex` crate** and the dependency set is
+pinned by `tests/cli.rs`. The rules below are stated in regex notation only for readability.
+
+- **Right word boundary, mandatory.** A naive `contains("drover nudge")` matches `worker.md:4` — *"The
+  drover **nudges** you if you stall."* Prose, not a verb. Requiring the next byte to be neither
+  `[A-Za-z0-9]` nor `-` drops the false positive.
+- **Left word boundary too.** The byte *before* `drover` must be a non-word byte, so a longer token
+  ending in `drover` cannot score.
+- **Terminal aliases.** ⚠ The naive rule is unsound for the one alias in the inventory: after matching
+  `drover goal`, the next byte in *"`drover goal done "<summary>"`"* is a space, which passes a
+  boundary test — so `orchestrator.md:76` would credit `goal show`. Verified true of the draft matcher
+  by compiling it. An alias is therefore declared **terminal**: the boundary byte must be present and
+  must **not** be a space, so `` `drover goal` `` and `drover goal.` match while `drover goal done`
+  does not. This is the only mechanism carrying 5 of the 83 obligations, so it gets its own RED
+  assertion using the literal `setup.rs:62` and `orchestrator.md:76` strings.
 - **Literal, never alternation.** `JOIN_BODY:83` writes `` `drover task pass|fail <you> …` ``. Rather
   than teach the matcher to parse alternations, **doctrine is rewritten to name verbs literally**
   (§6.3) — the text a model reads gets better, and the matcher stays trivial enough to trust.
-- **Aliases are declared per entry**, not inferred: `goal show` declares `goal`.
+- **Required flags.** Two obligations are safety properties, not merely naming ones: `backlog add` and
+  `ask` must be taught **with `--as`**, because the `--as`-less form silently attributes the action to
+  the operator (§4). The matcher therefore supports requiring a token to appear in the same doctrine
+  sentence as the verb, and those two carry it.
 - **Namespace parents never score coverage** for their leaves.
 
 ### 5.5 Visibility changes (decided here, not by the implementer — R5)
@@ -249,11 +322,17 @@ bin precisely so it does not need to be widened (§5.2).
 
 ### 5.6 Anti-vacuity pins (R1)
 
-The counts are asserted, so silently relabelling a verb `Operator` to make the build green breaks a
-different test and forces an edit to this spec:
+Counts alone are **not enough** — the pre-code review showed that relabelling `ask` from
+`Agents{4 roles}` to `Operator` and promoting some operator verb in its place keeps every count intact
+while erasing 4 of the 9 failures. So membership is pinned too:
 
-`clap paths == 78` · `namespace parents == 6` · `agent-facing paths == 24` · `operator-only paths == 48`
-· `(verb, role) obligations == 83` · `EXTRA_INVOCABLE_FORMS == 2`.
+- **Cardinality:** `clap paths == 78` · `namespace parents == 6` · `agent-facing paths == 24` ·
+  `operator-only paths == 48` · `(verb, role) obligations == 83` · `EXTRA_INVOCABLE_FORMS == 2`.
+- **Membership:** the 24 agent-facing rows **and their role sets** are asserted against a golden
+  literal transcribed from §3, so any reclassification shows up as a reviewable diff line rather than a
+  silent rebalance.
+- **Reason quality:** the 48 operator reasons must be pairwise **distinct** and each must contain a
+  `file:line` citation — boilerplate padding cannot satisfy it.
 
 ---
 
@@ -314,6 +393,14 @@ compliant, so this can never touch the exit code. The wording must state both po
   it.** P6 touches none of it.
 - **`B17`: `ask`'s confirmation contradicts `BRIEF_ASK_LINE`** — `main.rs:2600-2601` says "Keep
   working" while the brief says "WAIT … before compiling further". Pre-existing; flagged, not fixed.
+- **The invariant is deliberately ONE-DIRECTIONAL.** It asserts that model-facing verbs *are* taught;
+  it does **not** assert that operator-only verbs are *absent* from doctrine. That asymmetry is a
+  decision, not an oversight: `orchestrator.md:46` legitimately names `drover gate approve` as the
+  thing the orchestrator *waits for*, and `herd.rs:231` names it the same way — mentioning an operator
+  verb as context is correct doctrine, and a naive absence test would fail on both. The one place
+  where an operator verb was genuinely being *instructed* is `goal set`, and §6.4 fixes it by hand.
+  A future slice could add a narrower "no operator verb appears in the imperative" check; P6 does not
+  try, because the imperative/context distinction is not mechanically decidable from the text.
 
 ---
 
