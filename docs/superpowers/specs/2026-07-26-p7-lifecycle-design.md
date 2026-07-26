@@ -201,8 +201,22 @@ Before spawning **anything**, `up` verifies and reports:
    spawn loop and reports in the same block).
 
 A failure is a hard `bail!` naming the precise fix (`cargo install --path .`, install the
-runtime, install herdr). There is no bypass flag: proceeding past a failed precondition has
-exactly one outcome, and it costs 14 minutes to reach.
+runtime, install herdr).
+
+**⚠ Amended at plan time — there IS one bypass, because grounding found a legitimate workflow
+the original "no bypass flag" rule would have broken: drover's own proving harness.**
+`sim/simup.sh` runs `"$DROVER_BIN" up --host tmux --team sim …` by **absolute path**, and its
+agents are scripted `fake_agent.py` processes that receive `DROVER_BIN=…` baked into their pane
+command (`runtime.command` is `env`). They never shell bare `drover`, so the PATH precondition is
+genuinely inapplicable to them — but `up` cannot detect that, because it injects
+`/drover <role> <id>` into every pane regardless of who is listening.
+
+So `up` gains **`--skip-preflight`**, documented as being for test harnesses, and `sim/simup.sh`
+passes it. `sim/live.sh` does **not** — it already enforces both preconditions itself, more
+strictly, and it is the tier where they matter.
+
+The runtime-installed check is unaffected by this: the sim's `runtime.command` is `env`, which is
+always present, so that check passes on the sim as-is.
 
 ### 3.3 `up` reports what actually happened
 

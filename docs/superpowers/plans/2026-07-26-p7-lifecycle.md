@@ -59,10 +59,35 @@ calls (find it by name — it enforces the poison-park threshold and an assignee
 create + claim a task, `unregister_agent`, then assert the task is back to `queued` with its
 lease cleared. It must fail now, showing the task still `claimed`.
 
-**GREEN.** `unregister_agent` reclaims the departing agent's claimed task(s) **in the same
-transaction as the archival**.
+**GREEN.** Departure reclaims the departing agent's claimed task(s) **in the same transaction as
+the archival** — but **NOT by changing `unregister_agent`.** See the blocker below.
 
-⚠ **The critical structural question, and you must answer it in your report before coding:**
+### ⚠⚠ BLOCKER resolved at plan time — do NOT put the reclaim in `unregister_agent`
+
+`Herder::respawn` calls `store.unregister_agent(agent_id)` as part of its archive-then-spawn
+cycle (grep `unregister_agent` — respawn is a caller, and P5's doctor WARN ③ doc comment already
+names *"`Herder::respawn`'s archive-then-spawn window"* alongside `drover leave`).
+
+So `unregister_agent` has **two callers with opposite intent**:
+
+| Caller | Intent | Correct behaviour |
+|---|---|---|
+| `cmd_leave`, new `cmd_down` | the agent is **going away** | reclaim its task |
+| `Herder::respawn` | the agent is **coming straight back with the same id** | leave its task alone |
+
+Putting the reclaim inside `unregister_agent` would requeue the in-flight task of **every
+respawned agent** — an unspecified behaviour change to the nudge→respawn recovery ladder, and
+one that could hand a pooled task to a second agent while the first is mid-restart.
+
+**Therefore:** leave `unregister_agent` exactly as it is. Add a **new** store fn — name it
+`retire_agent` — that archives **and** reclaims in one transaction, and point `cmd_leave` and
+`cmd_down` at it. `respawn` keeps calling `unregister_agent`.
+
+A test must pin the distinction both ways: `retire_agent` requeues; `unregister_agent` (and
+therefore respawn) does not. **If you find yourself adding a `bool` parameter to
+`unregister_agent`, stop — that is the wrong shape and it hides the intent at every call site.**
+
+⚠ **The second structural question, and you must answer it in your report before coding:**
 the existing routed/pinned reclaim helper may live on `Herder` (herd.rs), not on `Store`. If
 so it **cannot** be called from `Store::unregister_agent`. Do **not** silently copy it — DEP-F07
 (a guard applied to one of two reclaim paths) is this codebase's most-repeated defect and has
@@ -157,13 +182,34 @@ end-to-end, extract the preflight into a pure function
 3. A pane host is available.
 
 Failure is a hard `bail!` naming the precise fix (`cargo install --path .`, install the runtime,
-install herdr). **No bypass flag** — proceeding past a failed precondition costs 210 s per agent
-(`wait_ready` 90 s + the join deadline 120 s) and cannot succeed.
+install herdr). Proceeding past a failed precondition costs 210 s per agent (`wait_ready` 90 s +
+the join deadline 120 s) and cannot succeed.
 
-⚠ Check whether `sim/simup.sh` or `sim/live.sh` invoke `up` in a way the new preflight would
-break (the sim uses scripted fake agents — their "runtime" may not be a real CLI). **If the
-preflight would break the sim, that is a BLOCKER: report it, do not weaken the check silently.**
-Both sim tiers must still pass.
+### ⚠⚠ BLOCKER resolved at plan time — the preflight WOULD have broken the sim
+
+Verified, not assumed. `sim/simup.sh` runs:
+
+```
+"$DROVER_BIN" up --host tmux --team sim --goal "produce artifacts" --fresh --no-attach
+```
+
+`$DROVER_BIN` is an **absolute path** and the harness does not put `drover` on PATH, so
+precondition (1) would fail and **`sim/simup.sh` — currently green — would break.**
+
+Its agents are scripted `fake_agent.py` processes whose runtime is
+`{"command": "env", "args": ["DROVER_BIN=…", "DROVER_WS=…", "python3", fake, role, id]}`, so they
+reach drover through the injected `DROVER_BIN` and **never shell bare `drover`**. The precondition
+is genuinely inapplicable to them — but `up` cannot detect that, because it injects
+`/drover <role> <id>` into every pane regardless of who is listening.
+
+**Resolution (spec §3.2 amended to match):** add **`--skip-preflight`** to `up`, documented as
+being for test harnesses, and pass it from `sim/simup.sh`. Do **not** pass it from `sim/live.sh` —
+that tier already enforces both preconditions itself, more strictly, and it is where they matter.
+
+Precondition (2) is unaffected: the sim's `runtime.command` is `env`, which is always present.
+
+**Both sim tiers must still pass at the end of this task.** Run `sim/simup.sh` and report its
+verdict line verbatim.
 
 ---
 
