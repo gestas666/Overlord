@@ -184,11 +184,53 @@ operator just stopped, and would make `doctor` lie. But archiving is `unregister
 P6's lease-expiry exemption it can orphan it *permanently*. `down` is the mass version of
 `leave`, so shipping it unchanged would create that strand **once per agent, in one command**.
 
-Therefore P7 also implements **P8 §3.2**: `unregister_agent` reclaims the departing agent's
-claimed tasks in the same transaction, through the **same routed-vs-pinned reclaim helper the
-lease-expiry pass uses**. This is the P4f/P6 discipline applied prospectively — *which
-previously-unreachable paths does this change expose?* — not scope creep. `cmd_leave`'s output
-stops implying everything was preserved and names what moved.
+Therefore P7 also implements **P8 §3.2**: departure reclaims the departing agent's claimed
+tasks. This is the P4f/P6 discipline applied prospectively — *which previously-unreachable paths
+does this change expose?* — not scope creep. `cmd_leave`'s output stops implying everything was
+preserved and names what moved.
+
+> ### ⚠⚠ AMENDED 2026-07-26 — this section originally mis-specified against the engine
+>
+> The first draft said the reclaim should go **inside `unregister_agent`**, reusing **"the same
+> routed-vs-pinned reclaim helper the lease-expiry pass uses."** Grounding killed both halves.
+> This is the P4f lesson exactly — *the spec mis-specifying against the engine*, which no
+> per-task verification can catch, because each task would be correct against its brief.
+>
+> **(a) There is no such helper.** The routed-vs-pinned split lives **inline in the body of
+> `Herder::tick`**: routed goes through `Herder::reclaim_or_park` (a **private, non-`pub`
+> inherent method on `Herder`**, with a private `ReclaimOutcome` enum), and pinned is a bare
+> `store.requeue_task(&task.id, None)`. `reclaim_or_park` is the **routed half only**. `Store`
+> cannot call it, and nothing outside `herd.rs` can. **P7 must CREATE the shared helper it
+> claimed to reuse**, on `Store`, and point both the lease path and departure at it.
+>
+> **(b) It must not go in `unregister_agent`**, which has three other callers with the opposite
+> intent — `Herder::respawn`'s archive-then-spawn, `up`'s stale-registration clear, and the GUI's
+> `leave` action. A new `Store::retire_agent` (archive **and** reclaim) serves `leave`/`down`;
+> `unregister_agent` is left exactly as it is.
+>
+> **(c) The departure disposition is NOT identical to the lease disposition**, and copying it
+> verbatim would ship the very strand this fixes:
+> - **Routed** (has `target_role`) → back to the pool, **without bumping the poison counter.**
+>   `Store::return_to_pool` increments `dispatch_attempts` unconditionally and a task parks
+>   forever at 5. An operator stopping and starting the herd five times is not a poison signal.
+> - **Pinned** (no `target_role`) → `queued`, lease cleared, **assignee kept**. This looks wrong
+>   in isolation — it is the "queued but pinned to an archived agent" state P8 §1.2 complains
+>   about — but it is right for the headline workflow: `drover up` re-registers **the same agent
+>   ids**, so a pinned task waiting for `worker-1` is picked up when `worker-1` returns.
+>   Unassigning it instead would be worse: `claim_task` requires `assigned_to == the claimer`, so
+>   an unassigned task with no `target_role` is claimable by **nobody** and dispatchable by
+>   nobody. For the genuinely-permanent case (`drover leave`), the existing doctor orphan
+>   advisory reports it and `drover task requeue --to <agent>` recovers it.
+>
+> **(d) Scope is `claimed` tasks only** — a task with a live lease and a defined disposition.
+> `queued`/`review` tasks assigned to the departing agent are left alone, for the reason in (c).
+>
+> **(e) Transaction shape.** `unregister_agent` is **not** transactional today (two autocommit
+> statements). `Store::return_to_pool` and `Store::requeue_task` each open their own
+> `ImmediateTx`, and **nested `BEGIN IMMEDIATE` is a hard SQLite error** — so the tx-taking
+> reclaim helper must be a private fn *inside* `store.rs` (`ImmediateTx` is a private type, so a
+> `pub fn` taking one is an E0446), with the existing public wrappers preserved for outside
+> callers.
 
 ### 3.2 `up` preflight — fail in seconds, not in fourteen minutes
 

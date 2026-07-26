@@ -46,6 +46,93 @@ and caused defects in three separate slices, including inside the reviewer's own
 
 ---
 
+## ⚠ Grounding corrections — MEASURED, do not re-derive
+
+A parallel extraction pass read every seam this plan touches. These are facts, verified against
+the tree (and several against the running binary). **Baseline is GREEN** (`cargo test --lib
+lease` → 11 passed; `cargo test --lib verbs` → 18 passed; the bin parity test passes).
+
+**Reclaim (Task 1)**
+- **The "shared routed-vs-pinned reclaim helper" DOES NOT EXIST.** The split is inline in
+  `Herder::tick`: routed → `Herder::reclaim_or_park` (**private `fn`**, on `Herder`, with a
+  private `ReclaimOutcome` enum); pinned → bare `store.requeue_task(&task.id, None)`. `Store`
+  cannot call `reclaim_or_park`. **Task 1 must CREATE the shared helper, on `Store`.** Spec §3.1
+  is amended accordingly.
+- `unregister_agent` is **not transactional** today — two autocommit statements.
+- **Nested `BEGIN IMMEDIATE` is a hard SQLite error** (proved: `BEGIN IMMEDIATE; BEGIN
+  IMMEDIATE;` → *"cannot start a transaction within a transaction"*). `return_to_pool` and
+  `requeue_task` each open their own. So the tx-taking helper must be a **private fn inside
+  `store.rs`** — `ImmediateTx` is private, and a `pub fn` taking one is E0446 — with the existing
+  public wrappers preserved (`two_supervisor_lease_expiry_reclaims_exactly_once` depends on
+  `return_to_pool` keeping its own-transaction wrapper).
+- `ImmediateTx::drop` **rolls back**. Any `?` on a per-task reclaim inside the retire transaction
+  discards the archival too. `ensure_updated` **bails** on a lost CAS — it is not a silent no-op.
+- **The poison counter is a landmine.** `return_to_pool` bumps `dispatch_attempts`
+  unconditionally and a task parks forever at 5. Departure must **not** bump it.
+  `max_dispatch_attempts` is hardcoded `5` in `Policy::default()` and `Herder::new`, **not** in
+  `config.rs`; keep it a threaded parameter or
+  `claim_lease_expiry_cycle_parks_once_and_stops_redispatching` can no longer set up its scenario.
+- **Ordering trap, both directions.** Archive-then-reclaim: `requeue_task(id, Some(departing))`
+  calls `require_active_agent` first and bails on the just-archived agent. Reclaim-then-archive:
+  the park ping's `send_message` also calls `require_active_agent`.
+- `expired_leases()` **cannot** be reused — its WHERE requires `lease_expires_at < now` and a
+  departing agent's lease is live. Use `list_tasks(Some(id), Some(TASK_CLAIMED))`.
+- **Do NOT copy the open-question exemption into the departure path.** The lease path skips
+  reclaim when `agent_has_open_question(&owner)`; copying it would mean the agents in P8's STALL
+  B — the ones that asked and then left — are exactly the ones never reclaimed.
+- **Three other callers of `unregister_agent`**, all silently affected if you change it:
+  `Herder::respawn`, `up`'s stale-registration clear, and the GUI's `leave` action.
+- **Two "work preserved" strings, not one:** `cmd_leave`'s `println!` *and* the clap doc comment
+  `/// Archive an agent (its unread work is preserved)`. Changing only the first leaves `--help`
+  lying.
+
+**Teardown / `down` (Tasks 2-3)**
+- `choose_host(…, boot = true)` **spawns a detached `herdr server`** and blocks up to 10 s. Use
+  **`herd::observer_host(workspace)`** — already `pub`, already `boot = false`, already returns
+  `None` rather than erroring when the server is down.
+- `kill_session` / `session_exists` are **inherent methods on `TmuxHost`, not on the `PaneHost`
+  trait**. A helper typed `&dyn PaneHost` physically cannot do the tmux arm — it also needs
+  `session: &str` and must build its own `TmuxHost`.
+- The two arms have **different error policies**: tmux `kill_session()?` hard-bails; herdr
+  `let _ = host.close(pane)` swallows. `down` must be tolerant.
+- **The tmux arm never clears `META_DASH_PANE`** — only the herdr arm does. The shared helper
+  should clear it on both paths; call that out as a small, correct behaviour change rather than
+  letting it slide in silently.
+- `store.list_agents(true)` — `include_archived = true` is **load-bearing**; an archived agent
+  can still own a live pane. And `unregister_agent` **bails** on an already-archived id, so a
+  `down` loop must tolerate that.
+- The `else` branch of the herdr arm (the *"already running in herdr"* refusal) is **not**
+  teardown — it is `up`'s non-fresh double-spawn guard. It stays in `up`.
+- Prefer `host.name() == "tmux"` over the raw `host_pref` string — it cannot drift from what was
+  actually constructed.
+- **`Command::Up` uses `std::env::current_dir()`, not `find_workspace()`.** `down` must use
+  `find_workspace()`, or invoked from a subdirectory it will open a brand-new empty `herd.db`
+  and report "nothing to close".
+- **Neither `herd::up` nor any host fn has ANY test coverage today.** A fake `PaneHost` must be
+  reached for, or written.
+
+**verbs.rs / parity (Task 3)**
+- **Two separate `78` literals** must become `79`: `verbs::tests::inventory_counts_are_pinned`
+  (also `op` 48→49) and the bin test `every_clap_verb_is_classified_and_every_classified_verb_exists`.
+- `ALL_VERBS` is asserted **sorted and duplicate-free**, and the bin test asserts **set equality
+  before** the count — so the `down` row must sit alphabetically **between `doctor` and
+  `export`**, not appended.
+- `operator_reasons_are_substantive_cited_and_distinct` only checks for a `.rs:` substring and
+  uniqueness — **a fabricated citation passes the gate.** Cite a symbol that exists.
+
+**Pre-existing defects in code this slice touches — fix them while you are here**
+- `src/doctor.rs`'s C9 comment cites `main.rs:1046-1052` for `cmd_leave`, which is **already
+  wrong** (it is at `:1066`). `src/verbs.rs`'s `leave` reason cites `main.rs:1066-1073`, correct
+  today and stale the moment `cmd_leave` grows. **Re-anchor both to symbols.**
+- `doctor_tests::archived_live_lease_warns_after_a_plain_drover_leave` **will break** — its whole
+  premise is that `leave` leaves a live lease. Invert it (assert zero violations after `leave`)
+  and rewrite the C9 rationale, which becomes false. Keep the check itself: `respawn`'s
+  archive-then-spawn window still produces the state transiently.
+- `archived_live_lease_ignores_an_expired_lease` will stay green **for a different reason** than
+  it was written for — a "green for the wrong reason" hazard. Note it.
+
+---
+
 ## Task 1 — `leave` must not orphan the task it archives
 
 *Spec §3.1, second half. This is the one fix pulled forward from P8; `drover down` (Task 3)
@@ -101,6 +188,15 @@ recurred across P4b-2 and P4f. Instead:
 
 Semantics must **match the lease-expiry path exactly**: routed (has `target_role`) returns to
 the pool; pinned keeps its assignee. Add a test for each.
+
+**Scope: `claimed` tasks ONLY — deliberately not every "open" task.** A `queued` task pinned to
+the departing agent is also orphaned, and it is tempting to pool it too. Do not. Pooled dispatch
+requires `target_role IS NOT NULL` (see `dispatchable_tasks`), so clearing `assigned_to` on a
+pinned task with no `target_role` would make it **undispatchable** — trading a visible orphan for
+an invisible one. The existing doctor orphan advisory (*"archived agent X still holds: …"*)
+already reports that state, and it is recoverable with `drover task requeue --to <agent>`.
+Reclaiming a `claimed` task is unambiguous because it has a live lease and a defined
+routed-vs-pinned rule; reclaiming a queued one does not. Say so in the fn's doc comment.
 
 **Also:** `cmd_leave`'s output currently says *"Unread work was preserved."* — true of messages,
 false of the claimed task. It must now name what was requeued.
