@@ -120,13 +120,23 @@ fn check_agent_wip(store: &Store) -> Result<HerdCheck> {
 
 /// (3) WARN — no live lease on an archived agent.
 ///
-/// C9: produced by the first-class `drover leave` verb (`main.rs:1046-1052` →
-/// `unregister_agent` `store.rs:798-803`), which flips status to `archived`
-/// without requeuing the agent's `claimed` task, and by `Herder::respawn`'s
-/// archive-then-spawn window. Self-heals at lease expiry (15 min,
-/// `store.rs:24`). Richer than the neighbouring orphan advisory — a LIVE lease,
-/// not merely a held task — and strictly narrower than it, not a generalisation
-/// (C4): a `queued`/`review` task on an archived agent has no lease at all.
+/// C9: an archived agent holding a live lease is a task nothing can act on —
+/// the owner is gone and every reclaim path waits for the lease to expire.
+///
+/// **P7 narrowed how this is reached, and deliberately did not retire it.**
+/// `drover leave` used to be the headline producer; `main.rs:cmd_leave` now goes
+/// through `store.rs:Store::retire_agent`, which archives and reclaims in one
+/// transaction, so that route is closed. What remains is
+/// `herd.rs:Herder::respawn`'s archive-then-spawn window: it archives with
+/// `store.rs:Store::unregister_agent` — untouched by P7, because the SAME agent
+/// id is coming straight back and its in-flight task must be left alone — and
+/// only then spawns the replacement pane. A respawn that never rejoins leaves
+/// exactly this state until the lease expires (15 min, `store.rs:TASK_LEASE_MS`),
+/// which is why the check stays a WARN and self-heals.
+///
+/// Richer than the neighbouring orphan advisory — a LIVE lease, not merely a
+/// held task — and strictly narrower than it, not a generalisation (C4): a
+/// `queued`/`review` task on an archived agent has no lease at all.
 fn check_archived_live_lease(store: &Store) -> Result<HerdCheck> {
     let now = now_ms();
     let mut violations = Vec::new();
@@ -549,12 +559,43 @@ mod doctor_tests {
         assert!(find(&checks, "agent-wip").violations.is_empty());
     }
 
-    /// C9 — `drover leave` archives an agent WITHOUT requeuing its claimed task,
-    /// leaving a live 15-minute lease no reclaim path sees until expiry. Reached
-    /// here entirely through first-class verbs: no raw SQL, which is precisely
-    /// why it cannot be a FAIL.
+    /// C9, INVERTED by P7. `drover leave` used to be the check's headline
+    /// producer: it archived an agent and left its `claimed` task holding a live
+    /// 15-minute lease. `Store::retire_agent` (what `main.rs:cmd_leave` calls
+    /// now) archives and reclaims in one transaction, so the state it used to
+    /// create is gone — this test is the bite-proof of that, from the doctor's
+    /// side. The check itself is NOT dead; see
+    /// `archived_live_lease_warns_inside_a_respawn_archive_window`.
     #[test]
-    fn archived_live_lease_warns_after_a_plain_drover_leave() {
+    fn archived_live_lease_is_silent_after_a_plain_drover_leave() {
+        let (s, _path) = doctor_env();
+        let id = s.create_task("orchestrator", "w1", "work", "b", 1).unwrap();
+        s.claim_task("w1", &id).unwrap();
+        s.retire_agent("w1").unwrap();
+
+        let checks = herd_checks(&s).unwrap();
+        assert!(
+            find(&checks, "archived-live-lease").violations.is_empty(),
+            "a retired agent's lease is released with it: {:?}",
+            find(&checks, "archived-live-lease").violations
+        );
+        assert_eq!(
+            s.get_task(&id).unwrap().unwrap().lease_expires_at,
+            None,
+            "and the reason is the cleared lease, not a check that stopped looking"
+        );
+    }
+
+    /// …and the check survives its old producer, which is the whole reason P7
+    /// kept it. `Herder::respawn` archives with `store.unregister_agent` — the
+    /// call reproduced verbatim here — and only THEN spawns the replacement
+    /// pane, so between those two statements an archived agent really does hold
+    /// a live lease. (`respawn` itself spawns real processes and sleeps for
+    /// minutes, so the state is reached through the store call it makes rather
+    /// than through `respawn`.) Without this test the check would be dead code
+    /// masquerading as an invariant.
+    #[test]
+    fn archived_live_lease_warns_inside_a_respawn_archive_window() {
         let (s, _path) = doctor_env();
         let id = s.create_task("orchestrator", "w1", "work", "b", 1).unwrap();
         s.claim_task("w1", &id).unwrap();
@@ -596,6 +637,12 @@ mod doctor_tests {
     /// the state has self-healed and the advisory must fall silent. Expiry
     /// cannot be reached in-test by waiting, so the lease is backdated through
     /// a second connection.
+    ///
+    /// P7 note — this test still covers the expired branch for the reason it was
+    /// written, NOT by accident: it archives with `unregister_agent`, the
+    /// respawn-shaped call P7 left alone, so there is still a real lease to
+    /// backdate. Re-pointing it at `retire_agent` would make it pass vacuously
+    /// (no lease to expire), which is why it was not re-pointed.
     #[test]
     fn archived_live_lease_ignores_an_expired_lease() {
         let (s, path) = doctor_env();
@@ -620,8 +667,8 @@ mod doctor_tests {
 
     /// An archived agent holding a QUEUED task has `lease_expires_at IS NULL` —
     /// that is the neighbouring orphan advisory's business, not this check's.
-    /// This is why (3) is strictly NARROWER than main.rs:3004, not a
-    /// generalisation of it (C4).
+    /// This is why (3) is strictly NARROWER than the "archived agent … still
+    /// holds" advisory in `main.rs:cmd_doctor`, not a generalisation of it (C4).
     #[test]
     fn archived_live_lease_ignores_an_unclaimed_task() {
         let (s, _path) = doctor_env();

@@ -59,6 +59,12 @@ enum Command {
         #[arg(long)]
         no_isolation: bool,
     },
+    // Declared next to `Up` on purpose: `--help` lists subcommands in
+    // declaration order, not alphabetically, so the two read as the pair they
+    // are. (`src/verbs.rs`'s inventory is a different surface and IS sorted, so
+    // the `down` row there sits between `doctor` and `export`.)
+    /// Stop the herd: close its panes and archive its agents (state is kept)
+    Down,
     /// Live mission-control dashboard (embeds the supervisor)
     Dash {
         /// Watch only — do not nudge/restart/requeue
@@ -79,7 +85,7 @@ enum Command {
         #[arg(long)]
         client: Option<String>,
     },
-    /// Archive an agent (its unread work is preserved)
+    /// Archive an agent (unread messages are kept; its claimed task is requeued)
     Leave { id: String },
     /// List agents
     Agents {
@@ -518,6 +524,7 @@ fn main() -> Result<()> {
                 },
             )
         }
+        Command::Down => cmd_down(),
         Command::Dash { no_herd } => {
             let workspace = drover::find_workspace()?;
             drover::tui::run(&workspace, !no_herd)
@@ -1063,12 +1070,127 @@ fn cmd_respawn(agent: Option<String>, class: Option<String>) -> Result<()> {
     }
 }
 
+/// `retire_agent`, not `unregister_agent`: leaving means the agent is GONE, so
+/// whatever it had `claimed` is released in the same transaction as the
+/// archival (`store.rs:Store::retire_agent`). `unregister_agent` stays the
+/// restart-shaped archive — see `herd.rs:Herder::respawn`.
+///
+/// The old line said "Unread work was preserved", which was true of messages and
+/// false of the claimed task it silently orphaned. Name what actually moved.
 fn cmd_leave(id: &str) -> Result<()> {
     let workspace = drover::find_workspace()?;
     let store = drover::open_store(&workspace)?;
-    store.unregister_agent(id)?;
+    let released = store.retire_agent(id)?;
     drover::session::delete_token(&drover::sessions_dir(&workspace), id)?;
-    println!("{id} archived. Unread work was preserved.");
+    println!("{id} archived. Unread messages were preserved.");
+    for task in &released {
+        if task.pooled {
+            println!("  ↩ {} returned to the dispatch pool", task.id);
+        } else {
+            println!("  ↩ {} requeued — still pinned to {id}", task.id);
+        }
+    }
+    Ok(())
+}
+
+/// The off switch. Closes every pane the herd owns and archives every agent it
+/// stopped, leaving every byte of state intact.
+///
+/// Until P7 the word was not free: `down` fell through clap's
+/// `external_subcommand` to `cmd_join`, so `drover down` printed "Joined as
+/// down (role: down)." and wrote an agent row. Reclaiming it is the point of
+/// the verb.
+///
+/// ⚠ `find_workspace()`, **not** `std::env::current_dir()` — which is what
+/// `Command::Up` uses. Run from a subdirectory (an agent's worktree lives
+/// inside `.drover/`, so that is the normal case) `current_dir()` would hand
+/// `open_store` a path with no workspace, and `open_store` CREATES the file:
+/// `down` would quietly build an empty herd.db in the wrong place and report a
+/// herd of nobody.
+///
+/// Thin wiring by design (the plan's testability contract): the whole verb is
+/// `herd.rs:stop_herd` — panes, agent rows, and the "may I say it stopped"
+/// verdict — unit-tested against a recording fake host and a real store. What
+/// is left here is a workspace, a host handle, and printing.
+///
+/// Idempotent and exit 0 when nothing is live, because that is how an off
+/// switch gets typed — twice, or after a crash. The quiet "nothing to stop"
+/// line needs BOTH halves empty: no pane closed or left unaccounted for, and no
+/// agent left to archive (`retire_herd` skips the already-archived rows every
+/// second `down` hands it).
+///
+/// An unreachable pane host (`teardown_host` returns `None` when the herdr
+/// server is down) is exit 0 as well — it is not an error — but it is not
+/// silence either when the herd has panes on record: nothing was closed and
+/// nothing was even checked, so the banner says so.
+fn cmd_down() -> Result<()> {
+    let workspace = drover::find_workspace()?;
+    let store = drover::open_store(&workspace)?;
+    let session = drover::session_name(&workspace);
+    let host = drover::herd::teardown_host(&workspace, &store);
+    let report = drover::herd::stop_herd(&store, host.as_deref(), &session)?;
+    let (panes, retired) = (&report.panes, &report.retired);
+
+    if report.nothing_to_stop() {
+        println!("Nothing to stop — no live pane and no active agent. State is untouched.");
+        return Ok(());
+    }
+
+    // "Stopped" is a claim, so it is only made when it is true — see
+    // `herd.rs:StopReport::wholly_stopped` for what makes it false.
+    println!();
+    if report.wholly_stopped() {
+        println!("\x1b[1m  🛑 herd stopped\x1b[0m");
+    } else {
+        println!("\x1b[1m  🛑 herd partially stopped\x1b[0m");
+    }
+    if panes.session_killed {
+        println!("  \x1b[32m✓\x1b[0m tmux session '{session}' killed");
+    }
+    if !panes.agent_panes.is_empty() {
+        println!(
+            "  \x1b[32m✓\x1b[0m closed {} agent pane(s)",
+            panes.agent_panes.len()
+        );
+    }
+    if panes.dash_pane.is_some() {
+        println!("  \x1b[32m✓\x1b[0m closed the dashboard pane");
+    }
+    // A warning, not a dim aside: these panes were not closed AND not checked,
+    // so as far as drover knows the agents in them are still running — while
+    // their rows have just been archived out of the supervisor's sight.
+    if !panes.unreachable.is_empty() {
+        println!(
+            "  \x1b[33m⚠\x1b[0m no pane host reachable — {} pane(s) could not be closed or even checked: {}",
+            panes.unreachable.len(),
+            panes.unreachable.join(", ")
+        );
+        println!(
+            "     \x1b[2mtheir ids are kept — start the pane host and run `drover down` again\x1b[0m"
+        );
+    }
+    for pane in &panes.survivors {
+        println!("  \x1b[33m⚠\x1b[0m pane {pane} is STILL alive after close — close it by hand");
+    }
+    for id in &retired.archived {
+        println!("  \x1b[32m✓\x1b[0m {id} archived");
+        for (holder, task) in &retired.released {
+            if holder != id {
+                continue;
+            }
+            if task.pooled {
+                println!("      ↩ {} returned to the dispatch pool", task.id);
+            } else {
+                println!("      ↩ {} requeued — still pinned to {id}", task.id);
+            }
+        }
+    }
+    for (id, reason) in &retired.failed {
+        println!("  \x1b[33m⚠\x1b[0m could not archive {id}: {reason}");
+    }
+    println!(
+        "  \x1b[2mState preserved — `drover up` resumes the mission; `drover clean` wipes it.\x1b[0m"
+    );
     Ok(())
 }
 
@@ -3265,7 +3387,7 @@ mod tests {
         }
         let mut out = Vec::new();
         // Walk the UNBUILT command: a built one also exposes clap's generated
-        // `help` subcommands (211 paths instead of 78).
+        // `help` subcommands (213 paths instead of 79).
         walk(&Cli::command(), "", &mut out);
         out.sort();
         out
@@ -3291,15 +3413,15 @@ mod tests {
         );
         assert_eq!(
             paths.len(),
-            78,
+            79,
             "clap path count changed — classify it in src/verbs.rs"
         );
     }
 
     #[test]
     fn the_two_extra_invocable_forms_are_still_needed() {
-        // `drover goal` parses ONLY because of the argv rewrite at main.rs:489-494.
-        // If this starts succeeding, that rewrite has become dead code.
+        // `drover goal` parses ONLY because of the bare-`goal` argv rewrite in
+        // `main.rs:main`. If this starts succeeding, that rewrite is dead code.
         assert!(Cli::try_parse_from(["drover", "goal"]).is_err());
         assert_eq!(drover::verbs::EXTRA_INVOCABLE_FORMS.len(), 2);
     }

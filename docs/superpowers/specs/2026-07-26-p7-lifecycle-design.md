@@ -231,10 +231,19 @@ preserved and names what moved.
 > cannot call it, and nothing outside `herd.rs` can. **P7 must CREATE the shared helper it
 > claimed to reuse**, on `Store`, and point both the lease path and departure at it.
 >
-> **(b) It must not go in `unregister_agent`**, which has three other callers with the opposite
-> intent — `Herder::respawn`'s archive-then-spawn, `up`'s stale-registration clear, and the GUI's
-> `leave` action. A new `Store::retire_agent` (archive **and** reclaim) serves `leave`/`down`;
-> `unregister_agent` is left exactly as it is.
+> **(b) It must not go in `unregister_agent`**, which has **two** other callers with the opposite
+> intent — `Herder::respawn`'s archive-then-spawn and `up`'s stale-registration clear. A new
+> `Store::retire_agent` (archive **and** reclaim) serves `leave`/`down`; `unregister_agent` is
+> left exactly as it is.
+>
+> ⚠ **Corrected during Task 1 — this said THREE, counting "the GUI's `leave` action".** Measured:
+> `grep -rn unregister_agent src gui` returns only `herd.rs:Herder::respawn` and `herd.rs:up` as
+> production callers. The GUI has no such call — its Deck RECALL button shells `drover leave`
+> through the `main.rs` allow-list, so it is a **`retire_agent` caller**, and **RECALL now
+> requeues the recalled agent's claimed task**. That is the right behaviour (a recall is a
+> departure, not a restart) and the button is already marked `irreversible: true`, but it is a
+> real change to a shipped GUI surface: say so in the CHANGELOG, and do not re-derive the
+> three-caller premise.
 >
 > **(c) The departure disposition is NOT identical to the lease disposition**, and copying it
 > verbatim would ship the very strand this fixes:

@@ -122,8 +122,12 @@ lease` → 11 passed; `cargo test --lib verbs` → 18 passed; the bin parity tes
 - **Do NOT copy the open-question exemption into the departure path.** The lease path skips
   reclaim when `agent_has_open_question(&owner)`; copying it would mean the agents in P8's STALL
   B — the ones that asked and then left — are exactly the ones never reclaimed.
-- **Three other callers of `unregister_agent`**, all silently affected if you change it:
-  `Herder::respawn`, `up`'s stale-registration clear, and the GUI's `leave` action.
+- **TWO other callers of `unregister_agent`**, both silently affected if you change it:
+  `Herder::respawn` and `up`'s stale-registration clear. ⚠ **Corrected in Task 1 — this grounding
+  block originally said THREE**, adding "the GUI's `leave` action". `grep -rn unregister_agent src
+  gui` finds no GUI call: the Deck's RECALL button shells `drover leave`, so it is a
+  **`retire_agent`** caller and **RECALL now requeues the recalled agent's claimed task**. Correct
+  behaviour (a recall is a departure), but a real change to a shipped GUI surface — CHANGELOG it.
 - **Two "work preserved" strings, not one:** `cmd_leave`'s `println!` *and* the clap doc comment
   `/// Archive an agent (its unread work is preserved)`. Changing only the first leaves `--help`
   lying.
@@ -365,11 +369,13 @@ directly invalidates a shipped `doctor --herd` check and its currently-green tes
   it was written for** (its backdate now runs against an already-reclaimed task), so it silently
   stops covering the expired-lease branch. Note it, or re-point it.
 
-### ⚠ Prove the three untouched callers really are untouched
+### ⚠ Prove the untouched callers really are untouched
 
-`unregister_agent` has **three** production callers besides `cmd_leave`: `Herder::respawn`, `up`'s
-stale-registration clear, and the GUI's `leave` action. `retire_agent` exists precisely so their
-behaviour does not change. **Pin that with a regression test:** N respawns of an agent holding one
+`unregister_agent` has **two** production callers besides `cmd_leave`: `Herder::respawn` and `up`'s
+stale-registration clear. (This section said **three**, counting the GUI's `leave` action; measured
+during Task 1, the GUI has no such call — it shells `drover leave` and is therefore a
+`retire_agent` caller, so its RECALL button reclaims now too.) `retire_agent` exists precisely so
+the two real ones do not change. **Pin that with a regression test:** N respawns of an agent holding one
 routed task leave `dispatch_attempts` **unchanged** and the task still assigned. Without it, a
 later refactor that "simplifies" the two functions back together silently reintroduces the
 poison-park walk — five restarts of a flaky agent parking its task forever.
@@ -527,6 +533,32 @@ normalising onto an existing convention, not inventing one.
 Also fix the two already-wrong citations found in grounding: `src/doctor.rs`'s C9 comment cites
 `main.rs:1046-1052` for `cmd_leave` (already off by 20 lines before this slice touched anything),
 and `verbs.rs`'s `leave` reason cites `main.rs:1066-1073`.
+
+### ⚠ Scope widened after Task 1 — `verbs.rs` is NOT the only file that cites `main.rs:NNN`
+
+Task 1 grew `cmd_leave` by 14 lines, which staled **every** `main.rs:NNN` citation above it — and
+the strengthened test above walks only `verbs.rs`'s operator reasons, so it **cannot** catch the
+rest. Measured after Task 1, outside `verbs.rs`:
+
+- `src/doctor.rs` — one, in `check_archived_live_lease`'s comment, citing `main.rs:3004` for the
+  orphan advisory. **Already wrong before this slice**: `:3004` is `brief_drift`, not the advisory.
+- `src/herd.rs` — four, in `BRIEF_NO_GOAL_LINE`'s doc comment and its test: `main.rs:1792` (×2),
+  `main.rs:2890-2947`, `main.rs:1776`, plus `src/tui/mod.rs:466`.
+- `src/store.rs` — two, inside `requeue_task_in_tx` and `return_to_pool`, citing `store.rs:NNNN`
+  for `fail_task` and `requeue_task`. Both stale.
+- `src/main.rs` — one, in `the_two_extra_invocable_forms_are_still_needed`, citing the bare-`goal`
+  argv rewrite. Correct today; Task 3's enum insertion would have staled it.
+
+**These eight were re-anchored to symbols during the Task 1 fix pass** (they are comments; the
+change is inert) so they cannot rot further before Task 4 runs. `grep -rn 'main\.rs:[0-9]' src/` is
+now **clean outside `verbs.rs`** — verify that still holds. **Task 4 owns the remaining 33 in `verbs.rs`** and must
+re-verify the seven above rather than assuming — Task 3 shifts `main.rs` again.
+
+⚠ **Not fixed, and deliberately out of scope:** a much larger pre-existing population of
+`store.rs:NNNN` / `herd.rs:NNNN` self-citations (a dozen-plus across `doctor.rs`, `herd.rs`,
+`store.rs`). None was staled by P7 — they rotted in earlier slices — and re-anchoring them is a
+big unrelated diff. Filed, not built. If P7 wants the invariant to be total, the honest form is a
+separate cleanup slice plus a lint over `src/`, not smuggling it into Task 4.
 
 **Reject numeric citations by construction.** After this task, a line-number citation fails the
 build. That is the point: it converts a lesson the repo keeps re-learning into an invariant, in
@@ -764,6 +796,17 @@ the worst case, of which the common no-`drover`-on-PATH failure costs the **120 
 per agent (~8 min for the default four-agent team) because the runtime CLI itself starts fine.
 State plainly that the banner used to print the **requested** agent count, not the joined one, and
 that `drover down` previously joined your herd as an agent called "down".
+
+**Two Task 1 consequences that MUST appear in the entry** (both surfaced by adversarial
+verification; neither was in the spec or this plan when Task 1 was briefed):
+
+- **The GUI Deck's RECALL button now requeues the recalled agent's claimed task.** It shells
+  `drover leave`, so it inherited `retire_agent`. Correct, but it is a behaviour change to a
+  shipped, `irreversible: true` control.
+- **A new chronicle/OTLP event kind, `task_reclaim`** (INFO, `RELEASED`), emitted once per routed
+  task released by a departure. Deliberately *not* `dispatch_reclaim`, which is WARN and whose
+  `detail` is a numeric attempts count — reusing it would have exported a warning per agent on
+  every ordinary `drover down`.
 
 ---
 

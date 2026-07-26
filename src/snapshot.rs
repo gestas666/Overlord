@@ -170,6 +170,10 @@ pub fn event_label(kind: &str) -> (&'static str, &'static str) {
     match kind {
         "task_dispatch" => ("DISPATCHED", "v-cyan"),
         "dispatch_reclaim" => ("RECLAIMED", "v-amber"),
+        // P7: the same row move, but caused by a departure the operator asked
+        // for — cyan (routine) rather than amber (anomaly). Severity follows the
+        // default INFO arm above for the same reason.
+        "task_reclaim" => ("RELEASED", "v-cyan"),
         "gate_pending" => ("GATE PENDING", "v-amber"),
         "gate_approved" => ("GATE OPEN", "v-green"),
         "gate_held" => ("GATE HELD", "v-amber"),
@@ -263,6 +267,20 @@ mod tests {
         assert_eq!(event_severity("loop_break"), (13, "WARN"));
         assert_eq!(event_severity("lease_expired"), (13, "WARN"));
         assert_eq!(event_severity("send"), (9, "INFO"));
+    }
+
+    /// P7 gives a departing agent's pool-return its own kind rather than reusing
+    /// `dispatch_reclaim`. A `drover leave` — and after P7 a `drover down` over
+    /// a whole herd — is a deliberate operator action, so it must not export at
+    /// the WARN tier: a four-agent stop would otherwise emit four warnings for
+    /// the most normal thing an operator can do. `dispatch_reclaim` stays WARN
+    /// because a lease expiry really is an anomaly.
+    #[test]
+    fn a_departure_reclaim_is_info_not_a_warning() {
+        assert_eq!(event_severity("task_reclaim"), (9, "INFO"));
+        assert_eq!(event_severity("dispatch_reclaim"), (13, "WARN"));
+        // …but it is still a real chronicle line, not the dim PULSE fallback.
+        assert_ne!(event_label("task_reclaim"), ("PULSE", "v-dim"));
     }
 
     #[test]

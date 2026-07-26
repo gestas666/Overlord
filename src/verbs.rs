@@ -237,6 +237,17 @@ pub const ALL_VERBS: &[Verb] = &[
             reason: "Host-machine and herd diagnostics with an exit-code contract written for a human or CI (`docs/doctor.md:9-14`).",
         },
     },
+    // Sorted position, not intuition: byte order puts `down` between `doctor`
+    // and `export` (`inventory_paths_are_unique_and_sorted` enforces it), which
+    // is nowhere near the `dash`/`up` verbs it belongs with conceptually.
+    Verb {
+        path: "down",
+        terminal_aliases: &[],
+        required_flags: &[],
+        audience: Audience::Operator {
+            reason: "Closes every pane the herd owns and archives every agent — an agent running it would kill its own pane, and its teammates', mid-mission (`herd.rs:teardown_panes`).",
+        },
+    },
     Verb {
         path: "export",
         terminal_aliases: &[],
@@ -984,10 +995,10 @@ mod tests {
             .iter()
             .filter(|v| matches!(v.audience, Audience::Agents { .. }))
             .count();
-        assert_eq!(ALL_VERBS.len(), 78, "clap path count");
+        assert_eq!(ALL_VERBS.len(), 79, "clap path count");
         assert_eq!(ns, 6, "namespace parents");
         assert_eq!(ag, 24, "agent-facing paths");
-        assert_eq!(op, 48, "operator-only paths");
+        assert_eq!(op, 49, "operator-only paths");
         assert_eq!(EXTRA_INVOCABLE_FORMS.len(), 2);
     }
 
