@@ -1568,15 +1568,33 @@ mod tests {
         assert!(dto.dep_edges[0].satisfied, "prereq a is done -> satisfied");
     }
 
+    /// Overwrite every field whose value comes from the machine rather than from
+    /// the snapshot, so the golden fixture means the same thing everywhere:
+    /// `workspace` is a tempdir path, and `engines.installed` is a live PATH scan
+    /// for the ten known AI CLIs. Shared by the assertion and the regenerator so
+    /// the two can never pin different things.
+    fn pin_env_fields(dto: &mut ArenaDto) {
+        dto.workspace = "/workspace".into();
+        dto.engines.installed = dto.engines.known.clone();
+    }
+
     /// Asserts the committed golden fixture the Vitest suites render from is current
     /// — it does NOT rewrite the file. Deterministic: `fixture_snapshot()` pins `now`
     /// and `seed_workspace()` writes the loadouts the DTO reads, so there is no wall
     /// clock and no local-timezone string. Regenerate via the ignored test below.
+    ///
+    /// ⚠ There are THREE machine-dependent fields, not one, and [`pin_env_fields`]
+    /// pins all of them. The third was found the first time this ever ran off a
+    /// developer machine: `engines.installed` is a live PATH scan, so the committed
+    /// fixture asserted that all ten AI CLIs were installed — true where it was
+    /// generated, false on CI and in any fresh clone. The comment above used to
+    /// claim determinism while that scan ran; a fixture is only machine-independent
+    /// if every environment-derived field is pinned.
     #[test]
     fn golden_fixture_is_current() {
         let ws = seed_workspace();
         let mut dto = build_arena_dto(&fixture_snapshot(), ws.path());
-        dto.workspace = "/workspace".into(); // env-specific tempdir path — pin so the fixture stays machine-independent
+        pin_env_fields(&mut dto);
         let path =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ui/src/fixtures/arena.json");
         let want = std::fs::read_to_string(&path)
@@ -1597,7 +1615,7 @@ mod tests {
     fn regenerate_golden_fixture() {
         let ws = seed_workspace();
         let mut dto = build_arena_dto(&fixture_snapshot(), ws.path());
-        dto.workspace = "/workspace".into(); // env-specific tempdir path — pin so the fixture stays machine-independent
+        pin_env_fields(&mut dto);
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ui/src/fixtures");
         std::fs::create_dir_all(&dir).unwrap();
         let next =
