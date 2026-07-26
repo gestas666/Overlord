@@ -256,20 +256,32 @@ Before spawning **anything**, `up` verifies and reports:
 A failure is a hard `bail!` naming the precise fix (`cargo install --path .`, install the
 runtime, install herdr).
 
-**⚠ Amended at plan time — there IS one bypass, because grounding found a legitimate workflow
-the original "no bypass flag" rule would have broken: drover's own proving harness.**
-`sim/simup.sh` runs `"$DROVER_BIN" up --host tmux --team sim …` by **absolute path**, and its
-agents are scripted `fake_agent.py` processes that receive `DROVER_BIN=…` baked into their pane
-command (`runtime.command` is `env`). They never shell bare `drover`, so the PATH precondition is
-genuinely inapplicable to them — but `up` cannot detect that, because it injects
-`/drover <role> <id>` into every pane regardless of who is listening.
+**⚠ Amended twice at plan time. Read this before implementing check (1).**
 
-So `up` gains **`--skip-preflight`**, documented as being for test harnesses, and `sim/simup.sh`
-passes it. `sim/live.sh` does **not** — it already enforces both preconditions itself, more
-strictly, and it is the tier where they matter.
+*First amendment (superseded):* grounding found that `sim/simup.sh` runs
+`"$DROVER_BIN" up --host tmux --team sim …` by **absolute path** with no `drover` on PATH, so an
+unconditional check would break a currently-green harness. The first fix was a `--skip-preflight`
+flag.
 
-The runtime-installed check is unaffected by this: the sim's `runtime.command` is `env`, which is
-always present, so that check passes on the sim as-is.
+*Second amendment (the shipped design):* the pre-code review showed the flag was the wrong shape,
+for two reasons. It would also break `sim/live.sh`'s fake tier; and — worse — **during this very
+slice the version-match check fails on every developer machine**, because Task 11 bumps the crate
+to `0.18.0` while any installed `drover` is still `0.17.0`. A precondition that the project's own
+harness must opt out of is a precondition aimed at the wrong condition.
+
+**The real condition is not "is `drover` on PATH" but "will any agent need it there".** The PATH
+requirement exists solely because agents are driven by the injected `/drover <role> <id>` slash
+command, whose body shells bare `drover`. An agent whose runtime is a scripted process that
+reaches drover some other way does not need it. That is exactly the sim: its runtime is
+`{"command": "env", "args": ["DROVER_BIN=…", …, "python3", fake, role, id]}`, and `env` is **not**
+in `loadout::KNOWN_RUNTIMES` (`claude, codex, gemini, opencode, grok, agy, droid, pi, omp, devin`).
+
+**So check (1) applies only when at least one agent's resolved runtime command is in
+`KNOWN_RUNTIMES`.** The sim is exempt **by construction**, with no flag, no harness edit, and no
+weakening for real users — every real team runs a known runtime. `--skip-preflight` still ships as
+a documented last resort, but nothing in-tree needs it.
+
+Check (2), runtime-installed, is unaffected: the sim's command is `env`, which is always present.
 
 ### 3.3 `up` reports what actually happened
 

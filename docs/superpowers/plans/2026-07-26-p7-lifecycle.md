@@ -242,17 +242,42 @@ A test must pin the distinction both ways: `retire_agent` requeues; `unregister_
 therefore respawn) does not. **If you find yourself adding a `bool` parameter to
 `unregister_agent`, stop — that is the wrong shape and it hides the intent at every call site.**
 
-⚠ **The second structural question, and you must answer it in your report before coding:**
-the existing routed/pinned reclaim helper may live on `Herder` (herd.rs), not on `Store`. If
-so it **cannot** be called from `Store::unregister_agent`. Do **not** silently copy it — DEP-F07
-(a guard applied to one of two reclaim paths) is this codebase's most-repeated defect and has
-recurred across P4b-2 and P4f. Instead:
-- If the shared logic is already on `Store`, call it.
-- If it is on `Herder`, move the **store-level** part (the requeue write: routed → `assigned_to
-  = NULL` + `queued` + lease cleared; pinned → keeps assignee, `queued`, lease cleared) down
-  onto `Store` as one private fn, and have BOTH the herder path and `unregister_agent` call it.
-  The herder-only concerns (poison-park counting, narration, the CAS against a concurrent
-  supervisor) stay on `Herder`.
+### ⚠⚠ The transaction shape — measured; the first draft of this plan was self-contradictory
+
+The first draft told you to reclaim "in the same transaction" **and** to "call the shared
+store-level fn". **Those two instructions are mutually exclusive against this codebase's
+transaction primitive**, and following them literally produces a runtime failure that breaks
+`drover leave` entirely:
+
+- `unregister_agent` opens **no** transaction today (two autocommit statements).
+- `Store::return_to_pool` and `Store::requeue_task` each open their **own** `ImmediateTx`.
+- **Nested `BEGIN IMMEDIATE` is a hard SQLite error** — proved:
+  `sqlite3 :memory: "BEGIN IMMEDIATE; BEGIN IMMEDIATE; SELECT 1;"` →
+  *"cannot start a transaction within a transaction"*.
+
+So wrapping the archival in `ImmediateTx::begin` and then calling `return_to_pool` gives you
+*"cannot start a transaction within a transaction"* on every `leave` over a claimed task, and the
+archival rolls back with it.
+
+**The required shape:**
+
+1. Extract the **transaction-less bodies** of `return_to_pool` and `requeue_task` into two
+   private `Store` fns that assume a caller-held transaction.
+2. The two existing **public** methods keep their `ImmediateTx` wrapper and delegate to them, so
+   every current caller is byte-identical in behaviour. `two_supervisor_lease_expiry_reclaims_exactly_once`
+   depends on `return_to_pool` keeping its own-transaction wrapper — do not remove it.
+3. The new `retire_agent` opens **one** `ImmediateTx` and calls the tx-free inner fns.
+
+`ImmediateTx` is a **private** struct, so a `pub fn` taking one is E0446 — the inner fns must be
+private and live in `store.rs`. That is a constraint, not a preference.
+
+⚠ `ImmediateTx::drop` **rolls back**, and `ensure_updated` **bails** on a lost CAS (it is not a
+silent no-op). Decide deliberately whether a lost CAS on one task aborts the whole retirement or
+is tolerated, and write the reason in the doc comment.
+
+⚠ **Do not consult `max_dispatch_attempts` on this path** — it lives on `Herder::policy` and
+`Store` has no access to it. Departure must not bump `dispatch_attempts` at all (see below), so
+the threshold is simply not part of this path.
 
 Semantics must **match the lease-expiry path exactly**: routed (has `target_role`) returns to
 the pool; pinned keeps its assignee. Add a test for each.
@@ -267,7 +292,41 @@ Reclaiming a `claimed` task is unambiguous because it has a live lease and a def
 routed-vs-pinned rule; reclaiming a queued one does not. Say so in the fn's doc comment.
 
 **Also:** `cmd_leave`'s output currently says *"Unread work was preserved."* — true of messages,
-false of the claimed task. It must now name what was requeued.
+false of the claimed task. It must now name what was requeued. **There are TWO such strings:** the
+`println!` **and** the clap doc comment `/// Archive an agent (its unread work is preserved)`.
+Changing only the first leaves `drover leave --help` lying.
+
+### ⚠⚠ `src/doctor.rs` — Task 1 must not turn a shipped check into dead code
+
+Neither the spec nor the first draft of this plan mentioned `doctor.rs`. They must, because Task 1
+directly invalidates a shipped `doctor --herd` check and its currently-green test.
+
+- `doctor_tests::archived_live_lease_warns_after_a_plain_drover_leave` **will go red**: its entire
+  premise is that `leave` leaves a live lease. **Invert it** — it becomes the bite-test proving
+  `leave` now clears the lease.
+- `check_archived_live_lease`'s doc comment (*"produced by the first-class `drover leave` verb …
+  Self-heals at lease expiry"*) becomes **false** and must be rewritten.
+- **The real question, and you must answer it explicitly:** after Task 1, can this check still
+  fire at all? If it cannot, it is *dead code masquerading as an invariant* — the exact
+  anti-pattern P5 pinned when it demoted two checks to WARN.
+
+  **The answer, decided here:** it stays, because its reachability **narrows** rather than
+  vanishing. `Herder::respawn` archives via `unregister_agent`, which Task 1 leaves untouched, so
+  the archive-then-spawn window still produces an archived agent holding a live lease. **Prove
+  that** with a new test that reaches the state through `respawn` rather than `leave`. If you
+  cannot write that test, the check IS dead and must be retired instead — report which.
+- ⚠ `archived_live_lease_ignores_an_expired_lease` will stay green **for a different reason than
+  it was written for** (its backdate now runs against an already-reclaimed task), so it silently
+  stops covering the expired-lease branch. Note it, or re-point it.
+
+### ⚠ Prove the three untouched callers really are untouched
+
+`unregister_agent` has **three** production callers besides `cmd_leave`: `Herder::respawn`, `up`'s
+stale-registration clear, and the GUI's `leave` action. `retire_agent` exists precisely so their
+behaviour does not change. **Pin that with a regression test:** N respawns of an agent holding one
+routed task leave `dispatch_attempts` **unchanged** and the task still assigned. Without it, a
+later refactor that "simplifies" the two functions back together silently reintroduces the
+poison-park walk — five restarts of a flaky agent parking its task forever.
 
 **Do not** change `answer_question`, the open-question exemption, or anything else from the P8
 spec. Task 1 is the reclaim write only.
@@ -383,7 +442,30 @@ Failure is a hard `bail!` naming the precise fix (`cargo install --path .`, inst
 install herdr). Proceeding past a failed precondition costs 210 s per agent (`wait_ready` 90 s +
 the join deadline 120 s) and cannot succeed.
 
-### ⚠⚠ BLOCKER resolved at plan time — the preflight WOULD have broken the sim
+### ⚠⚠ AMENDED TWICE — check (1) is CONDITIONAL, and `--skip-preflight` is not the mechanism
+
+Read spec §3.2's second amendment. Summary of the final design:
+
+**Check (1) — `drover` on PATH + version match — applies only when at least one agent's resolved
+runtime command is in `loadout::KNOWN_RUNTIMES`** (`claude, codex, gemini, opencode, grok, agy,
+droid, pi, omp, devin`). The requirement exists *because* those agents are driven by the injected
+`/drover <role> <id>` slash command, which shells bare `drover`. An agent on a scripted runtime
+reaches drover another way and does not need it.
+
+Why the earlier `--skip-preflight`-only answer was wrong:
+- It would have broken `sim/live.sh`'s fake tier too, not just `simup.sh`.
+- **It would fail on every developer machine during this very slice**: Task 11 bumps the crate to
+  `0.18.0` while any installed `drover` is still `0.17.0`, so the version-match check fails for
+  anyone running `./target/debug/drover up`.
+
+A precondition the project's own harness must opt out of is aimed at the wrong condition. The
+conditional form exempts the sim **by construction** — its runtime command is `env`, not a known
+runtime — with no flag, no harness edit, and no weakening for real users.
+
+`--skip-preflight` still ships as a documented last resort, but **nothing in-tree should need it**;
+if you find yourself adding it to a sim script, the condition is wrong.
+
+### The measured facts behind that decision
 
 Verified, not assumed. `sim/simup.sh` runs:
 
@@ -400,11 +482,8 @@ reach drover through the injected `DROVER_BIN` and **never shell bare `drover`**
 is genuinely inapplicable to them — but `up` cannot detect that, because it injects
 `/drover <role> <id>` into every pane regardless of who is listening.
 
-**Resolution (spec §3.2 amended to match):** add **`--skip-preflight`** to `up`, documented as
-being for test harnesses, and pass it from `sim/simup.sh`. Do **not** pass it from `sim/live.sh` —
-that tier already enforces both preconditions itself, more strictly, and it is where they matter.
-
-Precondition (2) is unaffected: the sim's `runtime.command` is `env`, which is always present.
+Precondition (2) is unaffected: the sim's `runtime.command` is `env`, which is always present —
+and `env` not being in `KNOWN_RUNTIMES` is exactly what exempts the sim from precondition (1).
 
 **Both sim tiers must still pass at the end of this task.** Run `sim/simup.sh` and report its
 verdict line verbatim.
@@ -532,9 +611,13 @@ the workflow `cd`-ing appropriately. Getting this wrong makes CI silently never 
    failed on merged master. Run the FULL `./gate.sh` on the bump commit. Lockfiles regenerate
    during the gate — that is exactly why it must be gated before it is committed as final.
 
-CHANGELOG entry for `0.18.0` in the established voice: lead with what the operator can now do,
-name the measured numbers (210 s per agent, ~14 min for the default team, 36 subcommands and no
-off switch), and state plainly that the banner used to print the requested count.
+CHANGELOG entry for `0.18.0` in the established voice: lead with what the operator can now do.
+**Use the CORRECTED numbers** (an earlier draft of this plan ordered wrong ones into the shipped
+changelog): **37** named subcommands and no off switch; `wait_ready` 90 s + join deadline 120 s as
+the worst case, of which the common no-`drover`-on-PATH failure costs the **120 s** join deadline
+per agent (~8 min for the default four-agent team) because the runtime CLI itself starts fine.
+State plainly that the banner used to print the **requested** agent count, not the joined one, and
+that `drover down` previously joined your herd as an agent called "down".
 
 ---
 
