@@ -269,6 +269,13 @@ drover ask "which auth scheme?" --as orchestrator   # ask the operator; the answ
 drover backlog add "Compiler: dep extraction" --file plan.md --as orchestrator   # queues it HELD
 ```
 
+That block is an illustrative sample, hand-maintained, and it is **not** the
+source of truth for who may run what — it names 8 of the 24 agent-facing paths.
+Since v0.17.0 the inventory in `src/verbs.rs` is: it classifies all 78 shipped
+verb paths as namespace / operator-only / agent-facing, and `gate.sh` fails if an
+agent-facing verb is not named in the doctrine of every role meant to run it.
+Full reference: [`docs/doctrine.md`](docs/doctrine.md).
+
 `drover <anything>` joins as that role: `drover cto` gets you a CTO agent.
 
 `drover join` prints the goal — and, when the active backlog item is the one

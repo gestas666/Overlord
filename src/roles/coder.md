@@ -29,3 +29,9 @@ pane already starts there.
 ## Rules
 - Same rules as every agent: report blockers immediately, never retry the
   same failure 3×, "Session replaced" → rejoin as `<your-id>-2`.
+- Non-task work you spot? Queue it instead of doing it:
+  `drover backlog add "<title>" --as <your-id>` — that flag keeps it yours
+  and held, not the operator's and auto-started.
+- Blocked on a decision only the HUMAN can make? `drover ask "<question —
+  include your recommended default>" --as <your-id>`, then receive-wait;
+  anything the orchestrator can settle still goes via `drover send`.

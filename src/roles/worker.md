@@ -27,8 +27,14 @@ EVERY point, resubmit. Don't argue via chat — fix it.
 ## Rules
 - Only work on tasks assigned to you; report side-observations to the
   orchestrator: `drover send <your-id> orchestrator "<observation>"`.
+- Work you spot but weren't assigned? Queue it, never just do it:
+  `drover backlog add "<title>" --as <your-id>` — that flag keeps it yours
+  and held, not the operator's and auto-started.
 - Blocked? Say so immediately: `drover send <your-id> orchestrator
   "BLOCKED: <what and why>"` — then receive-wait.
+- Blocked on a decision only the HUMAN can make (not the orchestrator)?
+  `drover ask "<question — include your recommended default>" --as <your-id>`,
+  then receive-wait for the answer.
 - Never retry the same failing command more than twice; change approach or
   report BLOCKED.
 - "Session replaced" → re-join as `drover join <your-id>-2 --role worker`.

@@ -14,6 +14,7 @@
 //! both are produced by first-class, doctrine-blessed operator verbs.
 
 use anyhow::Result;
+use std::path::Path;
 
 use crate::store::{Store, TASK_CLAIMED, TASK_QUEUED, TASK_REVIEW};
 use crate::util::{fmt_rfc3339, now_ms};
@@ -321,6 +322,53 @@ fn canonical_rotation(cycle: &[&str]) -> Vec<String> {
         .chain(&cycle[..start])
         .map(|s| s.to_string())
         .collect()
+}
+
+/// An `.drover/roles/<builtin>.md` on disk that differs from THIS binary's
+/// builtin brief (P6 spec §6.5). The workspace analogue of
+/// `setup::diagnose_templates_for_platforms`: the same staleness question, asked
+/// of the doctrine the models actually read.
+///
+/// PAYLOAD ONLY — `cmd_doctor` adds the `WARN:` prefix, as it does for
+/// `herd_checks`.
+///
+/// **`WARN`, always.** drover cannot distinguish "customized on purpose" from
+/// "predates the upgrade", and customization is a documented, first-class
+/// feature (`README.md:293`). Per the doctrine P5 established — a check that can
+/// fire on a herd which followed drover's own doctrine is not an invariant — the
+/// wording must state BOTH possibilities, and this never touches the exit code.
+///
+/// **Infallible on purpose.** A `?` here would move the exit code through the
+/// `Err` channel, which the severity tier does not govern. A brief that exists
+/// but cannot be read (permissions, invalid UTF-8) is reported as drift naming
+/// the role; a MISSING brief is silent, because an un-inited workspace
+/// legitimately has none and `roles::load_role` falls back to the builtin.
+pub fn brief_drift(workspace: &Path) -> Vec<String> {
+    let roles_dir = workspace.join(".drover").join("roles");
+    let mut drifted = Vec::new();
+    for role in crate::roles::BUILTIN_ROLES {
+        let path = roles_dir.join(format!("{role}.md"));
+        if !path.exists() {
+            continue;
+        }
+        let Some(builtin) = crate::roles::default_role_prompt(role) else {
+            continue;
+        };
+        // Trailing whitespace trimmed on both sides: a cosmetic newline is not
+        // drift. `.ok()` — an unreadable file reads as drift, never as an error.
+        let matches_builtin = std::fs::read_to_string(&path)
+            .ok()
+            .is_some_and(|on_disk| on_disk.trim_end() == builtin.trim_end());
+        if !matches_builtin {
+            drifted.push(format!(
+                "on-disk brief .drover/roles/{role}.md differs from this binary's builtin \
+                 — customized on purpose, or left behind by an upgrade. \
+                 `drover init --refresh-roles` restores the shipped text; \
+                 advisory only, this never affects the exit code."
+            ));
+        }
+    }
+    drifted
 }
 
 #[cfg(test)]
@@ -780,5 +828,51 @@ mod doctor_tests {
 
         let checks = herd_checks(&s).unwrap();
         assert_eq!(find(&checks, "dep-cycles").violations.len(), 1);
+    }
+
+    /// The two silences the CLI tests cannot see: a workspace with NO briefs on
+    /// disk (never inited, or inited before role files existed) and a brief that
+    /// differs only in trailing whitespace. Both must produce nothing — an
+    /// advisory that fires on a workspace nobody touched is noise, and noise is
+    /// how a WARN tier gets ignored.
+    #[test]
+    fn brief_drift_is_silent_on_missing_briefs_and_cosmetic_whitespace() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(
+            brief_drift(tmp.path()).is_empty(),
+            "no .drover/roles at all"
+        );
+
+        let roles = tmp.path().join(".drover").join("roles");
+        std::fs::create_dir_all(&roles).unwrap();
+        assert!(brief_drift(tmp.path()).is_empty(), "empty roles dir");
+
+        let builtin = crate::roles::default_role_prompt("worker").unwrap();
+        std::fs::write(roles.join("worker.md"), format!("{builtin}\n\n")).unwrap();
+        assert!(
+            brief_drift(tmp.path()).is_empty(),
+            "a trailing newline is not drift"
+        );
+    }
+
+    /// And the other half, at the unit boundary: one edited brief yields exactly
+    /// one line, naming that role's file and the repair verb — the other four
+    /// builtins stay silent even though four of the five files are absent.
+    #[test]
+    fn brief_drift_names_only_the_edited_brief() {
+        let tmp = tempfile::tempdir().unwrap();
+        let roles = tmp.path().join(".drover").join("roles");
+        std::fs::create_dir_all(&roles).unwrap();
+        let builtin = crate::roles::default_role_prompt("coder").unwrap();
+        std::fs::write(roles.join("coder.md"), format!("{builtin}\nhouse rule\n")).unwrap();
+
+        let lines = brief_drift(tmp.path());
+        assert_eq!(lines.len(), 1, "one drifted brief: {lines:?}");
+        assert!(
+            lines[0].contains(".drover/roles/coder.md")
+                && lines[0].contains("drover init --refresh-roles"),
+            "{}",
+            lines[0]
+        );
     }
 }

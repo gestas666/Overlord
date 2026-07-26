@@ -113,6 +113,12 @@ representative entries and delegated "the full 48" to the plan, while the plan s
 §3" — a circular delegation the pre-code review caught. The reasons are pairwise distinct and each
 carries a `file:line`, both machine-asserted.)
 
+> **Amended in-repo during Task 2 (2026-07-26).** The claim above was *false for 2 of the 48 rows as
+> written*: `backlog rm` and `backlog hold` shipped no `file:line`, so the spec's own machine-asserted
+> requirement would have failed on its own table. Both were amended by **appending** a verified citation
+> (`main.rs:2000-2012` for the `Rm` arm, `main.rs:2032` for the `Hold` arm) — the prose is unchanged and
+> no reason was invented. The other 46 verified clean by extraction.
+
 | verb | reason |
 |---|---|
 | `up` | Attaches a TTY and spawns the whole roster's panes — an agent running it forks a second herd (`herd.rs:1918-1921`). |
@@ -144,9 +150,9 @@ carries a `file:line`, both machine-asserted.)
 | `team` | Selects a pre-spawn roster template by name; a spawn-time concern with no caller (`main.rs:223-224`). |
 | `teams` | Lists the roster templates `up --team` selects from — pre-spawn configuration (`main.rs:221-222`). |
 | `backlog list` | Backlog curation: the operator's queue view, including items no agent may start (`main.rs:2126`). |
-| `backlog rm` | Destructively drops a queued item; curation authority over work the herd did not create. |
+| `backlog rm` | Destructively drops a queued item; curation authority over work the herd did not create (`main.rs:2000-2012`). |
 | `backlog move` | Reorders the queue — order in the file IS the priority (`README.md:149`). |
-| `backlog hold` | Parks an item out of the queue; the operator's steering lever over what runs next. |
+| `backlog hold` | Parks an item out of the queue; the operator's steering lever over what runs next (`main.rs:2032`). |
 | `backlog resume` | The explicit human gate that promotes agent-queued (`held`) work to `pending` (`docs/backlog.md:146-147`). |
 | `backlog release` | Returns a retargeted item to the queue; printed to agents labelled "(operator: …)" (`main.rs:778`). |
 | `backlog status` | Reports the effective mode and its source — operator instructions, not herd state (`main.rs:2126,2129`). |

@@ -19,6 +19,7 @@ pub mod telemetry;
 #[cfg(feature = "tui")]
 pub mod tui;
 pub mod util;
+pub mod verbs;
 pub mod watch;
 
 use anyhow::{bail, Result};

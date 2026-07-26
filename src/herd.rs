@@ -217,18 +217,30 @@ pub fn ensure_supervisor_registered(store: &Store) -> Result<()> {
 /// Standing brief line (BACK-F15): the operator return path. Unconditional by
 /// design — an orchestrator briefed through `drover plan` must still know
 /// `drover ask` exists, or D6's return leg is dead for every non-backlog mission.
-const BRIEF_ASK_LINE: &str = "BLOCKED on a decision only the human can make? `drover ask \"<question — include a recommended default>\" --as <your agent id> [--default \"<value>\"]`, then WAIT for the reply on `drover receive <you> --wait` before compiling further. Prefer a sensible default over asking; one question, one answer — re-ask for more.";
+pub const BRIEF_ASK_LINE: &str = "BLOCKED on a decision only the human can make? `drover ask \"<question — include a recommended default>\" --as <your agent id> [--default \"<value>\"]`, then WAIT for the reply on `drover receive <you> --wait` before compiling further. Prefer a sensible default over asking; one question, one answer — re-ask for more.";
 
 /// Standing brief line (BACK-F15 / D8a): an item added without `--as` is
 /// recorded as the OPERATOR's, lands `pending`, and will auto-start unattended.
-const BRIEF_BACKLOG_LINE: &str = "Adding work to the backlog? Always pass `--as <your agent id>`: `drover backlog add \"<title>\" --file <path> --as <your agent id>`.";
+pub const BRIEF_BACKLOG_LINE: &str = "Adding work to the backlog? Always pass `--as <your agent id>`: `drover backlog add \"<title>\" --file <path> --as <your agent id>`.";
 
 /// Standing brief line (DISP-F11): under auto/gated dispatch drover assigns the
 /// ready frontier itself, so the orchestrator POOLs tasks by role rather than
 /// hand-picking an agent, and marks human checkpoints with `--gate`. The fuller
 /// doctrine lives in `src/roles/orchestrator.md`; this compile-time line is the
 /// statically-tested carrier so the guidance can never silently drop (DEP-F07).
-const BRIEF_DISPATCH_LINE: &str = "Under auto/gated dispatch, POOL the ready frontier instead of hand-assigning: `drover task create <you> --role <worker-role> --after <prereq-ids>` (no assignee — drover matches an idle role-matched agent and assigns it), and add `--gate` on any checkpoint that must wait for `drover gate approve`.";
+pub const BRIEF_DISPATCH_LINE: &str = "Under auto/gated dispatch, POOL the ready frontier instead of hand-assigning: `drover task create <you> --role <worker-role> --after <prereq-ids>` (no assignee — drover matches an idle role-matched agent and assigns it), and add `--gate` on any checkpoint that must wait for `drover gate approve`.";
+
+/// Brief line used when no goal is recorded yet (spec §6.4). Unlike the three
+/// standing lines above it is CONDITIONAL — it replaces the `GOAL (...)` line
+/// rather than being appended — so it is deliberately NOT part of
+/// `verbs::doctrine_corpus` and can never satisfy an unconditional obligation.
+///
+/// It must NOT name `drover goal set`: that handler hardcodes provenance,
+/// `store.set_goal("human", &text)` (`src/main.rs:1792`), so an orchestrator
+/// obeying the old wording recorded the goal AS THE HUMAN. Goal authorship
+/// stays with the operator; the orchestrator uses the verb it already owns for
+/// operator-only decisions (`BRIEF_ASK_LINE`) and waits for the answer.
+pub const BRIEF_NO_GOAL_LINE: &str = "No goal set yet — ask the human for it: `drover ask \"<what should the herd build? — include a recommended default>\" --as <your agent id>`, then WAIT for the reply on `drover receive <you> --wait`. The human records the goal; do not set it yourself.";
 
 /// Compose the mode-aware brief and send it to the orchestrator if one is
 /// online. Returns whether it was sent. Shared by `drover up` (stage 6), the
@@ -260,9 +272,7 @@ pub fn brief_orchestrator(
     let goal_line = store
         .goal()?
         .map(|g| format!("GOAL ({mode} mode): {g}"))
-        .unwrap_or_else(|| {
-            "No goal set yet — ask the human, then `drover goal set \"...\"`.".to_string()
-        });
+        .unwrap_or_else(|| BRIEF_NO_GOAL_LINE.to_string());
     let roster: Vec<String> = store
         .list_agents(false)?
         .iter()
@@ -2321,6 +2331,49 @@ line one\nline two"
         // The load-bearing tokens, not merely some prose: pooled create + gate.
         assert!(brief.contains("--role"), "{brief}");
         assert!(brief.contains("--gate"), "{brief}");
+    }
+
+    /// Spec §6.4. The no-goal line must not instruct `drover goal set`, whose
+    /// handler hardcodes `store.set_goal("human", …)` (`src/main.rs:1792`) — an
+    /// obedient orchestrator would record the goal AS THE HUMAN. It routes to
+    /// `drover ask` instead.
+    ///
+    /// Asserted against the CONST in isolation, not against a composed brief:
+    /// `BRIEF_ASK_LINE` is appended to every brief unconditionally, so
+    /// "the brief mentions `drover ask`" is vacuous.
+    #[test]
+    fn no_goal_line_asks_the_human_instead_of_forging_goal_set() {
+        assert!(
+            !crate::verbs::names_verb(BRIEF_NO_GOAL_LINE, "goal set"),
+            "no-goal line must not instruct an operator-only, provenance-forging verb: {BRIEF_NO_GOAL_LINE}"
+        );
+        assert!(
+            crate::verbs::names_verb(BRIEF_NO_GOAL_LINE, "ask"),
+            "no-goal line must route to `drover ask`: {BRIEF_NO_GOAL_LINE}"
+        );
+    }
+
+    /// The const cannot be orphaned: the no-goal branch of `brief_orchestrator`
+    /// must actually ship it.
+    #[test]
+    fn brief_without_a_goal_carries_the_no_goal_line() {
+        let store = tmp_store();
+        store
+            .register_agent_unique("orchestrator", Some("orchestrator"), None, None)
+            .unwrap();
+        assert!(store.goal().unwrap().is_none(), "fixture must have no goal");
+
+        assert!(brief_orchestrator(&store, std::path::Path::new("/tmp"), None, None).unwrap());
+        let brief = store
+            .all_messages(Some("orchestrator"))
+            .unwrap()
+            .pop()
+            .unwrap()
+            .content;
+        assert!(
+            brief.contains(BRIEF_NO_GOAL_LINE),
+            "brief with no goal must carry the no-goal line; got:\n{brief}"
+        );
     }
 
     #[test]
