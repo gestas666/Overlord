@@ -1138,6 +1138,59 @@ impl Store {
         Ok(id)
     }
 
+    /// Tell a **pinned** assignee, inside the caller's open transaction, that its
+    /// queued task just became ready.
+    ///
+    /// A pinned task is an operator hand-assignment — an assignee and no
+    /// `target_role`, the same predicate [`Store::pinned_queued_count`] uses. Its
+    /// assignee is told once, at create time, and then never again: nothing in the
+    /// engine observes the moment its prerequisites clear. So the worker sat on
+    /// `drover receive --wait` after acting on a message whose `→ Claim it` line
+    /// was guaranteed to error, and the herd stopped in silence (P8 STALL A).
+    /// **Pooled** tasks get nothing here: [`Store::dispatch_ready`] already
+    /// messages the winner, and a second message would double-notify the default
+    /// path.
+    ///
+    /// ⚠ **Never [`Store::send_message`].** It calls `require_active_agent(to)`,
+    /// and inside an open [`ImmediateTx`] that `?` escapes and `ImmediateTx::drop`
+    /// rolls the whole verb back — `drover task pass` would hard-fail whenever a
+    /// newly-ready dependent's assignee is archived, which is three commands away.
+    /// A message to an archived assignee is the *correct* outcome: `herd.rs:up`
+    /// re-registers the same id and `main.rs:cmd_leave` already promises unread
+    /// messages are preserved. This is the raw in-tx `INSERT` its four sibling
+    /// senders use ([`Store::create_task_with_deps`], [`Store::dispatch_ready`],
+    /// [`Store::fail_task`], `Store::requeue_task_in_tx`), which is also the only
+    /// form that can bind the caller's single `now` — [`Store::insert_message`]
+    /// stamps its own.
+    ///
+    /// ⚠ **Reuses `KIND_TASK_ASSIGNED`; it does not add a kind.** A new kind falls
+    /// through `main.rs:print_received`'s `_` arm — which tells the worker to send a
+    /// *chat reply* — and renders dim and iconless in `tui:draw_feed`.
+    ///
+    /// No event is logged here: each caller already narrates the transition that
+    /// triggered it (`task_unblocked` from [`Store::pass_task`], `task_dep_removed`
+    /// from [`Store::remove_task_dep`]), and a second event per transition would
+    /// double every chronicle line.
+    ///
+    /// ⚠ **Obligation, not a guarantee.** The two callers named above are the only
+    /// queued→ready transitions today. Nothing in the type system stops a third one
+    /// being added that forgets to call this, and it would reintroduce STALL A in
+    /// silence; a new transition-to-ready path must call this helper.
+    fn notify_pinned_ready(&self, task: &TaskRecord, now: i64) -> Result<()> {
+        let Some(assignee) = task.assigned_to.as_deref() else {
+            return Ok(());
+        };
+        if task.target_role.is_some() {
+            return Ok(());
+        }
+        self.conn.execute(
+            "INSERT INTO messages (from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to)
+             VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, NULL)",
+            params![task.created_by, assignee, task.title, now, KIND_TASK_ASSIGNED, task.id],
+        )?;
+        Ok(())
+    }
+
     /// Insert an operator question in one statement: `task_id` carries the
     /// triggering backlog item and `answer_default` the recommended answer
     /// (both optional). Requires the supervisor to be registered first (the
@@ -1897,8 +1950,12 @@ impl Store {
 
     /// Remove prerequisite `depends_on_id` from `task_id`. Operator verb; requires
     /// `task_id` queued (D2 — editing a claimed/terminal task's prereqs is a lie).
-    /// Read INSIDE the `BEGIN IMMEDIATE` guard (`requeue_task`, store.rs:1933) so a
-    /// task claimed concurrently cannot have an edge removed out from under it.
+    /// Read INSIDE the `BEGIN IMMEDIATE` guard (mirrors `store.rs:Store::requeue_task`)
+    /// so a task claimed concurrently cannot have an edge removed out from under it.
+    ///
+    /// This is the second queued→ready transition (`drover task unblock` and the
+    /// ObjectiveBoard's unblock rail both land here), so a pinned assignee is told
+    /// via `Store::notify_pinned_ready` — see [`Store::pass_task`] for the first.
     pub fn remove_task_dep(&self, task_id: &str, depends_on_id: &str) -> Result<RemoveDepOutcome> {
         let now = now_ms();
         let tx = ImmediateTx::begin(&self.conn)?;
@@ -1909,6 +1966,12 @@ impl Store {
                 task.status
             );
         }
+        // Readiness BEFORE the delete, under the same write lock. Removing an
+        // already-satisfied prereq from an already-ready task is legal
+        // (`depending_on_a_done_task_is_still_valid`) and changes nothing, so a
+        // post-DELETE readiness read alone would push a phantom "claim it" at a
+        // worker that was never blocked, on every such removal.
+        let was_blocked = !self.task_ready(task_id)?;
         let deleted = self.conn.execute(
             "DELETE FROM task_deps WHERE task_id = ?1 AND depends_on_id = ?2",
             params![task_id, depends_on_id],
@@ -1918,6 +1981,9 @@ impl Store {
                 "INSERT INTO events (ts, kind, agent, task_id, detail) VALUES (?1, 'task_dep_removed', NULL, ?2, ?3)",
                 params![now, task_id, format!("dep on {depends_on_id} removed")],
             )?;
+            if was_blocked && self.task_ready(task_id)? {
+                self.notify_pinned_ready(&task, now)?;
+            }
             RemoveDepOutcome::Removed
         } else {
             RemoveDepOutcome::NotPresent
@@ -2163,16 +2229,22 @@ impl Store {
         // newly ready iff it has no OTHER unsatisfied prereq — emit exactly one
         // `task_unblocked` per such dependent. A dependent still waiting on another
         // prereq is not ready and gets no event.
+        //
+        // The record is bound rather than mapped away because the same arm now also
+        // has to tell a PINNED dependent's assignee (`notify_pinned_ready`): the
+        // event is for the operator's chronicle, and nothing in it reaches the
+        // worker that is sitting on `receive --wait` (P8 STALL A). A missing row
+        // still means "not queued", exactly as the old `.unwrap_or(false)` did.
         for dependent in self.task_dependents(task_id)? {
-            let still_queued = self
-                .get_task(&dependent)?
-                .map(|t| t.status == TASK_QUEUED)
-                .unwrap_or(false);
-            if still_queued && self.task_ready(&dependent)? {
+            let Some(dependent_task) = self.get_task(&dependent)? else {
+                continue;
+            };
+            if dependent_task.status == TASK_QUEUED && self.task_ready(&dependent)? {
                 self.conn.execute(
                     "INSERT INTO events (ts, kind, agent, task_id, detail) VALUES (?1, 'task_unblocked', NULL, ?2, ?3)",
                     params![now, dependent, format!("unblocked by {task_id}")],
                 )?;
+                self.notify_pinned_ready(&dependent_task, now)?;
             }
         }
         let verdict = format!(
@@ -3613,6 +3685,245 @@ mod task_dep_tests {
                 );
             }
         }
+    }
+
+    // --- P8 STALL A: a pinned assignee is TOLD when its task becomes ready ---
+
+    /// How many `KIND_TASK_ASSIGNED` messages `agent` is holding for `task_id`.
+    ///
+    /// Counted, never compared to 1: a pinned task carries a create-time assign
+    /// message from `Store::create_task_with_deps` from the moment it exists, so
+    /// every assertion below is a **delta**. An `assert_eq!(.., 1)` here would be
+    /// red for the right reason and tempt the reader into deleting that
+    /// create-time message, which is the operator's only record of the pin.
+    fn assign_msgs(s: &Store, agent: &str, task_id: &str) -> usize {
+        s.all_messages(Some(agent))
+            .unwrap()
+            .into_iter()
+            .filter(|m| {
+                m.to_agent == agent
+                    && m.kind == KIND_TASK_ASSIGNED
+                    && m.task_id.as_deref() == Some(task_id)
+            })
+            .count()
+    }
+
+    /// Every message in the store carrying `task_id`, whoever it is addressed to —
+    /// for the pooled case, where there is no assignee to scope the read by.
+    fn msgs_about(s: &Store, task_id: &str) -> usize {
+        s.all_messages(None)
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.task_id.as_deref() == Some(task_id))
+            .count()
+    }
+
+    /// STALL A, the `task pass` half: passing the last prerequisite made a pinned
+    /// dependent claimable and told nobody. The assignee sat on `receive --wait`
+    /// forever, because the one message it ever got was the create-time assign —
+    /// sent while the task was still blocked.
+    #[test]
+    fn passing_the_last_prereq_tells_a_pinned_dependent_its_task_is_ready() {
+        let s = dep_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        let b = s
+            .create_task_with_deps("orchestrator", "w2", "b", "b", 1, std::slice::from_ref(&a))
+            .unwrap();
+        let before = assign_msgs(&s, "w2", &b);
+        assert_eq!(
+            before, 1,
+            "the create-time assign message is the baseline, not the notification"
+        );
+
+        drive_to_done(&s, "w1", &a);
+
+        assert_eq!(
+            assign_msgs(&s, "w2", &b),
+            before + 1,
+            "w2 must be told exactly once that {b} became ready"
+        );
+        let last = s
+            .all_messages(Some("w2"))
+            .unwrap()
+            .into_iter()
+            .rfind(|m| m.to_agent == "w2" && m.task_id.as_deref() == Some(b.as_str()))
+            .expect("a message about b");
+        assert_eq!(
+            last.kind, KIND_TASK_ASSIGNED,
+            "reuses the kind `print_received` and `tui:draw_feed` already render"
+        );
+        assert!(
+            last.read_at.is_none(),
+            "it must land unread, or `receive` misses it"
+        );
+    }
+
+    /// STALL A, the `task unblock` half: `Store::remove_task_dep` is the GUI's
+    /// unblock button and `drover task unblock`, and it can make a task ready
+    /// without any `pass_task` ever running.
+    #[test]
+    fn removing_the_last_prereq_tells_a_pinned_assignee_its_task_is_ready() {
+        let s = dep_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        let b = s.create_task("orchestrator", "w2", "b", "b", 1).unwrap();
+        s.add_task_dep(&b, &a).unwrap();
+        let before = assign_msgs(&s, "w2", &b);
+
+        assert_eq!(
+            s.remove_task_dep(&b, &a).unwrap(),
+            RemoveDepOutcome::Removed
+        );
+
+        assert_eq!(
+            assign_msgs(&s, "w2", &b),
+            before + 1,
+            "w2 must be told {b} is claimable again"
+        );
+    }
+
+    /// The phantom guard. Removing an ALREADY-SATISFIED prereq from an
+    /// ALREADY-READY task is legal (`depending_on_a_done_task_is_still_valid`) and
+    /// changes nothing about the task — so a post-DELETE readiness read alone would
+    /// push a "claim it" at a worker that was never blocked, on the exact path the
+    /// GUI's unblock button shells.
+    #[test]
+    fn removing_a_satisfied_prereq_from_a_ready_task_says_nothing() {
+        let s = dep_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        drive_to_done(&s, "w1", &a);
+        let b = s
+            .create_task_with_deps("orchestrator", "w2", "b", "b", 1, std::slice::from_ref(&a))
+            .unwrap();
+        assert!(s.task_ready(&b).unwrap(), "born ready — the prereq is done");
+        let before = assign_msgs(&s, "w2", &b);
+
+        assert_eq!(
+            s.remove_task_dep(&b, &a).unwrap(),
+            RemoveDepOutcome::Removed
+        );
+
+        assert_eq!(
+            assign_msgs(&s, "w2", &b),
+            before,
+            "nothing became ready, so nothing is announced"
+        );
+    }
+
+    /// CONTROL — passes on master and is meant to. A ROUTED dependent has
+    /// `assigned_to = None` throughout, so the `assigned_to.is_some()` half of the
+    /// pinned predicate already suppresses this and the test CANNOT bite. It is a
+    /// regression fence against a future author reaching for `target_role`'s
+    /// assignee: `Store::dispatch_ready` already messages the winner, and a second
+    /// message would double-notify the default path.
+    #[test]
+    fn a_routed_dependent_is_never_notified_on_either_path() {
+        let s = dep_env();
+        // pass path
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        let routed = s
+            .create_pooled_task_with_deps(
+                "orchestrator",
+                "coder",
+                "r",
+                "b",
+                1,
+                std::slice::from_ref(&a),
+            )
+            .unwrap();
+        assert_eq!(msgs_about(&s, &routed), 0, "pooled create sends no message");
+        drive_to_done(&s, "w1", &a);
+        assert_eq!(
+            msgs_about(&s, &routed),
+            0,
+            "the dispatch pass owns pooled notification, not pass_task"
+        );
+
+        // unblock path
+        let a2 = s.create_task("orchestrator", "w1", "a2", "b", 1).unwrap();
+        let routed2 = s
+            .create_pooled_task_with_deps(
+                "orchestrator",
+                "coder",
+                "r2",
+                "b",
+                1,
+                std::slice::from_ref(&a2),
+            )
+            .unwrap();
+        s.remove_task_dep(&routed2, &a2).unwrap();
+        assert_eq!(msgs_about(&s, &routed2), 0, "same on the unblock path");
+    }
+
+    /// The readiness guard is not decoration: a dependent whose OTHER prerequisite
+    /// is still outstanding is not claimable, and telling its assignee otherwise
+    /// reproduces STALL A's aggravation (a message whose `→ Claim it` is guaranteed
+    /// to error) from the opposite direction.
+    #[test]
+    fn a_dependent_still_blocked_on_another_prereq_is_not_notified() {
+        let s = dep_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        let other = s
+            .create_task("orchestrator", "w1", "other", "b", 1)
+            .unwrap();
+        let c = s
+            .create_task_with_deps(
+                "orchestrator",
+                "w2",
+                "c",
+                "b",
+                1,
+                &[a.clone(), other.clone()],
+            )
+            .unwrap();
+        let before = assign_msgs(&s, "w2", &c);
+
+        drive_to_done(&s, "w1", &a);
+
+        assert_eq!(
+            assign_msgs(&s, "w2", &c),
+            before,
+            "{c} still waits on {other} — it is not claimable and must not be announced"
+        );
+    }
+
+    /// The regression that must not ship. `Store::send_message` calls
+    /// `require_active_agent(to)`, and inside `pass_task`'s open `ImmediateTx` that
+    /// `?` would escape and `ImmediateTx::drop` would roll the whole pass back — so
+    /// `drover task pass` would hard-fail whenever a newly-ready dependent's pinned
+    /// assignee happens to be archived (three commands away). P4f recorded this for
+    /// the sibling verb above `tests/cli.rs:task_block_notes_an_existing_assignee_once`
+    /// and the lesson did not transfer itself.
+    ///
+    /// A message to an archived assignee is the CORRECT outcome: `herd.rs:up`
+    /// re-registers the same id and `main.rs:cmd_leave` already promises unread
+    /// messages are preserved.
+    #[test]
+    fn passing_a_prereq_survives_an_archived_pinned_assignee_and_queues_the_notice() {
+        let s = dep_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        let b = s
+            .create_task_with_deps("orchestrator", "w2", "b", "b", 1, std::slice::from_ref(&a))
+            .unwrap();
+        let before = assign_msgs(&s, "w2", &b);
+        // The restart-shaped archive (`Herder::respawn` / `herd::up`), which leaves
+        // the pin intact — `retire_agent` would requeue and confuse the assertion.
+        s.unregister_agent("w2").unwrap();
+
+        s.claim_task("w1", &a).unwrap();
+        s.finish_task("w1", &a, "done").unwrap();
+        s.pass_task("orchestrator", &a, None)
+            .expect("task pass must not fail because the dependent's assignee left");
+
+        assert_eq!(
+            s.get_task(&a).unwrap().unwrap().status,
+            TASK_DONE,
+            "the pass committed — nothing rolled back"
+        );
+        assert_eq!(
+            assign_msgs(&s, "w2", &b),
+            before + 1,
+            "the notice waits for w2's rejoin"
+        );
     }
 }
 
