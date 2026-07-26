@@ -558,7 +558,16 @@ re-verify the seven above rather than assuming — Task 3 shifts `main.rs` again
 `store.rs:NNNN` / `herd.rs:NNNN` self-citations (a dozen-plus across `doctor.rs`, `herd.rs`,
 `store.rs`). None was staled by P7 — they rotted in earlier slices — and re-anchoring them is a
 big unrelated diff. Filed, not built. If P7 wants the invariant to be total, the honest form is a
-separate cleanup slice plus a lint over `src/`, not smuggling it into Task 4.
+separate cleanup slice plus a lint over the tree, not smuggling it into Task 4.
+
+⚠ **That filed sweep must not be scoped to `src/`.** Task 4's verification step reads
+`grep -rn 'main\.rs:[0-9]' src/`, which reports clean while two live numeric citations into
+`main.rs` rot outside it: one in `tests/cli.rs`'s `task_block_and_unblock_edit_prereqs` comment
+(citing `check_session`, and a `store.rs` line pair beside it) and two in `sim/live.sh`'s
+seeding preamble (the live-joined-creator requirement). All three were **already stale at
+v0.17.0** — re-derived against `b082fd2`, where the cited `main.rs` lines held a bare closing
+brace and `let mut orphaned = false;` respectively — so P7 did not cause them and Task 4 does
+not own them. The cleanup slice must sweep `tests/`, `sim/` and `docs/` as well as `src/`.
 
 **Reject numeric citations by construction.** After this task, a line-number citation fails the
 build. That is the point: it converts a lesson the repo keeps re-learning into an invariant, in
