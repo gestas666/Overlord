@@ -207,6 +207,19 @@ against the shipped binary.
    stranded. No defect. Recorded because the code comment invites the wrong conclusion.
 6. **"No agent ever learns its task became claimable" — half false.** True for pinned, false for
    pooled (§1.1). The distinction is the whole design of the fix.
+7. **`drover reply` "has no caller check, so any agent can answer any question — and doctrine
+   sends the orchestrator there" — REAL BUT HALF WRONG, and the wrong half is the reachability.**
+   The code fact holds: `cmd_reply` takes no actor, calls `check_session` zero times, and the
+   store stamps the answer as the supervisor — so an agent that runs it answers a question meant
+   for the human, `answered_at` is stamped, and both operator surfaces filter
+   `WHERE answered_at IS NULL`, so the question **vanishes from the human's queue** and they
+   never learn they were asked. That defeats P4d's premise. **But the claimed doctrine path does
+   not exist:** `src/verbs.rs` already classifies `reply` as `Audience::Operator`, so by P6's own
+   invariant no role brief teaches it; `orchestrator.md:45` merely names `drover inbox` as where
+   a withheld task is visible, and `setup.rs:72`'s "claim tasks, do work, review, reply" is
+   English prose, not a command form (P6's matcher does not score it). Reaching this requires an
+   agent to invent the verb from `drover --help`. **Real, unguarded, worth fixing in P8 — but
+   file it as an unguarded hole, not as a doctrine-directed one.**
 
 ---
 
