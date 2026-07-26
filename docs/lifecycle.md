@@ -22,10 +22,13 @@ Three preconditions, verified **before the first spawn and before `--fresh`
 tears anything down**, so a refused launch never destroys the herd it declined
 to replace:
 
-1. **`drover` resolves on PATH, at the running binary's version.** Every line of
-   join doctrine — and the injected `/drover <role> <id>` slash command that
-   drives each agent — shells bare `drover`. Without it the agents start fine
-   and can never reach the herd.
+1. **A matching `drover` is installed.** Every line of join doctrine — and the
+   injected `/drover <role> <id>` slash command that drives each agent — shells
+   bare `drover`. Without it the agents start fine and can never reach the herd.
+   The search is `PATH`, then `~/.local/bin`, then `~/.cargo/bin`: a
+   Finder-launched GUI inherits a minimal `PATH` that excludes both, so a
+   PATH-only check would refuse the GUI's DEPLOY button on every `cargo
+   install`ed drover.
 2. **Every distinct runtime CLI the roster needs is installed.**
 3. **A pane host is reachable** (herdr, or `--host tmux`).
 
@@ -44,9 +47,9 @@ command is `env` — with no flag and no special case.
 
 `--skip-preflight` exists as a documented last resort. Nothing in-tree needs it.
 
-**What the preflight does not prove.** Presence, not health: a `drover` on PATH
-that is broken, or a runtime CLI that is installed but unauthenticated, still
-reaches the spawn loop. And it cannot see the **pane's** environment — herdr
+**What the preflight does not prove.** Presence, not health: an installed
+`drover` that is broken, or a runtime CLI that is installed but unauthenticated,
+still reaches the spawn loop. And it cannot see the **pane's** environment — herdr
 panes inherit the herdr *server's* environment, not your shell's — so a `drover`
 here does not guarantee one there. It catches the common case, which is the whole
 claim.

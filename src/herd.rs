@@ -2146,22 +2146,89 @@ fn resolved_runtimes(workspace: &Path, team: &crate::teams::TeamConfig) -> Vec<S
         .collect()
 }
 
-/// Is this runtime command reachable? [`crate::setup::is_installed`] scans PATH
-/// only, so a team naming a path (`./bin/agent`) needs the file check instead.
-fn binary_available(command: &str) -> bool {
-    if command.contains(std::path::MAIN_SEPARATOR) {
-        return Path::new(command).is_file();
-    }
-    crate::setup::is_installed(command)
+/// Install directories to search after `PATH`, mirroring the GUI's own
+/// `resolve_bin` tiers.
+///
+/// ⚠ Load-bearing, not a nicety. **The GUI's DEPLOY button shells `drover up`**,
+/// and a Finder-launched `.app` inherits a minimal `PATH`
+/// (`/usr/bin:/bin:/usr/sbin:/sbin`) that excludes both of these — `resolve_bin`
+/// in `gui/src-tauri` says so in its own doc comment, which is why it searches
+/// `~/.local/bin` to find the binary at all. A PATH-only preflight would
+/// therefore hard-bail on every machine whose `drover` lives in `~/.cargo/bin`
+/// or `~/.local/bin` — i.e. every `cargo install` — while the agents themselves
+/// would have found it perfectly well, because a herdr pane inherits the
+/// *server's* environment, not the launcher's.
+///
+/// So the question asked is **"is a matching CLI installed on this machine"**,
+/// not "is it on the PATH of whatever launched me". Spec §4 already states the
+/// residual limit: presence here never proves presence in the pane.
+fn fallback_bin_dirs() -> Vec<PathBuf> {
+    let Some(home) = std::env::var_os("HOME") else {
+        return Vec::new();
+    };
+    let home = PathBuf::from(home);
+    vec![
+        home.join(".local").join("bin"),
+        home.join(".cargo").join("bin"),
+    ]
 }
 
-/// The version of the `drover` **on PATH** — field 2 of `drover 0.18.0`.
+/// Where `command` resolves, or `None` if nowhere. `extra_dirs` is searched
+/// after `PATH` (see [`fallback_bin_dirs`]); it is a parameter so the tiers are
+/// testable without mutating the process environment.
 ///
-/// `None` means the binary did not answer: the spawn itself failed (ENOENT
-/// between the PATH scan and the spawn), it exited non-zero, or the output does
-/// not parse. Assuming output would let a broken binary pass the check.
+/// A **relative** path returns `None` and callers must not treat that as
+/// missing: it resolves against the agent's own cwd — a writing role's is its
+/// git worktree, not this process's directory — so any answer computed here
+/// would be about a different directory.
+fn resolve_binary_in(command: &str, extra_dirs: &[PathBuf]) -> Option<PathBuf> {
+    let direct = Path::new(command);
+    if direct.is_absolute() {
+        return direct.is_file().then(|| direct.to_path_buf());
+    }
+    if command.contains(std::path::MAIN_SEPARATOR) {
+        return None;
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(command);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    extra_dirs
+        .iter()
+        .map(|dir| dir.join(command))
+        .find(|candidate| candidate.is_file())
+}
+
+fn resolve_binary(command: &str) -> Option<PathBuf> {
+    resolve_binary_in(command, &fallback_bin_dirs())
+}
+
+/// Is this runtime command reachable? A relative path is reported available
+/// **without being checked** — see [`resolve_binary_in`]. Refusing a launch on
+/// an answer computed against the wrong directory would be worse than the gap.
+fn binary_available(command: &str) -> bool {
+    if !Path::new(command).is_absolute() && command.contains(std::path::MAIN_SEPARATOR) {
+        return true;
+    }
+    resolve_binary(command).is_some()
+}
+
+/// The version of the installed `drover` — field 2 of `drover 0.18.0`.
+///
+/// Runs the binary [`resolve_binary`] actually found, not a bare `drover`: the
+/// two differ in exactly the case [`fallback_bin_dirs`] exists for, and spawning
+/// by name there would report "did not answer" for a binary that is fine.
+///
+/// `None` means it did not answer: the spawn failed (ENOENT between the scan and
+/// the spawn), it exited non-zero, or the output does not parse. Assuming output
+/// would let a broken binary pass the check.
 fn path_drover_version() -> Option<String> {
-    let out = std::process::Command::new("drover")
+    let bin = resolve_binary("drover")?;
+    let out = std::process::Command::new(bin)
         .arg("--version")
         .output()
         .ok()?;
@@ -2213,6 +2280,12 @@ pub fn preflight(
     let mut distinct: Vec<&str> = runtimes.iter().map(String::as_str).collect();
     distinct.sort_unstable();
     distinct.dedup();
+    if distinct.is_empty() {
+        // An empty roster spawns nothing, so there is nothing to verify. It is
+        // still a failure — `up_verdict` says so at the banner, where the
+        // operator can be told which roster was empty.
+        return Ok("empty roster — nothing to verify".to_string());
+    }
 
     let mut notes: Vec<String> = Vec::new();
 
@@ -5235,6 +5308,70 @@ mod preflight_tests {
             1,
             "distinct runtimes, not one line per agent: {report}"
         );
+    }
+
+    #[test]
+    fn an_empty_roster_reports_nothing_to_verify_rather_than_a_blank_line() {
+        let probe = Probe::new(&[], None);
+        let report = probe.run(&[], "0.18.0").unwrap();
+        assert!(report.contains("empty roster"), "{report}");
+        assert!(
+            !report.starts_with(' '),
+            "the joined-runtime list would otherwise render as a bare ' installed': {report}"
+        );
+    }
+
+    #[test]
+    fn a_relative_path_runtime_is_never_the_reason_a_launch_is_refused() {
+        // Resolved against the AGENT's cwd (a writing role's is its worktree),
+        // not this process's — so checking it here answers a different question,
+        // and answering it wrongly would refuse a launch that works today.
+        assert!(binary_available("./bin/agent"));
+        assert!(binary_available("relative/dir/agent"));
+        assert!(
+            !binary_available("/nonexistent/absolute/agent"),
+            "an absolute path IS resolvable from here, so it is checked"
+        );
+        assert!(binary_available("env"), "a bare name is a PATH lookup");
+    }
+
+    #[test]
+    fn a_cli_installed_only_under_home_is_found_and_not_reported_missing() {
+        // THE regression this tier exists to prevent: the GUI's DEPLOY button
+        // shells `drover up`, and a Finder-launched .app inherits a minimal PATH
+        // that excludes ~/.local/bin and ~/.cargo/bin — the GUI's own
+        // `resolve_bin` documents exactly that. A PATH-only preflight would hard
+        // -bail on every `cargo install`ed drover while the agents, which
+        // inherit the herdr SERVER's environment, would have found it fine.
+        let home = std::env::temp_dir().join(format!("drover-home-{}", uuid::Uuid::new_v4()));
+        let bin_dir = home.join(".local").join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::write(bin_dir.join("drover"), b"#!/bin/sh\n").unwrap();
+        let dirs = vec![bin_dir.clone(), home.join(".cargo").join("bin")];
+
+        assert_eq!(
+            resolve_binary_in("drover", &dirs).as_deref(),
+            Some(bin_dir.join("drover").as_path()),
+            "found under the home tier, not reported missing"
+        );
+        assert!(
+            resolve_binary_in("definitely-not-a-real-cli-xyz", &dirs).is_none(),
+            "and a CLI that is nowhere is still missing — the tier widens the \
+             search, it does not blunt the check"
+        );
+    }
+
+    #[test]
+    fn path_wins_over_the_home_tier() {
+        // `env` is on PATH everywhere this builds; a same-named decoy under the
+        // home tier must not be what gets reported, or the version check would
+        // interrogate the wrong binary.
+        let home = std::env::temp_dir().join(format!("drover-home-{}", uuid::Uuid::new_v4()));
+        let bin_dir = home.join(".local").join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::write(bin_dir.join("env"), b"decoy").unwrap();
+        let found = resolve_binary_in("env", std::slice::from_ref(&bin_dir)).unwrap();
+        assert_ne!(found, bin_dir.join("env"), "PATH is searched first");
     }
 
     #[test]
