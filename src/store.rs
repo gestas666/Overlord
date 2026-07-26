@@ -1382,28 +1382,6 @@ impl Store {
         Ok(messages)
     }
 
-    /// True iff `agent_id` has at least one unanswered question outstanding —
-    /// the "blocked on a human" predicate, derived from the same `answered_at`
-    /// latch `questions_for_supervisor` uses. The supervisor tick reads it to
-    /// exempt a legitimately-waiting agent from the nudge/prod passes (P4d):
-    /// an agent that asked and is holding on `receive --wait` must not be
-    /// pane-injected. Read on the read-write tick path only — no projection.
-    ///
-    /// ⚠ SUPERSEDED by [`Store::agent_is_awaiting_answer`], which adds the two
-    /// clauses whose absence here turns the exemption into a permanent stall
-    /// (the asker being `active`, and the question belonging to the asker's
-    /// CURRENT registration). Every exemption site moves to that fn and this
-    /// one goes with the last of them; it survives only until they have.
-    pub fn agent_has_open_question(&self, agent_id: &str) -> Result<bool> {
-        let n: i64 = self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM messages \
-             WHERE from_agent = ?1 AND answered_at IS NULL AND kind = ?2)",
-            params![agent_id, KIND_QUESTION],
-            |row| row.get(0),
-        )?;
-        Ok(n == 1)
-    }
-
     /// True iff `agent_id` is **actually** waiting on an operator: it is
     /// `active` AND holds an unanswered `KIND_QUESTION` asked during its
     /// CURRENT registration. This is the predicate the supervisor's four
@@ -1413,9 +1391,13 @@ impl Store {
     /// settle-prod arm, and `herd.rs:Herder::momentum_pass` — a SEPARATE fn, so
     /// a reader grepping `Herder::tick` finds only three of the four.
     ///
-    /// Each clause closes a permanent herd stall that the naive predicate
-    /// [`Store::agent_has_open_question`] — which asks only *"does an
-    /// unanswered question exist?"* — left open:
+    /// "Unanswered" is the same `answered_at` latch `questions_for_supervisor`
+    /// and `open_questions` read, so the operator's inbox and the supervisor's
+    /// exemption can never disagree about what is still outstanding.
+    ///
+    /// Each clause closes a permanent herd stall that P4d's predicate
+    /// (`agent_has_open_question`, retired in P8 with the last of its callers)
+    /// left open by asking only *"does an unanswered question exist?"*:
     ///
     /// * **`status = 'active'`.** An archived agent cannot read an answer, so
     ///   its dangling question exempted its EXPIRED lease from reclaim forever:
@@ -4018,14 +4000,20 @@ mod store_p4a_tests {
         assert_eq!(ro.answer_default_projection(), "answer_default");
     }
 
+    /// P4d's original exemption test, rehomed in P8 onto
+    /// `Store::agent_is_awaiting_answer` when `agent_has_open_question` was
+    /// retired. It stays worth its line because it reaches the latch through
+    /// the PUBLIC `send_message` path rather than `insert_question` — the two
+    /// stamp `created_at` in different places, and the incarnation clause the
+    /// new predicate adds keys on that column.
     #[test]
-    fn agent_has_open_question_tracks_unanswered_questions() {
+    fn agent_is_awaiting_answer_tracks_unanswered_questions() {
         let s = open_tmp();
         s.register_agent_unique(SUPERVISOR_ID, Some("drover"), None, None)
             .unwrap();
         s.register_agent_unique("orch", Some("orchestrator"), None, None)
             .unwrap();
-        assert!(!s.agent_has_open_question("orch").unwrap(), "none yet");
+        assert!(!s.agent_is_awaiting_answer("orch").unwrap(), "none yet");
 
         let id = s
             .send_message(
@@ -4037,12 +4025,12 @@ mod store_p4a_tests {
                 None,
             )
             .unwrap();
-        assert!(s.agent_has_open_question("orch").unwrap(), "open question");
+        assert!(s.agent_is_awaiting_answer("orch").unwrap(), "open question");
 
         let q = s.get_message(id).unwrap().unwrap();
         assert!(s.answer_question(&q, "flag").unwrap());
         assert!(
-            !s.agent_has_open_question("orch").unwrap(),
+            !s.agent_is_awaiting_answer("orch").unwrap(),
             "answered → cleared"
         );
     }

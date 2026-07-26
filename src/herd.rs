@@ -702,18 +702,33 @@ impl Herder {
         if let Ok(expired) = store.expired_leases() {
             for task in expired {
                 let owner = task.assigned_to.clone().unwrap_or_default();
-                // P6/P4d: the FIFTH open-question exemption. P4d exempted an
-                // agent waiting on `drover ask` from the nudge (:773),
-                // settle-prod (:923) and momentum (:1083) sweeps, but NOT from
-                // lease expiry — harmless then, because only the orchestrator's
-                // brief taught `drover ask` and the orchestrator never claims.
-                // P6 teaches `ask` to the four claiming roles, so the gap became
+                // P6/P4d: the fourth and last open-question exemption SITE —
+                // the fifth gated action, because the `stale_agents` arm's one
+                // `continue` gates both the nudge and the loop-break. P4d
+                // exempted an agent waiting on `drover ask` at the other three
+                // (`Herder::tick`'s `stale_agents` arm, `Herder::tick`'s
+                // settle-prod arm, `Herder::momentum_pass` — a separate fn, so
+                // grepping `tick` finds only three of the four) but NOT here —
+                // harmless then, because only the orchestrator's brief taught
+                // `drover ask` and the orchestrator never claims. P6 teaches
+                // `ask` to the four claiming roles, so the gap became
                 // reachable: a worker that asks and blocks on `receive --wait`
-                // would have its task requeued out from under it at the 15-minute
-                // lease (`store.rs:24`) while doing exactly what its brief said.
-                // Consistent with the other four sites, the exemption clears the
-                // instant the question is answered.
-                if !owner.is_empty() && store.agent_has_open_question(&owner).unwrap_or(false) {
+                // would have its task requeued out from under it at the lease
+                // window (`store.rs:TASK_LEASE_MS`) while doing exactly what
+                // its brief said.
+                //
+                // P8 narrows the predicate to `Store::agent_is_awaiting_answer`
+                // because an exemption keyed on a fact that has drifted from
+                // reality never lifts. The owner must still be ACTIVE — an
+                // archived owner cannot read an answer, and its dangling
+                // question held THIS reclaim off forever, a strand not even
+                // `drover down` could clear (`retire_herd` skips non-active
+                // rows) — and the question must belong to the owner's CURRENT
+                // registration, since `drover down` → `drover up` re-registers
+                // the same id and must not inherit the previous incarnation's
+                // exemption. Consistent with the other three sites, the
+                // exemption still clears the instant the question is answered.
+                if !owner.is_empty() && store.agent_is_awaiting_answer(&owner).unwrap_or(false) {
                     continue;
                 }
                 let routed = task.target_role.is_some();
@@ -784,7 +799,15 @@ impl Herder {
                 // `receive --wait` is legitimately quiet — never nudge/inject or
                 // loop-break it, or we corrupt the CLI mid-wait. It becomes
                 // nudgeable again the instant its question is answered.
-                if store.agent_has_open_question(&agent.id).unwrap_or(false) {
+                //
+                // P8: `Store::agent_is_awaiting_answer`, not "has an open
+                // question". This is the sweep that keeps a silent agent alive,
+                // so an exemption that outlives its reason is a permanent,
+                // unreported stall: after `drover down` → `drover up` the id is
+                // the same and the process is not, and the new incarnation was
+                // un-nudgeable and un-respawnable forever on the strength of a
+                // question it never asked.
+                if store.agent_is_awaiting_answer(&agent.id).unwrap_or(false) {
                     continue;
                 }
                 let now = now_ms();
@@ -934,10 +957,13 @@ impl Herder {
                     {
                         if let Some(orchestrator) = self.find_by_role(store, "orchestrator") {
                             if store
-                                .agent_has_open_question(&orchestrator)
+                                .agent_is_awaiting_answer(&orchestrator)
                                 .unwrap_or(false)
                             {
-                                // P4d: don't nag an orchestrator waiting on an answer.
+                                // P4d: don't nag an orchestrator waiting on an
+                                // answer. P8 narrowed the predicate — a
+                                // question from a previous registration, or one
+                                // whose asker is archived, exempts nobody.
                             } else {
                                 let _ = store.send_message(
                                 SUPERVISOR_ID,
@@ -1094,8 +1120,10 @@ impl Herder {
         // Queue is loaded but nobody is claiming — prod the orchestrator.
         if orch_backlog > 0 && counts.claimed == 0 && now - last("momentum_orch_at") > cooldown_ms {
             if let Some(orch) = self.find_by_role(store, "orchestrator") {
-                if store.agent_has_open_question(&orch).unwrap_or(false) {
+                if store.agent_is_awaiting_answer(&orch).unwrap_or(false) {
                     // P4d: waiting on an answer — not a stalled bottleneck.
+                    // P8: and only while that is still true of THIS
+                    // registration — see `Store::agent_is_awaiting_answer`.
                 } else {
                     let _ = store.send_message(
                     SUPERVISOR_ID,
@@ -3747,7 +3775,7 @@ line one\nline two"
         // --- Answer the question, releasing the exemption.
         let q = store.get_message(qid).unwrap().unwrap();
         assert!(store.answer_question(&q, "rotate").unwrap());
-        assert!(!store.agent_has_open_question("orchestrator").unwrap());
+        assert!(!store.agent_is_awaiting_answer("orchestrator").unwrap());
 
         // --- Tick 2: the prod now fires, precisely because the latch survived.
         let _ = herder.tick(&store);
@@ -5184,6 +5212,183 @@ line one\nline two"
             store.get_agent("w1").unwrap().unwrap().status,
             "active",
             "its retirement rolled back whole — no archival without its reclaim"
+        );
+    }
+
+    // --- P8 Task 2: the exemption sites key on a fact that is still TRUE -----
+    //
+    // The P4d §8/§9 cluster above proves the open-question exemption FIRES.
+    // These prove it STOPS: for an asker nobody can deliver to any more, and
+    // for an incarnation that never asked. Both states were permanent stalls
+    // that `drover doctor --herd` certified as healthy.
+
+    /// The shared half of the two lease-expiry tests below: a supervisor
+    /// (`Store::insert_question` refuses without one), an orchestrator (the
+    /// lease-expiry arm looks for one to notify), and `w1` holding a PINNED
+    /// task it claimed and then asked a question about, with the lease already
+    /// backdated past expiry. `manual` dispatch keeps `Herder::dispatch_pass`
+    /// off the task, the same precaution
+    /// `an_expired_lease_is_not_requeued_while_its_owner_awaits_an_answer`
+    /// takes.
+    ///
+    /// The two tests differ by exactly one line — whether `w1` is still
+    /// registered when the tick runs — which is what makes the reclaim in
+    /// `an_archived_askers_expired_lease_is_reclaimed` attributable to the
+    /// archival and to nothing in the setup.
+    struct AskerFixture {
+        store: Store,
+        dir: std::path::PathBuf,
+        task: String,
+    }
+
+    fn asker_with_an_expired_lease() -> AskerFixture {
+        let dir = std::env::temp_dir().join(format!("drover-p8lease-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("herd.db");
+        let store = Store::open(&path).unwrap();
+        for (id, role) in [
+            (SUPERVISOR_ID, "drover"),
+            ("orchestrator", "orchestrator"),
+            ("w1", "worker"),
+        ] {
+            store
+                .register_agent_unique(id, Some(role), None, None)
+                .unwrap();
+        }
+        store.set_meta(META_DISPATCH_MODE, "manual").unwrap();
+
+        let task = store
+            .create_task("orchestrator", "w1", "T", "b", 1)
+            .unwrap();
+        store.claim_task("w1", &task).unwrap();
+        store
+            .insert_question("w1", None, "which auth scheme?", Some("oauth"))
+            .unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET lease_expires_at = 1 WHERE id = ?1",
+                rusqlite::params![task],
+            )
+            .unwrap();
+        assert_eq!(
+            store.expired_leases().unwrap().len(),
+            1,
+            "precondition: the lease must be expired before the tick"
+        );
+        AskerFixture { store, dir, task }
+    }
+
+    /// STALL B, reached the only way that is still reachable after P7.
+    ///
+    /// `w1` claimed a pinned task, asked the operator, and was then archived
+    /// the way a RESTART archives — `Store::unregister_agent`, which
+    /// deliberately leaves the claimed task alone because `Herder::respawn`
+    /// and `herd::up` re-register the same id moments later. On their error
+    /// paths that archival is permanent, and the old predicate then skipped
+    /// this reclaim forever: the task stayed `claimed` by an agent that no
+    /// longer exists, while an identical task held by a non-asking agent
+    /// self-healed on the same tick. `retire_herd` skips non-active rows, so
+    /// `drover down` could not clear the strand either.
+    ///
+    /// ⚠ NOT reachable through `leave`/`Store::retire_agent`: since P7 those
+    /// requeue INSIDE the archival transaction, so "the task is queued" would
+    /// be true with the fix and without it — a green test measuring nothing.
+    #[test]
+    fn an_archived_askers_expired_lease_is_reclaimed() {
+        let f = asker_with_an_expired_lease();
+        f.store.unregister_agent("w1").unwrap();
+
+        let mut herder = Herder::new(&f.dir, None);
+        let _ = herder.tick(&f.store);
+
+        let t = f.store.get_task(&f.task).unwrap().unwrap();
+        assert_eq!(
+            t.status, "queued",
+            "an archived owner cannot read an answer — its dangling question must not hold the lease"
+        );
+    }
+
+    /// CONTROL — this passes on master and must keep passing; it is a
+    /// regression fence, not evidence for the fix. Same fixture, one
+    /// difference: `w1` is still registered, so it is genuinely waiting and
+    /// P4d/P6's exemption must still protect it. The standalone version
+    /// (`an_expired_lease_is_not_requeued_while_its_owner_awaits_an_answer`)
+    /// also covers the answer→reclaim release; this one exists to pin that the
+    /// sibling test's reclaim comes from the archival and not from the setup.
+    #[test]
+    fn a_live_askers_expired_lease_is_still_exempt() {
+        let f = asker_with_an_expired_lease();
+
+        let mut herder = Herder::new(&f.dir, None);
+        let _ = herder.tick(&f.store);
+
+        let t = f.store.get_task(&f.task).unwrap().unwrap();
+        assert_eq!(
+            t.status, "claimed",
+            "a live agent holding on `receive --wait` must keep its task"
+        );
+        assert_eq!(t.assigned_to.as_deref(), Some("w1"));
+    }
+
+    /// STALL B′ — the stall P7 made *more* reachable — at the nudge sweep, the
+    /// only one of the four that consults staleness.
+    ///
+    /// `Store::retire_agent` reclaims tasks and never touches `messages`, and
+    /// `herd::up` re-registers the SAME ids, so after the documented `drover
+    /// down` → `drover up` cycle the old predicate handed the new incarnation
+    /// the old one's exemption: silent, un-nudgeable and un-respawnable
+    /// forever, on the strength of a question a process that no longer exists
+    /// asked. `stale_after_ms = -1` with no `PaneHost` is how
+    /// `a_waiting_orchestrator_with_an_open_question_is_not_nudged` makes an
+    /// agent stale in-test — a just-rejoined agent is otherwise fresh.
+    #[test]
+    fn a_rejoined_agent_is_nudged_despite_the_previous_incarnations_question() {
+        let dir = std::env::temp_dir().join(format!("drover-p8rejoin-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("herd.db");
+        let store = Store::open(&path).unwrap();
+        for (id, role) in [(SUPERVISOR_ID, "drover"), ("w1", "worker")] {
+            store
+                .register_agent_unique(id, Some(role), None, None)
+                .unwrap();
+        }
+        let qid = store
+            .insert_question("w1", None, "which auth scheme?", Some("oauth"))
+            .unwrap();
+
+        // The production shape of `drover down` → `drover up` for one agent.
+        store.unregister_agent("w1").unwrap();
+        store
+            .register_agent_unique("w1", Some("worker"), None, None)
+            .unwrap();
+        // Forced skew, not decoration: `util.rs:now_ms` is millisecond
+        // resolution and `insert_question`/`register_agent_unique` stamp it
+        // independently, so this sequence lands `created_at >= joined_at` most
+        // runs and the test would pass against a CORRECT implementation. Same
+        // idiom as `doctor.rs:archived_live_lease_ignores_an_expired_lease`
+        // backdating a lease.
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE messages SET created_at = created_at - 5000 WHERE id = ?1",
+                rusqlite::params![qid],
+            )
+            .unwrap();
+
+        let mut herder = Herder::new(&dir, None);
+        herder.policy.stale_after_ms = -1; // everyone is stale this tick
+        let _ = herder.tick(&store);
+
+        let nudges = store
+            .recent_events(50)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == "nudge" && e.agent.as_deref() == Some("w1"))
+            .count();
+        assert_eq!(
+            nudges, 1,
+            "this incarnation never asked anything — it is silent, not waiting"
         );
     }
 }
