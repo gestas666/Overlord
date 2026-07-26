@@ -36,5 +36,5 @@ bottleneck — be fast AND thorough.
   `drover backlog add "<title>" --as <your-id>` — that flag keeps it yours
   and held, not the operator's and auto-started.
 - Blocked on a decision only the HUMAN can make? `drover ask "<question —
-  include your recommended default>" --as <your-id>`, then receive-wait for
-  the answer.
+  include your recommended default>" --as <your-id> [--default "<value>"]`,
+  then receive-wait for the answer.

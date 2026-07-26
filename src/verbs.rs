@@ -242,7 +242,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "Telemetry plumbing; also runs automatically each herder tick, so an agent invoking it adds nothing (`README.md:379-380`).",
+            reason: "Telemetry plumbing; also runs automatically each herder tick, so an agent invoking it adds nothing (`README.md: Observability — `drover export [--flush]``).",
         },
     },
     Verb {
@@ -436,7 +436,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "Injects text into another agent's pane from the supervisor; the positional is the target (`herd.rs:1483,1486`).",
+            reason: "Injects text into another agent's pane from the supervisor; the positional is the target (`herd.rs:nudge_agent`).",
         },
     },
     Verb {
@@ -450,7 +450,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "Sets the goal as the supervisor and briefs the orchestrator — its recipient cannot be its caller (`herd.rs:346`).",
+            reason: "Sets the goal as the supervisor and briefs the orchestrator — its recipient cannot be its caller (`herd.rs:publish_goal`).",
         },
     },
     Verb {
@@ -458,7 +458,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "Sends a scoped directive to the orchestrator from the supervisor (`herd.rs:457`).",
+            reason: "Sends a scoped directive to the orchestrator from the supervisor (`herd.rs:send_prompt_directive`).",
         },
     },
     Verb {
@@ -480,7 +480,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "Requires a pane host and re-arms a pane — impossible and meaningless from inside one (`herd.rs:1511-1512`).",
+            reason: "Requires a pane host and re-arms a pane — impossible and meaningless from inside one (`herd.rs:respawn_agent`).",
         },
     },
     Verb {
@@ -638,7 +638,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "Attaches a TTY and spawns the whole roster's panes — an agent running it forks a second herd (`herd.rs:1918-1921`).",
+            reason: "Attaches a TTY and spawns the whole roster's panes — an agent running it forks a second herd (`herd.rs:up (TmuxHost::attach)`).",
         },
     },
 ];
@@ -755,18 +755,27 @@ pub fn obligations() -> Vec<(&'static Verb, &'static str)> {
 }
 
 /// Is this obligation satisfied by the role's shipped doctrine?
+///
+/// `required_flags` binds the ALIAS branch too. An earlier version let a
+/// terminal alias satisfy the obligation without the flag, so a safety
+/// obligation could have been met by a flagless alias — latent today (the only
+/// alias, `goal`, is on `goal show`, which requires no flag) but a trap for the
+/// next entry that carries both.
 pub fn obligation_met(verb: &Verb, role: &str) -> bool {
     let corpus = doctrine_corpus(role);
-    let direct = if verb.required_flags.is_empty() {
-        names_verb(&corpus, verb.path)
-    } else {
-        names_verb_with(&corpus, verb.path, verb.required_flags)
+    let named = |form: &str, terminal: bool| -> bool {
+        if verb.required_flags.is_empty() {
+            if terminal {
+                names_verb_terminal(&corpus, form)
+            } else {
+                names_verb(&corpus, form)
+            }
+        } else {
+            names_verb_with(&corpus, form, verb.required_flags)
+                && (!terminal || names_verb_terminal(&corpus, form))
+        }
     };
-    direct
-        || verb
-            .terminal_aliases
-            .iter()
-            .any(|a| names_verb_terminal(&corpus, a))
+    named(verb.path, false) || verb.terminal_aliases.iter().any(|a| named(a, true))
 }
 
 #[cfg(test)]
@@ -804,6 +813,40 @@ mod tests {
             "`drover task pass|fail <you> <task-id>`",
             "task pass"
         ));
+    }
+
+    #[test]
+    fn boundary_rejects_a_hyphenated_continuation() {
+        // The `c == b'-'` clause of `is_word_byte`. Without it, a hyphenated
+        // longer token would score its own prefix as a verb.
+        assert!(!names_verb(
+            "see `drover task-list-legacy` (removed)",
+            "task"
+        ));
+        assert!(names_verb("see `drover task list`", "task list"));
+    }
+
+    #[test]
+    fn matcher_spans_a_wrapped_doctrine_line() {
+        // `normalize` collapses newlines, so a verb broken across a wrapped
+        // markdown line still scores. Real briefs wrap at ~72 columns.
+        assert!(names_verb(
+            "queue it with `drover backlog\n  show <item-id>` any time",
+            "backlog show"
+        ));
+    }
+
+    #[test]
+    fn a_namespace_parent_never_scores_its_leaves() {
+        // spec §5.4's sixth rule. `orchestrator.md` says "`drover task …` for
+        // all tracked work" — a bare namespace mention that teaches no leaf.
+        let text = "- `drover task …` for all tracked work; `send` is chatter.";
+        for leaf in ["task create", "task claim", "task block"] {
+            assert!(
+                !names_verb(text, leaf),
+                "{leaf} scored off a bare namespace"
+            );
+        }
     }
 
     #[test]

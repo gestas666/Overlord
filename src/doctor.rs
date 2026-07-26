@@ -363,8 +363,9 @@ pub fn brief_drift(workspace: &Path) -> Vec<String> {
             drifted.push(format!(
                 "on-disk brief .drover/roles/{role}.md differs from this binary's builtin \
                  — customized on purpose, or left behind by an upgrade. \
-                 `drover init --refresh-roles` restores the shipped text; \
-                 advisory only, this never affects the exit code."
+                 `drover init --refresh-roles` restores the shipped text for ALL five \
+                 builtin roles and OVERWRITES any customization, so diff first if you \
+                 meant to keep yours; advisory only, this never affects the exit code."
             ));
         }
     }

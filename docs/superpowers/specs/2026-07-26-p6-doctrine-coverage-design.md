@@ -121,12 +121,12 @@ carries a `file:line`, both machine-asserted.)
 
 | verb | reason |
 |---|---|
-| `up` | Attaches a TTY and spawns the whole roster's panes — an agent running it forks a second herd (`herd.rs:1918-1921`). |
+| `up` | Attaches a TTY and spawns the whole roster's panes — an agent running it forks a second herd (`herd.rs:up (TmuxHost::attach)`). |
 | `dash` | Full-screen ratatui TUI in raw mode; an agent has no terminal to render into (`tui/mod.rs:99`). |
 | `herd` | Launches the supervisor loop itself; agents are its subjects, not its callers (`herd.rs:1936-1941`). |
-| `plan` | Sets the goal as the supervisor and briefs the orchestrator — its recipient cannot be its caller (`herd.rs:346`). |
+| `plan` | Sets the goal as the supervisor and briefs the orchestrator — its recipient cannot be its caller (`herd.rs:publish_goal`). |
 | `create` | Same `cmd_goal_mode` pathway as `plan`, differing only in the mode string (`main.rs:564`). |
-| `prompt` | Sends a scoped directive *to* the orchestrator from the supervisor (`herd.rs:457`). |
+| `prompt` | Sends a scoped directive *to* the orchestrator from the supervisor (`herd.rs:send_prompt_directive`). |
 | `goal set` | Hardcodes `"human"` provenance; an agent calling it forges operator attribution (`main.rs:1792`). **See §6.4.** |
 | `gate approve` | The human checkpoint — approving your own gate voids the gate's entire purpose (`docs/dispatch.md:134-135`). |
 | `gate hold` | Inverse of `gate approve`; the same human-checkpoint authority (`main.rs:397-398`). |
@@ -141,12 +141,12 @@ carries a `file:line`, both machine-asserted.)
 | `setup` | Writes the slash-command doctrine into the operator's `$HOME` — it is the verb that *creates* agent doctrine (`setup.rs:17`). |
 | `config` | Dumps the project config `.drover/drover.yml`; zero args, zero caller identity (`main.rs:217-218`). |
 | `doctor` | Host-machine and herd diagnostics with an exit-code contract written for a human or CI (`docs/doctor.md:9-14`). |
-| `export` | Telemetry plumbing; also runs automatically each herder tick, so an agent invoking it adds nothing (`README.md:379-380`). |
+| `export` | Telemetry plumbing; also runs automatically each herder tick, so an agent invoking it adds nothing (`README.md: Observability — `drover export [--flush]``). |
 | `stats` | Operator reporting over the whole herd; no caller identity and no per-agent scope (`main.rs:158-166`). |
 | `tail` | The operator's chronicle view — named in-code as an operator surface (`main.rs:2241-2243`). |
 | `leave` | Archives an agent by id with no caller identity and no session check (`main.rs:1066-1073`); the positional is the *target*, not the caller. See §7. |
-| `nudge` | Injects text into another agent's pane from the supervisor; the positional is the target (`herd.rs:1483,1486`). |
-| `respawn` | Requires a pane host and re-arms a pane — impossible and meaningless from inside one (`herd.rs:1511-1512`). |
+| `nudge` | Injects text into another agent's pane from the supervisor; the positional is the target (`herd.rs:nudge_agent`). |
+| `respawn` | Requires a pane host and re-arms a pane — impossible and meaningless from inside one (`herd.rs:respawn_agent`). |
 | `team` | Selects a pre-spawn roster template by name; a spawn-time concern with no caller (`main.rs:223-224`). |
 | `teams` | Lists the roster templates `up --team` selects from — pre-spawn configuration (`main.rs:221-222`). |
 | `backlog list` | Backlog curation: the operator's queue view, including items no agent may start (`main.rs:2126`). |

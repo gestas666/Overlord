@@ -505,8 +505,8 @@ lib::report_code "$(sqlite3 -readonly "$db" \
     WHERE created_by='orchestrator'
       AND id NOT IN ('$T1','$T1B','$T2','$T3');" 2>/dev/null || echo 'unavailable')"
 lib::report_line "(orchestrator-authored tasks BEYOND the seeded four — empty = it worked the board as given)"
-lib::report_section "C2 doctrine gap"
-lib::report_line "\`task block\`/\`unblock\` appears in ZERO model-facing text — not JOIN_BODY, not any src/roles/*.md. A live orchestrator cannot use v0.15.0's flagship feature. Reported, not fixed (spec §7)."
+lib::report_section "C2 doctrine coverage"
+lib::report_line "SUPERSEDED by P6 (v0.17.0). P5 reported \`task block\`/\`unblock\` in ZERO model-facing text as a gap; P6's grounding REVERSED that reading — both verbs are agentless by design (\"no agent did this, you did\", docs/dep-editing.md:89), so their absence from doctrine is correct, and they are classified operator-only in src/verbs.rs. Verb-to-audience coverage is now a gate-enforced invariant (docs/doctrine.md), so this run no longer needs to report it by hand."
 
 echo
 echo "LIVE RUN COMPLETE — verdict: $VERDICT, doctor --herd exit $doctor_rc"

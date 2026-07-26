@@ -240,7 +240,18 @@ pub const BRIEF_DISPATCH_LINE: &str = "Under auto/gated dispatch, POOL the ready
 /// obeying the old wording recorded the goal AS THE HUMAN. Goal authorship
 /// stays with the operator; the orchestrator uses the verb it already owns for
 /// operator-only decisions (`BRIEF_ASK_LINE`) and waits for the answer.
-pub const BRIEF_NO_GOAL_LINE: &str = "No goal set yet — ask the human for it: `drover ask \"<what should the herd build? — include a recommended default>\" --as <your agent id>`, then WAIT for the reply on `drover receive <you> --wait`. The human records the goal; do not set it yourself.";
+///
+/// ⚠ It must also ask the human to **set** the goal, not merely to state it.
+/// The whole-branch review caught a liveness regression in the first version of
+/// this line: `cmd_reply` (`src/main.rs:2890-2947`) only stamps `answered_at`
+/// and delivers a message — it never writes `meta["goal"]`. So "ask, then do not
+/// set it yourself" left the goal recorded by NOBODY, and `drover goal done`
+/// hard-fails without one. The old wording at least ended with a goal (under
+/// forged provenance). Asking for the human's *action* keeps provenance honest
+/// AND terminates. The re-read instruction closes the loop, since the operator
+/// already sees `drover goal set` prompted on the dash header
+/// (`src/tui/mod.rs:466`) and in `drover goal`'s own output (`src/main.rs:1776`).
+pub const BRIEF_NO_GOAL_LINE: &str = "No goal set yet — ask the human to SET one (recording it is their step, not yours): `drover ask \"<what should the herd build? — include a recommended default>\" --as <your agent id> [--default \"<value>\"]`, then WAIT on `drover receive <you> --wait`. A chat reply does NOT record a goal: once they answer, re-read `drover goal`, and if it is still empty ask again rather than starting work.";
 
 /// Compose the mode-aware brief and send it to the orchestrator if one is
 /// online. Returns whether it was sent. Shared by `drover up` (stage 6), the
@@ -690,6 +701,20 @@ impl Herder {
         if let Ok(expired) = store.expired_leases() {
             for task in expired {
                 let owner = task.assigned_to.clone().unwrap_or_default();
+                // P6/P4d: the FIFTH open-question exemption. P4d exempted an
+                // agent waiting on `drover ask` from the nudge (:773),
+                // settle-prod (:923) and momentum (:1083) sweeps, but NOT from
+                // lease expiry — harmless then, because only the orchestrator's
+                // brief taught `drover ask` and the orchestrator never claims.
+                // P6 teaches `ask` to the four claiming roles, so the gap became
+                // reachable: a worker that asks and blocks on `receive --wait`
+                // would have its task requeued out from under it at the 15-minute
+                // lease (`store.rs:24`) while doing exactly what its brief said.
+                // Consistent with the other four sites, the exemption clears the
+                // instant the question is answered.
+                if !owner.is_empty() && store.agent_has_open_question(&owner).unwrap_or(false) {
+                    continue;
+                }
                 let routed = task.target_role.is_some();
                 // A routed task reclaims-or-parks through the shared helper, so
                 // the poison-park threshold (F2) and the assignee CAS (F1) are
@@ -2706,6 +2731,71 @@ line one\nline two"
             "pinned task keeps requeue-to-self"
         );
         assert_eq!(p.status, "queued");
+    }
+
+    /// P6: the FIFTH open-question exemption. P4d exempted a waiting agent from
+    /// the nudge, settle-prod and momentum sweeps but NOT from lease expiry —
+    /// latent while only the orchestrator (which never claims) was taught
+    /// `drover ask`. P6 teaches it to the four claiming roles, so a worker that
+    /// asks and blocks on `receive --wait` would otherwise have its task
+    /// requeued out from under it after 15 minutes for obeying its brief.
+    #[test]
+    fn an_expired_lease_is_not_requeued_while_its_owner_awaits_an_answer() {
+        let dir = std::env::temp_dir().join(format!("drover-leaseq-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("herd.db");
+        let store = Store::open(&path).unwrap();
+        for (id, role) in [
+            (SUPERVISOR_ID, "drover"),
+            ("orchestrator", "orchestrator"),
+            ("w1", "worker"),
+        ] {
+            store
+                .register_agent_unique(id, Some(role), None, None)
+                .unwrap();
+        }
+        store.set_meta(META_DISPATCH_MODE, "manual").unwrap();
+
+        let id = store
+            .create_task("orchestrator", "w1", "T", "b", 1)
+            .unwrap();
+        store.claim_task("w1", &id).unwrap();
+        {
+            let raw = rusqlite::Connection::open(&path).unwrap();
+            raw.execute(
+                "UPDATE tasks SET lease_expires_at = 1 WHERE id = ?1",
+                rusqlite::params![id],
+            )
+            .unwrap();
+        }
+        assert_eq!(store.expired_leases().unwrap().len(), 1, "lease expired");
+
+        // w1 asked the human and is holding on `receive --wait`.
+        store
+            .insert_question("w1", None, "which auth scheme?", Some("oauth"))
+            .unwrap();
+
+        let mut herder = Herder::new(&dir, None);
+        let _ = herder.tick(&store);
+
+        let t = store.get_task(&id).unwrap().unwrap();
+        assert_eq!(t.status, "claimed", "task was requeued out from under w1");
+        assert_eq!(t.assigned_to.as_deref(), Some("w1"));
+
+        // Answering it clears the exemption: the next tick recovers normally.
+        let q = store
+            .questions_for_supervisor()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.from_agent == "w1")
+            .expect("w1's open question");
+        store.answer_question(&q, "oauth").unwrap();
+        let _ = herder.tick(&store);
+        assert_eq!(
+            store.get_task(&id).unwrap().unwrap().status,
+            "queued",
+            "once answered, the expired lease is recovered as before"
+        );
     }
 
     #[test]
