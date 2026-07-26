@@ -1,6 +1,6 @@
 # Doctrine coverage — the verb inventory (`src/verbs.rs`)
 
-drover ships 78 CLI verb paths. A model in a role learns which ones exist from a
+drover ships 79 CLI verb paths. A model in a role learns which ones exist from a
 small corpus of compiled-in text: the five `src/roles/*.md` briefs, the
 `JOIN_BODY` slash-command body, and three `BRIEF_*` lines appended to the
 orchestrator's brief. Before v0.17.0 nothing connected that corpus to the CLI, so
@@ -17,7 +17,7 @@ classifying it is now a build failure.
 ```rust
 pub enum Audience {
     Namespace,                                  //  6 paths
-    Operator { reason: &'static str },          // 48 paths
+    Operator { reason: &'static str },          // 49 paths
     Agents   { roles: &'static [&'static str] } // 24 paths
 }
 ```
@@ -34,9 +34,9 @@ pub enum Audience {
 - **`Agents`** — model-facing. The verb **must** be named in the doctrine corpus
   of every role listed, or the build fails.
 
-**Most uncovered paths are correct.** 48 of 78 are operator-only by design. Any
+**Most uncovered paths are correct.** 49 of 79 are operator-only by design. Any
 framing that counts uncovered paths as defects is wrong — the invariant is
-per-role coverage of the 24, not blanket coverage of the 78.
+per-role coverage of the 24, not blanket coverage of the 79.
 
 ## The coverage predicate
 
@@ -48,7 +48,7 @@ For a role `R`:
 > `BRIEF_ASK_LINE` ∪ `BRIEF_BACKLOG_LINE` ∪ `BRIEF_DISPATCH_LINE`.
 
 24 agent-facing paths expand to **83 `(verb, role)` obligations**. All 83 hold at
-v0.17.0; nine of them did not before it.
+v0.17.0, and still at v0.18.0; nine of them did not before v0.17.0.
 
 The corpus is deliberately narrow. Only text that reaches a model
 **unconditionally** counts:
@@ -103,12 +103,12 @@ brief still counts.
    delisted.
 2. Pick the audience.
    - `Operator` needs a `reason` that is substantive, cites a `file:line`, and is
-     distinct from all 47 others. Boilerplate padding fails
+     distinct from all 48 others. Boilerplate padding fails
      `operator_reasons_are_substantive_cited_and_distinct`.
    - `Agents` needs the role list — and then the doctrine lines to satisfy it.
      Write them into `src/roles/<role>.md`, `JOIN_BODY`, or a `BRIEF_*` carrier.
-3. Update the pinned counts. They are asserted (78 paths · 6 namespaces · 24
-   agent-facing · 48 operator · 83 obligations · 2 extra invocable forms) **and so
+3. Update the pinned counts. They are asserted (79 paths · 6 namespaces · 24
+   agent-facing · 49 operator · 83 obligations · 2 extra invocable forms) **and so
    is membership**: the 24 agent-facing rows and their role sets are pinned
    against a golden literal. Counts alone are gameable — relabelling `ask` to
    `Operator` and promoting some operator verb keeps every count intact — so a
@@ -120,8 +120,8 @@ brief still counts.
    below for why.
 
 **Never call `Cli::command().build()`** when probing the tree. The unbuilt command
-yields the 78 real paths; a built one additionally exposes clap's 133
-auto-generated `help` paths, for 211. The parity test asserts no path contains a
+yields the 79 real paths; a built one additionally exposes clap's 134
+auto-generated `help` paths, for 213. The parity test asserts no path contains a
 `help` segment.
 
 ### The two invocable forms clap cannot produce
