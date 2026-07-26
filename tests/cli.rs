@@ -904,6 +904,67 @@ fn doctor_herd_does_not_print_the_brief_advisory() {
         .stdout(predicate::str::contains("on-disk brief").not());
 }
 
+/// ⚠ `find_workspace()` walks UP, and `/private/tmp/.drover` exists on at least
+/// one developer machine. A "no workspace" test that merely runs somewhere
+/// temporary can silently find a real workspace and pass for the wrong reason,
+/// so the precondition is ASSERTED, not assumed.
+fn assert_no_workspace_above(dir: &Path) {
+    let mut probe = dir.to_path_buf();
+    loop {
+        assert!(
+            !probe.join(".drover").exists(),
+            "precondition failed: {} contains a .drover, so find_workspace() would find it",
+            probe.display()
+        );
+        if !probe.pop() {
+            break;
+        }
+    }
+}
+
+/// `doctor` on a fresh clone — the moment the diagnosis is most wanted — used to
+/// exit 1 with "Not a drover workspace" and print nothing at all. The machine
+/// half now runs anywhere; only the herd half needs a workspace.
+#[test]
+fn doctor_without_a_workspace_still_diagnoses_the_machine() {
+    let tmp = tempfile::tempdir().unwrap();
+    assert_no_workspace_above(tmp.path());
+    drover(tmp.path())
+        .arg("doctor")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("RUNTIME CAPABILITIES"))
+        .stdout(predicate::str::contains("drover init"));
+}
+
+/// `doctor --herd` is inherently workspace-scoped, so with no workspace it still
+/// errors — printing an empty herd report would be worse than refusing.
+#[test]
+fn doctor_herd_without_a_workspace_still_errors() {
+    let tmp = tempfile::tempdir().unwrap();
+    assert_no_workspace_above(tmp.path());
+    drover(tmp.path())
+        .args(["doctor", "--herd"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("drover init"));
+}
+
+/// The machine half must not CREATE the workspace it did not find. `open_store`
+/// mutates disk — a bare `drover doctor --herd` in a directory with an empty
+/// `.drover/` leaves a fresh 61440-byte herd.db behind — so a doctor that ran it
+/// speculatively would turn a diagnosis into a write.
+#[test]
+fn doctor_without_a_workspace_creates_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    assert_no_workspace_above(tmp.path());
+    drover(tmp.path()).arg("doctor").assert().success();
+    assert!(
+        !tmp.path().join(".drover").exists(),
+        "doctor is a diagnosis, not an init"
+    );
+}
+
 /// The advisory is INFALLIBLE: an unreadable brief (here, invalid UTF-8) warns
 /// naming the role and still exits 0. A `?` on the read would have surfaced as
 /// an `Err` — a channel the WARN/FAIL severity tier does not govern — and would

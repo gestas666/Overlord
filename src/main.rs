@@ -3111,9 +3111,21 @@ fn cmd_history(
     Ok(())
 }
 
+/// Two halves. The **machine** half — slash templates, runtime capabilities,
+/// pane host — needs nothing but the machine, and is exactly what you want on a
+/// fresh clone. The **workspace** half — the on-disk brief advisory, the herd
+/// checks, telemetry — needs a workspace, and says so in one line when there is
+/// none instead of taking the whole command down with it.
+///
+/// So `find_workspace` is deliberately not `?` here. `doctor` refusing to run
+/// without a workspace meant it refused at the one moment its diagnosis was most
+/// wanted: before `drover init` had ever been run.
+///
+/// The store is opened **only** on the workspace path, and only once a workspace
+/// was actually found: `open_store` CREATES the database file, so a speculative
+/// open would turn a diagnosis into a write.
 fn cmd_doctor(herd_only: bool) -> Result<()> {
-    let workspace = drover::find_workspace()?;
-    let store = drover::open_store(&workspace)?;
+    let workspace = drover::find_workspace().ok();
 
     if !herd_only {
         let home = std::path::PathBuf::from(std::env::var("HOME").context("HOME not set")?);
@@ -3127,8 +3139,16 @@ fn cmd_doctor(herd_only: bool) -> Result<()> {
         // The workspace analogue of the slash-template diagnosis, and an
         // ADVISORY by design (P6 §6.5): it never touches `failures`, so a
         // deliberately customized brief cannot move the exit code.
-        for line in drover::doctor::brief_drift(&workspace) {
-            println!("WARN: {line}");
+        //
+        // It reads `.drover/roles/`, so it is workspace-dependent and guarded
+        // — but it stays HERE, inside the `!herd_only` block, rather than moving
+        // down into the workspace half. Moving it would have to re-apply that
+        // guard, and `doctor_herd_does_not_print_the_brief_advisory` is the test
+        // that bites when it is not re-applied.
+        if let Some(workspace) = workspace.as_deref() {
+            for line in drover::doctor::brief_drift(workspace) {
+                println!("WARN: {line}");
+            }
         }
 
         println!("RUNTIME CAPABILITIES");
@@ -3155,6 +3175,21 @@ fn cmd_doctor(herd_only: bool) -> Result<()> {
             println!("WARN: no pane host — install herdr (https://herdr.dev) for `drover up`");
         }
     }
+
+    // --- workspace half ---
+    let Some(workspace) = workspace else {
+        if herd_only {
+            // `--herd` is inherently workspace-scoped. Printing an empty herd
+            // report would be worse than refusing: it would read as "clean".
+            bail!("`drover doctor --herd` inspects a herd, and there is no drover workspace here. Run `drover init` first.");
+        }
+        println!("HERD");
+        println!(
+            "WARN: no drover workspace here — run `drover init` to create one (herd checks skipped)"
+        );
+        return Ok(());
+    };
+    let store = drover::open_store(&workspace)?;
 
     println!("HERD");
     let mut orphaned = false;
