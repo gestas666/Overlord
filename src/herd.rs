@@ -1676,6 +1676,10 @@ pub struct UpOptions {
     pub attach: bool,
     /// Skip git worktree isolation for writing agents (spawn in the shared tree).
     pub no_isolation: bool,
+    /// Spawn without verifying the environment first. A documented last resort:
+    /// nothing in-tree needs it, because [`preflight`]'s PATH check is
+    /// conditional on a known runtime (spec §3.2).
+    pub skip_preflight: bool,
 }
 
 /// Meta key remembering the dashboard's pane, so a teardown can clear it.
@@ -2041,6 +2045,152 @@ pub fn stop_herd(store: &Store, host: Option<&dyn PaneHost>, session: &str) -> R
     Ok(StopReport { panes, retired })
 }
 
+/// The runtime command each agent will actually be spawned with, resolved the
+/// same way [`up`]'s spawn loop resolves it: per-agent override, then the class
+/// loadout, then the team default. One entry per agent, in roster order.
+///
+/// ⚠ Deliberately does **not** call [`crate::loadout::Loadout::arm`]. `arm` has
+/// side effects — it writes `.drover/mcp/*.json` and emits warnings `up` prints
+/// — and a preflight must not mutate the workspace before it has decided whether
+/// to launch at all. `arm` provably never touches `command`, only `args`, so
+/// `base.command` is the same string the spawn loop will use.
+///
+/// `up`'s error tolerance is replicated exactly (`loadout::load(…)
+/// .unwrap_or_else(|_| Loadout::new(…))`): a corrupt loadout degrades to defaults
+/// and the agent still spawns, so a stricter preflight would refuse launches that
+/// work today.
+fn resolved_runtimes(workspace: &Path, team: &crate::teams::TeamConfig) -> Vec<String> {
+    team.agents
+        .iter()
+        .map(|agent| {
+            let loadout = crate::loadout::load(workspace, &agent.role)
+                .unwrap_or_else(|_| crate::loadout::Loadout::new(&agent.role));
+            agent
+                .runtime
+                .clone()
+                .or_else(|| loadout.runtime.clone())
+                .unwrap_or_else(|| team.runtime.clone())
+                .command
+        })
+        .collect()
+}
+
+/// Is this runtime command reachable? [`crate::setup::is_installed`] scans PATH
+/// only, so a team naming a path (`./bin/agent`) needs the file check instead.
+fn binary_available(command: &str) -> bool {
+    if command.contains(std::path::MAIN_SEPARATOR) {
+        return Path::new(command).is_file();
+    }
+    crate::setup::is_installed(command)
+}
+
+/// The version of the `drover` **on PATH** — field 2 of `drover 0.18.0`.
+///
+/// `None` means the binary did not answer: the spawn itself failed (ENOENT
+/// between the PATH scan and the spawn), it exited non-zero, or the output does
+/// not parse. Assuming output would let a broken binary pass the check.
+fn path_drover_version() -> Option<String> {
+    let out = std::process::Command::new("drover")
+        .arg("--version")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    text.split_whitespace().nth(1).map(str::to_string)
+}
+
+/// Preconditions [`up`] must satisfy **before it spawns or tears down anything**.
+///
+/// Extracted as a free function with injected lookups because `up` itself is
+/// untestable in-process — it resolves a real pane host, spawns real agent CLIs
+/// and sleeps in `wait_ready`, and `herd/backlog.rs` says so. The logic lives
+/// here; `up` keeps only the wiring.
+///
+/// Returns the one-line report to print on success. A failure is a hard error
+/// naming the precise fix: proceeding past a failed precondition costs the 120 s
+/// join deadline per agent — about eight minutes for the default four-agent team
+/// — and cannot succeed.
+///
+/// ## Check (1) is CONDITIONAL — spec §3.2, amended twice
+///
+/// `drover`-on-PATH is required *because* every agent is driven by the injected
+/// `/drover <role> <id>` slash command, whose body shells bare `drover`. That is
+/// true only of agents running a real AI CLI, so the check applies **only when at
+/// least one resolved runtime command is in [`crate::loadout::KNOWN_RUNTIMES`]**.
+/// A scripted runtime reaches drover another way — which is exactly how
+/// `sim/simup.sh` works (its command is `env`, and it injects `DROVER_BIN`), so
+/// the sim is exempt **by construction**, with no flag and no harness edit. The
+/// earlier `--skip-preflight`-only design was aimed at the wrong condition: it
+/// would also have broken `sim/live.sh`'s fake tier, and it would have failed on
+/// every developer machine during the slice that introduced it, because the crate
+/// bumps to a version no installed `drover` has yet.
+///
+/// ## What it does NOT prove — spec §4
+///
+/// Presence, not health, and not the **pane's** environment: `spawn_agent` passes
+/// no `--env`, so a herdr pane inherits the herdr *server's* environment, not this
+/// shell's. A `drover` here does not guarantee one there. It catches the common
+/// case, which is the whole claim.
+pub fn preflight(
+    runtimes: &[String],
+    running_version: &str,
+    installed: &dyn Fn(&str) -> bool,
+    drover_on_path_version: &dyn Fn() -> Option<String>,
+) -> Result<String> {
+    let mut distinct: Vec<&str> = runtimes.iter().map(String::as_str).collect();
+    distinct.sort_unstable();
+    distinct.dedup();
+
+    let mut notes: Vec<String> = Vec::new();
+
+    // (1) `drover` on PATH, and the same one — conditional, see above.
+    if distinct
+        .iter()
+        .any(|c| crate::loadout::KNOWN_RUNTIMES.contains(c))
+    {
+        if !installed("drover") {
+            anyhow::bail!(
+                "`drover` is not on PATH, but every line of join doctrine shells it bare — \
+                 the agents would spawn and never reach the herd.\n      \
+                 Install it:      cargo install --path .\n      \
+                 Or spawn anyway: drover up --skip-preflight"
+            );
+        }
+        match drover_on_path_version() {
+            None => anyhow::bail!(
+                "`drover` is on PATH but `drover --version` did not run — \
+                 the agents would shell a binary that does not answer.\n      \
+                 Reinstall:       cargo install --path . --force\n      \
+                 Or spawn anyway: drover up --skip-preflight"
+            ),
+            Some(v) if v != running_version => anyhow::bail!(
+                "`drover` on PATH is v{v}, but this herd is v{running_version} — \
+                 the agents would run a different drover than the one launching them.\n      \
+                 Reinstall:       cargo install --path . --force\n      \
+                 Or spawn anyway: drover up --skip-preflight"
+            ),
+            Some(v) => notes.push(format!("drover v{v} on PATH")),
+        }
+    }
+
+    // (2) every distinct runtime CLI the loaded team needs.
+    let missing: Vec<&str> = distinct.iter().copied().filter(|c| !installed(c)).collect();
+    if !missing.is_empty() {
+        anyhow::bail!(
+            "runtime CLI not installed: {} — those panes would open on nothing.\n      \
+             Install it, or point the team at a CLI you have (`drover setup` lists the ones \
+             drover knows).\n      \
+             Or spawn anyway: drover up --skip-preflight",
+            missing.join(", ")
+        );
+    }
+    notes.push(format!("{} installed", distinct.join(", ")));
+
+    Ok(notes.join(" · "))
+}
+
 pub fn up(workspace: &Path, opts: UpOptions) -> Result<()> {
     let t0 = Instant::now();
     let stage = |label: &str, start: Instant| {
@@ -2109,7 +2259,25 @@ pub fn up(workspace: &Path, opts: UpOptions) -> Result<()> {
         s,
     );
 
-    // 3. Pane host — herdr by default (booting its server if needed).
+    // 3. Preflight — verify the environment before anything is spawned OR torn
+    //    down. Its position is load-bearing in both directions: after the team
+    //    load, because the checks are derived from the roster; and before
+    //    `choose_host`/`--fresh`, so a refused launch never boots a herdr server
+    //    or destroys the herd it just declined to replace.
+    if !opts.skip_preflight {
+        let s = Instant::now();
+        let report = preflight(
+            &resolved_runtimes(workspace, &team),
+            env!("CARGO_PKG_VERSION"),
+            &binary_available,
+            &path_drover_version,
+        )?;
+        stage(&format!("preflight — {report}"), s);
+    }
+
+    // 4. Pane host — herdr by default (booting its server if needed). This IS
+    //    the third precondition: `choose_host` bails when no host is reachable,
+    //    and its message already names the fix.
     let s = Instant::now();
     let session = crate::session_name(workspace);
     let host_pref = opts.host.clone().unwrap_or_else(|| config.host.clone());
@@ -2155,7 +2323,7 @@ pub fn up(workspace: &Path, opts: UpOptions) -> Result<()> {
     }
     stage(&format!("pane host: {}", host.name()), s);
 
-    // 4. Dashboard pane first, so the human sees the herd wake up.
+    // 5. Dashboard pane first, so the human sees the herd wake up.
     let drover_bin = std::env::current_exe()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| "drover".to_string());
@@ -2180,7 +2348,7 @@ pub fn up(workspace: &Path, opts: UpOptions) -> Result<()> {
         }
     }
 
-    // 5. Spawn agents (armed with their class loadout), inject joins, wait.
+    // 6. Spawn agents (armed with their class loadout), inject joins, wait.
     let is_repo = crate::gitspace::is_git_repo(workspace);
     let isolate = !opts.no_isolation && config.git.isolation != "off" && is_repo;
     let mut isolation_off_logged = false;
@@ -2310,7 +2478,7 @@ pub fn up(workspace: &Path, opts: UpOptions) -> Result<()> {
         }
     }
 
-    // 6. Brief the orchestrator.
+    // 7. Brief the orchestrator.
     {
         let s = Instant::now();
         if brief_orchestrator(
@@ -4698,5 +4866,170 @@ line one\nline two"
             "active",
             "its retirement rolled back whole — no archival without its reclaim"
         );
+    }
+}
+
+#[cfg(test)]
+mod preflight_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    /// A probe that records what was asked, so a test can assert a check was
+    /// *not* performed — the whole point of the conditional in check (1).
+    struct Probe {
+        installed: Vec<&'static str>,
+        drover_version: Option<String>,
+        version_lookups: Cell<usize>,
+    }
+
+    impl Probe {
+        fn new(installed: &[&'static str], drover_version: Option<&str>) -> Self {
+            Self {
+                installed: installed.to_vec(),
+                drover_version: drover_version.map(str::to_string),
+                version_lookups: Cell::new(0),
+            }
+        }
+
+        fn run(&self, runtimes: &[&str], running: &str) -> Result<String> {
+            let owned: Vec<String> = runtimes.iter().map(|s| s.to_string()).collect();
+            preflight(
+                &owned,
+                running,
+                &|bin| self.installed.contains(&bin),
+                &|| {
+                    self.version_lookups.set(self.version_lookups.get() + 1);
+                    self.drover_version.clone()
+                },
+            )
+        }
+    }
+
+    #[test]
+    fn missing_drover_on_path_fails_before_anything_spawns() {
+        let probe = Probe::new(&["claude"], None);
+        let err = probe.run(&["claude"], "0.18.0").unwrap_err().to_string();
+        assert!(
+            err.contains("not on PATH"),
+            "the operator must be told WHAT is missing: {err}"
+        );
+        assert!(
+            err.contains("cargo install --path ."),
+            "and the precise fix, or the message is just a refusal: {err}"
+        );
+    }
+
+    #[test]
+    fn a_scripted_runtime_is_exempt_from_the_path_check() {
+        // The sim's runtime command is `env` — not in KNOWN_RUNTIMES — and its
+        // agents reach drover through an injected DROVER_BIN, never bare
+        // `drover`. This is what keeps `sim/simup.sh` green with no flag and no
+        // harness edit (spec §3.2, second amendment).
+        let probe = Probe::new(&["env"], None);
+        let report = probe.run(&["env"], "0.18.0").unwrap();
+        assert_eq!(
+            probe.version_lookups.get(),
+            0,
+            "the version check must not even be ATTEMPTED for a scripted runtime: {report}"
+        );
+    }
+
+    #[test]
+    fn one_known_runtime_in_a_mixed_roster_still_requires_drover() {
+        // A team of scripted agents plus a single real CLI still needs
+        // `drover` on PATH: that one agent gets the injected slash command.
+        let probe = Probe::new(&["env", "claude"], None);
+        let err = probe
+            .run(&["env", "claude"], "0.18.0")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not on PATH"), "{err}");
+    }
+
+    #[test]
+    fn a_mismatched_drover_on_path_fails_and_names_both_versions() {
+        let probe = Probe::new(&["drover", "claude"], Some("0.17.0"));
+        let err = probe.run(&["claude"], "0.18.0").unwrap_err().to_string();
+        assert!(err.contains("0.17.0") && err.contains("0.18.0"), "{err}");
+        assert!(err.contains("--force"), "the fix is a REinstall: {err}");
+    }
+
+    #[test]
+    fn a_drover_on_path_whose_version_will_not_run_fails() {
+        // Found by the PATH scan, then the spawn itself fails (ENOENT between
+        // the two, or a binary that is not really drover). live.sh treats this
+        // as a mismatch; so do we, rather than assuming output.
+        let probe = Probe::new(&["drover", "claude"], None);
+        let err = probe.run(&["claude"], "0.18.0").unwrap_err().to_string();
+        assert!(err.contains("--version"), "{err}");
+    }
+
+    #[test]
+    fn a_missing_runtime_cli_is_named() {
+        let probe = Probe::new(&["drover", "claude"], Some("0.18.0"));
+        let err = probe
+            .run(&["claude", "codex"], "0.18.0")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("codex"), "the missing one is named: {err}");
+        assert!(
+            !err.contains("claude"),
+            "and the installed one is NOT — a false accusation sends the operator to the wrong fix: {err}"
+        );
+    }
+
+    #[test]
+    fn a_satisfied_preflight_reports_what_it_verified() {
+        let probe = Probe::new(&["drover", "claude"], Some("0.18.0"));
+        let report = probe.run(&["claude", "claude"], "0.18.0").unwrap();
+        assert!(report.contains("0.18.0"), "{report}");
+        assert!(report.contains("claude"), "{report}");
+        assert_eq!(
+            report.matches("claude").count(),
+            1,
+            "distinct runtimes, not one line per agent: {report}"
+        );
+    }
+
+    #[test]
+    fn resolved_runtimes_sees_per_agent_and_per_class_overrides() {
+        // The plan's warning: a preflight reading only `team.runtime` would
+        // miss both the sim's `env` and any per-class loadout override.
+        let dir = std::env::temp_dir().join(format!("drover-pf-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(crate::loadout::loadouts_dir(&dir)).unwrap();
+        std::fs::write(
+            crate::loadout::loadouts_dir(&dir).join("reviewer.yml"),
+            "class: reviewer\nruntime:\n  command: gemini\n  args: []\n",
+        )
+        .unwrap();
+        let team = crate::teams::TeamConfig {
+            name: "t".to_string(),
+            runtime: crate::teams::Runtime {
+                command: "claude".to_string(),
+                args: vec![],
+            },
+            agents: vec![
+                crate::teams::TeamAgent {
+                    id: "a".to_string(),
+                    role: "worker".to_string(),
+                    runtime: None,
+                },
+                crate::teams::TeamAgent {
+                    id: "b".to_string(),
+                    role: "reviewer".to_string(),
+                    runtime: None,
+                },
+                crate::teams::TeamAgent {
+                    id: "c".to_string(),
+                    role: "coder".to_string(),
+                    runtime: Some(crate::teams::Runtime {
+                        command: "env".to_string(),
+                        args: vec![],
+                    }),
+                },
+            ],
+        };
+        let got = resolved_runtimes(&dir, &team);
+        assert_eq!(got, vec!["claude", "gemini", "env"], "{got:?}");
     }
 }

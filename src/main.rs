@@ -58,6 +58,9 @@ enum Command {
         /// Skip git worktree isolation for writing agents (spawn in the shared tree)
         #[arg(long)]
         no_isolation: bool,
+        /// Spawn without verifying the environment first (last resort)
+        #[arg(long)]
+        skip_preflight: bool,
     },
     // Declared next to `Up` on purpose: `--help` lists subcommands in
     // declaration order, not alphabetically, so the two read as the pair they
@@ -509,6 +512,7 @@ fn main() -> Result<()> {
             fresh,
             no_attach,
             no_isolation,
+            skip_preflight,
         } => {
             let workspace = std::env::current_dir()?;
             drover::herd::up(
@@ -521,6 +525,7 @@ fn main() -> Result<()> {
                     fresh,
                     attach: !no_attach,
                     no_isolation,
+                    skip_preflight,
                 },
             )
         }
