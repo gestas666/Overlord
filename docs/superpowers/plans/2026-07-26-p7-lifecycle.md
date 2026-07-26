@@ -439,8 +439,32 @@ they neither help nor break. Say so explicitly rather than implying coverage exi
 helper nor `down` may take that path — use `herd::observer_host(workspace)`.
 
 **Also in this task: persist the pane host.** Nothing records which host `up` used (spec §3.1),
-so `down` would resolve from config and could target the wrong one. `up` writes the resolved host
+so `down` would resolve from config and could target the wrong one — note `herd::observer_host`
+reads `config.host` and therefore **ignores `up --host`** entirely. `up` writes the resolved host
 name to a new meta key; `down` reads it, falling back to config when absent.
+
+### ⚠⚠ ALSO IN THIS TASK — `down` cannot otherwise reach the panes it exists to close
+
+Verified in `herd::up`: `store.set_agent_pane(&agent.id, &pane)` sits **inside `if joined`**. An
+agent that spawned but never joined has **no `pane_id` in the database at all** (it has no agent
+row either — it never registered). The `else` branch only logs a `join_pending` event with the
+pane id buried in a detail string.
+
+**So `down`'s pane set — agent `pane_id`s plus `META_DASH_PANE` — provably misses exactly the
+herd P7 exists to stop:** the one where agents spawned, never joined, and are sitting in panes
+burning nothing but confusing the operator. The off switch would report success having closed the
+dashboard and nothing else.
+
+**Fix here:** `up` records **every pane it spawns**, at spawn time, into a meta-held list —
+before the join wait, not after it. `down` closes the union of that list, the agents' recorded
+`pane_id`s, and the dash pane, de-duplicated. `up` clears the list when it starts a fresh herd.
+
+This is small, but it is the difference between an off switch that works and one that works only
+when nothing went wrong. Task 5's preflight prevents the commonest cause of a never-joining agent;
+it does not prevent a runtime that crashes on startup.
+
+**Also:** after closing, re-check `is_alive` and **report any pane that survived** rather than
+claiming success. `down` must not tell the operator the herd is stopped when it is not.
 
 ---
 
@@ -519,14 +543,29 @@ exactly the spirit of P6's doctrine test.
 
 **Anchors:** the top of `herd.rs`'s `up` (staged progress, team load, host choice) — the
 preflight goes **before the first `spawn_agent`**. `sim/live.sh` already implements the two
-`drover`-on-PATH checks; read it and lift its logic and its wording. `host.rs` has a
-binary-presence helper (`binary_installed` or similar) — reuse it. `teams.rs` / `loadout.rs`
+`drover`-on-PATH checks; read it and lift its logic and its wording. `teams.rs` / `loadout.rs`
 yield each agent's runtime command.
 
-**RED.** A test that `up` fails fast when a precondition is unmet. If `up` is not unit-testable
-end-to-end, extract the preflight into a pure function
-(`preflight(team, config, path_lookup) -> Result<()>`) taking an injectable lookup, and test
-**that** exhaustively. Prefer this — it is testable and the spawn loop is not.
+⚠ The binary-presence helper is **`setup::is_installed`**, not anything in `host.rs` —
+`host.rs`'s only such symbol is herdr-specific and takes no argument. `is_installed` is
+PATH-scan-only. `drover --version` prints `drover 0.17.0`; parse field 2, and handle the spawn
+itself failing (ENOENT) rather than assuming output.
+
+**RED.** `up` is not unit-testable (testability contract). Extract the preflight into a pure
+function taking an **injectable binary lookup** and test that exhaustively.
+
+⚠ **The signature must see per-agent runtime overrides, not just `team.runtime`.** A team can
+carry a per-agent `runtime` (that is exactly how the sim supplies its fake agents) and a per-role
+loadout can override it too. A `preflight(team, config, lookup)` that reads only `team.runtime`
+under-implements the spec and would miss both the sim's `env` runtime and any per-class override.
+Take the **already-resolved list of (agent, runtime command)** pairs — resolve it the same way
+`up` does — and let the preflight work from that.
+
+⚠ **Do not call `Loadout::arm` to resolve them**: it has side effects (`write_mcp_config` writes
+into `.drover/mcp/`) and emits warnings `up` prints. Read `base.command`; `arm` provably never
+mutates it. And replicate `up`'s tolerance — it does
+`loadout::load(…).unwrap_or_else(|_| Loadout::new(&agent.role))`, so a corrupt loadout degrades to
+defaults rather than refusing to launch.
 
 **GREEN.** Before spawning anything, verify and report:
 1. `drover` resolves on PATH **and** its `--version` matches the running binary.
