@@ -2769,7 +2769,15 @@ fn cmd_ask(
         Some(question),
     )?;
     println!("Asked the operator (question #{id}, from {asker}).");
-    println!("Keep working — the answer arrives on your next `drover receive {asker}`.");
+    // The wait instruction is NOT inlined here. It lived here as a `println!`
+    // saying "Keep working — the answer arrives on your next `drover receive
+    // <you>`" while seven model-facing carriers said the opposite (see
+    // `herd.rs:ASK_WAIT_LINE` for the roll-call and the cost), and an inline
+    // literal is unpinnable: `tests/cli.rs` cannot import from this binary
+    // crate. Reading it from the lib is what lets both the agreement test and
+    // the orphan guard hold the CLI and the doctrine to one instruction.
+    let wait_line = drover::herd::ask_wait_line(&asker);
+    println!("{wait_line}");
     Ok(())
 }
 

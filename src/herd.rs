@@ -219,6 +219,44 @@ pub fn ensure_supervisor_registered(store: &Store) -> Result<()> {
 /// `drover ask` exists, or D6's return leg is dead for every non-backlog mission.
 pub const BRIEF_ASK_LINE: &str = "BLOCKED on a decision only the human can make? `drover ask \"<question — include a recommended default>\" --as <your agent id> [--default \"<value>\"]`, then WAIT for the reply on `drover receive <you> --wait` before compiling further. Prefer a sensible default over asking; one question, one answer — re-ask for more.";
 
+/// What `drover ask` tells the asker to do next (`main.rs:cmd_ask`), with
+/// `{agent}` standing in for the asker's id. Build it with `ask_wait_line`;
+/// nothing should print the const directly.
+///
+/// It is a const so the CLI's own instruction can be pinned against the
+/// doctrine it used to contradict. Until P8 this was an inline `println!` in
+/// `cmd_ask` reading *"Keep working — the answer arrives on your next `drover
+/// receive <you>`"*, while SEVEN model-facing carriers said the opposite:
+/// `BRIEF_ASK_LINE`, `BRIEF_NO_GOAL_LINE`, the four P6-amended role briefs
+/// (`roles/worker.md`, `roles/coder.md`, `roles/researcher.md`,
+/// `roles/reviewer.md`), and `roles/orchestrator.md` step 6 — *"DO NOT compile
+/// further until the answer arrives"* — which matters most because the
+/// orchestrator is who `cmd_ask` attributes the question to when `--as` is
+/// omitted. The failure that costs: an agent that believes the CLI keeps
+/// working, may finish, and may exit, leaving a question with nobody left to
+/// receive its answer — the dangling question the rest of P8 has to clean up
+/// (spec §1.2, STALL B).
+///
+/// Deliberately NOT in `verbs::doctrine_corpus`: that corpus is role prompts
+/// plus `setup::JOIN_BODY`, and CLI stdout is not scored — the same reason
+/// already recorded on `BRIEF_NO_GOAL_LINE`. The two tests that stand in for
+/// that scoring are `herd.rs:ask_wait_line_agrees_with_the_brief_it_used_to_contradict`
+/// (shape agreement with `BRIEF_ASK_LINE`) and, so the const cannot be
+/// orphaned, `tests/cli.rs:ask_tells_the_asker_to_wait_for_the_answer` against
+/// the real binary's stdout.
+pub const ASK_WAIT_LINE: &str = "WAIT for the answer on `drover receive {agent} --wait` — do not continue past this decision until it arrives. One question, one answer: re-ask if you need more.";
+
+/// `ASK_WAIT_LINE` with the asker's id substituted for `{agent}`.
+///
+/// A builder in the lib rather than a `format!` at the call site because
+/// `tests/cli.rs` cannot import from `main.rs` (a binary crate has no
+/// importable surface), so this is the only anchor the shipped stdout and the
+/// doctrine test can share. Inline the line in `cmd_ask` again and the two
+/// silently drift apart, which is the exact failure this const exists to end.
+pub fn ask_wait_line(agent: &str) -> String {
+    ASK_WAIT_LINE.replace("{agent}", agent)
+}
+
 /// Standing brief line (BACK-F15 / D8a): an item added without `--as` is
 /// recorded as the OPERATOR's, lands `pending`, and will auto-start unattended.
 pub const BRIEF_BACKLOG_LINE: &str = "Adding work to the backlog? Always pass `--as <your agent id>`: `drover backlog add \"<title>\" --file <path> --as <your agent id>`.";
@@ -3228,6 +3266,44 @@ line one\nline two"
             brief.content.contains("wait for the reply") || brief.content.contains("--wait"),
             "brief must tell it to WAIT, not fire-and-forget: {}",
             brief.content
+        );
+    }
+
+    /// Spec §1.4 / §3.5. `drover ask`'s trailing line and `BRIEF_ASK_LINE` must
+    /// give the SAME instruction. Until P8 they contradicted each other — the
+    /// CLI said "Keep working", seven model-facing carriers said wait — and an
+    /// agent that believes the CLI walks away from its own question, which is
+    /// how a question outlives its asker (STALL B, spec §1.2).
+    ///
+    /// The SHAPE is pinned, not the wording: `verbs::names_verb_with` demands
+    /// `drover receive … --wait` inside one sentence, which is the only thing
+    /// both carriers must share. Asserting the token "WAIT" would be wrong —
+    /// only two of the seven carriers use it; the four P6-amended role briefs
+    /// say "receive-wait" in lowercase.
+    #[test]
+    fn ask_wait_line_agrees_with_the_brief_it_used_to_contradict() {
+        for line in [ask_wait_line("w1"), BRIEF_ASK_LINE.to_string()] {
+            assert!(
+                crate::verbs::names_verb_with(&line, "receive", &["--wait"]),
+                "must send the asker to a BLOCKING receive: {line}"
+            );
+            assert!(
+                !line.contains("Keep working"),
+                "the fire-and-forget instruction is what P8 removed: {line}"
+            );
+        }
+        // The builder substituted the id. Without this, an unreplaced
+        // `{agent}` would ship a literal placeholder to every asker and the
+        // orphan guard in `tests/cli.rs` would still pass, because it compares
+        // stdout against this same builder.
+        let built = ask_wait_line("w1");
+        assert!(
+            built.contains("w1"),
+            "the asker id must be interpolated: {built}"
+        );
+        assert!(
+            !built.contains('{'),
+            "placeholder survived substitution: {built}"
         );
     }
 

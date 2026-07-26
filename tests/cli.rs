@@ -2157,6 +2157,32 @@ fn ask_attributes_the_question_to_the_named_agent() {
     assert!(question.reply_to.is_none());
 }
 
+/// Spec §1.4 / §3.5 — the orphan guard for `herd::ASK_WAIT_LINE`.
+///
+/// `herd.rs:ask_wait_line_agrees_with_the_brief_it_used_to_contradict` pins the
+/// const against `BRIEF_ASK_LINE`, but nothing in the lib proves the BINARY
+/// prints it — and a doctrine const the shipped command never emits teaches
+/// nobody anything. `tests/cli.rs` cannot import from `main.rs` (binary crate),
+/// so the builder in the lib is the only anchor both sides can share; this
+/// asserts real `drover ask` stdout carries it verbatim, and that the
+/// fire-and-forget line it replaced ("Keep working — the answer arrives on your
+/// next `drover receive <you>`") is gone rather than merely joined.
+#[test]
+fn ask_tells_the_asker_to_wait_for_the_answer() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "coder-1", "coder");
+
+    drover(tmp.path())
+        .args(["ask", "flag or block?", "--as", "coder-1"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(drover::herd::ask_wait_line(
+            "coder-1",
+        )))
+        .stdout(predicate::str::contains("Keep working").not());
+}
+
 #[test]
 fn ask_defaults_to_the_online_orchestrator_and_errors_when_none_is() {
     let tmp = tempfile::tempdir().unwrap();
