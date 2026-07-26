@@ -1,7 +1,7 @@
 //! The verb inventory and the doctrine-coverage matcher (P6).
 //!
 //! This module is deliberately **clap-free** and **filesystem-free** so it
-//! compiles under `cargo build --no-default-features` (`gate.sh:10`).
+//! compiles under `gate.sh`'s `cargo build --no-default-features` stage.
 
 /// Who is meant to run a verb. The classification is fixed by the P6 spec §3,
 /// not chosen at implementation time: relabelling a verb to silence a coverage
@@ -30,22 +30,23 @@ pub struct Verb {
 /// Invocable forms clap alone cannot produce. These are NOT rows in ALL_VERBS.
 ///
 /// - `goal`: the clap path `goal` is a namespace PARENT that requires a
-///   subcommand; the bare form works only via the argv rewrite outside clap at
-///   src/main.rs:489-494, which appends "show" before parsing. It is
-///   additionally declared as a terminal alias on the `goal show` row.
-/// - `<role>`: `#[command(external_subcommand)]` (src/main.rs:246-247) — genuinely
+///   subcommand; the bare form works only via the argv rewrite outside clap
+///   that runs just before `src/main.rs:Cli::parse_from` and appends "show".
+///   It is additionally declared as a terminal alias on the `goal show` row.
+/// - `<role>`: `#[command(external_subcommand)]` (`src/main.rs:external_subcommand`) — genuinely
 ///   absent from `get_subcommands()`. An alias of `join`.
 ///
 /// The parity test in src/main.rs compares ALL_VERBS to the clap tree with NO
 /// subtraction; it pins these two escapes separately so neither becomes dead
-/// code unnoticed. Live behavioural pins already exist at tests/cli.rs:113
-/// (`drover cto`) and tests/cli.rs:286 (bare `drover goal`).
+/// code unnoticed. Live behavioural pins already exist in
+/// `tests/cli.rs:unknown_subcommand_joins_as_that_role` (`drover cto`) and
+/// `tests/cli.rs:goal_flow_and_stats` (bare `drover goal`).
 pub const EXTRA_INVOCABLE_FORMS: &[&str] = &["goal", "<role>"];
 
 /// All five builtin roles, in `roles::BUILTIN_ROLES` order.
 const EVERY_ROLE: &[&str] = &["orchestrator", "worker", "coder", "reviewer", "researcher"];
 /// The four poolable roles — `--role` is validated against every role *minus*
-/// `orchestrator` and the supervisor (`docs/dispatch.md:33-37`), so any of them
+/// `orchestrator` and the supervisor (`docs/dispatch.md: ## Pooled tasks`), so any of them
 /// can be dispatched a task it must claim.
 const POOLABLE_ROLES: &[&str] = &["worker", "coder", "reviewer", "researcher"];
 const ORCHESTRATOR_ONLY: &[&str] = &["orchestrator"];
@@ -84,7 +85,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "Parks an item out of the queue; the operator's steering lever over what runs next (`main.rs:2032`).",
+            reason: "Parks an item out of the queue; the operator's steering lever over what runs next (`main.rs:BacklogCommand::Hold`).",
         },
     },
     Verb {
@@ -92,7 +93,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "Backlog curation: the operator's queue view, including items no agent may start (`main.rs:2126`).",
+            reason: "Backlog curation: the operator's queue view, including items no agent may start (`main.rs:BacklogCommand::List`).",
         },
     },
     Verb {
@@ -100,7 +101,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "Sets the run or project feed mode, `--project` editing `.drover/drover.yml` (`main.rs:2152-2153`).",
+            reason: "Sets the run or project feed mode, `--project` editing `.drover/drover.yml` (`main.rs:BacklogCommand::Mode`).",
         },
     },
     Verb {
@@ -108,7 +109,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "Reorders the queue — order in the file IS the priority (`README.md:149`).",
+            reason: "Reorders the queue — order in the file IS the priority (`README.md: ## The backlog`).",
         },
     },
     Verb {
@@ -116,7 +117,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "Settles the active item and starts exactly one more — the manual-mode override of the supervisor's own pass (`herd/backlog.rs:181`).",
+            reason: "Settles the active item and starts exactly one more — the manual-mode override of the supervisor's own pass (`herd/backlog.rs:advance_backlog`).",
         },
     },
     Verb {
@@ -124,7 +125,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "Returns a retargeted item to the queue; printed to agents labelled \"(operator: …)\" (`main.rs:778`).",
+            reason: "Returns a retargeted item to the queue; printed to agents labelled \"(operator: …)\" (`main.rs:ItemPointer::Disowned`).",
         },
     },
     Verb {
@@ -132,7 +133,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "The explicit human gate that promotes agent-queued (`held`) work to `pending` (`docs/backlog.md:146-147`).",
+            reason: "The explicit human gate that promotes agent-queued (`held`) work to `pending` (`docs/backlog.md: ## Who may queue work`).",
         },
     },
     Verb {
@@ -140,7 +141,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "Destructively drops a queued item; curation authority over work the herd did not create (`main.rs:2000-2012`).",
+            reason: "Destructively drops a queued item; curation authority over work the herd did not create (`main.rs:BacklogCommand::Rm`).",
         },
     },
     Verb {
@@ -156,7 +157,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "Reports the effective mode and its source — operator instructions, not herd state (`main.rs:2126,2129`).",
+            reason: "Reports the effective mode and its source — operator instructions, not herd state (`main.rs:BacklogCommand::Status`).",
         },
     },
     Verb {
@@ -164,7 +165,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "Deletes `herd.db` and every session token, invalidating all agents including the caller (`main.rs:3182`).",
+            reason: "Deletes `herd.db` and every session token, invalidating all agents including the caller (`main.rs:cmd_clean`).",
         },
     },
     Verb {
@@ -172,7 +173,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "Uninstaller for `setup`; removes the slash-command files from the operator's `$HOME` (`main.rs:244-245`).",
+            reason: "Uninstaller for `setup`; removes the slash-command files from the operator's `$HOME` (`main.rs:Command::Cleanup`).",
         },
     },
     Verb {
@@ -180,7 +181,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "Dumps the project config `.drover/drover.yml`; zero args, zero caller identity (`main.rs:217-218`).",
+            reason: "Dumps the project config `.drover/drover.yml`; zero args, zero caller identity (`main.rs:Command::Config`).",
         },
     },
     Verb {
@@ -188,7 +189,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "Same `cmd_goal_mode` pathway as `plan`, differing only in the mode string (`main.rs:564`).",
+            reason: "Same `cmd_goal_mode` pathway as `plan`, differing only in the mode string (`main.rs:Command::Create`).",
         },
     },
     Verb {
@@ -196,7 +197,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "Full-screen ratatui TUI in raw mode; an agent has no terminal to render into (`tui/mod.rs:99`).",
+            reason: "Full-screen ratatui TUI in raw mode; an agent has no terminal to render into (`tui/mod.rs:ratatui::init`).",
         },
     },
     Verb {
@@ -218,7 +219,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "Run-wide scheduling policy; the orchestrator is doctrinally a reader of the mode (`orchestrator.md:35`).",
+            reason: "Run-wide scheduling policy; the orchestrator is doctrinally a reader of the mode (`orchestrator.md: ## Pooling the ready frontier`).",
         },
     },
     Verb {
@@ -234,7 +235,18 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "Host-machine and herd diagnostics with an exit-code contract written for a human or CI (`docs/doctor.md:9-14`).",
+            reason: "Host-machine and herd diagnostics with an exit-code contract written for a human or CI (`docs/doctor.md: ## The contract: WARN advises, FAIL exits non-zero`).",
+        },
+    },
+    // Sorted position, not intuition: byte order puts `down` between `doctor`
+    // and `export` (`inventory_paths_are_unique_and_sorted` enforces it), which
+    // is nowhere near the `dash`/`up` verbs it belongs with conceptually.
+    Verb {
+        path: "down",
+        terminal_aliases: &[],
+        required_flags: &[],
+        audience: Audience::Operator {
+            reason: "Closes every pane the herd owns and archives every agent — an agent running it would kill its own pane, and its teammates', mid-mission (`herd.rs:teardown_panes`).",
         },
     },
     Verb {
@@ -242,7 +254,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "Telemetry plumbing; also runs automatically each herder tick, so an agent invoking it adds nothing (`README.md: Observability — `drover export [--flush]``).",
+            reason: "Telemetry plumbing; also runs automatically each herder tick, so an agent invoking it adds nothing (`README.md: ## Observability`).",
         },
     },
     Verb {
@@ -256,7 +268,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "The human checkpoint — approving your own gate voids the gate's entire purpose (`docs/dispatch.md:134-135`).",
+            reason: "The human checkpoint — approving your own gate voids the gate's entire purpose (`docs/dispatch.md: ## Gates (steering)`).",
         },
     },
     Verb {
@@ -264,7 +276,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "Inverse of `gate approve`; the same human-checkpoint authority (`main.rs:397-398`).",
+            reason: "Inverse of `gate approve`; the same human-checkpoint authority (`main.rs:GateCommand::Hold`).",
         },
     },
     Verb {
@@ -286,7 +298,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "Hardcodes `\"human\"` provenance; an agent calling it forges operator attribution (`main.rs:1792`). See §6.4.",
+            reason: "Hardcodes `\"human\"` provenance; an agent calling it forges operator attribution (`main.rs:cmd_goal`). See §6.4.",
         },
     },
     Verb {
@@ -300,7 +312,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "Launches the supervisor loop itself; agents are its subjects, not its callers (`herd.rs:1936-1941`).",
+            reason: "Launches the supervisor loop itself; agents are its subjects, not its callers (`herd.rs:herd_loop`).",
         },
     },
     Verb {
@@ -314,7 +326,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "\"The operator's inbox\" (`main.rs:2836`) — the destination of `ask`, not a herd-side read.",
+            reason: "\"The operator's inbox\" (`main.rs:cmd_inbox`) — the destination of `ask`, not a herd-side read.",
         },
     },
     Verb {
@@ -334,7 +346,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "Archives an agent by id with no caller identity and no session check (`main.rs:1066-1073`); the positional is the target, not the caller. See §7.",
+            reason: "Archives an agent by id with no caller identity and no session check (`main.rs:cmd_leave`); the positional is the target, not the caller. See §7.",
         },
     },
     Verb {
@@ -348,7 +360,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "Lists the operator's available host gear; no args, no herd scope at all (`main.rs:451-452`).",
+            reason: "Lists the operator's available host gear; no args, no herd scope at all (`main.rs:LoadoutCommand::Gear`).",
         },
     },
     Verb {
@@ -356,7 +368,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "Reads the operator's own `~/.claude.json` — a host-machine resource, not a herd one (`main.rs:942-961`).",
+            reason: "Reads the operator's own `~/.claude.json` — a host-machine resource, not a herd one (`main.rs:LoadoutCommand::GearAdd`).",
         },
     },
     Verb {
@@ -364,7 +376,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "Removes host-machine gear from a class; same host-side authority as `gear-add` (`main.rs:449-450`).",
+            reason: "Removes host-machine gear from a class; same host-side authority as `gear-add` (`main.rs:LoadoutCommand::GearRm`).",
         },
     },
     Verb {
@@ -372,7 +384,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "Class-scoped pre-spawn configuration; the CLI itself points at `drover dash`'s armory to edit it (`main.rs:824`).",
+            reason: "Class-scoped pre-spawn configuration; the CLI itself points at `drover dash`'s armory to edit it (`main.rs:LoadoutCommand::List`).",
         },
     },
     Verb {
@@ -380,7 +392,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "Perks are prompt text injected into agents at join, so their author is by definition not an agent (`main.rs:814-816`).",
+            reason: "Perks are prompt text injected into agents at join, so their author is by definition not an agent (`main.rs:cmd_join`).",
         },
     },
     Verb {
@@ -388,7 +400,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "Removes an injected perk by index — the same pre-spawn authorship as `perk-add` (`main.rs:445-446`).",
+            reason: "Removes an injected perk by index — the same pre-spawn authorship as `perk-add` (`main.rs:LoadoutCommand::PerkRm`).",
         },
     },
     Verb {
@@ -396,7 +408,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "Rewrites what a whole class spawns with, before any agent of it exists (`main.rs:418-442`).",
+            reason: "Rewrites what a whole class spawns with, before any agent of it exists (`main.rs:LoadoutCommand::Set`).",
         },
     },
     Verb {
@@ -404,7 +416,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "Reads a class's loadout, not an agent's — there is no agent-scoped form (`main.rs:416-417`).",
+            reason: "Reads a class's loadout, not an agent's — there is no agent-scoped form (`main.rs:LoadoutCommand::Show`).",
         },
     },
     Verb {
@@ -412,7 +424,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "Adds a subagent definition the spawned CLI receives at launch — pre-spawn only (`main.rs:453-454`).",
+            reason: "Adds a subagent definition the spawned CLI receives at launch — pre-spawn only (`main.rs:LoadoutCommand::SubagentAdd`).",
         },
     },
     Verb {
@@ -420,7 +432,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "Removes a pre-spawn subagent definition from a class (`main.rs:455-456`).",
+            reason: "Removes a pre-spawn subagent definition from a class (`main.rs:LoadoutCommand::SubagentRm`).",
         },
     },
     Verb {
@@ -428,7 +440,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "Lists the bundled subagent definitions available to spawn with; no args (`main.rs:457-458`).",
+            reason: "Lists the bundled subagent definitions available to spawn with; no args (`main.rs:LoadoutCommand::Subagents`).",
         },
     },
     Verb {
@@ -436,7 +448,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "Injects text into another agent's pane from the supervisor; the positional is the target (`herd.rs:nudge_agent`).",
+            reason: "Injects text into another agent's pane from the supervisor; the positional is the target (`herd.rs:nudge_now`).",
         },
     },
     Verb {
@@ -472,7 +484,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "Hard-refuses any message not addressed to the supervisor, precisely so it cannot forge agent mail (`main.rs:2901-2907`).",
+            reason: "Hard-refuses any message not addressed to the supervisor, precisely so it cannot forge agent mail (`main.rs:cmd_reply`).",
         },
     },
     Verb {
@@ -500,7 +512,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "Writes the slash-command doctrine into the operator's `$HOME` — it is the verb that creates agent doctrine (`setup.rs:17`).",
+            reason: "Writes the slash-command doctrine into the operator's `$HOME` — it is the verb that creates agent doctrine (`setup.rs:run_setup`).",
         },
     },
     Verb {
@@ -508,7 +520,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "Operator reporting over the whole herd; no caller identity and no per-agent scope (`main.rs:158-166`).",
+            reason: "Operator reporting over the whole herd; no caller identity and no per-agent scope (`main.rs:cmd_stats`).",
         },
     },
     Verb {
@@ -516,7 +528,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "The operator's chronicle view — named in-code as an operator surface (`main.rs:2241-2243`).",
+            reason: "The operator's chronicle view — named in-code as an operator surface (`main.rs:warn_if_broke_stale`).",
         },
     },
     Verb {
@@ -530,7 +542,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "Agentless by design: \"no agent did this, you did\" (`docs/dep-editing.md:89`). C1.",
+            reason: "Agentless by design: \"no agent did this, you did\"; `task_blocked` records that an operator added the edge (`docs/dep-editing.md:task_blocked`). C1.",
         },
     },
     Verb {
@@ -538,7 +550,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "Destructive and cascading (it cancels dependents) with no caller identity (`main.rs:1603-1607`).",
+            reason: "Destructive and cascading (it cancels dependents) with no caller identity (`main.rs:TaskCommand::Cancel`).",
         },
     },
     Verb {
@@ -614,7 +626,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "The inverse edit, equally agentless; `task_dep_removed` records that an operator removed it (`docs/dep-editing.md:86`).",
+            reason: "The inverse edit, equally agentless; `task_dep_removed` records that an operator removed it (`docs/dep-editing.md:task_dep_removed`).",
         },
     },
     Verb {
@@ -622,7 +634,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "Selects a pre-spawn roster template by name; a spawn-time concern with no caller (`main.rs:223-224`).",
+            reason: "Selects a pre-spawn roster template by name; a spawn-time concern with no caller (`main.rs:Command::Team`).",
         },
     },
     Verb {
@@ -630,7 +642,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "Lists the roster templates `up --team` selects from — pre-spawn configuration (`main.rs:221-222`).",
+            reason: "Lists the roster templates `up --team` selects from — pre-spawn configuration (`main.rs:Command::Teams`).",
         },
     },
     Verb {
@@ -638,7 +650,7 @@ pub const ALL_VERBS: &[Verb] = &[
         terminal_aliases: &[],
         required_flags: &[],
         audience: Audience::Operator {
-            reason: "Attaches a TTY and spawns the whole roster's panes — an agent running it forks a second herd (`herd.rs:up (TmuxHost::attach)`).",
+            reason: "Attaches a TTY and spawns the whole roster's panes — an agent running it forks a second herd (`herd.rs:pub fn up`, `host.rs:pub fn attach`).",
         },
     },
 ];
@@ -676,7 +688,7 @@ fn match_ends(haystack: &str, form: &str) -> Vec<usize> {
 /// Does `text` name `drover <form>` as a verb (not as prose)?
 ///
 /// Both boundaries are load-bearing. Without the right one,
-/// `src/roles/worker.md:4` — "The drover nudges you if you stall." — scores as
+/// `src/roles/worker.md: The drover nudges you if you stall.` scores as
 /// coverage for `drover nudge`.
 pub fn names_verb(text: &str, form: &str) -> bool {
     !match_ends(&normalize(text), form).is_empty()
@@ -687,7 +699,7 @@ pub fn names_verb(text: &str, form: &str) -> bool {
 ///
 /// ⚠ Without it the sole alias in the inventory is unsound: after matching
 /// `drover goal` in `` `drover goal done "<summary>"` `` the next byte is a
-/// space, which passes an ordinary boundary test, so `orchestrator.md:76` would
+/// space, which passes an ordinary boundary test, so `orchestrator.md: ## Finishing` would
 /// credit `goal show`. Proven true of the naive matcher during pre-code review.
 pub fn names_verb_terminal(text: &str, form: &str) -> bool {
     let haystack = normalize(text);
@@ -712,11 +724,11 @@ pub fn names_verb_with(text: &str, form: &str, required: &[&str]) -> bool {
 ///
 /// `JOIN_BODY` is universal — the slash-command body every agent expands before
 /// joining. The three `BRIEF_*` lines are appended unconditionally in
-/// `herd::brief_orchestrator` (src/herd.rs:278-282) and reach the orchestrator
-/// ONLY, so they count for that role alone.
+/// `src/herd.rs:brief_orchestrator` and reach the orchestrator ONLY, so they
+/// count for that role alone.
 ///
-/// Deliberately EXCLUDED (spec §4): `mode_brief` (src/herd.rs:272-275) is
-/// conditional on goal mode and the backlog-item line (:285) on an active item —
+/// Deliberately EXCLUDED (spec §4): `src/herd.rs:mode_brief` is conditional on
+/// goal mode, and the backlog-item line beside it on an active item —
 /// neither can satisfy an unconditional obligation; loadout perks are
 /// operator-authored and empty by default; and `init::DROVER_AGENT_INSTRUCTIONS`
 /// is role-agnostic and lives in user-editable repo files.
@@ -784,7 +796,7 @@ mod tests {
 
     #[test]
     fn matcher_requires_a_right_word_boundary() {
-        // The exact false positive measured in grounding (src/roles/worker.md:4).
+        // The exact false positive measured in grounding (src/roles/worker.md).
         assert!(!names_verb("The drover nudges you if you stall.", "nudge"));
         assert!(names_verb("Run `drover nudge <agent>` now.", "nudge"));
     }
@@ -851,17 +863,18 @@ mod tests {
 
     #[test]
     fn terminal_alias_rejects_a_following_subcommand() {
-        // Verbatim src/roles/orchestrator.md:76 — must NOT credit `goal show`.
+        // Verbatim from `src/roles/orchestrator.md: ## Finishing` — must NOT credit
+        // `goal show`.
         assert!(!names_verb_terminal(
             "1. `drover goal done \"<one-paragraph summary>\"`",
             "goal"
         ));
-        // Verbatim src/setup.rs:62 — must credit it.
+        // Verbatim from `src/setup.rs:JOIN_BODY` — must credit it.
         assert!(names_verb_terminal(
             "Run `drover goal` to see the mission.",
             "goal"
         ));
-        // Verbatim src/roles/orchestrator.md:8.
+        // Verbatim from `src/roles/orchestrator.md: ## Mission loop`.
         assert!(names_verb_terminal(
             "1. Read the goal AND its mode: `drover goal`. Modes:",
             "goal"
@@ -984,27 +997,235 @@ mod tests {
             .iter()
             .filter(|v| matches!(v.audience, Audience::Agents { .. }))
             .count();
-        assert_eq!(ALL_VERBS.len(), 78, "clap path count");
+        assert_eq!(ALL_VERBS.len(), 79, "clap path count");
         assert_eq!(ns, 6, "namespace parents");
         assert_eq!(ag, 24, "agent-facing paths");
-        assert_eq!(op, 48, "operator-only paths");
+        assert_eq!(op, 49, "operator-only paths");
         assert_eq!(EXTRA_INVOCABLE_FORMS.len(), 2);
     }
 
+    /// Roots a citation's path may be written relative to, in resolution order:
+    /// the crate root (`README.md`, `docs/backlog.md`, `tests/cli.rs`), then
+    /// `src/` (`main.rs`, `herd/backlog.rs`), then `src/roles/`
+    /// (`orchestrator.md`). Every form already in the inventory lands under one
+    /// of the three; a citation that resolves under none of them is a dead
+    /// reference and fails as loudly as a dead anchor.
+    const CITATION_ROOTS: &[&str] = &["", "src", "src/roles"];
+
+    /// Suffixes that make a backticked `<path>:<anchor>` span a CITATION rather
+    /// than an ordinary Rust path. Load-bearing: without it a reason mentioning
+    /// `` `TmuxHost::attach` `` would parse as a citation of a file named
+    /// `TmuxHost`.
+    const CITED_SUFFIXES: &[&str] = &[".rs", ".md", ".sh", ".toml", ".yml", ".json"];
+
+    /// Every `` `<path>:<anchor>` `` citation in `text`.
+    ///
+    /// Citations are always backticked, so the CLOSING BACKTICK — not the next
+    /// space — ends the anchor. That is what lets an anchor be a markdown
+    /// heading as well as a Rust symbol. Splitting at the FIRST colon after the
+    /// path is what keeps a `Type::Variant` anchor intact.
+    fn citations(text: &str) -> Vec<(&str, &str)> {
+        text.split('`')
+            .skip(1)
+            .step_by(2)
+            .filter_map(|span| {
+                let (path, anchor) = span.split_once(':')?;
+                CITED_SUFFIXES
+                    .iter()
+                    .any(|ext| path.ends_with(ext))
+                    .then_some((path, anchor.trim()))
+            })
+            .collect()
+    }
+
+    /// Read the file a citation names, trying each root in turn. Returns the
+    /// path it resolved to as well as the text, because "which file did this
+    /// land on" is itself part of the verdict.
+    ///
+    /// ⚠ The module doc calls this file filesystem-free. That is a claim about
+    /// the SHIPPED code: `cargo build --no-default-features` never compiles
+    /// `#[cfg(test)]` items, so reading the cited files here cannot break it.
+    fn read_cited_file(path: &str) -> Option<(std::path::PathBuf, String)> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        CITATION_ROOTS.iter().find_map(|prefix| {
+            let full = root.join(prefix).join(path);
+            std::fs::read_to_string(&full).ok().map(|text| (full, text))
+        })
+    }
+
+    /// Why this citation is not evidence, or `None` if it resolves.
+    ///
+    /// Resolution is deliberately a plain substring search rather than a parse:
+    /// the corpus spans Rust, markdown and shell, and the property worth
+    /// enforcing is "somebody can grep for this and land on the thing", not
+    /// "this is a definition site". The floor that buys is real but LOW — a
+    /// one-character anchor that happens to occur in the cited file passes, so
+    /// this proves a citation is greppable, never that it is informative.
+    /// Raising it would take a minimum length plus a word-boundary rule; that
+    /// is a deliberate non-goal here, not an oversight.
+    ///
+    /// A citation naming THIS module is refused outright. Otherwise the check
+    /// is self-serving by construction: the citing string is itself part of the
+    /// haystack, so any invented anchor pointed at `verbs.rs` would resolve
+    /// against the very line that invented it. An invariant whose whole job is
+    /// refusing unbacked evidence must not accept its own assertion as the
+    /// backing.
+    fn citation_defect(path: &str, anchor: &str) -> Option<String> {
+        if anchor.is_empty() {
+            return Some(format!("`{path}:` cites nothing"));
+        }
+        if anchor.starts_with(|c: char| c.is_ascii_digit()) {
+            return Some(format!(
+                "`{path}:{anchor}` is a LINE NUMBER — anchor to a symbol or a heading"
+            ));
+        }
+        let this_module = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file!());
+        match read_cited_file(path) {
+            None => Some(format!(
+                "`{path}:{anchor}` names no file under any of {CITATION_ROOTS:?}"
+            )),
+            Some((full, _)) if full == this_module => Some(format!(
+                "`{path}:{anchor}` cites the citing module — a file cannot be its own evidence"
+            )),
+            Some((_, text)) if !text.contains(anchor) => Some(format!(
+                "`{path}:{anchor}` does not resolve — {path} contains no {anchor:?}"
+            )),
+            Some(_) => None,
+        }
+    }
+
+    /// ⚠ Strengthened by P7 Task 4, because the old form was DECORATIVE: it
+    /// asserted only that a reason contained a `.rs` or `.md` followed by a
+    /// colon, and that reasons were unique, and it never opened the cited file.
+    /// A fabricated citation passed clean, and three shipped ones were: `nudge`
+    /// cited a `nudge_agent` function in `herd.rs` that has never existed (it is
+    /// `nudge_now`), `up` cited `TmuxHost::attach` to `herd.rs` when it lives in
+    /// `host.rs`, and `export` cited a `README.md` heading that is not the one
+    /// it has. All three survived the whole of P6 under the old assertion.
+    ///
+    /// Every citation must now RESOLVE, and a line number is refused outright:
+    /// Task 3 inserted one clap variant and moved every subsequent line of
+    /// `main.rs`, which would silently have invalidated the 42 numeric citations
+    /// this test found in the inventory — the fourth recurrence of a lesson this
+    /// repo has already paid for three times. The whole module held 56, so the
+    /// two sibling tests below are not redundant with this one.
     #[test]
     fn operator_reasons_are_substantive_cited_and_distinct() {
         let mut seen: Vec<&str> = Vec::new();
+        let mut defects: Vec<String> = Vec::new();
         for v in ALL_VERBS {
             if let Audience::Operator { reason } = v.audience {
-                assert!(
-                    reason.contains(".rs:") || reason.contains(".md:"),
-                    "{}: reason must cite file:line evidence: {reason:?}",
-                    v.path
-                );
+                let cites = citations(reason);
+                if cites.is_empty() {
+                    defects.push(format!("{}: reason cites no evidence: {reason:?}", v.path));
+                }
+                for (path, anchor) in cites {
+                    if let Some(why) = citation_defect(path, anchor) {
+                        defects.push(format!("{}: {why}", v.path));
+                    }
+                }
                 assert!(!seen.contains(&reason), "{}: duplicated reason", v.path);
                 seen.push(reason);
             }
         }
+        assert!(
+            defects.is_empty(),
+            "{} unresolvable citation(s) in the verb inventory:\n  {}",
+            defects.len(),
+            defects.join("\n  ")
+        );
+    }
+
+    /// One excerpt of an offending source line, for a failure report a human can
+    /// act on without opening an editor. Deliberately quotes the TEXT rather
+    /// than a line number: a report that rots the moment the file shifts is the
+    /// exact failure mode these two tests exist to end.
+    fn excerpt(line: &str) -> String {
+        line.trim().chars().take(140).collect()
+    }
+
+    /// The reason test above walks only `Audience::Operator` strings. This walks
+    /// EVERY line of the module — the reasons again, and the prose around them,
+    /// where the stalest citations in the file lived: `EXTRA_INVOCABLE_FORMS`'s
+    /// doc comment named two `main.rs` line ranges that Task 3's clap insertion
+    /// moved, and no test could see them because a doc comment is not a value.
+    ///
+    /// ⚠ It applies the FULL verdict, not just the numeric one. The first cut of
+    /// this test only rejected a digit after the extension, which left the whole
+    /// doc-comment half of the file guarded against the weaker of the two
+    /// failure modes: a FABRICATED citation in a comment still passed clean —
+    /// and fabrication is what actually shipped through P6 (`nudge` cited a
+    /// `nudge_agent` that has never existed). Adversarial verification proved it
+    /// by renaming a doc comment's cited symbol to one that exists nowhere in
+    /// the tree and watching the suite stay green.
+    ///
+    /// Scoped to this file on purpose: a larger population of numeric
+    /// self-citations into `store.rs` and `herd.rs` predates P7 across
+    /// `doctor.rs`, `herd.rs` and `store.rs`, and re-anchoring them is a
+    /// separate cleanup slice plus a lint over the whole tree, not a Task 4
+    /// smuggle.
+    #[test]
+    fn every_citation_in_this_module_resolves() {
+        let mut defects: Vec<String> = Vec::new();
+        // Line by line: `citations` pairs backticks by position, so scanning the
+        // whole file at once would let one stray backtick invert the parity of
+        // everything after it. A line is the smallest blast radius available.
+        for line in include_str!("verbs.rs").lines() {
+            for (path, anchor) in citations(line) {
+                if let Some(why) = citation_defect(path, anchor) {
+                    defects.push(format!("{why}\n      in: {}", excerpt(line)));
+                }
+            }
+        }
+        assert!(
+            defects.is_empty(),
+            "{} unresolvable citation(s) in this module:\n  {}",
+            defects.len(),
+            defects.join("\n  ")
+        );
+    }
+
+    /// The sibling above only sees citations inside BACKTICKS, because that is
+    /// what `citations` parses. This one reads the raw text, so an un-backticked
+    /// `main.rs` line reference in an ordinary `//` comment — the form most of
+    /// this repo's rotted citations are actually written in — is still a build
+    /// failure. Neither test subsumes the other: this one catches what the
+    /// parser cannot see, the other catches what a digit scan cannot judge.
+    ///
+    /// The whitespace skip is not cosmetic. This slice's own house style writes
+    /// a space after the colon for heading anchors (`<file>: ## Heading`), so
+    /// `<file>: 1234` is now the NATURAL way for a future author to write the
+    /// thing this test forbids, and the first cut of the scan — which demanded
+    /// the digit immediately after the colon — let it through. Trimming is
+    /// bounded to the line so a citation-shaped fragment at a line end cannot
+    /// swallow the indentation of the next line.
+    #[test]
+    fn no_citation_in_this_module_names_a_line_number() {
+        let mut hits: Vec<String> = Vec::new();
+        for line in include_str!("verbs.rs").lines() {
+            for ext in CITED_SUFFIXES {
+                let needle = format!("{ext}:");
+                let mut from = 0usize;
+                // `needle` is ASCII and `find` returns a char boundary, so every
+                // index derived here is one too.
+                while let Some(offset) = line[from..].find(&needle) {
+                    let end = from + offset + needle.len();
+                    if line[end..]
+                        .trim_start()
+                        .starts_with(|c: char| c.is_ascii_digit())
+                    {
+                        hits.push(excerpt(line));
+                    }
+                    from = end;
+                }
+            }
+        }
+        assert!(
+            hits.is_empty(),
+            "{} line-number citation(s) in this module — anchor each to a symbol:\n  {}",
+            hits.len(),
+            hits.join("\n  ")
+        );
     }
 
     #[test]

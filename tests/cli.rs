@@ -337,6 +337,154 @@ fn leave_archives_and_rejoin_reclaims_id() {
         ));
 }
 
+/// `leave` means the agent is GONE, so the task it was holding must not be left
+/// `claimed` behind a live 15-minute lease. The store test
+/// (`store_p7_retire_tests`) pins the disposition; this pins the WIRING — that
+/// `cmd_leave` calls `retire_agent` and not `unregister_agent` (the
+/// restart-shaped archive `Herder::respawn` still uses). Nothing else in the
+/// suite would notice that one-word regression, and the old output line —
+/// "Unread work was preserved" — was exactly the lie it produced.
+#[test]
+fn leave_requeues_the_departing_agents_claimed_task() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "manager", "manager");
+    join(tmp.path(), "worker-1", "worker");
+    let task_id = create_task(tmp.path(), "manager", "worker-1", "build feature");
+    drover(tmp.path())
+        .args(["task", "claim", "worker-1", &task_id])
+        .assert()
+        .success();
+
+    drover(tmp.path())
+        .args(["leave", "worker-1"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!("{task_id} requeued")));
+
+    // Pinned (no target_role): back to queued with the lease dropped, still
+    // assigned to worker-1 so the same id picks it up on its next join.
+    drover(tmp.path())
+        .args(["task", "show", &task_id])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("status:    queued"))
+        .stdout(predicate::str::contains("worker-1"));
+}
+
+/// The off switch, end to end. Until P7 the word `down` was NOT free: an
+/// unrecognised subcommand is routed to clap's `external_subcommand`, so
+/// `drover down` printed "Joined as down (role: down)." and wrote an agent row.
+/// This pins the reclaimed meaning.
+///
+/// Deliberately host-independent. Agents joined from the CLI have `pane_id =
+/// NULL` (`main.rs:cmd_join` passes `None`) and nothing recorded a dashboard or
+/// spawn-time pane, so `herd.rs:teardown_panes` has zero candidates whether or
+/// not a herdr server happens to be running on the machine under test — the
+/// pane arm is covered by the unit tests with the recording fake. What is
+/// asserted here is the half `down` owns outright: every agent archived, every
+/// claimed task released, and the mission left intact.
+///
+/// ⚠ That extends to the **banner**, which is a claim about panes: it stays
+/// `herd stopped` here on a machine with no herdr server only because
+/// `herd.rs:StopReport::wholly_stopped` asks whether any KNOWN pane went
+/// unaccounted for, not whether a pane host answered. A predicate keyed on the
+/// host would make this assertion flip with the tester's environment — and
+/// would report a partial stop over a pane that never existed.
+#[test]
+fn down_archives_the_herd_and_releases_its_claimed_tasks() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "manager", "manager");
+    join(tmp.path(), "worker-1", "worker");
+    let task_id = create_task(tmp.path(), "manager", "worker-1", "build feature");
+    drover(tmp.path())
+        .args(["task", "claim", "worker-1", &task_id])
+        .assert()
+        .success();
+
+    drover(tmp.path())
+        .arg("down")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("herd stopped"))
+        .stdout(predicate::str::contains("worker-1 archived"))
+        .stdout(predicate::str::contains("manager archived"))
+        .stdout(predicate::str::contains(format!("{task_id} requeued")));
+
+    // No agent may be left `active`: the supervisor respawns dead-paned active
+    // agents, so a `down` that skipped the archival would be undone by the very
+    // next herder tick.
+    drover(tmp.path())
+        .args(["agents"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("worker-1").not());
+
+    // State preserved — this is the whole difference between `down` and
+    // `clean`. The task is still there, just released from its dead lease.
+    drover(tmp.path())
+        .args(["task", "show", &task_id])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("status:    queued"));
+
+    // Idempotent, and a genuine no-op rather than a tolerated failure. The
+    // second `down` sees an all-archived herd, and `unregister_agent`
+    // hard-errors on an already-archived id — a loop that retired those rows
+    // anyway would report "partially stopped" and a per-agent warning here,
+    // every time an operator typed the command twice.
+    drover(tmp.path())
+        .arg("down")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Nothing to stop"));
+}
+
+/// Exit 0 with nothing running. `down` will most often be typed exactly here —
+/// twice in a row, or after a crash — and `herd.rs:observer_host` returns `None`
+/// whenever the herdr server is down. That is "nothing to stop", not an error;
+/// an off switch that errors when the thing is already off is not trustworthy.
+#[test]
+fn down_on_a_workspace_that_never_started_exits_zero() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    drover(tmp.path())
+        .arg("down")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Nothing to stop"));
+}
+
+/// `down` resolves its workspace with `find_workspace()`, which walks UP, and
+/// not with `std::env::current_dir()` — the call `Command::Up` uses.
+///
+/// Measured with `current_dir()` substituted in: this exact case dies with
+/// *"failed to open database: …/crate/src/.drover/herd.db … unable to open
+/// database file"*, because sqlite will not create a file in a directory that
+/// does not exist. The quieter half of the same bug is the one that matters in
+/// the field — an agent's worktree DOES have a nested `.drover/` (join doctrine
+/// has every agent run `drover init`, see `main.rs:cmd_init`), so there
+/// `open_store` would succeed against a fresh empty database and `down` would
+/// report a herd of nobody while the real one kept running.
+#[test]
+fn down_finds_the_workspace_from_a_subdirectory() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "worker-1", "worker");
+    let sub = tmp.path().join("crate").join("src");
+    std::fs::create_dir_all(&sub).unwrap();
+
+    drover(&sub)
+        .arg("down")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("worker-1 archived"));
+
+    // And it did not leave a decoy workspace behind in the subdirectory.
+    assert!(!sub.join(".drover").exists());
+}
+
 #[test]
 fn traversal_and_junk_agent_ids_are_rejected() {
     let tmp = tempfile::tempdir().unwrap();
@@ -472,6 +620,24 @@ fn clean_wipes_state() {
         .assert()
         .success()
         .stdout(predicate::str::contains("No agents online"));
+}
+
+/// The live-herd refusal has its OWN escape hatch, kept distinct from `--force`
+/// (which means "also delete unmerged `drover/*` branches" — overloading it
+/// would have made the only escape a command that destroys the agents' work).
+/// This pins that the flag exists and still wipes; the refusal itself is
+/// unit-tested against a recording pane host in `herd.rs`, because a CLI test
+/// cannot fabricate a live pane without a real pane host.
+#[test]
+fn clean_orphan_panes_is_a_separate_flag_from_force() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "manager", "manager");
+    drover(tmp.path())
+        .args(["clean", "--orphan-panes"])
+        .assert()
+        .success();
+    assert!(!tmp.path().join(".drover/herd.db").exists());
 }
 
 #[test]
@@ -754,6 +920,67 @@ fn doctor_herd_does_not_print_the_brief_advisory() {
         .assert()
         .success()
         .stdout(predicate::str::contains("on-disk brief").not());
+}
+
+/// ⚠ `find_workspace()` walks UP, and `/private/tmp/.drover` exists on at least
+/// one developer machine. A "no workspace" test that merely runs somewhere
+/// temporary can silently find a real workspace and pass for the wrong reason,
+/// so the precondition is ASSERTED, not assumed.
+fn assert_no_workspace_above(dir: &Path) {
+    let mut probe = dir.to_path_buf();
+    loop {
+        assert!(
+            !probe.join(".drover").exists(),
+            "precondition failed: {} contains a .drover, so find_workspace() would find it",
+            probe.display()
+        );
+        if !probe.pop() {
+            break;
+        }
+    }
+}
+
+/// `doctor` on a fresh clone — the moment the diagnosis is most wanted — used to
+/// exit 1 with "Not a drover workspace" and print nothing at all. The machine
+/// half now runs anywhere; only the herd half needs a workspace.
+#[test]
+fn doctor_without_a_workspace_still_diagnoses_the_machine() {
+    let tmp = tempfile::tempdir().unwrap();
+    assert_no_workspace_above(tmp.path());
+    drover(tmp.path())
+        .arg("doctor")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("RUNTIME CAPABILITIES"))
+        .stdout(predicate::str::contains("drover init"));
+}
+
+/// `doctor --herd` is inherently workspace-scoped, so with no workspace it still
+/// errors — printing an empty herd report would be worse than refusing.
+#[test]
+fn doctor_herd_without_a_workspace_still_errors() {
+    let tmp = tempfile::tempdir().unwrap();
+    assert_no_workspace_above(tmp.path());
+    drover(tmp.path())
+        .args(["doctor", "--herd"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("drover init"));
+}
+
+/// The machine half must not CREATE the workspace it did not find. `open_store`
+/// mutates disk — a bare `drover doctor --herd` in a directory with an empty
+/// `.drover/` leaves a fresh 61440-byte herd.db behind — so a doctor that ran it
+/// speculatively would turn a diagnosis into a write.
+#[test]
+fn doctor_without_a_workspace_creates_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    assert_no_workspace_above(tmp.path());
+    drover(tmp.path()).arg("doctor").assert().success();
+    assert!(
+        !tmp.path().join(".drover").exists(),
+        "doctor is a diagnosis, not an init"
+    );
 }
 
 /// The advisory is INFALLIBLE: an unreadable brief (here, invalid UTF-8) warns
@@ -2937,7 +3164,7 @@ fn join_warns_but_succeeds_when_the_backlog_is_unreadable() {
         .stderr(predicate::str::contains("backlog.yml"));
 }
 
-/// P6 ships as v0.17.0 in **both** crates, and adds **no** dependency.
+/// P7 ships as v0.18.0 in **both** crates, and adds **no** dependency.
 ///
 /// Two crates, because `gui/src-tauri` is a separate workspace with its own
 /// lockfile that depends on drover by path (`gui/src-tauri/Cargo.toml:15`,
@@ -2956,8 +3183,8 @@ fn join_warns_but_succeeds_when_the_backlog_is_unreadable() {
 fn version_and_dependency_surface_pinned() {
     assert_eq!(
         env!("CARGO_PKG_VERSION"),
-        "0.17.0",
-        "P6 ships as v0.17.0 — bump [package] version in Cargo.toml"
+        "0.18.0",
+        "P7 ships as v0.18.0 — bump [package] version in Cargo.toml"
     );
 
     let gui_manifest = include_str!("../gui/src-tauri/Cargo.toml");
@@ -2967,7 +3194,7 @@ fn version_and_dependency_surface_pinned() {
         .expect("gui/src-tauri/Cargo.toml declares a [package] version");
     assert_eq!(
         gui_version.trim().trim_matches('"'),
-        "0.17.0",
+        "0.18.0",
         "drover-gui moves with drover (it depends on drover by path) — \
          bump [package] version in gui/src-tauri/Cargo.toml"
     );

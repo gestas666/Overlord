@@ -51,11 +51,15 @@ server. drover keeps that soul and fixes what squad leaves on the table:
 > **[QUICKSTART.md](QUICKSTART.md)**
 
 ```bash
-# 1. Build
-cargo build --release   # → target/release/drover, add it to PATH
+# 1. Build and install (agents shell bare `drover`, so it must be on PATH —
+#    `drover up` checks this before it spawns anything)
+cargo install --path .
 
 # 2. In your project directory: spawn the whole herd
 drover up --goal "add JWT auth with tests to this API"
+
+# 3. When you're done for the day: stop it. State is kept; `up` resumes.
+drover down
 ```
 
 That's it. `drover up`:
@@ -66,6 +70,18 @@ That's it. `drover up`:
 3. injects `/drover <role>` into each pane; agents self-register and read their role
 4. briefs the orchestrator with your goal
 5. run `herdr` to attach to the live herd
+
+Before any of that it runs a **preflight** — `drover` on PATH at the matching
+version, every runtime CLI the roster needs, a reachable pane host — and refuses
+in under a second rather than spending the 120 s join deadline per agent finding
+out. The closing banner counts the agents that actually **joined**, and `up`
+exits non-zero when none did.
+
+**`drover down`** is the off switch: it closes every pane the herd owns and
+leaves every byte of state intact, releasing any task still claimed. `drover up`
+picks the mission back up. `drover clean` is the *wipe*, and it now refuses to
+run over a live herd instead of silently orphaning it. Full lifecycle:
+**[docs/lifecycle.md](docs/lifecycle.md)**.
 
 The orchestrator decomposes the goal, assigns tasks, workers claim and build, the
 reviewer signs off, and the drover supervises everyone. When the goal completes,
@@ -79,6 +95,8 @@ drover herd          # headless supervision, if you prefer logs
 drover tail --follow # raw event stream
 drover stats         # velocity, leaderboard, delivery latency
 drover nudge worker-2 "status?"   # manual cattle prod
+drover doctor        # diagnose the machine (works before `drover init`, too)
+drover down          # stop the herd; state is kept
 ```
 
 ### The command palette (`:` in the dash)
@@ -271,7 +289,7 @@ drover backlog add "Compiler: dep extraction" --file plan.md --as orchestrator  
 
 That block is an illustrative sample, hand-maintained, and it is **not** the
 source of truth for who may run what — it names 8 of the 24 agent-facing paths.
-Since v0.17.0 the inventory in `src/verbs.rs` is: it classifies all 78 shipped
+Since v0.17.0 the inventory in `src/verbs.rs` is: it classifies all 79 shipped
 verb paths as namespace / operator-only / agent-facing, and `gate.sh` fails if an
 agent-facing verb is not named in the doctrine of every role meant to run it.
 Full reference: [`docs/doctrine.md`](docs/doctrine.md).

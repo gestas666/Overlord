@@ -163,6 +163,18 @@ pub struct Store {
     task_deps_table_exists: bool,
 }
 
+/// One task released by [`Store::retire_agent`], so the caller can tell the
+/// operator what moved instead of the old blanket "unread work was preserved".
+#[derive(Debug, Clone)]
+pub struct ReclaimedTask {
+    pub id: String,
+    /// `true` — the task was ROUTED (it carries a `target_role`) and went back
+    /// to the dispatch pool for any live worker of that role. `false` — it was
+    /// PINNED and is still assigned to the agent that just left, waiting for
+    /// that id to re-register on the next `drover up`.
+    pub pooled: bool,
+}
+
 /// BEGIN IMMEDIATE transaction guard: takes the write lock up front so
 /// `busy_timeout` applies. A DEFERRED read-then-write under WAL fails with
 /// SQLITE_BUSY_SNAPSHOT the moment another process commits in between — and
@@ -795,6 +807,25 @@ impl Store {
         Ok(())
     }
 
+    /// Archive an agent that is **coming back**: flip the row to `archived` and
+    /// nothing else. Both production callers re-register the SAME id moments
+    /// later, so neither wants the agent's in-flight task released —
+    /// `herd.rs:Herder::respawn` archives here before spawning the replacement
+    /// pane, and `herd.rs:up` clears a leftover active registration just before
+    /// respawning that agent.
+    ///
+    /// Departure is the other verb: [`Store::retire_agent`], which archives AND
+    /// reclaims. Keep the two separate; a `bool` parameter here would hide which
+    /// one a call site meant.
+    ///
+    /// Those two are the ONLY callers. The GUI has none: its Deck RECALL button
+    /// shells `drover leave` (`gui/src-tauri/src/main.rs`'s allow-list), so it
+    /// is a departure and goes through `retire_agent` like every other `leave`.
+    ///
+    /// ⚠ Two autocommit statements, deliberately: `retire_agent` calls this with
+    /// its own transaction already open, so they join it. Giving this fn a
+    /// transaction of its own would make every retirement fail at runtime with
+    /// "cannot start a transaction within a transaction".
     pub fn unregister_agent(&self, id: &str) -> Result<()> {
         let updated = self.conn.execute(
             "UPDATE agents SET status = 'archived', archived_at = ?2
@@ -814,6 +845,101 @@ impl Store {
                 self.agent_names()?.join(", ")
             ),
         }
+    }
+
+    /// Archive an agent that is **going away** (`main.rs:cmd_leave`, and the
+    /// mass form `drover down` that P7 builds on this same call), releasing the
+    /// `claimed` tasks it was holding in the SAME transaction as the archival.
+    /// Returns what it released so the caller can name it; an empty vec means
+    /// the agent held nothing in flight.
+    ///
+    /// Without this, archiving orphaned the task: it stayed `claimed` with a live
+    /// 15-minute lease, and P6's open-question exemption means an agent that
+    /// asked a question and then left holds it *permanently* — the lease-expiry
+    /// pass skips an owner with an open question, and a departed owner never
+    /// answers.
+    ///
+    /// **Disposition matches the lease-expiry pass in `herd.rs:Herder::tick`,
+    /// with one deliberate difference:**
+    /// - **Routed** (the task carries a `target_role`) → back to the pool for
+    ///   the next dispatch tick.
+    /// - **Pinned** (no `target_role`) → `queued`, lease cleared, **assignee
+    ///   kept**. That looks wrong in isolation — it is the "queued task pinned to
+    ///   an archived agent" the doctor orphan advisory reports — but `drover up`
+    ///   re-registers the same agent ids, so the task is picked up when its
+    ///   worker returns. Unassigning it instead would be strictly worse:
+    ///   `claim_task` requires `assigned_to == the claimer` and
+    ///   `dispatchable_tasks` requires `target_role IS NOT NULL`, so an
+    ///   unassigned pinned task is claimable by nobody and dispatchable by
+    ///   nobody. For the permanent case the advisory reports it and `drover task
+    ///   requeue --to <agent>` recovers it.
+    /// - **The `dispatch_attempts` poison counter is NOT bumped** (hence
+    ///   `pool_return_in_tx` rather than `return_to_pool`). A task parks forever
+    ///   at `max_dispatch_attempts`; an operator stopping and starting the herd
+    ///   five times is not a poison signal.
+    ///
+    /// **Scope is `claimed` only**, deliberately narrower than "every open task".
+    /// A `queued` task pinned to the departing agent is orphaned too, but it has
+    /// no lease and no defined routed-vs-pinned disposition — pooling it would
+    /// clear an assignee that nothing can restore and trade a visible orphan for
+    /// an invisible one. A `review` task has already left the agent's hands.
+    ///
+    /// **A failed reclaim aborts the whole retirement**, and that is the safe
+    /// choice rather than the strict one. A lost CAS is impossible here: the
+    /// `list_tasks` read that establishes `assigned_to = id AND status =
+    /// claimed` and the `require_task` re-read inside the inner fns both happen
+    /// under the SAME `BEGIN IMMEDIATE` write lock, so no other connection can
+    /// commit in between and `updated == 1` is guaranteed. (Do **not** import
+    /// `return_to_pool`'s reasoning here — its caller snapshots the owner
+    /// OUTSIDE the transaction via `expired_leases()`, which is why losing the
+    /// `assigned_to = ?owner` clause is a normal outcome *there*.) So the only
+    /// reachable failure is a genuine SQL error, and swallowing one would commit
+    /// the archival while leaving the task `claimed` behind a live lease —
+    /// silently recreating the exact orphan this fn exists to prevent, with
+    /// nothing in the returned report to show for it. `ImmediateTx::drop` rolls
+    /// the retirement back instead. Callers that stop a whole herd (`drover
+    /// down`) tolerate a failure PER AGENT, at their own level, where they can
+    /// say which agent failed.
+    pub fn retire_agent(&self, id: &str) -> Result<Vec<ReclaimedTask>> {
+        let now = now_ms();
+        let tx = ImmediateTx::begin(&self.conn)?;
+        // The archival IS `unregister_agent`, called rather than copied, so
+        // departure and restart can never drift in what "archived" means or in
+        // how they refuse. Its statements are autocommit and join this
+        // transaction; a refusal rolls the whole retirement back.
+        self.unregister_agent(id)?;
+        let mut released = Vec::new();
+        // Read the held tasks under the write lock — `expired_leases()` cannot
+        // serve here (its WHERE needs `lease_expires_at < now`, and a departing
+        // agent's lease is still live).
+        for task in self.list_tasks(Some(id), Some(TASK_CLAIMED))? {
+            let pooled = task.target_role.is_some();
+            if pooled {
+                self.pool_return_in_tx(&tx, &task.id, id, now)?;
+                // The pinned arm narrates itself (`task_requeue`); the pool
+                // return would otherwise be silent on the chronicle, which is
+                // where the operator looks after a `leave` or a `down`.
+                //
+                // ⚠ Its own kind, NOT `dispatch_reclaim`. That kind is WARN in
+                // `snapshot::event_severity` and carries the numeric
+                // `dispatch_attempts` count in `detail`, both of which fit a
+                // lease expiry and neither of which fits a deliberate stop —
+                // `drover down` over the default team would export four
+                // warnings for the most ordinary thing an operator does.
+                self.conn.execute(
+                    "INSERT INTO events (ts, kind, agent, task_id, detail) VALUES (?1, 'task_reclaim', NULL, ?2, ?3)",
+                    params![now, task.id, format!("{id} departed")],
+                )?;
+            } else {
+                self.requeue_task_in_tx(&tx, &task.id, None)?;
+            }
+            released.push(ReclaimedTask {
+                id: task.id,
+                pooled,
+            });
+        }
+        tx.commit()?;
+        Ok(released)
     }
 
     pub fn get_session_token(&self, id: &str) -> Result<Option<String>> {
@@ -2104,15 +2230,45 @@ impl Store {
     }
 
     pub fn requeue_task(&self, task_id: &str, new_assignee: Option<&str>) -> Result<()> {
-        if let Some(agent) = new_assignee {
-            self.require_active_agent(agent)?;
-        }
-        let now = now_ms();
         // Read the task UNDER the write lock: BEGIN IMMEDIATE serializes this
         // against a concurrent `task done`/`task pass`, so a requeue can never
         // stomp a task that just moved on (the herder's lease-expiry path
         // races exactly the workers it polices).
         let tx = ImmediateTx::begin(&self.conn)?;
+        self.requeue_task_in_tx(&tx, task_id, new_assignee)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The **whole** body of [`Store::requeue_task`] — guard included — with
+    /// only the transaction hoisted out to the caller. It exists because
+    /// `retire_agent` must requeue INSIDE its own archival transaction and
+    /// **nested `BEGIN IMMEDIATE` is a hard SQLite error** ("cannot start a
+    /// transaction within a transaction"), so the two cannot each open one.
+    /// Private and `ImmediateTx`-taking by necessity: `ImmediateTx` is a private
+    /// type, so a `pub fn` accepting one is E0446.
+    ///
+    /// ⚠ `require_active_agent` lives HERE, not in the wrapper. It is a plain
+    /// SELECT and therefore transaction-safe, and leaving it upstream would let
+    /// any future in-tx caller pin a task to an archived or nonexistent agent
+    /// with no refusal — a guard on one of two copies of a path, which is
+    /// DEP-F07 and this codebase's most-repeated defect. `retire_agent` passes
+    /// `None` and so never trips it; `drover down` is the next caller through
+    /// this seam.
+    ///
+    /// `requeue_task` keeps its own transaction wrapper — every existing caller
+    /// is unchanged, and `two_supervisor_lease_expiry_reclaims_exactly_once`
+    /// depends on that.
+    fn requeue_task_in_tx(
+        &self,
+        tx: &ImmediateTx<'_>,
+        task_id: &str,
+        new_assignee: Option<&str>,
+    ) -> Result<()> {
+        if let Some(agent) = new_assignee {
+            self.require_active_agent(agent)?;
+        }
+        let now = now_ms();
         let task = self.require_task(task_id)?;
         if task.status == TASK_DONE || task.status == TASK_CANCELLED {
             bail!("task {task_id} is already {} — cannot requeue", task.status);
@@ -2126,7 +2282,7 @@ impl Store {
         // `assigned_to IS NULL`) with reclaim firing only for a STALE assignee.
         // The `--to`-less form is the supervisor's lease-expiry path and stays
         // exactly as it was. Two literals rather than one composed string, to
-        // mirror `fail_task`'s routed/pinned split (store.rs:2049-2057).
+        // mirror the routed/pinned split in `store.rs:Store::fail_task`.
         let sql = if new_assignee.is_some() {
             "UPDATE tasks SET assigned_to = ?1, status = ?2, lease_expires_at = NULL,
                     result_summary = NULL, target_role = NULL, updated_at = ?3
@@ -2159,7 +2315,6 @@ impl Store {
             "INSERT INTO events (ts, kind, agent, task_id, detail) VALUES (?1, 'task_requeue', ?2, ?3, ?4)",
             params![now, assignee, task_id, task.title],
         )?;
-        tx.commit()?;
         Ok(())
     }
 
@@ -2174,8 +2329,8 @@ impl Store {
     /// lease-expired `claimed` task must be reset to `queued` here (not merely
     /// unassigned) or it would strand un-dispatchable.
     ///
-    /// Read the task UNDER the write lock (mirrors `requeue_task`, store.rs
-    /// 1660-1664): `BEGIN IMMEDIATE` serializes this against a concurrent
+    /// Read the task UNDER the write lock (mirrors `store.rs:Store::requeue_task`):
+    /// `BEGIN IMMEDIATE` serializes this against a concurrent
     /// `task done`/`task pass`, so a reclaim can never stomp a task that just
     /// moved on. The herder's lease-expiry caller reads via the *unlocked*
     /// `expired_leases()` SELECT — without this guard, a routed task whose
@@ -2199,9 +2354,50 @@ impl Store {
     /// reclaim (DISP-F07/N04, decision 8), and a re-dispatched task is never
     /// yanked back from its new owner.
     pub fn return_to_pool(&self, task_id: &str, expected_owner: &str) -> Result<()> {
+        // ONE `now` for the row and the event that narrates it, exactly as this
+        // fn read before the inner-fn split: two `now_ms()` calls would let the
+        // `dispatch_reclaim` be stamped after the move it describes.
         let now = now_ms();
         let attempts_key = format!("dispatch_attempts:{task_id}");
         let tx = ImmediateTx::begin(&self.conn)?;
+        self.pool_return_in_tx(&tx, task_id, expected_owner, now)?;
+        let next = self.dispatch_attempts(task_id)? + 1;
+        self.set_meta(&attempts_key, &next.to_string())?;
+        self.conn.execute(
+            "INSERT INTO events (ts, kind, agent, task_id, detail) VALUES (?1, 'dispatch_reclaim', NULL, ?2, ?3)",
+            params![now, task_id, next.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The pool-return CAS of [`Store::return_to_pool`] with the transaction
+    /// hoisted out to the caller — and WITHOUT the `dispatch_attempts` bump or
+    /// the `dispatch_reclaim` narration, which stay in `return_to_pool` because
+    /// they belong to the *dispatch* contract, not to the row move.
+    ///
+    /// That split is the point rather than an accident. `retire_agent` needs the
+    /// identical row move (a departing agent's routed task must land back in the
+    /// pool exactly as the lease-expiry pass would leave it) but must NOT bump
+    /// the poison counter: an operator who stops and restarts the herd five
+    /// times would otherwise park the task forever at `max_dispatch_attempts`.
+    /// A `bump: bool` parameter would hide that at both call sites.
+    ///
+    /// Private and `ImmediateTx`-taking for the same two reasons as
+    /// [`Store::requeue_task_in_tx`]: nested `BEGIN IMMEDIATE` is a hard SQLite
+    /// error, and a `pub fn` taking the private `ImmediateTx` is E0446.
+    ///
+    /// `now` is the caller's, not this fn's, so the row move and whatever event
+    /// narrates it share one timestamp — the property `return_to_pool` had
+    /// before the split, and the one `retire_agent` needs across every task it
+    /// releases in a single transaction.
+    fn pool_return_in_tx(
+        &self,
+        tx: &ImmediateTx<'_>,
+        task_id: &str,
+        expected_owner: &str,
+        now: i64,
+    ) -> Result<()> {
         let task = self.require_task(task_id)?;
         let updated = tx.execute(
             "UPDATE tasks SET assigned_to = NULL, status = ?1, lease_expires_at = NULL,
@@ -2217,15 +2413,7 @@ impl Store {
                 expected_owner
             ],
         )?;
-        ensure_updated(updated, task_id)?;
-        let next = self.dispatch_attempts(task_id)? + 1;
-        self.set_meta(&attempts_key, &next.to_string())?;
-        self.conn.execute(
-            "INSERT INTO events (ts, kind, agent, task_id, detail) VALUES (?1, 'dispatch_reclaim', NULL, ?2, ?3)",
-            params![now, task_id, next.to_string()],
-        )?;
-        tx.commit()?;
-        Ok(())
+        ensure_updated(updated, task_id)
     }
 
     /// The dedicated dispatch-cycle counter for poison protection (DISP-F07),
@@ -4313,6 +4501,18 @@ mod dispatch_reclaim_tests {
             1,
             "reclaim counter bumped by one"
         );
+        // The event narrates THIS row move, so it carries the row's own
+        // timestamp. ⚠ A weak guard, deliberately labelled as one: splitting the
+        // shared `now` into two `now_ms()` calls only diverges when a
+        // millisecond boundary falls between them, so this cannot be relied on
+        // to bite. It records the invariant; it does not prove it.
+        let reclaim = s
+            .recent_events(20)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.kind == "dispatch_reclaim" && e.task_id.as_deref() == Some(id.as_str()))
+            .expect("the pool-return is narrated");
+        assert_eq!(reclaim.ts, pooled.updated_at);
 
         // Every reclaim bumps by exactly one. Re-assign to w1 first (the CAS
         // reclaims an OWNED task — an already-pooled one no longer matches).
@@ -4740,5 +4940,331 @@ mod store_p5_requeue_tests {
             "and the existing assignee is preserved"
         );
         assert_eq!(t.status, TASK_QUEUED);
+    }
+}
+
+#[cfg(test)]
+mod store_p7_retire_tests {
+    use super::*;
+
+    /// Tmp store with an orchestrator to author tasks and two workers to depart.
+    fn retire_env() -> Store {
+        let dir = std::env::temp_dir().join(format!("drover-p7retire-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = Store::open(&dir.join("herd.db")).unwrap();
+        for (id, role) in [
+            ("orchestrator", "orchestrator"),
+            ("w1", "worker"),
+            ("w2", "worker"),
+        ] {
+            s.register_agent_unique(id, Some(role), None, None).unwrap();
+        }
+        s
+    }
+
+    /// The orphan `drover leave` used to create: archiving an agent left its
+    /// `claimed` task claimed, holding a live 15-minute lease no reclaim path
+    /// could act on — and after P6's open-question exemption, an agent that
+    /// asked and then left held it forever. A PINNED task (no `target_role`)
+    /// keeps its assignee: `up` re-registers the same agent ids, and clearing
+    /// `assigned_to` on a task with no `target_role` would leave it claimable by
+    /// nobody (`claim_task` requires `assigned_to == the claimer`) and
+    /// dispatchable by nobody (`dispatchable_tasks` requires a `target_role`).
+    #[test]
+    fn retiring_an_agent_requeues_its_claimed_task() {
+        let s = retire_env();
+        let id = s.create_task("orchestrator", "w1", "t", "b", 1).unwrap();
+        s.claim_task("w1", &id).unwrap();
+
+        let released = s.retire_agent("w1").unwrap();
+
+        let t = s.get_task(&id).unwrap().unwrap();
+        assert_eq!(t.status, TASK_QUEUED, "a departing agent releases its task");
+        assert_eq!(
+            t.lease_expires_at, None,
+            "and the lease dies with the agent that held it"
+        );
+        assert_eq!(
+            t.assigned_to.as_deref(),
+            Some("w1"),
+            "a PINNED task keeps its assignee — the same id comes back on the next `up`"
+        );
+        assert_eq!(s.agent_status("w1").unwrap().as_deref(), Some("archived"));
+        assert_eq!(released.len(), 1, "{released:?}");
+        assert_eq!(released[0].id, id);
+        assert!(!released[0].pooled, "pinned tasks are not pooled");
+    }
+
+    /// Departure matches the lease-expiry disposition: a ROUTED task (one with a
+    /// `target_role`) goes back to the pool for the next dispatch tick, exactly
+    /// as `Herder::reclaim_or_park` does it — but WITHOUT the poison bump, see
+    /// `retiring_an_agent_never_bumps_the_poison_counter`.
+    #[test]
+    fn retiring_an_agent_returns_a_routed_task_to_the_pool() {
+        let s = retire_env();
+        let id = s
+            .create_pooled_task_with_deps("orchestrator", "worker", "t", "b", 1, &[])
+            .unwrap();
+        assert!(s.dispatch_ready(&id, "w1").unwrap(), "guarded assign to w1");
+        s.claim_task("w1", &id).unwrap();
+
+        let released = s.retire_agent("w1").unwrap();
+
+        let t = s.get_task(&id).unwrap().unwrap();
+        assert_eq!(t.status, TASK_QUEUED);
+        assert_eq!(t.lease_expires_at, None);
+        assert_eq!(
+            t.assigned_to, None,
+            "a ROUTED task returns to the pool for a live worker"
+        );
+        assert_eq!(
+            t.target_role.as_deref(),
+            Some("worker"),
+            "and stays routed, or it would never be dispatched again"
+        );
+        assert_eq!(released.len(), 1, "{released:?}");
+        assert!(released[0].pooled);
+        // Silent on the chronicle is not good enough: the lease-expiry path
+        // narrates its pool-return, and the operator surface reads events. But
+        // it must NOT borrow `dispatch_reclaim` to do it — that kind is WARN
+        // (`snapshot::event_severity`) and carries a numeric attempts count in
+        // `detail`, so reusing it would fire a warning per routed task on every
+        // ordinary `drover down` and break the detail contract. See
+        // `snapshot::tests::a_departure_reclaim_is_info_not_a_warning`.
+        let events = s.recent_events(50).unwrap();
+        let narration: Vec<_> = events
+            .iter()
+            .filter(|e| e.task_id.as_deref() == Some(id.as_str()))
+            .collect();
+        assert!(
+            narration
+                .iter()
+                .any(|e| e.kind == "task_reclaim" && e.detail.as_deref() == Some("w1 departed")),
+            "the pool-return is narrated: {narration:?}"
+        );
+        assert!(
+            !narration.iter().any(|e| e.kind == "dispatch_reclaim"),
+            "a departure is not a dispatch failure: {narration:?}"
+        );
+    }
+
+    /// THE landmine (`return_to_pool` bumps `dispatch_attempts` unconditionally
+    /// and a task parks forever at `max_dispatch_attempts`). An operator
+    /// stopping and restarting the herd is not a poison signal, so departure
+    /// must reclaim WITHOUT touching the counter — otherwise five `down`/`up`
+    /// cycles park the mission's task with no way back.
+    #[test]
+    fn retiring_an_agent_never_bumps_the_poison_counter() {
+        let s = retire_env();
+        let id = s
+            .create_pooled_task_with_deps("orchestrator", "worker", "t", "b", 1, &[])
+            .unwrap();
+
+        // Six departures — one more than the hardcoded `max_dispatch_attempts`
+        // of 5 — each time re-dispatching and re-claiming as a fresh `up` would.
+        for _ in 0..6 {
+            assert!(s.dispatch_ready(&id, "w1").unwrap());
+            s.claim_task("w1", &id).unwrap();
+            s.retire_agent("w1").unwrap();
+            s.register_agent_unique("w1", Some("worker"), None, None)
+                .unwrap();
+        }
+
+        assert_eq!(
+            s.dispatch_attempts(&id).unwrap(),
+            0,
+            "departure is not a dispatch failure — the poison counter must not move"
+        );
+        assert_eq!(s.get_task(&id).unwrap().unwrap().status, TASK_QUEUED);
+    }
+
+    /// Scope is `claimed` ONLY. A `queued` task pinned to the departing agent is
+    /// orphaned too and it is tempting to pool it — but pooled dispatch requires
+    /// `target_role IS NOT NULL` (`dispatchable_tasks`), so clearing its assignee
+    /// would trade a visible orphan (the doctor advisory reports it, and `drover
+    /// task requeue --to <agent>` recovers it) for an invisible one.
+    #[test]
+    fn retiring_an_agent_leaves_a_task_it_never_claimed_alone() {
+        let s = retire_env();
+        let queued = s
+            .create_task("orchestrator", "w1", "unstarted", "b", 1)
+            .unwrap();
+        let in_review = s
+            .create_task("orchestrator", "w1", "submitted", "b", 1)
+            .unwrap();
+        s.claim_task("w1", &in_review).unwrap();
+        s.finish_task("w1", &in_review, "done").unwrap();
+
+        let released = s.retire_agent("w1").unwrap();
+
+        assert!(released.is_empty(), "{released:?}");
+        assert_eq!(
+            s.get_task(&queued).unwrap().unwrap().assigned_to.as_deref(),
+            Some("w1"),
+            "a queued pinned task is left for the operator, not made undispatchable"
+        );
+        assert_eq!(
+            s.get_task(&in_review).unwrap().unwrap().status,
+            TASK_REVIEW,
+            "a submitted task belongs to the reviewer now — departure must not yank it back"
+        );
+    }
+
+    /// The distinction Task 1 exists to draw. `Herder::respawn` archives via
+    /// `unregister_agent` as part of an archive-then-spawn cycle: the SAME agent
+    /// id is coming straight back, so its in-flight task must be left exactly
+    /// where it is. Requeuing there could hand a pooled task to a second agent
+    /// while the first is mid-restart.
+    #[test]
+    fn unregister_agent_leaves_the_claimed_task_alone() {
+        let s = retire_env();
+        let id = s.create_task("orchestrator", "w1", "t", "b", 1).unwrap();
+        s.claim_task("w1", &id).unwrap();
+
+        s.unregister_agent("w1").unwrap();
+
+        let t = s.get_task(&id).unwrap().unwrap();
+        assert_eq!(
+            t.status, TASK_CLAIMED,
+            "respawn's archive window must not release the task"
+        );
+        assert!(
+            t.lease_expires_at.is_some(),
+            "the lease survives the restart"
+        );
+    }
+
+    /// The regression that pins the two untouched `unregister_agent` callers —
+    /// `herd.rs:Herder::respawn` and `herd.rs:up`'s stale-registration clear.
+    /// (The spec and plan said THREE, counting the GUI's leave action; measured,
+    /// the GUI has no such call — it shells `drover leave`, so it is a
+    /// `retire_agent` caller and its RECALL button now reclaims too.) If a later
+    /// refactor "simplifies" `retire_agent` and
+    /// `unregister_agent` back together, every respawn would reclaim through
+    /// `return_to_pool` and walk the poison counter — five restarts of one flaky
+    /// agent parking its task forever. Nothing else in the suite would notice.
+    #[test]
+    fn repeated_respawns_never_walk_the_poison_counter() {
+        let s = retire_env();
+        let id = s
+            .create_pooled_task_with_deps("orchestrator", "worker", "t", "b", 1, &[])
+            .unwrap();
+        assert!(s.dispatch_ready(&id, "w1").unwrap());
+        s.claim_task("w1", &id).unwrap();
+
+        // Six archive-then-respawn cycles, one more than `max_dispatch_attempts`.
+        for _ in 0..6 {
+            s.unregister_agent("w1").unwrap();
+            s.register_agent_unique("w1", Some("worker"), None, None)
+                .unwrap();
+        }
+
+        assert_eq!(
+            s.dispatch_attempts(&id).unwrap(),
+            0,
+            "a respawn is not a dispatch attempt"
+        );
+        let t = s.get_task(&id).unwrap().unwrap();
+        assert_eq!(
+            t.status, TASK_CLAIMED,
+            "the restarted agent resumes its task"
+        );
+        assert_eq!(t.assigned_to.as_deref(), Some("w1"));
+    }
+
+    /// A per-task reclaim that fails must abort the WHOLE retirement.
+    ///
+    /// The failure it can actually see is a genuine SQL error, never a lost CAS:
+    /// both the `list_tasks` read that establishes `assigned_to = id AND status
+    /// = claimed` and the `require_task` re-read inside the inner fns happen
+    /// under the SAME `BEGIN IMMEDIATE` write lock, so nothing can commit in
+    /// between and `updated == 1` is guaranteed. (That is precisely what differs
+    /// from `Store::return_to_pool`, whose caller snapshots the owner OUTSIDE
+    /// the transaction via `expired_leases()` — there the `assigned_to = ?owner`
+    /// clause really is load-bearing and losing it is a normal outcome.)
+    ///
+    /// So swallowing the error would archive the agent while leaving its task
+    /// `claimed` behind a live 15-minute lease — silently recreating the exact
+    /// orphan `retire_agent` exists to prevent, with no event, no stderr line
+    /// and nothing in the returned report.
+    ///
+    /// The error is injected with a trigger because nothing reachable through
+    /// the public API can produce one — which is the whole point.
+    #[test]
+    fn a_failed_reclaim_aborts_the_whole_retirement() {
+        let s = retire_env();
+        let id = s.create_task("orchestrator", "w1", "t", "b", 1).unwrap();
+        s.claim_task("w1", &id).unwrap();
+        // Installed AFTER the task exists, so only the reclaim's UPDATE trips
+        // it. The archival writes to `agents`, which the trigger does not touch
+        // — the rollback below is therefore the transaction's, not the trigger's.
+        s.conn
+            .execute_batch(
+                "CREATE TRIGGER p7_block_task_writes BEFORE UPDATE ON tasks
+                 BEGIN SELECT RAISE(ABORT, 'injected write fault'); END",
+            )
+            .unwrap();
+
+        let err = format!("{:#}", s.retire_agent("w1").unwrap_err());
+        assert!(err.contains("injected write fault"), "{err}");
+
+        assert_eq!(
+            s.agent_status("w1").unwrap().as_deref(),
+            Some("active"),
+            "the archival rolls back with the reclaim — an archived agent still \
+             holding a live lease is the orphan this fn exists to prevent"
+        );
+        let t = s.get_task(&id).unwrap().unwrap();
+        assert_eq!(t.status, TASK_CLAIMED, "and the task is untouched");
+        assert!(t.lease_expires_at.is_some());
+    }
+
+    /// The inner fn must carry the WHOLE guard set, not just the SQL.
+    /// `require_active_agent` used to stay behind in the public `requeue_task`
+    /// wrapper, so `requeue_task_in_tx` would happily pin a task to an archived
+    /// — or nonexistent — agent. `retire_agent` always passes `None` and so
+    /// never noticed, but the parameter is an `Option<&str>` and the next caller
+    /// through this seam is `drover down`. A guard applied to one of two copies
+    /// of a path is DEP-F07, this codebase's most-repeated defect.
+    #[test]
+    fn requeue_in_tx_refuses_an_archived_assignee_like_the_public_wrapper() {
+        let s = retire_env();
+        let id = s.create_task("orchestrator", "w1", "t", "b", 1).unwrap();
+        s.unregister_agent("w2").unwrap();
+
+        let tx = ImmediateTx::begin(&s.conn).unwrap();
+        let err = format!(
+            "{:#}",
+            s.requeue_task_in_tx(&tx, &id, Some("w2")).unwrap_err()
+        );
+        drop(tx);
+        assert!(err.contains("w2 is archived"), "{err}");
+        assert_eq!(
+            s.get_task(&id).unwrap().unwrap().assigned_to.as_deref(),
+            Some("w1"),
+            "and a refused requeue leaves the task exactly where it was"
+        );
+    }
+
+    /// `retire_agent` reports the same refusals `unregister_agent` does — the
+    /// operator-facing wording behind `drover leave` must not regress. And
+    /// because the whole retirement is one transaction, a refusal writes
+    /// NOTHING: `ImmediateTx::drop` rolls back.
+    #[test]
+    fn retire_agent_refuses_an_already_archived_agent_and_writes_nothing() {
+        let s = retire_env();
+        let id = s.create_task("orchestrator", "w1", "t", "b", 1).unwrap();
+        s.claim_task("w1", &id).unwrap();
+        s.retire_agent("w1").unwrap();
+        let after_first = s.get_task(&id).unwrap().unwrap();
+
+        let err = format!("{:#}", s.retire_agent("w1").unwrap_err());
+        assert!(err.contains("already archived"), "{err}");
+        let err = format!("{:#}", s.retire_agent("ghost").unwrap_err());
+        assert!(err.contains("does not exist"), "{err}");
+
+        let after_refusal = s.get_task(&id).unwrap().unwrap();
+        assert_eq!(after_refusal.updated_at, after_first.updated_at);
+        assert_eq!(after_refusal.status, after_first.status);
     }
 }

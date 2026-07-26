@@ -1,6 +1,6 @@
 [package]
 name = "drover"
-version = "0.17.0"
+version = "0.18.0"
 edition = "2021"
 license = "MIT"
 description = "drover — high-speed multi-agent orchestrator: herd a team of AI CLI agents through herdr or tmux over a SQLite bus, with a live mission-control dashboard"

@@ -1,5 +1,103 @@
 # Changelog
 
+## [0.18.0] — 2026-07-26 — P7 lifecycle: start it safely, stop it at all
+
+- **There is now an off switch.** `drover up` spawns four unattended AI agents
+  running with `--dangerously-skip-permissions` on your money, and across 37
+  named subcommands there was no way to stop them. The only pane-closing code
+  lived inside `up --fresh`, so the only way to stop a herd was to start another
+  one — and QUICKSTART's "start over completely" row pointed at `drover clean`,
+  which deletes the database and leaves every pane alive against nothing.
+  **`drover down`** closes every pane the herd owns, archives every agent, and
+  leaves every byte of state intact; `drover up` resumes the mission. It is
+  idempotent, exits 0 when there is nothing to stop, and reports what it actually
+  closed rather than asserting success — an unreachable pane host means nothing
+  was closed *and nothing was checked*, and it says so instead of claiming
+  victory.
+- **Departure no longer orphans the task it was holding.** Archiving an agent
+  left its `claimed` task claimed, holding a live 15-minute lease that no reclaim
+  path could act on — and after v0.17.0's open-question exemption, an agent that
+  asked a question and then left held it **forever**. `down` is the mass version
+  of `leave`, so shipping it unchanged would have created that strand once per
+  agent, in one command. A departing agent now releases what it held: routed
+  tasks return to the dispatch pool, pinned tasks return to `queued` with their
+  assignee kept, because `drover up` re-registers the same agent ids and an
+  unassigned task with no `target_role` is claimable by nobody. **The poison
+  counter is deliberately not bumped** — an operator stopping and starting the
+  herd five times is not a poison signal.
+- **`up` fails in half a second instead of eight minutes.** With no `drover`
+  installed, every agent started fine and then burned its full 120-second join
+  deadline — about eight minutes for the default four-agent team — because the
+  runtime CLI itself launches perfectly well and only the injected
+  `/drover <role> <id>` command, which shells bare `drover`, cannot resolve.
+  A preflight now verifies a matching `drover`, every distinct runtime CLI the
+  roster needs, and a reachable pane host **before the first spawn and before
+  `--fresh` tears anything down**, so a refused launch never destroys the herd it
+  declined to replace. The `drover` check applies only when at least one agent
+  runs a CLI drover knows, which exempts scripted runtimes — drover's own
+  simulation harness among them — with no flag and no special case.
+  `--skip-preflight` ships as a documented last resort; nothing in-tree needs it.
+- **The banner counted the agents you asked for, not the ones that came.** It
+  printed `team.agents.len()` unconditionally and always exited 0, so a herd
+  where every single agent failed to register reported itself live. It now counts
+  the agents that actually joined and exits non-zero when **none** did. A partial
+  herd stays exit 0 with an explicit `N of M` line: late joiners are a real
+  supported state, and breaking scripted callers over one would be worse.
+- **`drover clean` no longer silently orphans a running herd.** It deletes the
+  database and closes nothing, so over a live herd it left every agent running
+  against a file that no longer existed. It now refuses and points at
+  `drover down`. The opt-out is its own flag, `--orphan-panes` — `--force`
+  already means "also delete unmerged `drover/*` branches", and overloading it
+  would have made the only escape a command that destroys the agents' work. The
+  probe degrades rather than failing: an unopenable database or an unreachable
+  pane host means there is nothing live to protect, so `clean` still rescues the
+  broken workspace it exists for. It also sees panes whose agent never joined,
+  which is precisely the herd a wipe would orphan.
+- **`drover doctor` runs on a fresh clone.** It opened with `find_workspace()?`
+  and exited 1 before printing anything, so at the one moment its runtime and
+  pane-host diagnosis was most wanted — before `drover init` had ever been run —
+  it refused. The machine half now runs anywhere and the herd half prints one
+  line pointing at `drover init`. `doctor --herd` is inherently workspace-scoped
+  and still errors without one.
+- **A citation naming a function that does not exist used to pass the gate.**
+  `operator_reasons_are_substantive_cited_and_distinct` checked that each reason
+  *contained* `.rs:` and never opened the file. It now resolves every citation
+  and rejects numeric ones outright, so the stale-line-number defect that
+  recurred in four separate slices is an invariant `gate.sh` enforces. All
+  citations are re-anchored to symbols; two were already wrong on master.
+- **`LICENSE` (MIT)** — matching what `Cargo.toml` and `README.md` have both
+  claimed for sixteen releases — and **`.github/workflows/gate.yml`**, which runs
+  the gate stages on CI. Inert until the repo has a remote, and free until then.
+
+### Behaviour changes worth knowing
+
+- **`drover down` used to join your herd.** It was not an error: clap's
+  `external_subcommand` routed it to `cmd_join`, which printed *"Joined as down
+  (role: down)"*, wrote an agent row and exited 0. The verb now does what its
+  name says.
+- **The GUI Deck's RECALL button now requeues the recalled agent's claimed
+  task.** It shells `drover leave`, so it inherited the departure reclaim. This
+  is correct — a recall is a departure, not a restart — but it is a real change
+  to a shipped control already marked irreversible.
+- **The GUI's DEPLOY button can now fail immediately** rather than appearing to
+  succeed and producing a dead herd, because it shells `drover up`. To keep that
+  honest rather than merely stricter, the preflight resolves binaries through
+  `PATH`, then `~/.local/bin`, then `~/.cargo/bin` — the same tiers the GUI's own
+  `resolve_bin` uses, because a Finder-launched app inherits a minimal `PATH`
+  that excludes both. A PATH-only check would have refused every `cargo
+  install`ed drover.
+- **New chronicle and OTLP event kind, `task_reclaim`** (INFO, `RELEASED`),
+  emitted once per routed task released by a departure. Deliberately *not*
+  `dispatch_reclaim`, which is WARN and whose detail is a numeric attempts count
+  — reusing it would have exported a warning per agent on every ordinary
+  `drover down`.
+- **`up` now records which pane host it resolved.** Nothing did before, so after
+  `drover up --host tmux` a later teardown would have resolved herdr from config,
+  closed nothing, and reported success. Herds started by an older binary fall
+  back to config.
+- **Both `drover leave`'s output and its `--help` text** stop implying everything
+  was preserved, and name what moved.
+
 ## [0.17.0] — 2026-07-26 — P6 doctrine coverage
 
 - **Your workers can now ask you a question, and queue work without stealing

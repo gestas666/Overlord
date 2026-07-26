@@ -236,21 +236,22 @@ pub const BRIEF_DISPATCH_LINE: &str = "Under auto/gated dispatch, POOL the ready
 /// `verbs::doctrine_corpus` and can never satisfy an unconditional obligation.
 ///
 /// It must NOT name `drover goal set`: that handler hardcodes provenance,
-/// `store.set_goal("human", &text)` (`src/main.rs:1792`), so an orchestrator
+/// `store.set_goal("human", &text)` (`main.rs:cmd_goal`), so an orchestrator
 /// obeying the old wording recorded the goal AS THE HUMAN. Goal authorship
 /// stays with the operator; the orchestrator uses the verb it already owns for
 /// operator-only decisions (`BRIEF_ASK_LINE`) and waits for the answer.
 ///
 /// ⚠ It must also ask the human to **set** the goal, not merely to state it.
 /// The whole-branch review caught a liveness regression in the first version of
-/// this line: `cmd_reply` (`src/main.rs:2890-2947`) only stamps `answered_at`
+/// this line: `cmd_reply` (`main.rs:cmd_reply`) only stamps `answered_at`
 /// and delivers a message — it never writes `meta["goal"]`. So "ask, then do not
 /// set it yourself" left the goal recorded by NOBODY, and `drover goal done`
 /// hard-fails without one. The old wording at least ended with a goal (under
 /// forged provenance). Asking for the human's *action* keeps provenance honest
 /// AND terminates. The re-read instruction closes the loop, since the operator
 /// already sees `drover goal set` prompted on the dash header
-/// (`src/tui/mod.rs:466`) and in `drover goal`'s own output (`src/main.rs:1776`).
+/// (`tui/mod.rs:draw_header`) and in `drover goal`'s own output
+/// (`main.rs:cmd_goal`).
 pub const BRIEF_NO_GOAL_LINE: &str = "No goal set yet — ask the human to SET one (recording it is their step, not yours): `drover ask \"<what should the herd build? — include a recommended default>\" --as <your agent id> [--default \"<value>\"]`, then WAIT on `drover receive <you> --wait`. A chat reply does NOT record a goal: once they answer, re-read `drover goal`, and if it is still empty ask again rather than starting work.";
 
 /// Compose the mode-aware brief and send it to the orchestrator if one is
@@ -1503,6 +1504,38 @@ pub fn observer_host(workspace: &Path) -> Option<Box<dyn PaneHost>> {
     choose_host(Some(&config.host), &session, false).ok()
 }
 
+/// The pane host name a teardown must target: what [`up`] actually resolved
+/// ([`META_PANE_HOST`]), falling back to `config.host`.
+///
+/// **The recorded value wins, and that is the entire point of recording it.**
+/// `config.host` cannot see `up --host tmux` — which is exactly why
+/// [`observer_host`] must not serve a teardown: a `drover down` over a tmux herd
+/// that resolved **herdr** would close nothing and report success. The fallback
+/// is for a herd started by a pre-P7 binary, which recorded nothing.
+///
+/// Split out from [`teardown_host`] because it is the only decision in that
+/// path: `choose_host` needs a live pane host to say anything at all, so the
+/// resolution could not otherwise be tested.
+pub fn recorded_pane_host(workspace: &Path, store: &Store) -> String {
+    store
+        .get_meta(META_PANE_HOST)
+        .ok()
+        .flatten()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| crate::config::load(workspace).host)
+}
+
+/// The host handle a teardown uses: [`recorded_pane_host`], resolved.
+///
+/// `None` on the same terms as [`observer_host`]: `boot = false`, because
+/// booting a detached `herdr server` and blocking up to 10 s on it in order to
+/// tear one down is absurd, and because an unreachable host means the panes are
+/// already beyond reach — "nothing to stop", not an error.
+pub fn teardown_host(workspace: &Path, store: &Store) -> Option<Box<dyn PaneHost>> {
+    let session = crate::session_name(workspace);
+    choose_host(Some(&recorded_pane_host(workspace, store)), &session, false).ok()
+}
+
 /// Nudge an agent right now: inbox message + pane injection when possible.
 pub fn nudge_now(
     store: &Store,
@@ -1643,10 +1676,740 @@ pub struct UpOptions {
     pub attach: bool,
     /// Skip git worktree isolation for writing agents (spawn in the shared tree).
     pub no_isolation: bool,
+    /// Spawn without verifying the environment first. A documented last resort:
+    /// nothing in-tree needs it, because [`preflight`]'s PATH check is
+    /// conditional on a known runtime (spec §3.2).
+    pub skip_preflight: bool,
 }
 
-/// Meta key remembering the dashboard's pane, so --fresh can clear it.
+/// Meta key remembering the dashboard's pane, so a teardown can clear it.
 const META_DASH_PANE: &str = "dash_pane";
+
+/// Meta key holding every pane [`up`] spawned this run, banked at spawn time.
+///
+/// `up` records an agent's pane in the DB with `store.set_agent_pane`, and that
+/// call sits inside its `if joined` branch — so an agent that spawned and never
+/// joined has **no agent row and no `pane_id` at all** (it never registered),
+/// and its pane id survives only inside a `join_pending` event's detail string.
+/// A teardown reading `list_agents` plus [`META_DASH_PANE`] would therefore miss
+/// exactly the herd an off switch exists to stop: panes open, nothing joined.
+/// Banking the id before the join wait closes that hole.
+///
+/// [`teardown_panes`] rewrites it to the panes that were still alive after their
+/// close, so `up --fresh` and `drover down` start the next run with a record of
+/// exactly what they failed to stop — usually empty, and never a pane that is
+/// gone.
+const META_SPAWNED_PANES: &str = "spawned_panes";
+
+/// Meta key recording the pane host [`up`] actually resolved.
+///
+/// Nothing recorded it before P7, and [`observer_host`] reads `config.host` —
+/// so it cannot see `up --host tmux`. Without this key a later `drover down`
+/// over a tmux herd would resolve **herdr**, close nothing, and report success.
+/// `up` writes what `choose_host` actually handed back (never the requested
+/// preference, which can drift from it); readers fall back to `config.host` when
+/// the key is absent, which is how a herd started by an older binary looks.
+pub const META_PANE_HOST: &str = "pane_host";
+
+/// Pane ids banked in [`META_SPAWNED_PANES`], newline-separated. Tolerates a
+/// missing/blank key — an absent record means "no pane was banked", never an
+/// error worth failing a teardown over.
+fn spawned_panes(store: &Store) -> Vec<String> {
+    store
+        .get_meta(META_SPAWNED_PANES)
+        .ok()
+        .flatten()
+        .map(|raw| {
+            raw.lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Bank one pane id in [`META_SPAWNED_PANES`]. Best-effort on purpose: failing
+/// `up` because a bookkeeping write did not land would trade a stoppable herd
+/// for no herd at all.
+fn record_spawned_pane(store: &Store, pane: &str) {
+    let mut panes = spawned_panes(store);
+    if panes.iter().any(|p| p == pane) {
+        return;
+    }
+    panes.push(pane.to_string());
+    let _ = store.set_meta(META_SPAWNED_PANES, &panes.join("\n"));
+}
+
+/// What one [`teardown_panes`] pass actually did, so the caller can report the
+/// truth instead of asserting success.
+#[derive(Debug, Default)]
+pub struct TeardownReport {
+    /// Agent panes closed: registered `pane_id`s plus any pane banked at spawn
+    /// time, de-duplicated. Excludes the dashboard. Empty on the tmux arm,
+    /// which kills the session rather than enumerating panes — read
+    /// `session_killed` there.
+    pub agent_panes: Vec<String>,
+    /// The dashboard pane, when one was recorded and closed.
+    pub dash_pane: Option<String>,
+    /// Panes that STILL reported alive after the close attempt. `close` is
+    /// best-effort on both hosts, so a non-empty list means the herd is not
+    /// stopped and the caller must say so.
+    pub survivors: Vec<String>,
+    /// Panes drover knows of that could not be touched **at all**, because no
+    /// pane host was reachable.
+    ///
+    /// Deliberately not folded into `survivors`: those had `close` called on
+    /// them and refused, these were never even checked, so their state is
+    /// *unknown* rather than *bad*. Both bar the caller from claiming the herd
+    /// stopped — an unchecked pane is not a stopped pane — but only this one
+    /// tells the operator the fix is to make the pane host reachable and run
+    /// `drover down` again.
+    pub unreachable: Vec<String>,
+    /// The tmux session was killed outright, taking every pane with it.
+    pub session_killed: bool,
+}
+
+/// Close every pane this herd owns, leaving every byte of state intact.
+///
+/// The ONE teardown path: `up --fresh` calls it, and so does `drover down`.
+/// Keeping it single is not stylistic — DEP-F07 (a guard applied to one of two
+/// copies of a path) is this codebase's most-repeated defect, recurring across
+/// P4b-2 and P4f, and a second copy of this logic would be the third
+/// recurrence by construction.
+///
+/// `host: None` means the herdr server is unreachable: nothing can be closed —
+/// or even checked, which is the half that matters — so every pane drover knows
+/// of comes back in `unreachable`, and the recorded ids are deliberately LEFT IN
+/// PLACE so a later reachable teardown can still find them.
+///
+/// ⚠ **It must never call [`choose_host`].** `choose_host(.., boot = true)`
+/// spawns a detached `herdr server` and blocks up to 10 s — booting a pane host
+/// in order to tear one down. Callers resolve the host themselves ([`up`] from
+/// its own `choose_host`, observers from [`observer_host`]) and hand it in.
+///
+/// `session` is needed because `TmuxHost::kill_session` and `session_exists` are
+/// **inherent methods on `TmuxHost`, not on the `PaneHost` trait**, so the tmux
+/// arm cannot go through `host` at all and builds its own handle. The host's own
+/// `name()` selects the arm — never a caller-supplied string, which can drift
+/// from what was actually constructed.
+pub fn teardown_panes(
+    store: &Store,
+    host: Option<&dyn PaneHost>,
+    session: &str,
+) -> Result<TeardownReport> {
+    let mut report = TeardownReport::default();
+
+    // Candidate panes, in discovery order and de-duplicated. `list_agents(true)`
+    // — include_archived — is load-bearing: `unregister_agent` flips the row to
+    // `archived` but leaves `pane_id` set, so an archived registration can still
+    // own a live pane, and any herd that has seen a `drover leave` has one.
+    let mut candidates: Vec<String> = Vec::new();
+    let candidate = |pane: String, out: &mut Vec<String>| {
+        if !out.contains(&pane) {
+            out.push(pane);
+        }
+    };
+    for agent in store.list_agents(true)? {
+        if let Some(pane) = agent.pane_id {
+            candidate(pane, &mut candidates);
+        }
+    }
+    for pane in spawned_panes(store) {
+        candidate(pane, &mut candidates);
+    }
+    let dash = store.get_meta(META_DASH_PANE)?;
+
+    // No host = the herdr server is unreachable (or tmux is not installed).
+    // The candidate scan above still ran, and that is the point: the caller has
+    // to know WHICH panes went unchecked, because a herd with recorded panes and
+    // no way to look at them is a herd that may well still be running. The ids
+    // are left in place so a later reachable teardown can still find them.
+    let Some(host) = host else {
+        report.unreachable = candidates;
+        if let Some(pane) = dash {
+            candidate(pane, &mut report.unreachable);
+        }
+        return Ok(report);
+    };
+
+    // Panes we asked the host to take down, for the liveness re-read below.
+    let mut attempted: Vec<String> = Vec::new();
+    if host.name() == "tmux" {
+        let tmux = crate::host::TmuxHost::new(session);
+        // The existence check is NOT decoration: `kill_session` shells through
+        // `run_ok`, which bails on a non-zero exit, so killing a session that is
+        // not there is a hard error. It is what lets `drover down` exit 0 over a
+        // herd that is not running.
+        if tmux.session_exists() {
+            tmux.kill_session()?;
+            report.session_killed = true;
+            // The kill takes every pane in the session with it, so each
+            // candidate counts as a close attempt for the re-read.
+            attempted.extend(candidates.iter().cloned());
+            attempted.extend(dash.clone());
+        }
+    } else {
+        for pane in &candidates {
+            if host.is_alive(pane).unwrap_or(false) {
+                let _ = host.close(pane);
+                report.agent_panes.push(pane.clone());
+                attempted.push(pane.clone());
+            }
+        }
+        if let Some(pane) = dash.clone() {
+            if host.is_alive(&pane).unwrap_or(false) {
+                let _ = host.close(&pane);
+                attempted.push(pane.clone());
+                report.dash_pane = Some(pane);
+            }
+        }
+    }
+
+    // `close` is best-effort on both hosts — `up --fresh` has always swallowed
+    // its result — so "we called close" is not "the pane is gone". Re-read
+    // liveness and let the caller report what survived rather than claiming the
+    // herd stopped when it did not.
+    for pane in &attempted {
+        if host.is_alive(pane).unwrap_or(false) {
+            report.survivors.push(pane.clone());
+        }
+    }
+
+    // Both keys are drover's record of WHERE THE PANES ARE, so they are rewritten
+    // to what is still alive rather than cleared: a pane that outlived its close
+    // is still out there, and forgetting its id strands it for good. That is not
+    // hypothetical for either key — a pane that spawned and never joined has no
+    // agent row and no `pane_id`, so META_SPAWNED_PANES is its ONLY record, and
+    // the dashboard's id lives only in META_DASH_PANE (where `up` also reads it
+    // to decide whether to spawn a second dashboard).
+    //
+    // ⚠ Small deliberate behaviour change: before P7 only the herdr arm cleared
+    // META_DASH_PANE and the tmux arm left a stale id behind. Harmless there
+    // (`up` re-probes liveness before reusing it) but wrong for a shared
+    // teardown, so both arms maintain it now.
+    let dash_survived = dash
+        .as_deref()
+        .is_some_and(|pane| report.survivors.iter().any(|s| s == pane));
+    if !dash_survived {
+        let _ = store.delete_meta(META_DASH_PANE);
+    }
+    let still_out_there: Vec<&str> = report
+        .survivors
+        .iter()
+        .map(String::as_str)
+        .filter(|pane| Some(*pane) != dash.as_deref())
+        .collect();
+    if still_out_there.is_empty() {
+        let _ = store.delete_meta(META_SPAWNED_PANES);
+    } else {
+        let _ = store.set_meta(META_SPAWNED_PANES, &still_out_there.join("\n"));
+    }
+    Ok(report)
+}
+
+/// What one [`retire_herd`] pass did, so `drover down` can report the truth
+/// instead of asserting success.
+#[derive(Debug, Default)]
+pub struct RetireReport {
+    /// Agents archived by this pass, in scan order.
+    pub archived: Vec<String>,
+    /// Tasks released, each paired with the agent that had been holding it.
+    pub released: Vec<(String, crate::store::ReclaimedTask)>,
+    /// Agents whose retirement failed, with the reason. Never fatal — see the
+    /// per-agent tolerance paragraph below.
+    pub failed: Vec<(String, String)>,
+}
+
+/// Retire every agent in the herd: the mass form of `drover leave`, and the
+/// second half of `drover down` after [`teardown_panes`] has closed the panes.
+///
+/// Archiving is not bookkeeping politeness. An agent left `active` behind a
+/// closed pane is exactly the shape [`Herder::tick`]'s escalation ladder
+/// respawns, so a `down` that only closed panes would be undone by the next
+/// supervision pass — the operator would stop the herd and watch it come back.
+///
+/// Each agent goes through `store.rs:Store::retire_agent`, never
+/// `unregister_agent`: a `down` is a departure, so the task the agent held is
+/// released in the same transaction as its archival. Closing four panes over
+/// four `unregister_agent` calls would create P8's orphan strand four times in
+/// one command.
+///
+/// **Scanned with `list_agents(true)`** — the same include-archived scan the
+/// teardown needs, because an archived row can still own a live pane. Rows that
+/// are already archived are SKIPPED rather than retired: `unregister_agent`
+/// hard-errors on them, and every herd that has seen a `drover leave` (and
+/// every second `drover down`) has one, so retiring them would make the off
+/// switch fail partway through on its most ordinary invocation.
+///
+/// **The supervisor is out of scope.** `SUPERVISOR_ID` is drover's own identity
+/// rather than a spawned agent: it owns no pane, `ensure_supervisor_registered`
+/// reactivates it on the next `up`, and `store.rs:Store::insert_question`
+/// requires it active — archiving it would make `drover ask` fail between a
+/// `down` and the next `up`, blaming an agent the operator never started.
+///
+/// **A failure is tolerated PER AGENT.** `retire_agent` is deliberately
+/// all-or-nothing *within* one agent (its transaction rolls back, so an
+/// archival is never committed without its reclaim), and its doc comment hands
+/// the whole-herd caller the opposite duty explicitly: keep going, and say who
+/// failed. Propagating here would stop the off switch at the first bad agent
+/// and leave the rest of the herd running with no report of why.
+pub fn retire_herd(store: &Store) -> Result<RetireReport> {
+    let mut report = RetireReport::default();
+    for agent in store.list_agents(true)? {
+        if agent.id == SUPERVISOR_ID || agent.status != "active" {
+            continue;
+        }
+        let id = agent.id;
+        match store.retire_agent(&id) {
+            Ok(released) => {
+                for task in released {
+                    report.released.push((id.clone(), task));
+                }
+                report.archived.push(id);
+            }
+            // The status check above already skips the common "already gone"
+            // case; what reaches here is a real write failure, or another
+            // process archiving this id between the scan and the retire.
+            Err(e) => report.failed.push((id, format!("{e:#}"))),
+        }
+    }
+    Ok(report)
+}
+
+/// Everything one [`stop_herd`] pass did, plus the two verdicts its caller
+/// prints. The verdicts live here rather than in `main.rs:cmd_down` because
+/// deciding whether an off switch may claim success is the only judgement in the
+/// verb, and a judgement made inside a `fn main` helper cannot be tested.
+#[derive(Debug)]
+pub struct StopReport {
+    pub panes: TeardownReport,
+    pub retired: RetireReport,
+}
+
+impl StopReport {
+    /// Nothing was found to stop: no pane closed, none left unaccounted for, and
+    /// no agent to archive. The ordinary second `drover down`, and the reason
+    /// the verb exits 0 there instead of erroring.
+    pub fn nothing_to_stop(&self) -> bool {
+        !self.panes.session_killed
+            && self.panes.agent_panes.is_empty()
+            && self.panes.dash_pane.is_none()
+            && self.panes.unreachable.is_empty()
+            && self.retired.archived.is_empty()
+            && self.retired.failed.is_empty()
+    }
+
+    /// The herd is **provably** stopped: every pane drover knows of is gone, and
+    /// every agent was archived.
+    ///
+    /// The predicate is *"is any known pane unaccounted for"*, not *"did a pane
+    /// host answer"*. The distinction is load-bearing in both directions:
+    ///
+    /// - An unreachable host over a herd with recorded panes is NOT a stop —
+    ///   nothing was closed and nothing was even checked, so claiming otherwise
+    ///   is the one lie an off switch must never tell.
+    /// - A herd drover holds no pane id for has nothing unaccounted for, so it
+    ///   IS wholly stopped whether or not a host answered. Hedging there would
+    ///   make an ordinary `drover down` over a CLI-joined herd report a partial
+    ///   stop for a pane that never existed.
+    ///
+    /// What drover cannot see it cannot claim either way; spec §4 states that
+    /// limit (a pane whose id was lost to a failed respawn is beyond `down`).
+    pub fn wholly_stopped(&self) -> bool {
+        self.panes.survivors.is_empty()
+            && self.panes.unreachable.is_empty()
+            && self.retired.failed.is_empty()
+    }
+}
+
+/// Agent panes that are still running, as `(agent_id, pane_id)` — what
+/// `drover clean` must not silently orphan when it deletes the database.
+///
+/// **Degrades, never refuses.** `clean` is the documented recovery for a broken
+/// workspace, so `host: None` — an unreachable pane host, or a store the caller
+/// could not even open — yields an empty list and `clean` proceeds. Refusing on
+/// an unanswerable probe would break `clean` on exactly the case it exists to
+/// rescue.
+///
+/// The predicate is `pane_id.is_some() && is_alive(pane)`, not mere agent
+/// existence: `cmd_join` records `None` for a CLI-joined agent, which has no
+/// pane to orphan. `include_archived` is load-bearing for the opposite reason —
+/// archiving a row does not close its pane, and a `down` that could not reach
+/// the host leaves exactly that state behind.
+pub fn live_agent_panes(store: &Store, host: Option<&dyn PaneHost>) -> Vec<LivePane> {
+    let Some(host) = host else {
+        return Vec::new();
+    };
+    let mut live: Vec<LivePane> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Ok(agents) = store.list_agents(true) {
+        for agent in agents {
+            let Some(pane) = agent.pane_id else { continue };
+            if !seen.insert(pane.clone()) {
+                continue;
+            }
+            if host.is_alive(&pane).unwrap_or(false) {
+                live.push(LivePane {
+                    agent: Some(agent.id),
+                    pane,
+                });
+            }
+        }
+    }
+    // ⚠ The same catch that made `down` an off switch at all: `up` records an
+    // agent's `pane_id` only inside its `if joined` branch, so an agent that
+    // spawned and never joined has NO row and no pane id — and that is exactly
+    // the herd you most need protecting from a wipe. META_SPAWNED_PANES is its
+    // only record. (It holds agent panes only; the dashboard lives in
+    // META_DASH_PANE, and an open dashboard is not a reason to refuse a clean.)
+    for pane in spawned_panes(store) {
+        if !seen.insert(pane.clone()) {
+            continue;
+        }
+        if host.is_alive(&pane).unwrap_or(false) {
+            live.push(LivePane { agent: None, pane });
+        }
+    }
+    live
+}
+
+/// One agent pane still running, as [`live_agent_panes`] found it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LivePane {
+    /// The agent that owns it, or `None` for a pane banked at spawn time whose
+    /// agent never joined — it has no row to name.
+    pub agent: Option<String>,
+    pub pane: String,
+}
+
+impl LivePane {
+    /// How the pane reads in a refusal: `w1 (pane %3)`, or
+    /// `pane %5 (spawned, never joined)` when there is no agent to name.
+    pub fn describe(&self) -> String {
+        match &self.agent {
+            Some(id) => format!("{id} (pane {})", self.pane),
+            None => format!("pane {} (spawned, never joined)", self.pane),
+        }
+    }
+}
+
+/// Stop the herd: close its panes, then retire its agents. **The whole of
+/// `drover down`**, and the only thing `main.rs:cmd_down` does besides resolving
+/// a workspace and printing.
+///
+/// It exists so the verb's behaviour is reachable from a test. `cmd_down` cannot
+/// be: it resolves its own store and pane host, so a test of it would need a
+/// real workspace and a real herdr server. A composition test that re-enacted
+/// these two calls instead would be a second copy of the sequence — the DEP-F07
+/// shape ([`teardown_panes`]'s doc comment names it) — and measurably not a test
+/// of `down`: with the teardown call deleted from `cmd_down`, the whole suite
+/// stayed green.
+///
+/// **Panes first, agent rows second.** Closing the pane of an already-archived
+/// agent is harmless; archiving an agent whose pane is still running is not,
+/// because an archived row is invisible to [`Herder::tick`]'s escalation ladder
+/// and nothing would ever look at that pane again.
+pub fn stop_herd(store: &Store, host: Option<&dyn PaneHost>, session: &str) -> Result<StopReport> {
+    let panes = teardown_panes(store, host, session)?;
+    let retired = retire_herd(store)?;
+    Ok(StopReport { panes, retired })
+}
+
+/// The runtime command each agent will actually be spawned with, resolved the
+/// same way [`up`]'s spawn loop resolves it: per-agent override, then the class
+/// loadout, then the team default. One entry per agent, in roster order.
+///
+/// ⚠ Deliberately does **not** call [`crate::loadout::Loadout::arm`]. `arm` has
+/// side effects — it writes `.drover/mcp/*.json` and emits warnings `up` prints
+/// — and a preflight must not mutate the workspace before it has decided whether
+/// to launch at all. `arm` provably never touches `command`, only `args`, so
+/// `base.command` is the same string the spawn loop will use.
+///
+/// `up`'s error tolerance is replicated exactly (`loadout::load(…)
+/// .unwrap_or_else(|_| Loadout::new(…))`): a corrupt loadout degrades to defaults
+/// and the agent still spawns, so a stricter preflight would refuse launches that
+/// work today.
+fn resolved_runtimes(workspace: &Path, team: &crate::teams::TeamConfig) -> Vec<String> {
+    team.agents
+        .iter()
+        .map(|agent| {
+            let loadout = crate::loadout::load(workspace, &agent.role)
+                .unwrap_or_else(|_| crate::loadout::Loadout::new(&agent.role));
+            agent
+                .runtime
+                .clone()
+                .or_else(|| loadout.runtime.clone())
+                .unwrap_or_else(|| team.runtime.clone())
+                .command
+        })
+        .collect()
+}
+
+/// Install directories to search after `PATH`, mirroring the GUI's own
+/// `resolve_bin` tiers.
+///
+/// ⚠ Load-bearing, not a nicety. **The GUI's DEPLOY button shells `drover up`**,
+/// and a Finder-launched `.app` inherits a minimal `PATH`
+/// (`/usr/bin:/bin:/usr/sbin:/sbin`) that excludes both of these — `resolve_bin`
+/// in `gui/src-tauri` says so in its own doc comment, which is why it searches
+/// `~/.local/bin` to find the binary at all. A PATH-only preflight would
+/// therefore hard-bail on every machine whose `drover` lives in `~/.cargo/bin`
+/// or `~/.local/bin` — i.e. every `cargo install` — while the agents themselves
+/// would have found it perfectly well, because a herdr pane inherits the
+/// *server's* environment, not the launcher's.
+///
+/// So the question asked is **"is a matching CLI installed on this machine"**,
+/// not "is it on the PATH of whatever launched me". Spec §4 already states the
+/// residual limit: presence here never proves presence in the pane.
+fn fallback_bin_dirs() -> Vec<PathBuf> {
+    let Some(home) = std::env::var_os("HOME") else {
+        return Vec::new();
+    };
+    let home = PathBuf::from(home);
+    vec![
+        home.join(".local").join("bin"),
+        home.join(".cargo").join("bin"),
+    ]
+}
+
+/// Where `command` resolves, or `None` if nowhere. `extra_dirs` is searched
+/// after `PATH` (see [`fallback_bin_dirs`]); it is a parameter so the tiers are
+/// testable without mutating the process environment.
+///
+/// A **relative** path returns `None` and callers must not treat that as
+/// missing: it resolves against the agent's own cwd — a writing role's is its
+/// git worktree, not this process's directory — so any answer computed here
+/// would be about a different directory.
+fn resolve_binary_in(command: &str, extra_dirs: &[PathBuf]) -> Option<PathBuf> {
+    let direct = Path::new(command);
+    if direct.is_absolute() {
+        return direct.is_file().then(|| direct.to_path_buf());
+    }
+    if command.contains(std::path::MAIN_SEPARATOR) {
+        return None;
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(command);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    extra_dirs
+        .iter()
+        .map(|dir| dir.join(command))
+        .find(|candidate| candidate.is_file())
+}
+
+fn resolve_binary(command: &str) -> Option<PathBuf> {
+    resolve_binary_in(command, &fallback_bin_dirs())
+}
+
+/// Is this runtime command reachable? A relative path is reported available
+/// **without being checked** — see [`resolve_binary_in`]. Refusing a launch on
+/// an answer computed against the wrong directory would be worse than the gap.
+fn binary_available(command: &str) -> bool {
+    if !Path::new(command).is_absolute() && command.contains(std::path::MAIN_SEPARATOR) {
+        return true;
+    }
+    resolve_binary(command).is_some()
+}
+
+/// The version of the installed `drover` — field 2 of `drover 0.18.0`.
+///
+/// Runs the binary [`resolve_binary`] actually found, not a bare `drover`: the
+/// two differ in exactly the case [`fallback_bin_dirs`] exists for, and spawning
+/// by name there would report "did not answer" for a binary that is fine.
+///
+/// `None` means it did not answer: the spawn failed (ENOENT between the scan and
+/// the spawn), it exited non-zero, or the output does not parse. Assuming output
+/// would let a broken binary pass the check.
+fn path_drover_version() -> Option<String> {
+    let bin = resolve_binary("drover")?;
+    let out = std::process::Command::new(bin)
+        .arg("--version")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    text.split_whitespace().nth(1).map(str::to_string)
+}
+
+/// Preconditions [`up`] must satisfy **before it spawns or tears down anything**.
+///
+/// Extracted as a free function with injected lookups because `up` itself is
+/// untestable in-process — it resolves a real pane host, spawns real agent CLIs
+/// and sleeps in `wait_ready`, and `herd/backlog.rs` says so. The logic lives
+/// here; `up` keeps only the wiring.
+///
+/// Returns the one-line report to print on success. A failure is a hard error
+/// naming the precise fix: proceeding past a failed precondition costs the 120 s
+/// join deadline per agent — about eight minutes for the default four-agent team
+/// — and cannot succeed.
+///
+/// ## Check (1) is CONDITIONAL — spec §3.2, amended twice
+///
+/// `drover`-on-PATH is required *because* every agent is driven by the injected
+/// `/drover <role> <id>` slash command, whose body shells bare `drover`. That is
+/// true only of agents running a real AI CLI, so the check applies **only when at
+/// least one resolved runtime command is in [`crate::loadout::KNOWN_RUNTIMES`]**.
+/// A scripted runtime reaches drover another way — which is exactly how
+/// `sim/simup.sh` works (its command is `env`, and it injects `DROVER_BIN`), so
+/// the sim is exempt **by construction**, with no flag and no harness edit. The
+/// earlier `--skip-preflight`-only design was aimed at the wrong condition: it
+/// would also have broken `sim/live.sh`'s fake tier, and it would have failed on
+/// every developer machine during the slice that introduced it, because the crate
+/// bumps to a version no installed `drover` has yet.
+///
+/// ## What it does NOT prove — spec §4
+///
+/// Presence, not health, and not the **pane's** environment: `spawn_agent` passes
+/// no `--env`, so a herdr pane inherits the herdr *server's* environment, not this
+/// shell's. A `drover` here does not guarantee one there. It catches the common
+/// case, which is the whole claim.
+pub fn preflight(
+    runtimes: &[String],
+    running_version: &str,
+    installed: &dyn Fn(&str) -> bool,
+    drover_on_path_version: &dyn Fn() -> Option<String>,
+) -> Result<String> {
+    let mut distinct: Vec<&str> = runtimes.iter().map(String::as_str).collect();
+    distinct.sort_unstable();
+    distinct.dedup();
+    if distinct.is_empty() {
+        // An empty roster spawns nothing, so there is nothing to verify. It is
+        // still a failure — `up_verdict` says so at the banner, where the
+        // operator can be told which roster was empty.
+        return Ok("empty roster — nothing to verify".to_string());
+    }
+
+    let mut notes: Vec<String> = Vec::new();
+
+    // (1) `drover` on PATH, and the same one — conditional, see above.
+    if distinct
+        .iter()
+        .any(|c| crate::loadout::KNOWN_RUNTIMES.contains(c))
+    {
+        if !installed("drover") {
+            anyhow::bail!(
+                "`drover` is not on PATH, but every line of join doctrine shells it bare — \
+                 the agents would spawn and never reach the herd.\n      \
+                 Install it:      cargo install --path .\n      \
+                 Or spawn anyway: drover up --skip-preflight"
+            );
+        }
+        match drover_on_path_version() {
+            None => anyhow::bail!(
+                "`drover` is on PATH but `drover --version` did not run — \
+                 the agents would shell a binary that does not answer.\n      \
+                 Reinstall:       cargo install --path . --force\n      \
+                 Or spawn anyway: drover up --skip-preflight"
+            ),
+            Some(v) if v != running_version => anyhow::bail!(
+                "`drover` on PATH is v{v}, but this herd is v{running_version} — \
+                 the agents would run a different drover than the one launching them.\n      \
+                 Reinstall:       cargo install --path . --force\n      \
+                 Or spawn anyway: drover up --skip-preflight"
+            ),
+            Some(v) => notes.push(format!("drover v{v} on PATH")),
+        }
+    }
+
+    // (2) every distinct runtime CLI the loaded team needs.
+    let missing: Vec<&str> = distinct.iter().copied().filter(|c| !installed(c)).collect();
+    if !missing.is_empty() {
+        anyhow::bail!(
+            "runtime CLI not installed: {} — those panes would open on nothing.\n      \
+             Install it, or point the team at a CLI you have (`drover setup` lists the ones \
+             drover knows).\n      \
+             Or spawn anyway: drover up --skip-preflight",
+            missing.join(", ")
+        );
+    }
+    notes.push(format!("{} installed", distinct.join(", ")));
+
+    Ok(notes.join(" · "))
+}
+
+/// What [`up`] should say, and whether it should succeed.
+///
+/// Extracted so the decision is reachable from a test — `up` itself is not
+/// (testability contract). Before this, the closing banner printed
+/// `team.agents.len()`: the number of agents *requested*, never the number that
+/// joined, followed unconditionally by `Ok(())`. A herd where every agent failed
+/// to register reported itself live and exited 0.
+pub struct UpVerdict {
+    /// Bold headline: what happened.
+    pub headline: String,
+    /// The count line — how many of how many, and how long it took.
+    pub detail: String,
+    /// `Some(remedy)` exactly when `up` must exit non-zero.
+    pub failure: Option<String>,
+}
+
+/// Decide the banner and the exit disposition.
+///
+/// **Non-zero iff ZERO agents joined.** The asymmetry is deliberate (spec §3.3):
+/// a partial herd is a real, supported state — `up` logs `join_pending` for
+/// exactly that reason, and a late `drover join` reactivates the agent against
+/// the pane already banked — so it stays exit 0 with an explicit `N of M` line
+/// rather than breaking scripted callers that spawn a working herd. A zero-join
+/// herd is never anything but a failure.
+pub fn up_verdict(requested: usize, joined: usize, elapsed_secs: f64) -> UpVerdict {
+    let plural = |n: usize| if n == 1 { "agent" } else { "agents" };
+    if requested == 0 {
+        return UpVerdict {
+            headline: "🚫 nothing to spawn".to_string(),
+            detail: format!("empty roster in {elapsed_secs:.1}s"),
+            failure: Some(
+                "the team roster is empty, so no agent was spawned — check --team and \
+                 .drover/teams/."
+                    .to_string(),
+            ),
+        };
+    }
+    if joined == 0 {
+        return UpVerdict {
+            headline: "🚫 no agent joined".to_string(),
+            detail: format!("0 of {requested} in {elapsed_secs:.1}s"),
+            failure: Some(format!(
+                "no agent joined the herd — {requested} {} spawned, none registered. \
+                 Read their panes for the reason, then `drover down` before trying again.",
+                plural(requested)
+            )),
+        };
+    }
+    let detail = if joined == requested {
+        format!("{joined} {} in {elapsed_secs:.1}s", plural(joined))
+    } else {
+        format!(
+            "{joined} of {requested} {} joined in {elapsed_secs:.1}s",
+            plural(requested)
+        )
+    };
+    UpVerdict {
+        headline: "🐑 herd is live".to_string(),
+        detail,
+        failure: None,
+    }
+}
+
+/// How many of the roster are registered **active** right now.
+///
+/// Read at banner time rather than summing the spawn loop's per-agent flags: an
+/// agent that registers after its own 120 s deadline — while a later agent was
+/// still spawning, or while the orchestrator was being briefed — has joined by
+/// the time the banner claims the herd is live, and the banner is the claim.
+fn joined_count(store: &Store, team: &crate::teams::TeamConfig) -> usize {
+    team.agents
+        .iter()
+        .filter(|a| matches!(store.get_agent(&a.id), Ok(Some(rec)) if rec.status == "active"))
+        .count()
+}
 
 pub fn up(workspace: &Path, opts: UpOptions) -> Result<()> {
     let t0 = Instant::now();
@@ -1716,17 +2479,41 @@ pub fn up(workspace: &Path, opts: UpOptions) -> Result<()> {
         s,
     );
 
-    // 3. Pane host — herdr by default (booting its server if needed).
+    // 3. Preflight — verify the environment before anything is spawned OR torn
+    //    down. Its position is load-bearing in both directions: after the team
+    //    load, because the checks are derived from the roster; and before
+    //    `choose_host`/`--fresh`, so a refused launch never boots a herdr server
+    //    or destroys the herd it just declined to replace.
+    if !opts.skip_preflight {
+        let s = Instant::now();
+        let report = preflight(
+            &resolved_runtimes(workspace, &team),
+            env!("CARGO_PKG_VERSION"),
+            &binary_available,
+            &path_drover_version,
+        )?;
+        stage(&format!("preflight — {report}"), s);
+    }
+
+    // 4. Pane host — herdr by default (booting its server if needed). This IS
+    //    the third precondition: `choose_host` bails when no host is reachable,
+    //    and its message already names the fix.
     let s = Instant::now();
     let session = crate::session_name(workspace);
     let host_pref = opts.host.clone().unwrap_or_else(|| config.host.clone());
-    if opts.fresh {
-        let tmux = crate::host::TmuxHost::new(&session);
-        if host_pref == "tmux" && tmux.session_exists() {
-            tmux.kill_session()?;
-        }
-    }
     let host = choose_host(Some(&host_pref), &session, true)?;
+    // Record the host that was RESOLVED, not the preference — `drover down`
+    // reads this to reach the right panes (see META_PANE_HOST).
+    store.set_meta(META_PANE_HOST, host.name())?;
+    // --fresh closes the previous herd through the ONE shared teardown.
+    // ⚠ Ordering: this must sit after `choose_host` (the helper needs a resolved
+    // host, and must never boot one itself) and BEFORE the tmux "session already
+    // exists" bail below — that bail is exactly what --fresh exists to get past,
+    // so a teardown placed after it would break `up --fresh --host tmux` on the
+    // runs --fresh serves.
+    if opts.fresh {
+        teardown_panes(&store, Some(host.as_ref()), &session)?;
+    }
     if host.name() == "tmux" {
         let tmux = crate::host::TmuxHost::new(&session);
         if tmux.session_exists() {
@@ -1734,46 +2521,29 @@ pub fn up(workspace: &Path, opts: UpOptions) -> Result<()> {
                 "tmux session '{session}' already exists. Attach with `tmux attach -t {session}`, or relaunch with `drover up --fresh`."
             );
         }
-    } else {
-        // herdr: with --fresh, close every pane from the previous herd
-        // (registered agents + dashboard); without it, refuse to double-spawn
-        // over a herd that is still alive.
-        if opts.fresh {
-            for agent in store.list_agents(true)? {
-                if let Some(pane) = agent.pane_id.as_deref() {
-                    if host.is_alive(pane).unwrap_or(false) {
-                        let _ = host.close(pane);
-                    }
-                }
-            }
-            if let Ok(Some(pane)) = store.get_meta(META_DASH_PANE) {
-                if host.is_alive(&pane).unwrap_or(false) {
-                    let _ = host.close(&pane);
-                }
-                let _ = store.delete_meta(META_DASH_PANE);
-            }
-        } else {
-            for agent in &team.agents {
-                if let Ok(Some(existing)) = store.get_agent(&agent.id) {
-                    let alive = existing.status == "active"
-                        && existing
-                            .pane_id
-                            .as_deref()
-                            .map(|p| host.is_alive(p).unwrap_or(false))
-                            .unwrap_or(false);
-                    if alive {
-                        anyhow::bail!(
-                            "{} is already running in herdr. Attach with `herdr`, or relaunch with `drover up --fresh`.",
-                            agent.id
-                        );
-                    }
+    } else if !opts.fresh {
+        // herdr, without --fresh: refuse to double-spawn over a herd that is
+        // still alive. This is `up`'s own guard, NOT teardown — it stays here.
+        for agent in &team.agents {
+            if let Ok(Some(existing)) = store.get_agent(&agent.id) {
+                let alive = existing.status == "active"
+                    && existing
+                        .pane_id
+                        .as_deref()
+                        .map(|p| host.is_alive(p).unwrap_or(false))
+                        .unwrap_or(false);
+                if alive {
+                    anyhow::bail!(
+                        "{} is already running in herdr. Attach with `herdr`, or relaunch with `drover up --fresh`.",
+                        agent.id
+                    );
                 }
             }
         }
     }
     stage(&format!("pane host: {}", host.name()), s);
 
-    // 4. Dashboard pane first, so the human sees the herd wake up.
+    // 5. Dashboard pane first, so the human sees the herd wake up.
     let drover_bin = std::env::current_exe()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| "drover".to_string());
@@ -1798,7 +2568,7 @@ pub fn up(workspace: &Path, opts: UpOptions) -> Result<()> {
         }
     }
 
-    // 5. Spawn agents (armed with their class loadout), inject joins, wait.
+    // 6. Spawn agents (armed with their class loadout), inject joins, wait.
     let is_repo = crate::gitspace::is_git_repo(workspace);
     let isolate = !opts.no_isolation && config.git.isolation != "off" && is_repo;
     let mut isolation_off_logged = false;
@@ -1868,6 +2638,10 @@ pub fn up(workspace: &Path, opts: UpOptions) -> Result<()> {
         let pane = host
             .spawn_agent(&spec)
             .with_context(|| format!("failed to spawn pane for {}", agent.id))?;
+        // Bank the pane id NOW, before the join wait: `set_agent_pane` below
+        // only runs `if joined`, so an agent that never joins would otherwise be
+        // invisible to every teardown (META_SPAWNED_PANES).
+        record_spawned_pane(&store, &pane);
         wait_ready(host.as_ref(), &pane, 90_000);
         host.inject(&pane, &format!("/drover {} {}", agent.role, agent.id))?;
 
@@ -1924,7 +2698,7 @@ pub fn up(workspace: &Path, opts: UpOptions) -> Result<()> {
         }
     }
 
-    // 6. Brief the orchestrator.
+    // 7. Brief the orchestrator.
     {
         let s = Instant::now();
         if brief_orchestrator(
@@ -1939,16 +2713,24 @@ pub fn up(workspace: &Path, opts: UpOptions) -> Result<()> {
         }
     }
 
-    println!();
-    println!(
-        "\x1b[1m  🐑 herd is live\x1b[0m — {} agents in {:.1}s",
+    let verdict = up_verdict(
         team.agents.len(),
-        t0.elapsed().as_secs_f64()
+        joined_count(&store, &team),
+        t0.elapsed().as_secs_f64(),
     );
-    println!("     watch:  drover dash");
-    println!("     attach: {}", host.attach_hint());
+    println!();
+    println!("\x1b[1m  {}\x1b[0m — {}", verdict.headline, verdict.detail);
+    if verdict.failure.is_none() {
+        println!("     watch:  drover dash");
+        println!("     attach: {}", host.attach_hint());
+    }
     println!();
 
+    if let Some(remedy) = verdict.failure {
+        // Deliberately BEFORE the attach: attaching into a herd nobody joined
+        // would hide the exit code behind a full-screen tmux session.
+        anyhow::bail!("{remedy}");
+    }
     if opts.attach && host.name() == "tmux" {
         let tmux = crate::host::TmuxHost::new(&session);
         tmux.attach()?;
@@ -2359,7 +3141,7 @@ line one\nline two"
     }
 
     /// Spec §6.4. The no-goal line must not instruct `drover goal set`, whose
-    /// handler hardcodes `store.set_goal("human", …)` (`src/main.rs:1792`) — an
+    /// handler hardcodes `store.set_goal("human", …)` (`main.rs:cmd_goal`) — an
     /// obedient orchestrator would record the goal AS THE HUMAN. It routes to
     /// `drover ask` instead.
     ///
@@ -3677,6 +4459,1059 @@ line one\nline two"
                 .as_deref(),
             Some("coder-1"),
             "an already-approved gate does not re-gate after a reclaim"
+        );
+    }
+
+    // --- P7 Task 2: the shared pane teardown ---------------------------------
+
+    /// A `PaneHost` that RECORDS every `close` and answers `is_alive` **per
+    /// pane id**.
+    ///
+    /// Neither existing fake in this module can serve teardown tests:
+    /// `FixedTailHost` and `InjectRecordingHost` both hardcode
+    /// `is_alive -> Ok(true)` for *any* id and no-op their `close` without
+    /// recording it, so neither can express the two assertions this section
+    /// exists to make — *this* pane was closed, and a pane that is not alive is
+    /// left alone. They are deliberately untouched: the tests that rely on them
+    /// (loop-breaker, open-question exemption) assert nothing about panes, and
+    /// giving them real liveness would change what those tests exercise.
+    ///
+    /// `name` is settable because [`teardown_panes`] branches on `host.name()`
+    /// to pick the tmux arm.
+    struct PaneRecordingHost {
+        name: &'static str,
+        /// Pane ids currently reporting alive; anything absent is dead.
+        alive: std::sync::Mutex<std::collections::HashSet<String>>,
+        /// Every `close(pane_id)`, in call order.
+        closed: std::sync::Mutex<Vec<String>>,
+        /// Panes whose `close` returns `Ok` and yet leaves the pane alive — the
+        /// "the host said fine and the pane is still there" case the teardown's
+        /// survivor re-check exists to catch.
+        stubborn: std::collections::HashSet<String>,
+    }
+
+    impl PaneRecordingHost {
+        fn new(name: &'static str, alive: &[&str]) -> Self {
+            Self {
+                name,
+                alive: std::sync::Mutex::new(alive.iter().map(|p| p.to_string()).collect()),
+                closed: std::sync::Mutex::new(Vec::new()),
+                stubborn: std::collections::HashSet::new(),
+            }
+        }
+
+        fn stubborn(mut self, panes: &[&str]) -> Self {
+            self.stubborn = panes.iter().map(|p| p.to_string()).collect();
+            self
+        }
+
+        fn closed(&self) -> Vec<String> {
+            self.closed.lock().unwrap().clone()
+        }
+    }
+
+    impl PaneHost for PaneRecordingHost {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        fn spawn_agent(&self, _spec: &crate::host::SpawnSpec) -> Result<String> {
+            unimplemented!("teardown never spawns")
+        }
+        fn inject(&self, _pane_id: &str, _text: &str) -> Result<()> {
+            unimplemented!("teardown never injects")
+        }
+        fn is_alive(&self, pane_id: &str) -> Result<bool> {
+            Ok(self.alive.lock().unwrap().contains(pane_id))
+        }
+        fn close(&self, pane_id: &str) -> Result<()> {
+            self.closed.lock().unwrap().push(pane_id.to_string());
+            if !self.stubborn.contains(pane_id) {
+                self.alive.lock().unwrap().remove(pane_id);
+            }
+            Ok(())
+        }
+        fn read_tail(&self, _pane_id: &str, _lines: u32) -> Result<String> {
+            Ok(String::new())
+        }
+        fn is_ready(&self, _pane_id: &str) -> Result<bool> {
+            Ok(true)
+        }
+        fn attach_hint(&self) -> String {
+            String::new()
+        }
+    }
+
+    // --- P7 Task 8: what `clean` must not silently orphan --------------------
+
+    #[test]
+    fn live_agent_panes_names_only_panes_that_are_actually_alive() {
+        let store = tmp_store();
+        let host = PaneRecordingHost::new("tmux", &["pane-live"]);
+        for (id, pane) in [
+            ("running", Some("pane-live")),
+            ("crashed", Some("pane-gone")),
+            ("cli-joined", None),
+        ] {
+            store
+                .register_agent_unique(id, Some("worker"), None, None)
+                .unwrap();
+            if let Some(pane) = pane {
+                store.set_agent_pane(id, pane).unwrap();
+            }
+        }
+        let live = live_agent_panes(&store, Some(&host));
+        assert_eq!(
+            live.iter().map(LivePane::describe).collect::<Vec<_>>(),
+            vec!["running (pane pane-live)"],
+            "a dead pane is nothing to protect, and an agent that joined from a \
+             CLI has no pane at all — `cmd_join` passes None"
+        );
+    }
+
+    #[test]
+    fn live_agent_panes_sees_a_pane_whose_agent_never_joined() {
+        // The catch that made `down` an off switch at all, applied to `clean`:
+        // `up` writes `pane_id` only inside `if joined`, so the agents of a herd
+        // that spawned and never registered have NO rows — and that is exactly
+        // the herd a wipe would orphan. META_SPAWNED_PANES is their only record.
+        let store = tmp_store();
+        let host = PaneRecordingHost::new("tmux", &["pane-ghost"]);
+        record_spawned_pane(&store, "pane-ghost");
+        let live = live_agent_panes(&store, Some(&host));
+        assert_eq!(
+            live.iter().map(LivePane::describe).collect::<Vec<_>>(),
+            vec!["pane pane-ghost (spawned, never joined)"],
+            "a pane with no agent row must still be named — an unnameable pane \
+             is still a running agent"
+        );
+    }
+
+    #[test]
+    fn live_agent_panes_does_not_double_count_a_banked_pane() {
+        // `up` banks every pane at spawn AND writes it to the agent row on join,
+        // so the ordinary healthy herd has each pane recorded twice.
+        let store = tmp_store();
+        let host = PaneRecordingHost::new("tmux", &["pane-live"]);
+        store
+            .register_agent_unique("running", Some("worker"), None, None)
+            .unwrap();
+        store.set_agent_pane("running", "pane-live").unwrap();
+        record_spawned_pane(&store, "pane-live");
+        assert_eq!(live_agent_panes(&store, Some(&host)).len(), 1);
+    }
+
+    #[test]
+    fn live_agent_panes_degrades_to_empty_without_a_host() {
+        // `clean` is the documented recovery for a broken workspace. No host
+        // reachable means nothing live to protect — proceed, do not refuse
+        // (spec §3.5: the probe must degrade, never hard-fail).
+        let store = tmp_store();
+        store
+            .register_agent_unique("running", Some("worker"), None, None)
+            .unwrap();
+        store.set_agent_pane("running", "pane-live").unwrap();
+        assert!(live_agent_panes(&store, None).is_empty());
+    }
+
+    #[test]
+    fn live_agent_panes_still_sees_an_archived_agents_pane() {
+        // Archiving a row does not close its pane — that is precisely the state
+        // a `down` that could not reach the host leaves behind, and wiping the
+        // database under it is the orphaning `clean` now refuses.
+        let store = tmp_store();
+        let host = PaneRecordingHost::new("tmux", &["pane-live"]);
+        store
+            .register_agent_unique("gone", Some("worker"), None, None)
+            .unwrap();
+        store.set_agent_pane("gone", "pane-live").unwrap();
+        store.unregister_agent("gone").unwrap();
+        assert_eq!(
+            live_agent_panes(&store, Some(&host)).len(),
+            1,
+            "include_archived is load-bearing"
+        );
+    }
+
+    /// The headline teardown contract, all four clauses at once.
+    ///
+    /// `include_archived = true` in the agent scan is **load-bearing** and has
+    /// its own agent here: `unregister_agent` archives the row but leaves
+    /// `pane_id` set, so an archived registration can still own a live pane. A
+    /// teardown reading `list_agents(false)` would leave it running — which is
+    /// precisely the herd a `leave` has passed through.
+    #[test]
+    fn teardown_closes_every_live_pane_including_an_archived_agents() {
+        let store = tmp_store();
+        for (id, pane) in [
+            ("worker-1", "pane-live"),
+            ("worker-2", "pane-dead"),
+            ("gone-1", "pane-archived"),
+        ] {
+            store
+                .register_agent_unique(id, Some("worker"), None, Some(pane))
+                .unwrap();
+        }
+        store.unregister_agent("gone-1").unwrap();
+        store.set_meta(META_DASH_PANE, "pane-dash").unwrap();
+
+        // pane-dead is registered but NOT alive — a stopped agent whose id is
+        // still in the database.
+        let host = PaneRecordingHost::new(
+            "recording-test-host",
+            &["pane-live", "pane-archived", "pane-dash"],
+        );
+        let report = teardown_panes(&store, Some(&host), "no-such-session").unwrap();
+
+        assert_eq!(
+            host.closed(),
+            vec!["pane-live", "pane-archived", "pane-dash"],
+            "every live pane is closed exactly once, and the dead one is skipped"
+        );
+        assert_eq!(
+            report.agent_panes,
+            vec!["pane-live", "pane-archived"],
+            "the report names the agent panes it closed, dashboard excluded"
+        );
+        assert_eq!(report.dash_pane.as_deref(), Some("pane-dash"));
+        assert!(
+            report.survivors.is_empty(),
+            "nothing survived, so the caller may honestly claim the herd stopped"
+        );
+        assert!(
+            store.get_meta(META_DASH_PANE).unwrap().is_none(),
+            "the dashboard's id is dropped once its pane is gone"
+        );
+    }
+
+    /// The pane set cannot be *only* `list_agents` + dashboard: `up` calls
+    /// `store.set_agent_pane` inside its `if joined` branch, so an agent that
+    /// spawned and never joined has no agent row and no `pane_id` at all. That
+    /// is exactly the herd an off switch exists for — panes open, nothing
+    /// joined — so `up` banks each pane id at spawn time and teardown closes
+    /// the union.
+    #[test]
+    fn teardown_closes_a_pane_that_spawned_but_never_joined() {
+        let store = tmp_store();
+        // No agent rows at all: the agent never got as far as `drover join`.
+        store
+            .set_meta(META_SPAWNED_PANES, "pane-orphan\npane-gone")
+            .unwrap();
+
+        let host = PaneRecordingHost::new("recording-test-host", &["pane-orphan"]);
+        let report = teardown_panes(&store, Some(&host), "no-such-session").unwrap();
+
+        assert_eq!(
+            host.closed(),
+            vec!["pane-orphan"],
+            "a never-joined pane is closed from the spawn-time record"
+        );
+        assert_eq!(report.agent_panes, vec!["pane-orphan"]);
+        assert!(
+            store.get_meta(META_SPAWNED_PANES).unwrap().is_none(),
+            "the spawn record is per-run state and does not outlive the teardown"
+        );
+    }
+
+    /// `close` is best-effort on both hosts (`up --fresh` has always swallowed
+    /// its result), so "we called close" is not "the pane is gone". The
+    /// post-close liveness re-read is what stops `drover down` telling the
+    /// operator the herd is stopped while it is still running.
+    #[test]
+    fn teardown_reports_a_pane_that_survived_its_close() {
+        let store = tmp_store();
+        store
+            .register_agent_unique("worker-1", Some("worker"), None, Some("pane-stuck"))
+            .unwrap();
+
+        let host = PaneRecordingHost::new("recording-test-host", &["pane-stuck"])
+            .stubborn(&["pane-stuck"]);
+        let report = teardown_panes(&store, Some(&host), "no-such-session").unwrap();
+
+        assert_eq!(host.closed(), vec!["pane-stuck"], "close was attempted");
+        assert_eq!(
+            report.survivors,
+            vec!["pane-stuck"],
+            "a pane still alive after close is reported, not counted as stopped"
+        );
+        assert_eq!(
+            spawned_panes(&store),
+            vec!["pane-stuck"],
+            "and a pane that is still alive is still RECORDED — the bookkeeping \
+             is cleared for panes that are gone, not for the ones that refused"
+        );
+    }
+
+    /// The survivor re-bank matters most for the pane an agent row cannot
+    /// describe. `up` writes `pane_id` only inside its `if joined` branch, so a
+    /// pane that spawned and never joined exists **only** in
+    /// [`META_SPAWNED_PANES`] — clearing that key unconditionally would mean one
+    /// stubborn pane is forgotten forever and no later `drover down` could ever
+    /// retry it, leaving "close it by hand" as the operator's only recourse.
+    ///
+    /// The same argument covers the dashboard: its id lives only in
+    /// [`META_DASH_PANE`], and dropping it while the pane is still up would also
+    /// make the next `up` spawn a SECOND dashboard, since that decision is a
+    /// liveness probe on this very key.
+    #[test]
+    fn teardown_keeps_the_ids_of_the_panes_that_survived_and_forgets_the_rest() {
+        let store = tmp_store();
+        store
+            .set_meta(META_SPAWNED_PANES, "pane-stubborn\npane-obedient")
+            .unwrap();
+        store.set_meta(META_DASH_PANE, "pane-dash").unwrap();
+
+        let host = PaneRecordingHost::new(
+            "recording-test-host",
+            &["pane-stubborn", "pane-obedient", "pane-dash"],
+        )
+        .stubborn(&["pane-stubborn", "pane-dash"]);
+        let report = teardown_panes(&store, Some(&host), "no-such-session").unwrap();
+
+        assert_eq!(report.survivors, vec!["pane-stubborn", "pane-dash"]);
+        assert_eq!(
+            spawned_panes(&store),
+            vec!["pane-stubborn"],
+            "the pane that refused is still reachable by the next teardown, and \
+             the one that closed is forgotten"
+        );
+        assert_eq!(
+            store.get_meta(META_DASH_PANE).unwrap().as_deref(),
+            Some("pane-dash"),
+            "a dashboard that outlived its close keeps its id too"
+        );
+    }
+
+    /// No host = the herdr server is down = nothing is reachable. Teardown must
+    /// then be a true no-op: closing nothing is obvious, but it must also NOT
+    /// forget the dashboard's pane id, or the next reachable teardown could no
+    /// longer find it.
+    #[test]
+    fn teardown_without_a_host_closes_nothing_and_keeps_the_pane_ids() {
+        let store = tmp_store();
+        store
+            .register_agent_unique("worker-1", Some("worker"), None, Some("pane-live"))
+            .unwrap();
+        store.set_meta(META_DASH_PANE, "pane-dash").unwrap();
+        store.set_meta(META_SPAWNED_PANES, "pane-orphan").unwrap();
+
+        let report = teardown_panes(&store, None, "no-such-session").unwrap();
+
+        assert!(report.agent_panes.is_empty());
+        assert!(report.dash_pane.is_none());
+        assert!(!report.session_killed);
+        assert_eq!(
+            store.get_meta(META_DASH_PANE).unwrap().as_deref(),
+            Some("pane-dash"),
+            "an unreachable host must not make drover forget where the panes were"
+        );
+        assert_eq!(
+            store.get_meta(META_SPAWNED_PANES).unwrap().as_deref(),
+            Some("pane-orphan")
+        );
+    }
+
+    /// The `session_exists()` precondition on the tmux kill is load-bearing,
+    /// not decoration: `TmuxHost::kill_session` shells through `run_ok`, which
+    /// bails on a non-zero exit, so killing a session that is not there is a
+    /// hard error. Without the guard `drover down` on a tmux host with nothing
+    /// running would ERROR instead of exiting 0, breaking its idempotency
+    /// promise directly.
+    ///
+    /// Hermetic despite shelling to real tmux: the session name is a uuid that
+    /// cannot exist, and if tmux is not installed at all `session_exists()`
+    /// reports false by the same path — either way the kill is never attempted.
+    #[test]
+    fn teardown_on_tmux_with_no_session_is_a_silent_no_op() {
+        let store = tmp_store();
+        store
+            .register_agent_unique("worker-1", Some("worker"), None, Some("pane-live"))
+            .unwrap();
+        store.set_meta(META_DASH_PANE, "pane-dash").unwrap();
+
+        // A tmux-named host: the per-pane arm must not run, and the pane-level
+        // fake must never be asked to close anything.
+        let host = PaneRecordingHost::new("tmux", &["pane-live", "pane-dash"]);
+        let session = format!("drover-teardown-{}", uuid::Uuid::new_v4());
+        let report = teardown_panes(&store, Some(&host), &session).unwrap();
+
+        assert!(
+            host.closed().is_empty(),
+            "the tmux arm kills the session, it never closes panes one by one"
+        );
+        assert!(
+            !report.session_killed,
+            "no session existed, so nothing was killed and nothing errored"
+        );
+        assert!(
+            store.get_meta(META_DASH_PANE).unwrap().is_none(),
+            "the dashboard id is dropped on BOTH host paths (the tmux arm never did)"
+        );
+    }
+
+    // --- P7 Task 3: the herd-wide retirement behind `drover down` -------------
+
+    /// `up --host tmux` is invisible to `config.host`, so a teardown resolving
+    /// its host from config would target **herdr** over a tmux herd, close
+    /// nothing, and report the herd stopped. That is the failure
+    /// `META_PANE_HOST` exists to prevent, and the reason `drover down` cannot
+    /// reuse `observer_host` however convenient that would be.
+    #[test]
+    fn a_teardown_targets_the_host_up_recorded_not_the_configured_one() {
+        let dir = std::env::temp_dir().join(format!("drover-p7host-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join(".drover")).unwrap();
+        let store = crate::store::Store::open(&dir.join(".drover").join("herd.db")).unwrap();
+        let mut config = crate::config::load(&dir);
+        config.host = "herdr".to_string();
+        crate::config::save(&dir, &config).unwrap();
+
+        assert_eq!(
+            recorded_pane_host(&dir, &store),
+            "herdr",
+            "with nothing recorded — a herd started by a pre-P7 binary — config \
+             is the fallback"
+        );
+
+        store.set_meta(META_PANE_HOST, "tmux").unwrap();
+        assert_eq!(
+            recorded_pane_host(&dir, &store),
+            "tmux",
+            "and the host `up` actually resolved WINS over the configured one"
+        );
+    }
+
+    /// A stopped herd, with one of each disposition. Archiving is not optional:
+    /// an agent left `active` behind a closed pane is exactly what
+    /// `Herder::tick`'s escalation ladder respawns, so a `down` that skipped it
+    /// would be undone by the next supervision pass. And archiving alone is not
+    /// enough either — `retire_agent` is what stops each closed pane leaving a
+    /// task `claimed` behind a live 15-minute lease, once per agent.
+    #[test]
+    fn retire_herd_archives_every_agent_and_names_what_it_released() {
+        let store = tmp_store();
+        for (id, role) in [("orchestrator", "orchestrator"), ("w1", "worker")] {
+            store
+                .register_agent_unique(id, Some(role), None, None)
+                .unwrap();
+        }
+        let pinned = store
+            .create_task("orchestrator", "w1", "pinned", "b", 1)
+            .unwrap();
+        store.claim_task("w1", &pinned).unwrap();
+
+        let report = retire_herd(&store).unwrap();
+
+        // Sorted: `list_agents` orders by `joined_at`, which two registrations
+        // in the same millisecond tie on. Membership is the claim, not order.
+        let mut archived = report.archived.clone();
+        archived.sort();
+        assert_eq!(archived, vec!["orchestrator", "w1"]);
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert_eq!(report.released.len(), 1, "{:?}", report.released);
+        assert_eq!(report.released[0].0, "w1", "the report names the holder");
+        assert_eq!(report.released[0].1.id, pinned);
+        assert_eq!(
+            store.get_task(&pinned).unwrap().unwrap().lease_expires_at,
+            None,
+            "no live lease outlives the agent that held it"
+        );
+        assert!(store.list_agents(false).unwrap().is_empty());
+    }
+
+    /// **The whole of `drover down`, through the function `main.rs:cmd_down`
+    /// actually calls.** Not a re-enactment of its two calls: an earlier draft
+    /// of this test called `teardown_panes` and `retire_herd` itself, which made
+    /// it a second copy of the wiring — the DEP-F07 shape (a path implemented
+    /// twice, so a guard lands on one copy) that the single shared teardown
+    /// exists to avoid. Measured then: deleting the whole pane teardown from
+    /// `cmd_down` left the entire suite green.
+    ///
+    /// Neither unit alone shows the composition either: `teardown_panes` never
+    /// reads task state and `retire_herd` never touches a pane, so this is the
+    /// only place the verb's whole promise — panes shut, agents archived, leases
+    /// released, mission intact — is asserted at once. The CLI tests cover the
+    /// verb end to end but have no pane host to close anything with, which is
+    /// exactly why this one lives here with the fake.
+    ///
+    /// Panes BEFORE rows, deliberately. The reverse order still works today
+    /// (`list_agents(true)` keeps archived rows and `unregister_agent` leaves
+    /// `pane_id` set) but it makes the pane set depend on an invariant two
+    /// functions away instead of on the rows the panes belong to.
+    #[test]
+    fn down_closes_the_panes_then_retires_the_agents_that_owned_them() {
+        let store = tmp_store();
+        for (id, role, pane) in [
+            ("orchestrator", "orchestrator", "pane-orch"),
+            ("w1", "worker", "pane-w1"),
+        ] {
+            store
+                .register_agent_unique(id, Some(role), None, Some(pane))
+                .unwrap();
+        }
+        store.set_meta(META_DASH_PANE, "pane-dash").unwrap();
+        let task = store
+            .create_task("orchestrator", "w1", "ship it", "b", 1)
+            .unwrap();
+        store.claim_task("w1", &task).unwrap();
+
+        let host = PaneRecordingHost::new(
+            "recording-test-host",
+            &["pane-orch", "pane-w1", "pane-dash"],
+        );
+        let report = stop_herd(&store, Some(&host), "no-such-session").unwrap();
+
+        // Sorted: `list_agents` orders by `joined_at`, which two registrations
+        // in the same millisecond tie on.
+        let mut closed = host.closed();
+        closed.sort();
+        assert_eq!(closed, vec!["pane-dash", "pane-orch", "pane-w1"]);
+        assert!(
+            report.panes.survivors.is_empty(),
+            "so `down` may honestly say the herd stopped"
+        );
+        assert!(
+            report.wholly_stopped() && !report.nothing_to_stop(),
+            "and it does: every pane is provably gone and every agent archived"
+        );
+        let mut archived = report.retired.archived.clone();
+        archived.sort();
+        assert_eq!(archived, vec!["orchestrator", "w1"]);
+
+        let t = store.get_task(&task).unwrap().unwrap();
+        assert_eq!(t.status, crate::store::TASK_QUEUED);
+        assert_eq!(
+            t.lease_expires_at, None,
+            "the whole point: no live lease outlives the pane it was working in"
+        );
+        assert_eq!(
+            t.assigned_to.as_deref(),
+            Some("w1"),
+            "and the mission survives — `drover up` re-registers w1 and it resumes"
+        );
+    }
+
+    /// **The banner is a claim, and this is the case where it would be false.**
+    /// With no reachable pane host, `down` did not close the herd's panes — it
+    /// did not even LOOK at them — while still archiving every agent, which
+    /// removes them from the supervisor's escalation ladder. So the one state
+    /// nobody can see is the one where the panes are still burning tokens.
+    ///
+    /// It is not a hypothetical shape: `host.rs:HerdrHost::available` shells
+    /// `herdr status server`, so a `down` run from a shell where `herdr` is not
+    /// on PATH — precisely the PATH mistake the `up` preflight exists for —
+    /// lands here.
+    ///
+    /// Archiving anyway is deliberate: the rows are drover's own, leaving them
+    /// `active` would have the next `Herder::tick` respawn a herd the operator
+    /// just stopped, and the ids are kept so a later `down` can finish the job.
+    /// What is NOT allowed is calling that a stopped herd.
+    #[test]
+    fn stopping_without_a_reachable_host_archives_but_never_claims_the_herd_stopped() {
+        let store = tmp_store();
+        store
+            .register_agent_unique("w1", Some("worker"), None, Some("pane-w1"))
+            .unwrap();
+        store.set_meta(META_DASH_PANE, "pane-dash").unwrap();
+
+        let report = stop_herd(&store, None, "no-such-session").unwrap();
+
+        assert_eq!(
+            report.panes.unreachable,
+            vec!["pane-w1", "pane-dash"],
+            "every pane drover knows of is named as unchecked, dashboard included"
+        );
+        assert!(
+            !report.wholly_stopped(),
+            "an unchecked pane is not a stopped pane"
+        );
+        assert!(
+            !report.nothing_to_stop(),
+            "and it is not 'nothing to stop' either — there is something, and it \
+             is out of reach"
+        );
+        assert_eq!(
+            report.retired.archived,
+            vec!["w1"],
+            "the agent rows are still retired, so the supervisor does not respawn \
+             the herd the operator just stopped"
+        );
+        assert_eq!(
+            store.get_meta(META_DASH_PANE).unwrap().as_deref(),
+            Some("pane-dash"),
+            "and the ids survive for the `down` that follows the pane host coming back"
+        );
+    }
+
+    /// The mirror image, and the reason the verdict is *"is any known pane
+    /// unaccounted for"* rather than *"was a host reachable"*: a herd drover has
+    /// no pane id for has nothing unaccounted for, so `down` may honestly say it
+    /// stopped whether or not a host answered.
+    ///
+    /// This is the ordinary CLI-joined herd — `main.rs:cmd_join` passes `None`
+    /// for the pane — and pinning it is what keeps `tests/cli.rs`'s `down`
+    /// coverage deterministic on a developer machine that happens to have a
+    /// herdr server running. drover's inability to close a pane it never
+    /// recorded is a documented limit of the verb, not something the banner can
+    /// fix by hedging on every run.
+    #[test]
+    fn stopping_a_herd_with_no_recorded_pane_is_a_whole_stop_either_way() {
+        let store = tmp_store();
+        store
+            .register_agent_unique("w1", Some("worker"), None, None)
+            .unwrap();
+
+        let report = stop_herd(&store, None, "no-such-session").unwrap();
+
+        assert!(report.panes.unreachable.is_empty());
+        assert!(
+            report.wholly_stopped(),
+            "nothing is unaccounted for, so the claim is true"
+        );
+        assert_eq!(report.retired.archived, vec!["w1"]);
+    }
+
+    /// `list_agents(true)` — the same include-archived scan the pane teardown
+    /// needs, because an archived row can still own a live pane — hands back
+    /// agents that `unregister_agent` **hard-errors** on ("… is already
+    /// archived"). Any herd that has seen a `drover leave`, and every second
+    /// `drover down`, contains one. Skipping them is what makes the off switch
+    /// idempotent instead of failing partway through.
+    #[test]
+    fn retire_herd_skips_an_already_archived_agent() {
+        let store = tmp_store();
+        for id in ["gone-1", "w1"] {
+            store
+                .register_agent_unique(id, Some("worker"), None, None)
+                .unwrap();
+        }
+        store.unregister_agent("gone-1").unwrap();
+
+        let report = retire_herd(&store).unwrap();
+
+        assert_eq!(report.archived, vec!["w1"]);
+        assert!(
+            report.failed.is_empty(),
+            "an agent that already left is not a failure: {:?}",
+            report.failed
+        );
+    }
+
+    /// The supervisor is drover's own identity, not a spawned agent: it has no
+    /// pane, `ensure_supervisor_registered` reactivates it on the next `up`, and
+    /// `store.rs:Store::insert_question` calls `require_active_agent` on it — so
+    /// archiving it would make `drover ask` fail between a `down` and the next
+    /// `up`, with an error naming an agent the operator never started.
+    #[test]
+    fn retire_herd_leaves_the_supervisor_alone() {
+        let store = tmp_store();
+        ensure_supervisor_registered(&store).unwrap();
+        store
+            .register_agent_unique("w1", Some("worker"), None, None)
+            .unwrap();
+
+        let report = retire_herd(&store).unwrap();
+
+        assert_eq!(report.archived, vec!["w1"]);
+        assert_eq!(
+            store.get_agent(SUPERVISOR_ID).unwrap().unwrap().status,
+            "active",
+            "the supervisor survives its own off switch"
+        );
+    }
+
+    /// One agent's failure must not abort the herd. `retire_agent` is
+    /// deliberately all-or-nothing *per agent* (its `ImmediateTx` rolls back so
+    /// an archival is never committed without its reclaim), and its doc comment
+    /// hands the whole-herd caller the opposite duty: keep going, and name who
+    /// failed. Propagating instead would stop `down` at the first bad agent and
+    /// leave the rest of the herd running.
+    ///
+    /// The failure is fault-injected with a `RAISE(ABORT)` trigger because no
+    /// public API can make that write fail — the same technique
+    /// `store_p7_retire_tests::a_failed_reclaim_aborts_the_whole_retirement`
+    /// uses. It fires only on `tasks`, so the task-less agent retires normally.
+    #[test]
+    fn retire_herd_tolerates_one_agents_failure_and_keeps_going() {
+        let dir = std::env::temp_dir().join(format!("drover-p7down-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("herd.db");
+        let store = crate::store::Store::open(&db).unwrap();
+        for (id, role) in [("orchestrator", "orchestrator"), ("w1", "worker")] {
+            store
+                .register_agent_unique(id, Some(role), None, None)
+                .unwrap();
+        }
+        let held = store
+            .create_task("orchestrator", "w1", "t", "b", 1)
+            .unwrap();
+        store.claim_task("w1", &held).unwrap();
+
+        // Two edits through a SECOND connection — `Store::conn` is private to
+        // store.rs, and both a trigger and a row are state in the FILE, so this
+        // is both the only way in from here and enough.
+        //
+        // The `joined_at` rewrite pins the scan order so the FAILING agent goes
+        // first: "keeps going" is the claim under test, and `list_agents`
+        // orders by `joined_at`, which two registrations in the same
+        // millisecond tie on.
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "UPDATE agents SET joined_at = 1 WHERE id = 'w1';
+                 UPDATE agents SET joined_at = 2 WHERE id = 'orchestrator';
+                 CREATE TRIGGER p7_down_block_task_writes BEFORE UPDATE ON tasks
+                 BEGIN SELECT RAISE(ABORT, 'injected write fault'); END;",
+            )
+            .unwrap();
+
+        let report = retire_herd(&store).unwrap();
+
+        assert_eq!(
+            report.archived,
+            vec!["orchestrator"],
+            "the agent behind the failing one was still retired"
+        );
+        assert_eq!(report.failed.len(), 1, "{:?}", report.failed);
+        assert_eq!(
+            report.failed[0].0, "w1",
+            "and the one that could not is named"
+        );
+        assert!(
+            report.failed[0].1.contains("injected write fault"),
+            "with the reason, or the operator cannot act on it: {:?}",
+            report.failed[0].1
+        );
+        assert_eq!(
+            store.get_agent("w1").unwrap().unwrap().status,
+            "active",
+            "its retirement rolled back whole — no archival without its reclaim"
+        );
+    }
+}
+
+#[cfg(test)]
+mod preflight_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    /// A probe that records what was asked, so a test can assert a check was
+    /// *not* performed — the whole point of the conditional in check (1).
+    struct Probe {
+        installed: Vec<&'static str>,
+        drover_version: Option<String>,
+        version_lookups: Cell<usize>,
+    }
+
+    impl Probe {
+        fn new(installed: &[&'static str], drover_version: Option<&str>) -> Self {
+            Self {
+                installed: installed.to_vec(),
+                drover_version: drover_version.map(str::to_string),
+                version_lookups: Cell::new(0),
+            }
+        }
+
+        fn run(&self, runtimes: &[&str], running: &str) -> Result<String> {
+            let owned: Vec<String> = runtimes.iter().map(|s| s.to_string()).collect();
+            preflight(
+                &owned,
+                running,
+                &|bin| self.installed.contains(&bin),
+                &|| {
+                    self.version_lookups.set(self.version_lookups.get() + 1);
+                    self.drover_version.clone()
+                },
+            )
+        }
+    }
+
+    #[test]
+    fn missing_drover_on_path_fails_before_anything_spawns() {
+        let probe = Probe::new(&["claude"], None);
+        let err = probe.run(&["claude"], "0.18.0").unwrap_err().to_string();
+        assert!(
+            err.contains("not on PATH"),
+            "the operator must be told WHAT is missing: {err}"
+        );
+        assert!(
+            err.contains("cargo install --path ."),
+            "and the precise fix, or the message is just a refusal: {err}"
+        );
+    }
+
+    #[test]
+    fn a_scripted_runtime_is_exempt_from_the_path_check() {
+        // The sim's runtime command is `env` — not in KNOWN_RUNTIMES — and its
+        // agents reach drover through an injected DROVER_BIN, never bare
+        // `drover`. This is what keeps `sim/simup.sh` green with no flag and no
+        // harness edit (spec §3.2, second amendment).
+        let probe = Probe::new(&["env"], None);
+        let report = probe.run(&["env"], "0.18.0").unwrap();
+        assert_eq!(
+            probe.version_lookups.get(),
+            0,
+            "the version check must not even be ATTEMPTED for a scripted runtime: {report}"
+        );
+    }
+
+    #[test]
+    fn one_known_runtime_in_a_mixed_roster_still_requires_drover() {
+        // A team of scripted agents plus a single real CLI still needs
+        // `drover` on PATH: that one agent gets the injected slash command.
+        let probe = Probe::new(&["env", "claude"], None);
+        let err = probe
+            .run(&["env", "claude"], "0.18.0")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not on PATH"), "{err}");
+    }
+
+    #[test]
+    fn a_mismatched_drover_on_path_fails_and_names_both_versions() {
+        let probe = Probe::new(&["drover", "claude"], Some("0.17.0"));
+        let err = probe.run(&["claude"], "0.18.0").unwrap_err().to_string();
+        assert!(err.contains("0.17.0") && err.contains("0.18.0"), "{err}");
+        assert!(err.contains("--force"), "the fix is a REinstall: {err}");
+    }
+
+    #[test]
+    fn a_drover_on_path_whose_version_will_not_run_fails() {
+        // Found by the PATH scan, then the spawn itself fails (ENOENT between
+        // the two, or a binary that is not really drover). live.sh treats this
+        // as a mismatch; so do we, rather than assuming output.
+        let probe = Probe::new(&["drover", "claude"], None);
+        let err = probe.run(&["claude"], "0.18.0").unwrap_err().to_string();
+        assert!(err.contains("--version"), "{err}");
+    }
+
+    #[test]
+    fn a_missing_runtime_cli_is_named() {
+        let probe = Probe::new(&["drover", "claude"], Some("0.18.0"));
+        let err = probe
+            .run(&["claude", "codex"], "0.18.0")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("codex"), "the missing one is named: {err}");
+        assert!(
+            !err.contains("claude"),
+            "and the installed one is NOT — a false accusation sends the operator to the wrong fix: {err}"
+        );
+    }
+
+    #[test]
+    fn a_satisfied_preflight_reports_what_it_verified() {
+        let probe = Probe::new(&["drover", "claude"], Some("0.18.0"));
+        let report = probe.run(&["claude", "claude"], "0.18.0").unwrap();
+        assert!(report.contains("0.18.0"), "{report}");
+        assert!(report.contains("claude"), "{report}");
+        assert_eq!(
+            report.matches("claude").count(),
+            1,
+            "distinct runtimes, not one line per agent: {report}"
+        );
+    }
+
+    #[test]
+    fn an_empty_roster_reports_nothing_to_verify_rather_than_a_blank_line() {
+        let probe = Probe::new(&[], None);
+        let report = probe.run(&[], "0.18.0").unwrap();
+        assert!(report.contains("empty roster"), "{report}");
+        assert!(
+            !report.starts_with(' '),
+            "the joined-runtime list would otherwise render as a bare ' installed': {report}"
+        );
+    }
+
+    #[test]
+    fn a_relative_path_runtime_is_never_the_reason_a_launch_is_refused() {
+        // Resolved against the AGENT's cwd (a writing role's is its worktree),
+        // not this process's — so checking it here answers a different question,
+        // and answering it wrongly would refuse a launch that works today.
+        assert!(binary_available("./bin/agent"));
+        assert!(binary_available("relative/dir/agent"));
+        assert!(
+            !binary_available("/nonexistent/absolute/agent"),
+            "an absolute path IS resolvable from here, so it is checked"
+        );
+        assert!(binary_available("env"), "a bare name is a PATH lookup");
+    }
+
+    #[test]
+    fn a_cli_installed_only_under_home_is_found_and_not_reported_missing() {
+        // THE regression this tier exists to prevent: the GUI's DEPLOY button
+        // shells `drover up`, and a Finder-launched .app inherits a minimal PATH
+        // that excludes ~/.local/bin and ~/.cargo/bin — the GUI's own
+        // `resolve_bin` documents exactly that. A PATH-only preflight would hard
+        // -bail on every `cargo install`ed drover while the agents, which
+        // inherit the herdr SERVER's environment, would have found it fine.
+        let home = std::env::temp_dir().join(format!("drover-home-{}", uuid::Uuid::new_v4()));
+        let bin_dir = home.join(".local").join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::write(bin_dir.join("drover"), b"#!/bin/sh\n").unwrap();
+        let dirs = vec![bin_dir.clone(), home.join(".cargo").join("bin")];
+
+        assert_eq!(
+            resolve_binary_in("drover", &dirs).as_deref(),
+            Some(bin_dir.join("drover").as_path()),
+            "found under the home tier, not reported missing"
+        );
+        assert!(
+            resolve_binary_in("definitely-not-a-real-cli-xyz", &dirs).is_none(),
+            "and a CLI that is nowhere is still missing — the tier widens the \
+             search, it does not blunt the check"
+        );
+    }
+
+    #[test]
+    fn path_wins_over_the_home_tier() {
+        // `env` is on PATH everywhere this builds; a same-named decoy under the
+        // home tier must not be what gets reported, or the version check would
+        // interrogate the wrong binary.
+        let home = std::env::temp_dir().join(format!("drover-home-{}", uuid::Uuid::new_v4()));
+        let bin_dir = home.join(".local").join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::write(bin_dir.join("env"), b"decoy").unwrap();
+        let found = resolve_binary_in("env", std::slice::from_ref(&bin_dir)).unwrap();
+        assert_ne!(found, bin_dir.join("env"), "PATH is searched first");
+    }
+
+    #[test]
+    fn resolved_runtimes_sees_per_agent_and_per_class_overrides() {
+        // The plan's warning: a preflight reading only `team.runtime` would
+        // miss both the sim's `env` and any per-class loadout override.
+        let dir = std::env::temp_dir().join(format!("drover-pf-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(crate::loadout::loadouts_dir(&dir)).unwrap();
+        std::fs::write(
+            crate::loadout::loadouts_dir(&dir).join("reviewer.yml"),
+            "class: reviewer\nruntime:\n  command: gemini\n  args: []\n",
+        )
+        .unwrap();
+        let team = crate::teams::TeamConfig {
+            name: "t".to_string(),
+            runtime: crate::teams::Runtime {
+                command: "claude".to_string(),
+                args: vec![],
+            },
+            agents: vec![
+                crate::teams::TeamAgent {
+                    id: "a".to_string(),
+                    role: "worker".to_string(),
+                    runtime: None,
+                },
+                crate::teams::TeamAgent {
+                    id: "b".to_string(),
+                    role: "reviewer".to_string(),
+                    runtime: None,
+                },
+                crate::teams::TeamAgent {
+                    id: "c".to_string(),
+                    role: "coder".to_string(),
+                    runtime: Some(crate::teams::Runtime {
+                        command: "env".to_string(),
+                        args: vec![],
+                    }),
+                },
+            ],
+        };
+        let got = resolved_runtimes(&dir, &team);
+        assert_eq!(got, vec!["claude", "gemini", "env"], "{got:?}");
+    }
+}
+
+#[cfg(test)]
+mod up_verdict_tests {
+    use super::*;
+
+    fn tmp_store() -> crate::store::Store {
+        let dir = std::env::temp_dir().join(format!("drover-verdict-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::store::Store::open(&dir.join("herd.db")).unwrap()
+    }
+
+    fn team_of(ids: &[&str]) -> crate::teams::TeamConfig {
+        crate::teams::TeamConfig {
+            name: "t".to_string(),
+            runtime: crate::teams::Runtime::default(),
+            agents: ids
+                .iter()
+                .map(|id| crate::teams::TeamAgent {
+                    id: (*id).to_string(),
+                    role: "worker".to_string(),
+                    runtime: None,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_herd_nobody_joined_is_a_failure() {
+        let v = up_verdict(4, 0, 486.2);
+        assert!(
+            v.failure.is_some(),
+            "a zero-join herd is never anything but a failure"
+        );
+        assert!(v.detail.contains("0 of 4"), "{}", v.detail);
+        assert!(
+            !v.headline.contains("live"),
+            "and it must not claim to be live: {}",
+            v.headline
+        );
+    }
+
+    #[test]
+    fn a_partial_herd_stays_exit_zero_and_says_how_partial() {
+        // The asymmetry is deliberate (spec §3.3): late joiners are a real
+        // supported state, and making a partial herd non-zero would break
+        // scripted callers that spawn a working herd.
+        let v = up_verdict(4, 2, 6.4);
+        assert!(v.failure.is_none(), "{:?}", v.failure);
+        assert!(
+            v.detail.contains("2 of 4"),
+            "the count must be honest about WHICH number it is: {}",
+            v.detail
+        );
+    }
+
+    #[test]
+    fn a_full_herd_reads_exactly_as_it_always_did() {
+        let v = up_verdict(4, 4, 6.4);
+        assert!(v.failure.is_none());
+        assert_eq!(v.detail, "4 agents in 6.4s");
+    }
+
+    #[test]
+    fn a_single_agent_is_singular() {
+        assert_eq!(up_verdict(1, 1, 2.0).detail, "1 agent in 2.0s");
+    }
+
+    #[test]
+    fn an_empty_roster_fails_and_points_at_the_roster_not_the_panes() {
+        let v = up_verdict(0, 0, 0.2);
+        let remedy = v.failure.expect("spawning nobody is not a success");
+        assert!(
+            remedy.contains("team"),
+            "nothing spawned, so 'check their panes' would send the operator nowhere: {remedy}"
+        );
+    }
+
+    #[test]
+    fn joined_count_reads_the_store_not_the_spawn_loops_flags() {
+        // An agent that registers late — after its own join deadline, while a
+        // later agent was still spawning — has joined by banner time, and the
+        // banner is what claims the herd is live.
+        let store = tmp_store();
+        let team = team_of(&["a", "b", "c"]);
+        store
+            .register_agent_unique("a", Some("worker"), None, None)
+            .unwrap();
+        store
+            .register_agent_unique("b", Some("worker"), None, None)
+            .unwrap();
+        assert_eq!(joined_count(&store, &team), 2);
+        store.unregister_agent("b").unwrap();
+        assert_eq!(
+            joined_count(&store, &team),
+            1,
+            "an archived agent is not a joined one"
         );
     }
 }
