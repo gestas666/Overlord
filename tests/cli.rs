@@ -622,6 +622,24 @@ fn clean_wipes_state() {
         .stdout(predicate::str::contains("No agents online"));
 }
 
+/// The live-herd refusal has its OWN escape hatch, kept distinct from `--force`
+/// (which means "also delete unmerged `drover/*` branches" — overloading it
+/// would have made the only escape a command that destroys the agents' work).
+/// This pins that the flag exists and still wipes; the refusal itself is
+/// unit-tested against a recording pane host in `herd.rs`, because a CLI test
+/// cannot fabricate a live pane without a real pane host.
+#[test]
+fn clean_orphan_panes_is_a_separate_flag_from_force() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "manager", "manager");
+    drover(tmp.path())
+        .args(["clean", "--orphan-panes"])
+        .assert()
+        .success();
+    assert!(!tmp.path().join(".drover/herd.db").exists());
+}
+
 #[test]
 fn init_creates_config_and_loadouts() {
     let tmp = tempfile::tempdir().unwrap();

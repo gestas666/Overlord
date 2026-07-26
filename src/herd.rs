@@ -2023,6 +2023,77 @@ impl StopReport {
     }
 }
 
+/// Agent panes that are still running, as `(agent_id, pane_id)` — what
+/// `drover clean` must not silently orphan when it deletes the database.
+///
+/// **Degrades, never refuses.** `clean` is the documented recovery for a broken
+/// workspace, so `host: None` — an unreachable pane host, or a store the caller
+/// could not even open — yields an empty list and `clean` proceeds. Refusing on
+/// an unanswerable probe would break `clean` on exactly the case it exists to
+/// rescue.
+///
+/// The predicate is `pane_id.is_some() && is_alive(pane)`, not mere agent
+/// existence: `cmd_join` records `None` for a CLI-joined agent, which has no
+/// pane to orphan. `include_archived` is load-bearing for the opposite reason —
+/// archiving a row does not close its pane, and a `down` that could not reach
+/// the host leaves exactly that state behind.
+pub fn live_agent_panes(store: &Store, host: Option<&dyn PaneHost>) -> Vec<LivePane> {
+    let Some(host) = host else {
+        return Vec::new();
+    };
+    let mut live: Vec<LivePane> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Ok(agents) = store.list_agents(true) {
+        for agent in agents {
+            let Some(pane) = agent.pane_id else { continue };
+            if !seen.insert(pane.clone()) {
+                continue;
+            }
+            if host.is_alive(&pane).unwrap_or(false) {
+                live.push(LivePane {
+                    agent: Some(agent.id),
+                    pane,
+                });
+            }
+        }
+    }
+    // ⚠ The same catch that made `down` an off switch at all: `up` records an
+    // agent's `pane_id` only inside its `if joined` branch, so an agent that
+    // spawned and never joined has NO row and no pane id — and that is exactly
+    // the herd you most need protecting from a wipe. META_SPAWNED_PANES is its
+    // only record. (It holds agent panes only; the dashboard lives in
+    // META_DASH_PANE, and an open dashboard is not a reason to refuse a clean.)
+    for pane in spawned_panes(store) {
+        if !seen.insert(pane.clone()) {
+            continue;
+        }
+        if host.is_alive(&pane).unwrap_or(false) {
+            live.push(LivePane { agent: None, pane });
+        }
+    }
+    live
+}
+
+/// One agent pane still running, as [`live_agent_panes`] found it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LivePane {
+    /// The agent that owns it, or `None` for a pane banked at spawn time whose
+    /// agent never joined — it has no row to name.
+    pub agent: Option<String>,
+    pub pane: String,
+}
+
+impl LivePane {
+    /// How the pane reads in a refusal: `w1 (pane %3)`, or
+    /// `pane %5 (spawned, never joined)` when there is no agent to name.
+    pub fn describe(&self) -> String {
+        match &self.agent {
+            Some(id) => format!("{id} (pane {})", self.pane),
+            None => format!("pane {} (spawned, never joined)", self.pane),
+        }
+    }
+}
+
 /// Stop the herd: close its panes, then retire its agents. **The whole of
 /// `drover down`**, and the only thing `main.rs:cmd_down` does besides resolving
 /// a workspace and printing.
@@ -4395,6 +4466,97 @@ line one\nline two"
         fn attach_hint(&self) -> String {
             String::new()
         }
+    }
+
+    // --- P7 Task 8: what `clean` must not silently orphan --------------------
+
+    #[test]
+    fn live_agent_panes_names_only_panes_that_are_actually_alive() {
+        let store = tmp_store();
+        let host = PaneRecordingHost::new("tmux", &["pane-live"]);
+        for (id, pane) in [
+            ("running", Some("pane-live")),
+            ("crashed", Some("pane-gone")),
+            ("cli-joined", None),
+        ] {
+            store
+                .register_agent_unique(id, Some("worker"), None, None)
+                .unwrap();
+            if let Some(pane) = pane {
+                store.set_agent_pane(id, pane).unwrap();
+            }
+        }
+        let live = live_agent_panes(&store, Some(&host));
+        assert_eq!(
+            live.iter().map(LivePane::describe).collect::<Vec<_>>(),
+            vec!["running (pane pane-live)"],
+            "a dead pane is nothing to protect, and an agent that joined from a \
+             CLI has no pane at all — `cmd_join` passes None"
+        );
+    }
+
+    #[test]
+    fn live_agent_panes_sees_a_pane_whose_agent_never_joined() {
+        // The catch that made `down` an off switch at all, applied to `clean`:
+        // `up` writes `pane_id` only inside `if joined`, so the agents of a herd
+        // that spawned and never registered have NO rows — and that is exactly
+        // the herd a wipe would orphan. META_SPAWNED_PANES is their only record.
+        let store = tmp_store();
+        let host = PaneRecordingHost::new("tmux", &["pane-ghost"]);
+        record_spawned_pane(&store, "pane-ghost");
+        let live = live_agent_panes(&store, Some(&host));
+        assert_eq!(
+            live.iter().map(LivePane::describe).collect::<Vec<_>>(),
+            vec!["pane pane-ghost (spawned, never joined)"],
+            "a pane with no agent row must still be named — an unnameable pane \
+             is still a running agent"
+        );
+    }
+
+    #[test]
+    fn live_agent_panes_does_not_double_count_a_banked_pane() {
+        // `up` banks every pane at spawn AND writes it to the agent row on join,
+        // so the ordinary healthy herd has each pane recorded twice.
+        let store = tmp_store();
+        let host = PaneRecordingHost::new("tmux", &["pane-live"]);
+        store
+            .register_agent_unique("running", Some("worker"), None, None)
+            .unwrap();
+        store.set_agent_pane("running", "pane-live").unwrap();
+        record_spawned_pane(&store, "pane-live");
+        assert_eq!(live_agent_panes(&store, Some(&host)).len(), 1);
+    }
+
+    #[test]
+    fn live_agent_panes_degrades_to_empty_without_a_host() {
+        // `clean` is the documented recovery for a broken workspace. No host
+        // reachable means nothing live to protect — proceed, do not refuse
+        // (spec §3.5: the probe must degrade, never hard-fail).
+        let store = tmp_store();
+        store
+            .register_agent_unique("running", Some("worker"), None, None)
+            .unwrap();
+        store.set_agent_pane("running", "pane-live").unwrap();
+        assert!(live_agent_panes(&store, None).is_empty());
+    }
+
+    #[test]
+    fn live_agent_panes_still_sees_an_archived_agents_pane() {
+        // Archiving a row does not close its pane — that is precisely the state
+        // a `down` that could not reach the host leaves behind, and wiping the
+        // database under it is the orphaning `clean` now refuses.
+        let store = tmp_store();
+        let host = PaneRecordingHost::new("tmux", &["pane-live"]);
+        store
+            .register_agent_unique("gone", Some("worker"), None, None)
+            .unwrap();
+        store.set_agent_pane("gone", "pane-live").unwrap();
+        store.unregister_agent("gone").unwrap();
+        assert_eq!(
+            live_agent_panes(&store, Some(&host)).len(),
+            1,
+            "include_archived is load-bearing"
+        );
     }
 
     /// The headline teardown contract, all four clauses at once.

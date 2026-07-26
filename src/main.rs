@@ -249,6 +249,9 @@ enum Command {
         /// Also delete unmerged drover/* branches (kept by default)
         #[arg(long)]
         force: bool,
+        /// Wipe state even though agent panes are still alive (they keep running)
+        #[arg(long)]
+        orphan_panes: bool,
     },
     /// Remove installed slash commands
     Cleanup,
@@ -659,7 +662,10 @@ fn main() -> Result<()> {
         }
         Command::Doctor { herd } => cmd_doctor(herd),
         Command::Setup { platform, list } => cmd_setup(platform.as_deref(), list),
-        Command::Clean { force } => cmd_clean(force),
+        Command::Clean {
+            force,
+            orphan_panes,
+        } => cmd_clean(force, orphan_panes),
         Command::Cleanup => {
             let removed = drover::setup::cleanup_commands();
             if removed.is_empty() {
@@ -3317,8 +3323,46 @@ fn cmd_setup(platform: Option<&str>, list: bool) -> Result<()> {
     }
 }
 
-fn cmd_clean(force: bool) -> Result<()> {
+/// ⚠ The live-herd refusal comes FIRST, before any deletion, and it is
+/// deliberately tolerant.
+///
+/// `clean` deletes the herd database while `up` leaves every agent pane running
+/// — so over a live herd it orphaned the whole herd silently, and QUICKSTART's
+/// "start over completely" row pointed straight at it. It now refuses and names
+/// `drover down`.
+///
+/// The probe **degrades, never hard-fails** (spec §3.5): before this, the store
+/// was opened only under `#[cfg(feature = "telemetry")]`, and making that
+/// unconditional-and-fatal would break `clean` on exactly the corrupt-database
+/// case it exists to rescue. A store that will not open, or a pane host that
+/// will not answer, means there is nothing live to protect — proceed.
+///
+/// The opt-out is its OWN flag. `--force` already means "also delete unmerged
+/// `drover/*` branches"; overloading it would have made the only escape from
+/// this refusal a command that also destroys the agents' work.
+fn cmd_clean(force: bool, orphan_panes: bool) -> Result<()> {
     let workspace = drover::find_workspace()?;
+    if !orphan_panes {
+        if let Ok(store) = drover::open_store(&workspace) {
+            let host = drover::herd::teardown_host(&workspace, &store);
+            let live = drover::herd::live_agent_panes(&store, host.as_deref());
+            if !live.is_empty() {
+                let named = live
+                    .iter()
+                    .map(drover::herd::LivePane::describe)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                bail!(
+                    "{} agent pane(s) still running: {named}\n  \
+                     `clean` deletes the herd database and would leave them running against \
+                     nothing.\n  \
+                     Stop the herd first:  drover down\n  \
+                     Or wipe anyway:       drover clean --orphan-panes",
+                    live.len()
+                );
+            }
+        }
+    }
     #[cfg(feature = "telemetry")]
     {
         let cfg = drover::config::load(&workspace);
