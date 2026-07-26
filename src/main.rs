@@ -208,6 +208,11 @@ enum Command {
         message_id: i64,
         /// The answer — quote it, or pass it as words
         text: Vec<String>,
+        /// Retire the question instead of answering it: stamps it closed and
+        /// delivers NO answer (the text becomes the recorded reason). For a
+        /// question whose asker has left and can never receive one.
+        #[arg(long)]
+        close: bool,
     },
     /// Message history with filters
     History {
@@ -617,7 +622,11 @@ fn main() -> Result<()> {
         ),
         Command::Pending => cmd_pending(),
         Command::Inbox { json } => cmd_inbox(json),
-        Command::Reply { message_id, text } => cmd_reply(message_id, &text.join(" ")),
+        Command::Reply {
+            message_id,
+            text,
+            close,
+        } => cmd_reply(message_id, &text.join(" "), close),
         Command::History {
             agent,
             from,
@@ -3037,10 +3046,23 @@ fn cmd_inbox(json: bool) -> Result<()> {
     if !questions.is_empty() {
         println!("OPEN QUESTIONS  (answer: drover reply <id> \"<text>\")");
         for question in &questions {
+            // An unanswerable question used to render byte-for-byte like an
+            // answerable one, so the only way to find out its asker had left was
+            // to try answering it and read the refusal — and there was then no
+            // verb that could retire it (P8 §3.6). The marker and its exit are
+            // this HUMAN arm only: `inbox --json` rides
+            // `questions_for_supervisor`/`MessageRecord` and its schema is
+            // pinned byte-identical by
+            // `tests/cli.rs:inbox_lists_only_unanswered_questions_for_the_supervisor`.
             println!(
-                "\n  #{} from {} ({} ago)",
+                "\n  #{} from {}{} ({} ago)",
                 question.id,
                 question.from_agent,
+                if question.asker_active {
+                    ""
+                } else {
+                    "  ⚠ no longer active"
+                },
                 fmt_ago(question.created_at, now)
             );
             for line in question.content.lines() {
@@ -3048,6 +3070,12 @@ fn cmd_inbox(json: bool) -> Result<()> {
             }
             if let Some(def) = &question.default_answer {
                 println!("    recommended: {def}");
+            }
+            if !question.asker_active {
+                println!(
+                    "    → no answer can be delivered. Retire it: drover reply {} --close \"<reason>\"",
+                    question.id
+                );
             }
         }
     }
@@ -3063,13 +3091,24 @@ fn cmd_inbox(json: bool) -> Result<()> {
     Ok(())
 }
 
-/// Answer one open question. Scope-checked hard: it may only ever answer an
-/// UNANSWERED `question` addressed to the supervisor, so it cannot be turned
-/// into a way to forge a message from `drover` to an arbitrary agent
-/// (BACK-F14).
-fn cmd_reply(message_id: i64, text: &str) -> Result<()> {
+/// Answer one open question — or, with `--close`, retire one that can never be
+/// answered. Scope-checked hard: it may only ever touch an UNANSWERED
+/// `question` addressed to the supervisor, so it cannot be turned into a way to
+/// forge a message from `drover` to an arbitrary agent (BACK-F14).
+///
+/// **`--close` is a flag and not automatic, and that is a safety property.**
+/// The Deck's QuestionsTray shells `drover reply` FLAGLESS and `Deck.tsx:fire`
+/// reads only `.ok`, so closing a departed asker's question automatically would
+/// turn today's loud, correct `REPLY · failed` into a green `REPLY · fired` with
+/// the answer silently undelivered — P8 manufacturing the exact failure class P8
+/// exists to kill. With a flag the GUI keeps failing honestly and unchanged, and
+/// the operator opts in to a retirement they can see.
+fn cmd_reply(message_id: i64, text: &str, close: bool) -> Result<()> {
     if text.trim().is_empty() {
-        bail!("empty reply. Usage: drover reply <message_id> \"<text>\"");
+        bail!(
+            "empty reply. Usage: drover reply <message_id> \"<text>\" \
+             (with --close the text is the reason the question is being retired)"
+        );
     }
     let workspace = drover::find_workspace()?;
     let store = drover::open_store(&workspace)?;
@@ -3098,6 +3137,36 @@ fn cmd_reply(message_id: i64, text: &str) -> Result<()> {
         bail!("question #{message_id} was already answered. Open questions: `drover inbox`.");
     }
     drover::herd::ensure_supervisor_registered(&store)?;
+    if close {
+        // Read for the WORDING only. The store makes its own liveness decision
+        // under the write lock, inside the same transaction as the stamp; this
+        // read can only be stale, and the worst it can do is describe the close
+        // slightly wrong. Nothing branches on it.
+        let asker_was_live = store.agent_is_active(&question.from_agent).unwrap_or(false);
+        let closed = store
+            .close_orphaned_question(&question, text)
+            .with_context(|| {
+                format!("could not close question #{message_id} (it is still open)")
+            })?;
+        if !closed {
+            bail!(
+                "question #{message_id} was answered or closed by somebody else just now. \
+                 Open questions: `drover inbox`."
+            );
+        }
+        println!(
+            "Closed question #{message_id} — NO answer was delivered to {}.",
+            question.from_agent
+        );
+        println!("  Reason recorded: {text}");
+        if asker_was_live {
+            println!(
+                "  {} was told the question was closed without an answer.",
+                question.from_agent
+            );
+        }
+        return Ok(());
+    }
     // Stamp-deliver-log is ONE write transaction (`answer_question`). The four
     // checks above are advisory: `kind` and `to_agent` are immutable, but
     // `answered_at` is not, so the store re-tests it under the write lock and
@@ -3112,7 +3181,7 @@ fn cmd_reply(message_id: i64, text: &str) -> Result<()> {
     // for every error was a false headline on a busy-timeout or disk failure.
     let answered = store
         .answer_question(&question, text)
-        .with_context(|| format!("could not answer question #{message_id} (it is still open)"))?;
+        .with_context(|| reply_failure_context(&store, &question))?;
     if !answered {
         bail!(
             "question #{message_id} was answered by somebody else just now — \
@@ -3124,6 +3193,32 @@ fn cmd_reply(message_id: i64, text: &str) -> Result<()> {
         question.from_agent
     );
     Ok(())
+}
+
+/// The context wrapped around a failed `drover reply`, and the one place the
+/// operator is offered a way out.
+///
+/// Neutral by default, for the reason `cmd_reply` records: `answer_question`
+/// fails in the write layer as well as on the departed-asker guard, and only the
+/// guard knows which. So the remedy is named ONLY when the asker is provably
+/// gone — otherwise a busy timeout would push the operator to retire a question
+/// their agent is still waiting on. `agent_is_active` degrades to *"assume still
+/// there"*, because that is the failure whose cost is a missing hint rather than
+/// a destroyed question.
+fn reply_failure_context(store: &Store, question: &MessageRecord) -> String {
+    let base = format!(
+        "could not answer question #{} (it is still open)",
+        question.id
+    );
+    if store.agent_is_active(&question.from_agent).unwrap_or(true) {
+        return base;
+    }
+    format!(
+        "{base}\n\n{} has left the herd, so no answer can reach it. \
+         `drover reply {} --close \"<reason>\"` retires the question \
+         (it delivers nothing).",
+        question.from_agent, question.id
+    )
 }
 
 fn cmd_history(

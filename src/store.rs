@@ -69,6 +69,14 @@ pub struct QuestionRecord {
     pub created_at: i64,
     pub item_id: Option<String>,
     pub default_answer: Option<String>,
+    /// Whether the asker is still `active` — i.e. whether an answer to this
+    /// question can be delivered at all. `Store::answer_question` refuses a
+    /// departed asker inside its own transaction (BACK-F14), so without this
+    /// the operator's only way to learn a question was unanswerable was to try
+    /// answering it. P8: `main.rs:cmd_inbox`'s human arm marks a `false` row and
+    /// names `drover reply --close`. Projected by [`Store::open_questions`]
+    /// alone — `MessageRecord` (and therefore `inbox --json`) is unchanged.
+    pub asker_active: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -964,6 +972,21 @@ impl Store {
         Ok(status)
     }
 
+    /// Whether `id` is a registered, `active` agent — as a value, not as a
+    /// control-flow decision.
+    ///
+    /// [`Store::require_active_agent`] BAILS, so a caller that has to *branch*
+    /// on liveness (`main.rs:cmd_reply` choosing between an answer and a close,
+    /// [`Store::close_orphaned_question`] choosing whether to wake the asker)
+    /// would have to read `.is_err()` — which classifies a SQLITE_BUSY, a disk
+    /// error or any other write-layer failure as "the asker left", and would
+    /// silently retire a perfectly deliverable question. Here absence is
+    /// `Ok(false)` and only a genuine store failure is `Err`, so the caller can
+    /// degrade deliberately.
+    pub fn agent_is_active(&self, id: &str) -> Result<bool> {
+        Ok(self.agent_status(id)?.as_deref() == Some("active"))
+    }
+
     pub fn require_active_agent(&self, id: &str) -> Result<()> {
         match self.agent_status(id)?.as_deref() {
             Some("active") => Ok(()),
@@ -1344,6 +1367,79 @@ impl Store {
         Ok(true)
     }
 
+    /// Retire a question that cannot be answered, WITHOUT inventing an answer.
+    /// `reason` is why it is being retired, not a reply to it. Returns `false`
+    /// when another writer stamped it first — the same CAS, and the same
+    /// all-or-nothing transaction, as [`Store::answer_question`].
+    ///
+    /// The state it exists for is P8's STALL B tail: `answer_question` refuses a
+    /// departed asker inside its transaction (BACK-F14, and rightly — an answer
+    /// nobody can read is worse than no answer), so before this fn the question
+    /// was **immortal**. `drover inbox` listed it forever, and every operator
+    /// who tried to answer it got the same refusal. Narrowing the supervisor's
+    /// exemption ([`Store::agent_is_awaiting_answer`]) unsticks the herd but
+    /// leaves the inbox permanently dirty with no verb that can clean it.
+    ///
+    /// **A separate fn, deliberately.** `answer_question` is left byte-for-byte
+    /// alone: BACK-F14 — *never stamp an answer that cannot be delivered* —
+    /// stays checkable precisely because closing is not a mode of answering, and
+    /// the two write different events. The event is `question_closed`, carrying
+    /// `reason` in `detail` exactly as `answer_question` passes the answer:
+    /// reusing `question_answered` would make `drover tail` and the chronicle
+    /// claim a delivery that never happened.
+    ///
+    /// ⚠ **A LIVE asker is woken.** Closing is reachable on an asker that is
+    /// still running (an operator retiring a stale question), and
+    /// `main.rs:cmd_receive`'s wait loop returns only on `has_unread_messages`
+    /// or its deadline — it never observes `answered_at`. A silent close would
+    /// therefore leave the asker holding the `receive --wait` that
+    /// `herd.rs:BRIEF_ASK_LINE` MANDATES, forever, while its now-unexempted
+    /// lease is reclaimed out from under it: a fresh permanent stall
+    /// manufactured by the slice that exists to kill them. The notice is a
+    /// `KIND_SYSTEM` message threaded on the question (`reply_to`), and it says
+    /// plainly that no answer is coming — so BACK-F14 still holds.
+    /// [`Store::insert_message`], not [`Store::send_message`]: the latter's
+    /// `require_active_agent` would `?` out of the open [`ImmediateTx`], and
+    /// `ImmediateTx::drop` would roll the close back.
+    pub fn close_orphaned_question(&self, question: &MessageRecord, reason: &str) -> Result<bool> {
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let stamped = tx.execute(
+            "UPDATE messages SET answered_at = ?1 WHERE id = ?2 AND answered_at IS NULL",
+            params![now_ms(), question.id],
+        )?;
+        if stamped == 0 {
+            // Dropping the guard rolls back; nothing was written.
+            return Ok(false);
+        }
+        // Read inside the transaction, like `answer_question`'s asker guard: the
+        // decision to wake must be made under the same write lock that stamped
+        // the question, or an asker that left in between gets a message it can
+        // never read — and one that JOINED in between gets none at all.
+        if self.agent_is_active(&question.from_agent)? {
+            self.insert_message(
+                crate::herd::SUPERVISOR_ID,
+                &question.from_agent,
+                &format!(
+                    "Question #{} was closed without an answer: {reason}. \
+                     Nobody is going to reply to it — proceed on your own \
+                     judgement, or ask again with `drover ask`.",
+                    question.id
+                ),
+                KIND_SYSTEM,
+                None,
+                Some(question.id),
+            )?;
+        }
+        self.log_event(
+            "question_closed",
+            Some(question.from_agent.as_str()),
+            None,
+            Some(reason),
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// Atomically read and mark messages as read (peek + mark in one write
     /// transaction). Use `peek_unread`/`mark_read` when delivery can fail.
     pub fn receive_messages(&self, agent_id: &str) -> Result<Vec<MessageRecord>> {
@@ -1507,16 +1603,25 @@ impl Store {
     }
 
     /// Unanswered questions for the operator, enriched with each question's
-    /// backlog item (`task_id`) and recommended default. Read-only-safe: a db
-    /// too old to have `answered_at` has no modern questions, so short-circuit;
-    /// `answer_default` is projected so a db between v0.9.0 and v0.13.0 reads it
-    /// as None rather than erroring. Oldest first, like `questions_for_supervisor`.
+    /// backlog item (`task_id`), recommended default and whether its asker is
+    /// still there. Read-only-safe: a db too old to have `answered_at` has no
+    /// modern questions, so short-circuit; `answer_default` is projected so a db
+    /// between v0.9.0 and v0.13.0 reads it as None rather than erroring. Oldest
+    /// first, like `questions_for_supervisor`.
+    ///
+    /// `asker_active` is a **correlated `EXISTS`, not a join** (P8): `agents`
+    /// and `messages` both carry an `id` column and the `answer_default`
+    /// projection above is interpolated unqualified, so a joined projection
+    /// fails at runtime with *"ambiguous column name: id"* — a defect no
+    /// compiler catches.
     pub fn open_questions(&self) -> Result<Vec<QuestionRecord>> {
         if !self.messages_have_answered_at {
             return Ok(Vec::new());
         }
         let sql = format!(
-            "SELECT id, from_agent, content, created_at, task_id, {} \
+            "SELECT id, from_agent, content, created_at, task_id, {}, \
+                    EXISTS(SELECT 1 FROM agents a \
+                            WHERE a.id = messages.from_agent AND a.status = 'active') \
              FROM messages \
              WHERE answered_at IS NULL AND to_agent = ?1 AND kind = ?2 \
              ORDER BY created_at, id",
@@ -1532,6 +1637,7 @@ impl Store {
                     created_at: row.get(3)?,
                     item_id: row.get(4)?,
                     default_answer: row.get(5)?,
+                    asker_active: row.get(6)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -5776,5 +5882,198 @@ mod store_p8_awaiting_tests {
             s.agent_is_awaiting_answer("w1").unwrap(),
             "a live agent with a current question is waiting, leftovers or not"
         );
+    }
+}
+
+/// P8 §3.6 — retiring a question nobody can answer, without ever pretending an
+/// answer was delivered.
+#[cfg(test)]
+mod store_p8_close_tests {
+    use super::*;
+    use crate::herd::SUPERVISOR_ID;
+
+    /// A registered supervisor (`insert_question` refuses without one) and two
+    /// workers, so the archived/live fork can be exercised in one store.
+    fn close_env() -> Store {
+        let dir = std::env::temp_dir().join(format!("drover-p8close-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = Store::open(&dir.join("herd.db")).unwrap();
+        s.register_agent_unique(SUPERVISOR_ID, Some("drover"), None, None)
+            .unwrap();
+        s.register_agent_unique("w1", Some("worker"), None, None)
+            .unwrap();
+        s.register_agent_unique("w2", Some("worker"), None, None)
+            .unwrap();
+        s
+    }
+
+    /// Every message threaded onto `question_id`, i.e. everything the asker
+    /// could possibly read as a response to it.
+    fn threaded(s: &Store, agent: &str, question_id: i64) -> Vec<MessageRecord> {
+        s.all_messages(Some(agent))
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.reply_to == Some(question_id))
+            .collect()
+    }
+
+    fn events_of_kind(s: &Store, kind: &str) -> Vec<EventRecord> {
+        s.recent_events(200)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == kind)
+            .collect()
+    }
+
+    /// STALL B's tail: a question whose asker is gone was immortal — `reply`
+    /// refused it forever and nothing else could touch it, so the inbox stayed
+    /// permanently dirty. Closing retires it and delivers NOTHING (BACK-F14).
+    #[test]
+    fn closing_a_departed_askers_question_retires_it_and_delivers_nothing() {
+        let s = close_env();
+        let id = s
+            .insert_question("w1", None, "flag or block?", None)
+            .unwrap();
+        s.unregister_agent("w1").unwrap();
+        let question = s.get_message(id).unwrap().unwrap();
+
+        assert!(s
+            .close_orphaned_question(&question, "w1 left; decided without it")
+            .unwrap());
+
+        assert!(
+            s.get_message(id).unwrap().unwrap().answered_at.is_some(),
+            "the question is retired"
+        );
+        assert!(
+            s.open_questions().unwrap().is_empty(),
+            "and leaves the inbox"
+        );
+        assert!(
+            threaded(&s, "w1", id).is_empty(),
+            "an archived asker cannot be delivered to, so nothing may be written for it"
+        );
+
+        // A DISTINCT verb, carrying the reason: `question_answered` would make
+        // `drover tail` and the chronicle claim an answer was delivered, which
+        // is the one thing this path must never say.
+        let closed = events_of_kind(&s, "question_closed");
+        assert_eq!(closed.len(), 1, "got: {closed:?}");
+        assert_eq!(closed[0].agent.as_deref(), Some("w1"));
+        assert_eq!(
+            closed[0].detail.as_deref(),
+            Some("w1 left; decided without it")
+        );
+        assert!(
+            events_of_kind(&s, "question_answered").is_empty(),
+            "closing is not answering"
+        );
+    }
+
+    /// The same CAS `answer_question` runs, for the same reason: two operators
+    /// racing on one question must not both write. The loser is told so.
+    #[test]
+    fn only_the_first_close_wins() {
+        let s = close_env();
+        let id = s
+            .insert_question("w1", None, "flag or block?", None)
+            .unwrap();
+        s.unregister_agent("w1").unwrap();
+        let question = s.get_message(id).unwrap().unwrap();
+
+        assert!(s.close_orphaned_question(&question, "first").unwrap());
+        assert!(
+            !s.close_orphaned_question(&question, "second").unwrap(),
+            "the second close lost the CAS"
+        );
+
+        let closed = events_of_kind(&s, "question_closed");
+        assert_eq!(
+            closed.len(),
+            1,
+            "the loser wrote nothing at all: {closed:?}"
+        );
+        assert_eq!(closed[0].detail.as_deref(), Some("first"));
+    }
+
+    /// Closing a LIVE asker's question has to wake it, or the close
+    /// manufactures a brand-new permanent stall: `main.rs:cmd_receive`'s wait
+    /// loop returns on `has_unread_messages` or the deadline and never observes
+    /// `answered_at`, so the asker holds the `receive --wait` its own brief
+    /// mandates forever — while P8's narrowed exemption lets the lease-expiry
+    /// arm take its task away. The notice is not an answer and must not read as
+    /// one (BACK-F14).
+    #[test]
+    fn closing_a_live_askers_question_wakes_it_and_never_claims_an_answer() {
+        let s = close_env();
+        let id = s
+            .insert_question("w1", None, "flag or block?", None)
+            .unwrap();
+        let question = s.get_message(id).unwrap().unwrap();
+
+        assert!(s
+            .close_orphaned_question(&question, "stale question, moved on")
+            .unwrap());
+
+        let notices = threaded(&s, "w1", id);
+        assert_eq!(notices.len(), 1, "exactly one notice: {notices:?}");
+        assert_eq!(notices[0].to_agent, "w1");
+        assert_eq!(notices[0].from_agent, SUPERVISOR_ID);
+        assert_eq!(notices[0].kind, KIND_SYSTEM);
+        assert!(
+            notices[0].read_at.is_none(),
+            "unread is what ends the wait loop"
+        );
+        assert!(
+            notices[0].content.contains("without an answer"),
+            "got: {}",
+            notices[0].content
+        );
+        assert!(
+            notices[0].content.contains("stale question, moved on"),
+            "the asker is told why: {}",
+            notices[0].content
+        );
+    }
+
+    /// The inbox marker's projection. A correlated `EXISTS`, not a join:
+    /// `agents` and `messages` both carry an `id` column and `open_questions`
+    /// interpolates an unqualified `answer_default_projection()`, so a joined
+    /// projection fails at runtime with "ambiguous column name: id".
+    #[test]
+    fn open_questions_say_whether_the_asker_is_still_there() {
+        let s = close_env();
+        s.insert_question("w1", None, "live asker", None).unwrap();
+        s.insert_question("w2", None, "departed asker", None)
+            .unwrap();
+        s.unregister_agent("w2").unwrap();
+
+        let open = s.open_questions().unwrap();
+        assert_eq!(open.len(), 2);
+        let of = |agent: &str| {
+            open.iter()
+                .find(|q| q.from_agent == agent)
+                .unwrap_or_else(|| panic!("{agent}'s question"))
+                .asker_active
+        };
+        assert!(of("w1"), "w1 is still active — answerable as ever");
+        assert!(!of("w2"), "w2 has left — an answer cannot be delivered");
+    }
+
+    /// Why this predicate exists at all instead of
+    /// `require_active_agent(..).is_err()`: that fn BAILS, so a busy timeout or
+    /// an I/O error would classify as "the asker left" and silently close a
+    /// deliverable question. Absence is `Ok(false)`; only a real store failure
+    /// is `Err`.
+    #[test]
+    fn agent_is_active_answers_false_instead_of_erroring() {
+        let s = close_env();
+        assert!(s.agent_is_active("w1").unwrap());
+        assert!(
+            !s.agent_is_active("nobody-here").unwrap(),
+            "an unknown agent is a false, not an error"
+        );
+        s.unregister_agent("w1").unwrap();
+        assert!(!s.agent_is_active("w1").unwrap());
     }
 }

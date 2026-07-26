@@ -1339,6 +1339,9 @@ mod tests {
             created_at: snap.now - 5000,
             item_id: Some("auth-refresh".into()),
             default_answer: Some("rotate-on-use".into()),
+            // P8's inbox marker. The Deck does not render it (§5 keeps the DTO
+            // out of this slice); the field is here so the projection compiles.
+            asker_active: true,
         }];
         let dto = build_arena_dto(&snap, ws.path());
         assert_eq!(dto.questions.len(), 1);
@@ -1516,6 +1519,7 @@ mod tests {
             created_at: 0,
             item_id: Some("a".into()),
             default_answer: None,
+            asker_active: true,
         }];
         snap.events = vec![]; // stranded covered by Task-2 events; keep this test focused
 

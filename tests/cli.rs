@@ -2835,8 +2835,16 @@ fn concurrent_replies_deliver_exactly_one_answer() {
     assert!(store.get_message(1).unwrap().unwrap().answered_at.is_some());
 }
 
+/// This test's OLD NAME was its own assertion: a question whose asker had left
+/// was refused *and left open forever*, with no verb anywhere that could clean
+/// it — the tail of P8's STALL B. Flagless `reply` still refuses, on purpose
+/// (the Deck's QuestionsTray shells it flagless and `Deck.tsx:fire` reads only
+/// `.ok`, so an automatic close would turn today's loud `REPLY · failed` into a
+/// green `REPLY · fired` with nothing delivered). What changes is that the
+/// refusal, and the inbox, now name the exit — and `--close` takes it without
+/// inventing a delivery (BACK-F14).
 #[test]
-fn reply_fails_naming_an_archived_asker_and_leaves_the_question_open() {
+fn reply_refuses_a_departed_asker_and_names_close_which_retires_the_question() {
     let tmp = tempfile::tempdir().unwrap();
     init_workspace(tmp.path());
     join(tmp.path(), "coder-1", "coder");
@@ -2858,20 +2866,116 @@ fn reply_fails_naming_an_archived_asker_and_leaves_the_question_open() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("coder-1"))
-        .stderr(predicate::str::contains("no longer active"));
+        .stderr(predicate::str::contains("no longer active"))
+        .stderr(predicate::str::contains("--close"));
 
-    // The question survives so it can be answered once the agent is back.
+    // The inbox says so too: an unanswerable question used to be rendered
+    // byte-for-byte like an answerable one, so the operator could only find out
+    // by trying to answer it.
     drover(tmp.path())
         .args(["inbox"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("flag or block?"));
+        .stdout(predicate::str::contains("flag or block?"))
+        .stdout(predicate::str::contains("no longer active"))
+        .stdout(predicate::str::contains("--close"));
+
+    drover(tmp.path())
+        .args(["reply", "1", "--close", "coder-1 left; decided without it"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("#1"));
 
     let store = drover::open_store(tmp.path()).unwrap();
     assert!(
-        store.get_message(1).unwrap().unwrap().answered_at.is_none(),
-        "a failed delivery must not consume the question"
+        store.get_message(1).unwrap().unwrap().answered_at.is_some(),
+        "--close retires the question"
     );
+    // BACK-F14 at CLI level, and the assertion the whole flag hangs on: closing
+    // never manufactures a delivery. Without it `--close` could ship as a
+    // silently-renamed `answer_question` and every other assertion here would
+    // still pass.
+    let delivered: Vec<_> = store
+        .all_messages(Some("coder-1"))
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.reply_to == Some(1))
+        .collect();
+    assert!(
+        delivered.is_empty(),
+        "nothing may be delivered to a departed asker, got: {delivered:?}"
+    );
+
+    // …and it leaves the inbox, which is the point of the flag.
+    drover(tmp.path())
+        .args(["inbox"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("flag or block?").not());
+}
+
+/// `--close` on a question whose asker is still ALIVE has to WAKE it, or the
+/// close manufactures a brand-new permanent stall: the asker is sitting on the
+/// `drover receive --wait` its own brief mandates, and `cmd_receive`'s wait loop
+/// returns only on `has_unread_messages` or the deadline — it never observes
+/// `answered_at`. Meanwhile P8's narrowed exemption no longer protects its lease.
+///
+/// The notice is not an answer and must never read as one (BACK-F14).
+#[test]
+fn reply_close_wakes_a_live_asker_without_delivering_an_answer() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "coder-1", "coder");
+    drover(tmp.path())
+        .args(["ask", "flag or block?", "--as", "coder-1"])
+        .assert()
+        .success();
+
+    drover(tmp.path())
+        .args(["reply", "1", "--close", "stale question, moved on"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("coder-1"));
+
+    let store = drover::open_store(tmp.path()).unwrap();
+    assert!(
+        store.get_message(1).unwrap().unwrap().answered_at.is_some(),
+        "--close retires the question for a live asker too"
+    );
+    let threaded: Vec<_> = store
+        .all_messages(Some("coder-1"))
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.reply_to == Some(1))
+        .collect();
+    assert_eq!(
+        threaded.len(),
+        1,
+        "a live asker gets exactly one notice, got: {threaded:?}"
+    );
+    assert!(
+        threaded[0].read_at.is_none(),
+        "it must be unread — that is what ends the wait"
+    );
+    assert!(
+        threaded[0].content.contains("without an answer"),
+        "the notice must not read as an answer, got: {}",
+        threaded[0].content
+    );
+    assert!(
+        threaded[0].content.contains("stale question, moved on"),
+        "the asker is told WHY, got: {}",
+        threaded[0].content
+    );
+
+    // End to end: the wait the brief mandates now ends, and what lands says
+    // plainly that no answer is coming.
+    drover(tmp.path())
+        .args(["receive", "coder-1"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("without an answer"))
+        .stdout(predicate::str::contains("in reply to #1"));
 }
 
 /// Exactly the shipped file format (spec §7), hand-written so the join tests
