@@ -57,11 +57,22 @@ Two preconditions decide whether a first run works. `up` checks neither before s
 **(a) `drover` on PATH.** `up` spawns the *dashboard* with an absolute path from
 `std::env::current_exe()`, but every *agent* is driven by the injected `/drover <role> <id>`
 slash command, whose body shells **bare `drover`** (`drover init`, `drover join`,
-`drover receive … --wait`) — as do every nudge and every role brief. A user who follows README
-step 1 (`cargo build --release`) and runs `./target/release/drover up` has no `drover` on PATH,
-so every agent's join fails inside its own pane. This is the same blocker P5 filed as **B2**
-for the live run; `sim/live.sh` already refuses to start without a PATH `drover` *and* refuses
-a version mismatch. `up` — the command everyone actually runs — checks neither.
+`drover receive … --wait`) — as do every nudge and every role brief.
+
+**⚠ Corrected — the docs are not at fault here, the enforcement is.** An earlier draft said a
+user following the README ends up with no `drover` on PATH. That is **false and unfair to the
+docs**: `README.md` says *"cargo build --release   # → target/release/drover, add it to PATH"*
+and `QUICKSTART.md` says *"# put it on your PATH: cp target/release/drover ~/.local/bin/"*.
+Both tell you.
+
+The real defect is that **nothing enforces it, and the natural next keystroke defeats it.**
+After `cargo build --release` the obvious thing to type is `./target/release/drover up` — before
+the copy, or instead of it — and that silently produces a herd where every agent's join fails in
+its own pane. The same trap catches anyone whose PATH copy is **stale**: an installed `0.17.0`
+against a freshly built `0.18.0` is a version skew `up` never checks, so the agents run a
+different drover than the operator does. This is the blocker P5 filed as **B2** for the live run;
+`sim/live.sh` already refuses to start without a PATH `drover` *and* refuses a version mismatch.
+`up` — the command everyone actually runs — checks neither.
 
 **(b) The configured runtime CLI is installed.** If it is not, the pane opens and nothing ever
 becomes ready.
@@ -180,6 +191,12 @@ truth. No schema change.
   dashboard pane (`META_DASH_PANE`). This is exactly the set `up --fresh` already closes.
 - **Host-aware**, matching `up --fresh`: tmux → `TmuxHost::kill_session()`; herdr → `close()`
   each live pane.
+- **⚠ `up` must persist which host it used, because today nothing does.** Grounding found no
+  `META_*` key recording the pane host, so after `drover up --host tmux` a later `drover down`
+  would resolve the host from config and target **herdr** — closing nothing and reporting
+  success. `up` writes the resolved host name to meta; `down` reads it and falls back to config
+  when absent (a herd started by an older binary). This is a genuine gap the new verb exposes,
+  not a nicety.
 - **Extracted into ONE shared helper that `up --fresh` then calls.** Not stylistic: DEP-F07 —
   a guard applied to one of two copies of a path — is this codebase's most-repeated defect,
   recurring across P4b-2 and P4f. A second copy of the teardown logic here would be the third
@@ -305,9 +322,24 @@ silently printing nothing would be worse.
 
 ### 3.5 `clean` stops lying
 
-`clean` detects live panes and **refuses**, pointing at `drover down`. `--force` proceeds
-(consistent with its existing meaning of "do the more destructive thing"), after saying what it
-is about to orphan.
+`clean` detects live panes and **refuses**, pointing at `drover down`.
+
+**⚠ Amended — do NOT overload `--force`, and do NOT make the store/host lookup unconditional.**
+The pre-code review killed both halves of the first draft:
+
+- **`--force` already means "also delete unmerged `drover/*` branches."** Making it *also* mean
+  "proceed over a live herd" would leave the only escape from the new refusal a command that
+  destroys the agents' branches too — strictly worse than the bug being fixed. The refusal gets
+  its **own** opt-out flag, and `--force` keeps its single meaning.
+- **The live-pane probe must degrade, never hard-fail.** `clean` is the documented recovery for a
+  broken workspace, and `cmd_clean` today opens the store only under
+  `#[cfg(feature = "telemetry")]`. An unconditional `open_store` would make `clean` fail on
+  exactly the corrupt-database case it exists to rescue. If the store cannot be opened or no pane
+  host is reachable, there is nothing live to protect — **proceed**, do not refuse.
+
+The refusal is predicated on `pane_id.is_some() && host.is_alive(pane)`, not on mere agent
+existence, so `clean_wipes_state` — which joins an agent whose `pane_id` is `NULL` — stays green
+for the right reason.
 
 ### 3.6 The two hard gates
 
@@ -330,6 +362,16 @@ build** until it does, which is the invariant working as intended.
 - **`down` closes panes; it does not verify the agent process died.** `PaneHost::close` is the
   same primitive `up --fresh` has always used. A runtime that survives its pane is out of scope
   and undetectable through this interface.
+- **`down` can only close panes drover still has an id for.** `Herder::respawn` calls
+  `store.set_agent_pane` with the NEW pane, overwriting the old id. If a previous pane was not
+  closed, its id is gone from the DB and `down` cannot reach it. So `down` is exact for a herd
+  that `up` started and imperfect for one that has been through failed respawns. `drover doctor`
+  is the place to surface such strays; P7 does not add that check.
+- **`up` after `down` resumes the mission, not necessarily the roster.** A non-fresh `up` selects
+  its team the way it always has; `down` does not pin the roster that was running. Anyone
+  expecting `down`/`up` to be a perfect round-trip of *which agents existed* should read
+  `select_up_team` first. The mission state — goal, backlog, tasks, messages — is fully preserved,
+  which is what the verb promises.
 - **Preflight checks presence, not health.** A `drover` on PATH that is broken, or a runtime CLI
   that is installed but unauthenticated, still reaches the spawn loop and still costs 210 s per
   agent. Closing that needs a real handshake, which is a bigger slice.

@@ -46,6 +46,48 @@ and caused defects in three separate slices, including inside the reviewer's own
 
 ---
 
+## ⚠⚠ TESTABILITY CONTRACT — read before Task 2. All five review lenses raised this.
+
+The first draft's RED steps assert on behaviour that lives inside functions which **construct
+their own `PaneHost` and `Store`**. `herd::up` is untestable in-process and the repo says so
+(`src/herd/backlog.rs`: *"`up` itself resolves a real pane host, spawns real agent CLIs and sleeps
+in `wait_ready`, so no test can call it"*). `cmd_down` and `cmd_clean` would be the same by
+default. **A RED phase you cannot reach is not a RED phase.**
+
+Two rules resolve every affected task:
+
+**(1) Extract, then test the extraction.** Anything with real logic goes into a free function that
+takes what it needs — `&Store`, `&dyn PaneHost`, a session name, a lookup closure — and the CLI
+arm becomes thin wiring. Applies to: the teardown helper (Task 2), the preflight (Task 5), and the
+join-count/report decision (Task 6). Thin wiring may be covered by a CLI test or left uncovered;
+**logic may not.**
+
+**(2) A NEW recording fake `PaneHost` is required.** Every lens independently found that the two
+existing fakes in `herd.rs`'s test module **hardcode `is_alive → true` and no-op `close`**, so
+neither can express *"assert this pane was closed"* or *"a not-alive pane is skipped"* — the two
+assertions Tasks 2 and 3 exist to make. Write one that **records** every `close(pane_id)` and lets
+each pane's `is_alive` be set per-id. Put it where both Task 2 and Task 3 can use it. Do not
+extend the existing fakes in place if that would perturb the tests already relying on them.
+
+**Which test level each task uses — decided here, not left to the implementer:**
+
+| Task | Level | Why |
+|---|---|---|
+| 1 reclaim | store unit tests | pure store logic, harness already exists |
+| 2 teardown helper | unit + new recording fake | the assertions are about `close` calls |
+| 3 `down` | unit (helper) + CLI (no-host path) | wiring is thin; the no-host path is reachable from a CLI test |
+| 4 citations | lib unit test | it is a test about a table |
+| 5 preflight | unit, injected lookup | must not touch a real PATH |
+| 6 `up` banner | unit on the extracted report fn | `up` itself stays untestable |
+| 7 `doctor` | CLI | already the established pattern for doctor |
+| 8 `clean` | CLI | already the established pattern |
+
+⚠ **Task 2 is a pure refactor, so the global "prove the test bites" rule cannot apply to it as
+written** (there is no behaviour change to revert). Its bite-check is different: assert the new
+test fails if the helper is made a no-op. Say so in the task report rather than skipping the step.
+
+---
+
 ## ⚠ Grounding corrections — MEASURED, do not re-derive
 
 A parallel extraction pass read every seam this plan touches. These are facts, verified against
@@ -347,14 +389,35 @@ plus the dashboard pane from `META_DASH_PANE`. Also `host.rs:PaneHost` (`close`,
 — returning what it closed (count of agent panes, whether the dash pane was closed). `up
 --fresh` calls it and behaves identically.
 
-**Test.** Using the existing fake/mock `PaneHost` in `herd.rs`'s test module (find it — the
-`down` test in Task 3 needs the same one), assert the helper closes every live agent pane and
-the dash pane, clears `META_DASH_PANE`, and is a no-op for panes reporting not-alive.
+**⚠ The two arms are NOT one branch — the first draft mis-described the structure.** In `up`,
+the tmux `kill_session()` runs **before** `choose_host`, and the herdr per-pane `close()` runs
+**after**, inside the `else` of `if host.name() == "tmux"`. They are two non-adjacent `if
+opts.fresh` blocks. So a helper taking an already-resolved `&dyn PaneHost` **cannot** reproduce
+`up`'s tmux ordering, and `kill_session`/`session_exists` are inherent to `TmuxHost` and not on
+the trait at all.
 
-**Existing tests for `up --fresh` must still pass unchanged.** If none exist, say so.
+**Required shape:** the helper takes the **host name** and the **session name** and resolves what
+it needs internally — tmux arm builds its own `TmuxHost`; herdr arm needs a `&dyn PaneHost`. Pass
+the host in as an `Option<&dyn PaneHost>` (absent = herdr unreachable = nothing to close) so the
+helper never calls `choose_host` itself. Report the exact signature you land on.
 
-⚠ `choose_host(prefer, session, boot)` **boots the herdr server when `boot` is true.** The
-helper must not choose a host itself — it takes one. Task 3 passes `boot = false`.
+**Test.** Use the **new recording fake** from the testability contract above — **not** the
+existing fakes, which hardcode `is_alive → true` and no-op `close` and therefore cannot express
+these assertions. Assert: every live agent pane is closed; the dash pane is closed and
+`META_DASH_PANE` cleared; a pane reporting not-alive is skipped; an archived agent's live pane
+**is** closed (`list_agents(true)` is load-bearing).
+
+**Existing tests for `up --fresh`:** the only two touching `opts.fresh`
+(`fresh_restart_prefers_meta_team_over_config_team`,
+`fresh_restart_without_meta_team_uses_config_default`) pin roster selection, not teardown — so
+they neither help nor break. Say so explicitly rather than implying coverage exists.
+
+⚠ `choose_host(prefer, session, boot)` **boots the herdr server when `boot` is true.** Neither the
+helper nor `down` may take that path — use `herd::observer_host(workspace)`.
+
+**Also in this task: persist the pane host.** Nothing records which host `up` used (spec §3.1),
+so `down` would resolve from config and could target the wrong one. `up` writes the resolved host
+name to a new meta key; `down` reads it, falling back to config when absent.
 
 ---
 
@@ -373,10 +436,19 @@ with `verbs.rs`'s inventory **fails the build until `down` is classified.** Past
 - `cmd_down`: open the workspace, resolve the host with `choose_host(…, boot = false)`, call
   Task 2's helper, then archive each agent it stopped (which now reclaims their tasks, Task 1).
 - **State is preserved**: no DB delete, no session-token delete, no branch touching.
-- **Idempotent, exit 0** when nothing is live. `choose_host` with `boot = false` **errors** when
-  the herdr server is not running (`"herdr server is not running…"`); `down` must treat that as
-  *nothing to stop* and exit 0 with a plain message, not propagate the error.
+- **Idempotent, exit 0** when nothing is live. `observer_host` returns `None` when the herdr
+  server is not running; `down` must treat that as *nothing to stop* and exit 0 with a plain
+  message, not an error.
+- **Resolve the host from the meta key Task 2 adds**, falling back to config when absent.
+- ⚠ **`store.list_agents(true)` includes ALREADY-ARCHIVED agents, and `unregister_agent` hard-errors
+  on an already-archived id.** A `down` loop must tolerate that (close the pane, skip the archival)
+  or it fails partway through on any herd that has seen a `leave`. It also includes the supervisor
+  row — decide whether that is in scope and say so.
 - Report what it closed and what it requeued.
+
+⚠ **THREE pinned counts break, not one** (`main.rs` 78→79; `verbs.rs` `ALL_VERBS.len()` 78→79 and
+`op` 48→49), and they fail **one at a time across two test binaries**. Expect three separate red
+runs before green; do not assume the first fix is sufficient.
 
 **Tests.** Herd-level test with the fake host: two agents with live panes + a dash pane → `down`
 closes all, archives both, and requeues a claimed task. Plus: `down` on a herd with nothing
@@ -498,7 +570,10 @@ verdict line verbatim.
 **requested**, printed unconditionally after the per-agent `join_pending` warnings, followed by
 `Ok(())`.
 
-**RED.** A test that a team where no agent joins does not report a live herd.
+**RED.** ⚠ `up` is untestable in-process (testability contract, rule 1). **Extract the decision**
+— given the roster and the set of agents observed to have joined, produce the banner text and the
+exit disposition — into a pure function, and write the RED against **that**: zero joined ⇒ not
+"live", and a non-zero disposition. `up` then calls it.
 
 **GREEN.** Count agents that actually joined. Banner reports joined-vs-requested. Exit non-zero
 **iff zero agents joined**; a partial herd stays exit 0 with an explicit `N of M` line.
@@ -540,9 +615,18 @@ pane alive against a deleted database.
 
 **RED.** A test that `clean` refuses when a live pane exists.
 
-**GREEN.** Detect live panes (host with `boot = false`; if the host is unavailable there is
-nothing live) and refuse, pointing at `drover down`. `--force` proceeds after saying what it is
-about to orphan. Preserve `--force`'s existing branch-deleting meaning — it now means both.
+**GREEN.** Detect live panes and refuse, pointing at `drover down`. Read spec §3.5's amendment —
+both halves of the first draft were wrong:
+
+- **Do NOT overload `--force`** (it means "also delete unmerged `drover/*` branches"). Overloading
+  it makes the only escape from the refusal a command that also destroys the agents' branches.
+  Give the refusal its **own** opt-out flag.
+- **The probe must degrade, never hard-fail.** `cmd_clean` opens the store only under
+  `#[cfg(feature = "telemetry")]` today; an unconditional `open_store` would make `clean` fail on
+  exactly the corrupt-database case it exists to rescue. Store unopenable or no host reachable ⇒
+  nothing live to protect ⇒ **proceed**.
+- Predicate on `pane_id.is_some() && host.is_alive(pane)`, so `clean_wipes_state` (whose agent has
+  `pane_id = NULL`, because `cmd_join` passes `None`) stays green **for the right reason**.
 
 ---
 
