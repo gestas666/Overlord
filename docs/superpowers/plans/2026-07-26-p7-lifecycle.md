@@ -120,6 +120,74 @@ lease` → 11 passed; `cargo test --lib verbs` → 18 passed; the bin parity tes
 - `operator_reasons_are_substantive_cited_and_distinct` only checks for a `.rs:` substring and
   uniqueness — **a fabricated citation passes the gate.** Cite a symbol that exists.
 
+**`down` / clap (Task 3) — measured against the built binary**
+- **The enum is `Command`, NOT `Commands`.** `grep -n 'enum Commands' src/main.rs` returns
+  nothing. Every dispatch arm is `Command::Xxx`.
+- **`drover down` is NOT an error today — it silently JOINS the herd.**
+  `#[command(external_subcommand)] External(Vec<String>)` routes it to `cmd_join("down", …)`,
+  which prints *"Joined as down (role: down)."*, **writes an agent row**, and exits 0. So Task 3
+  does not add a verb to empty space; it reclaims one that currently has surprising behaviour.
+  Say so in the CHANGELOG.
+- **THREE numeric literals**, two files, failing **one at a time** across two test binaries:
+  `main.rs` 78→79 (bin test), `verbs.rs` `ALL_VERBS.len()` 78→79 **and** `op` 48→49 (lib test).
+- The row sorts **between `doctor` and `export`** (byte order: `doctor < down < export`).
+  The intuitive spot near `dash` fails `inventory_paths_are_unique_and_sorted`.
+- `--help` order is **declaration order**, not alphabetical — so the enum position is a pure UX
+  call. Put `Down` right after `Up`; it reads as the off-switch pairing.
+- **Four verb surfaces exist; only clap↔`verbs.rs` is parity-tested.** `src/tui/palette.rs::COMMANDS`
+  and `gui/src-tauri/src/main.rs::ALLOWED` are not. Decide deliberately whether `down` belongs in
+  them; if you add it to `ALLOWED`, test from **inside** `gui/src-tauri`.
+
+**Preflight (Task 5) — measured**
+- **`up` cannot be unit-tested, and the repo says so** (`src/herd/backlog.rs`: *"`up` itself
+  resolves a real pane host, spawns real agent CLIs and sleeps in `wait_ready`, so no test can
+  call it."*). Zero tests invoke `up`. The free-function-with-injected-lookup shape is therefore
+  the **primary** design, not a fallback.
+- **The GUI shells `drover up`** (`ALLOWED` has `("up", …)` and `("up_fresh", …)`;
+  `resolve_drover_bin` tries prefs-path → PATH → `$HOME/.local/bin`, and `run_drover` passes **no
+  env**). A hard PATH bail can break the GUI's launch button — check this before choosing the
+  failure mode.
+- **Preflight proves nothing about the PANE's environment.** `HerdrHost::spawn_agent` passes no
+  `--env`, and pane env comes from the **herdr server's** environment, not the `up` shell's. A
+  `drover` on the caller's PATH does not imply one in the pane. The check is still worth having —
+  it catches the common case — but it must not overclaim, and §4 of the spec must say so.
+- **Do NOT call `Loadout::arm` to enumerate runtimes** — it has side effects (`write_mcp_config`
+  writes into `.drover/mcp/`). Enumerate from `base.command`; `arm` provably never mutates it.
+- **Replicate `up`'s error tolerance exactly** — it does
+  `loadout::load(…).unwrap_or_else(|_| Loadout::new(&agent.role))`, so a corrupt loadout degrades
+  to defaults and the agent still spawns. A stricter preflight would refuse launches that work today.
+- `setup::is_installed` is PATH-scan-only. `drover --version` prints `drover 0.17.0`; parse field 2.
+- **No new dependency.** `version_and_dependency_surface_pinned` fails the build if preflight adds
+  one (e.g. a `which` crate). Build it from `std` + `setup::is_installed`.
+
+**`doctor` split (Task 7) — measured**
+- **`brief_drift(&workspace)` sits INSIDE the `!herd_only` block** and is workspace-dependent, so
+  the split is not "lift the whole block". Telemetry is the second workspace-dependent piece in
+  there, hidden behind `#[cfg(feature = "telemetry")]`.
+- **`open_store` MUTATES DISK** — proved: `mkdir -p X/.drover && cd X && drover doctor --herd`
+  exits 0 and leaves a fresh 61440-byte `herd.db`.
+- **`find_workspace()` walks UP, and `/private/tmp/.drover` exists on this machine.** The
+  extractor's first no-workspace run silently found it and printed a clean report. The test needs
+  a tempdir with no `.drover` in **any** ancestor — assert that precondition in the test itself.
+- **Do not add the no-workspace message to `find_workspace`** — that string is shared by 35 call
+  sites in main.rs plus the GUI.
+- `--herd` is a plain bool, so a flag-based split adds **zero** clap paths. A `doctor machine`
+  **subcommand** would add one and drag in all three verb-count literals — don't.
+- `doctor_herd_does_not_print_the_brief_advisory` is **the test most likely to break**, and the
+  one that bites if `brief_drift` moves without re-applying its `!herd_only` guard.
+
+**`clean` (Task 8) — measured**
+- `cmd_clean` opens the store **only** under `#[cfg(feature = "telemetry")]` and only if telemetry
+  is enabled. The live-pane refusal needs `open_store` + a host **unconditionally and before** the
+  `remove_file` loop — a restructure of the function head, not an insertion.
+- `clean_wipes_state` (tests/cli.rs) runs a bare `clean` with a joined agent and expects success.
+  `cmd_join` passes `None` as pane_id, so **predicate the refusal on `pane_id.is_some() &&
+  is_alive(pane)`** and it stays green. Predicate it on mere agent existence and it breaks.
+- ⚠ **Reconsider overloading `--force`.** It currently means "also delete unmerged `drover/*`
+  branches". Making one flag mean two different destructive things is a real usability smell.
+  Prefer a distinct opt-out, or make the refusal unconditional and tell the user to run `down`
+  first. Decide explicitly and record the reason.
+
 **Pre-existing defects in code this slice touches — fix them while you are here**
 - `src/doctor.rs`'s C9 comment cites `main.rs:1046-1052` for `cmd_leave`, which is **already
   wrong** (it is at `:1066`). `src/verbs.rs`'s `leave` reason cites `main.rs:1066-1073`, correct
@@ -257,7 +325,41 @@ alive exits 0. Plus a CLI test asserting the verb exists and its no-op message.
 
 ---
 
-## Task 4 — `up` preflight
+## Task 4 — Re-anchor the 33 line citations, and make the citation test real
+
+*Not scope creep: Task 3 inserts a variant into the `Command` enum, which shifts every
+subsequent line in `main.rs` and therefore **silently invalidates all 33 hardcoded
+`main.rs:NNN` citations in `verbs.rs`**. Shipping that knowingly would be the fourth recurrence
+of a lesson this repo has already paid for three times.*
+
+**The current test is decorative.** `verbs::tests::operator_reasons_are_substantive_cited_and_distinct`
+asserts only that the reason contains `".rs:"` or `".md:"` and that reasons are globally unique.
+**It never opens the file.** A fabricated citation passes — measured: a probe reason citing
+`main.rs:cmd_down`, a function that did not exist, passed clean.
+
+**RED.** Strengthen the test first: for every operator reason, parse each `<file>:<anchor>`
+citation and assert the anchor **resolves in that file** — a symbol must appear in the file's
+text, and a numeric citation must be rejected outright. Run it: it should fail on the ~33
+numeric citations plus the two in the `EXTRA_INVOCABLE_FORMS` doc comment. Paste the count.
+
+**GREEN.** Convert every citation to the symbol form. **This form is already precedented in the
+tree** — the shipped `up` entry reads ``(`herd.rs:up (TmuxHost::attach)`)`` — so this is
+normalising onto an existing convention, not inventing one.
+
+Also fix the two already-wrong citations found in grounding: `src/doctor.rs`'s C9 comment cites
+`main.rs:1046-1052` for `cmd_leave` (already off by 20 lines before this slice touched anything),
+and `verbs.rs`'s `leave` reason cites `main.rs:1066-1073`.
+
+**Reject numeric citations by construction.** After this task, a line-number citation fails the
+build. That is the point: it converts a lesson the repo keeps re-learning into an invariant, in
+exactly the spirit of P6's doctrine test.
+
+⚠ Scope discipline: this task changes **reason strings and one test**. It must not change any
+`Audience` classification, or `agent_facing_membership_matches_the_spec` will fire.
+
+---
+
+## Task 5 — `up` preflight
 
 *Spec §3.2.*
 
@@ -309,7 +411,7 @@ verdict line verbatim.
 
 ---
 
-## Task 5 — `up` reports what actually happened
+## Task 6 — `up` reports what actually happened
 
 *Spec §3.3.*
 
@@ -328,7 +430,7 @@ logs `join_pending` for exactly that — while a zero-join herd is never anythin
 
 ---
 
-## Task 6 — `doctor` runs without a workspace
+## Task 7 — `doctor` runs without a workspace
 
 *Spec §3.4.*
 
@@ -350,7 +452,7 @@ wrong reason. Use a temp dir and say in the test comment why.
 
 ---
 
-## Task 7 — `clean` stops lying
+## Task 8 — `clean` stops lying
 
 *Spec §3.5.*
 
@@ -365,7 +467,7 @@ about to orphan. Preserve `--force`'s existing branch-deleting meaning — it no
 
 ---
 
-## Task 8 — Docs
+## Task 9 — Docs
 
 *Spec §3.7.* No code.
 
@@ -376,7 +478,7 @@ about to orphan. Preserve `--force`'s existing branch-deleting meaning — it no
 
 ---
 
-## Task 9 — `LICENSE` and CI
+## Task 10 — `LICENSE` and CI
 
 *Spec §3.6.* No code.
 
@@ -393,7 +495,7 @@ the workflow `cd`-ing appropriately. Getting this wrong makes CI silently never 
 
 ---
 
-## Task 10 — CHANGELOG and the gated version bump
+## Task 11 — CHANGELOG and the gated version bump
 
 *Last task. Two lessons are pinned here.*
 
