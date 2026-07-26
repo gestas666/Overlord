@@ -1472,10 +1472,17 @@ impl Store {
     /// [`Store::insert_question`] stamp it independently, so an agent that
     /// joins and immediately asks stamps both in the SAME millisecond.
     /// Tightening this to `>` would exempt nobody in the ordinary case the
-    /// exemption exists for, and would break the three shipped tests that pin
-    /// it (`herd.rs:a_waiting_orchestrator_with_an_open_question_is_not_nudged`,
-    /// `herd.rs:settle_prod_exemption_defers_until_answer`,
-    /// `herd.rs:an_expired_lease_is_not_requeued_while_its_owner_awaits_an_answer`).
+    /// exemption exists for.
+    ///
+    /// **And the suite would barely notice — measured, by flipping the operator
+    /// and running each candidate five times.** Exactly ONE test catches it,
+    /// `herd.rs:a_waiting_orchestrator_with_an_open_question_is_not_nudged`, and
+    /// only in 3 of 5 runs, because it is the only one that registers and asks
+    /// back to back. `herd.rs:settle_prod_exemption_defers_until_answer` and
+    /// `herd.rs:an_expired_lease_is_not_requeued_while_its_owner_awaits_an_answer`
+    /// both do real work in between, so `created_at > joined_at` holds for them
+    /// regardless and they stay green under the wrong operator. Do not read the
+    /// green suite as protection for this character.
     ///
     /// One statement, so "active" and "unanswered" cannot drift apart between
     /// two reads. The `agents` probe is a correlated `EXISTS` and not a join

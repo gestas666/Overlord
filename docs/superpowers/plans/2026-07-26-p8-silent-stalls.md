@@ -81,10 +81,18 @@ exempt* **fails against a correct implementation**, ~86% of the time.
 > `doctor.rs:archived_live_lease_ignores_an_expired_lease` uses to backdate a lease.
 >
 > **⛔ If such a test fails, do NOT change `>=` to `>`.** At ms granularity the register→ask
-> sequence lands in the same millisecond **194/200** times, so `>` would exempt nobody and would
-> break three shipped tests: `herd.rs:a_waiting_orchestrator_with_an_open_question_is_not_nudged`,
-> `herd.rs:settle_prod_exemption_defers_until_answer`,
-> `herd.rs:an_expired_lease_is_not_requeued_while_its_owner_awaits_an_answer`.
+> sequence lands in the same millisecond **194/200** times, so `>` would exempt nobody — in
+> production, where an agent joins and asks seconds later, it would silently stop exempting
+> anybody at all.
+>
+> **⚠ CORRECTED after Task 2 (measured, by flipping the operator and running each test 5×).** This
+> block originally claimed three shipped tests pin `>=`. **Only one does** —
+> `herd.rs:a_waiting_orchestrator_with_an_open_question_is_not_nudged`, and only **3 of 5 runs**,
+> because it is the only one that registers and asks back-to-back. `settle_prod_exemption_defers_
+> until_answer` and `an_expired_lease_is_not_requeued_while_its_owner_awaits_an_answer` both do
+> real work in between, so `created_at > joined_at` holds for them regardless and they stay green
+> under the wrong operator. **The suite does not reliably protect this operator — the doc comment
+> on the predicate must say so rather than claim a guard that is not there.**
 
 **`drover down` leaves the supervisor ACTIVE.** `herd.rs:retire_herd` skips `SUPERVISOR_ID` by
 design, pinned by `herd.rs:retire_herd_leaves_the_supervisor…`. Live-verified: after `down`,
