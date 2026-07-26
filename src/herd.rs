@@ -2191,6 +2191,82 @@ pub fn preflight(
     Ok(notes.join(" · "))
 }
 
+/// What [`up`] should say, and whether it should succeed.
+///
+/// Extracted so the decision is reachable from a test — `up` itself is not
+/// (testability contract). Before this, the closing banner printed
+/// `team.agents.len()`: the number of agents *requested*, never the number that
+/// joined, followed unconditionally by `Ok(())`. A herd where every agent failed
+/// to register reported itself live and exited 0.
+pub struct UpVerdict {
+    /// Bold headline: what happened.
+    pub headline: String,
+    /// The count line — how many of how many, and how long it took.
+    pub detail: String,
+    /// `Some(remedy)` exactly when `up` must exit non-zero.
+    pub failure: Option<String>,
+}
+
+/// Decide the banner and the exit disposition.
+///
+/// **Non-zero iff ZERO agents joined.** The asymmetry is deliberate (spec §3.3):
+/// a partial herd is a real, supported state — `up` logs `join_pending` for
+/// exactly that reason, and a late `drover join` reactivates the agent against
+/// the pane already banked — so it stays exit 0 with an explicit `N of M` line
+/// rather than breaking scripted callers that spawn a working herd. A zero-join
+/// herd is never anything but a failure.
+pub fn up_verdict(requested: usize, joined: usize, elapsed_secs: f64) -> UpVerdict {
+    let plural = |n: usize| if n == 1 { "agent" } else { "agents" };
+    if requested == 0 {
+        return UpVerdict {
+            headline: "🚫 nothing to spawn".to_string(),
+            detail: format!("empty roster in {elapsed_secs:.1}s"),
+            failure: Some(
+                "the team roster is empty, so no agent was spawned — check --team and \
+                 .drover/teams/."
+                    .to_string(),
+            ),
+        };
+    }
+    if joined == 0 {
+        return UpVerdict {
+            headline: "🚫 no agent joined".to_string(),
+            detail: format!("0 of {requested} in {elapsed_secs:.1}s"),
+            failure: Some(format!(
+                "no agent joined the herd — {requested} {} spawned, none registered. \
+                 Read their panes for the reason, then `drover down` before trying again.",
+                plural(requested)
+            )),
+        };
+    }
+    let detail = if joined == requested {
+        format!("{joined} {} in {elapsed_secs:.1}s", plural(joined))
+    } else {
+        format!(
+            "{joined} of {requested} {} joined in {elapsed_secs:.1}s",
+            plural(requested)
+        )
+    };
+    UpVerdict {
+        headline: "🐑 herd is live".to_string(),
+        detail,
+        failure: None,
+    }
+}
+
+/// How many of the roster are registered **active** right now.
+///
+/// Read at banner time rather than summing the spawn loop's per-agent flags: an
+/// agent that registers after its own 120 s deadline — while a later agent was
+/// still spawning, or while the orchestrator was being briefed — has joined by
+/// the time the banner claims the herd is live, and the banner is the claim.
+fn joined_count(store: &Store, team: &crate::teams::TeamConfig) -> usize {
+    team.agents
+        .iter()
+        .filter(|a| matches!(store.get_agent(&a.id), Ok(Some(rec)) if rec.status == "active"))
+        .count()
+}
+
 pub fn up(workspace: &Path, opts: UpOptions) -> Result<()> {
     let t0 = Instant::now();
     let stage = |label: &str, start: Instant| {
@@ -2493,16 +2569,24 @@ pub fn up(workspace: &Path, opts: UpOptions) -> Result<()> {
         }
     }
 
-    println!();
-    println!(
-        "\x1b[1m  🐑 herd is live\x1b[0m — {} agents in {:.1}s",
+    let verdict = up_verdict(
         team.agents.len(),
-        t0.elapsed().as_secs_f64()
+        joined_count(&store, &team),
+        t0.elapsed().as_secs_f64(),
     );
-    println!("     watch:  drover dash");
-    println!("     attach: {}", host.attach_hint());
+    println!();
+    println!("\x1b[1m  {}\x1b[0m — {}", verdict.headline, verdict.detail);
+    if verdict.failure.is_none() {
+        println!("     watch:  drover dash");
+        println!("     attach: {}", host.attach_hint());
+    }
     println!();
 
+    if let Some(remedy) = verdict.failure {
+        // Deliberately BEFORE the attach: attaching into a herd nobody joined
+        // would hide the exit code behind a full-screen tmux session.
+        anyhow::bail!("{remedy}");
+    }
     if opts.attach && host.name() == "tmux" {
         let tmux = crate::host::TmuxHost::new(&session);
         tmux.attach()?;
@@ -5031,5 +5115,104 @@ mod preflight_tests {
         };
         let got = resolved_runtimes(&dir, &team);
         assert_eq!(got, vec!["claude", "gemini", "env"], "{got:?}");
+    }
+}
+
+#[cfg(test)]
+mod up_verdict_tests {
+    use super::*;
+
+    fn tmp_store() -> crate::store::Store {
+        let dir = std::env::temp_dir().join(format!("drover-verdict-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::store::Store::open(&dir.join("herd.db")).unwrap()
+    }
+
+    fn team_of(ids: &[&str]) -> crate::teams::TeamConfig {
+        crate::teams::TeamConfig {
+            name: "t".to_string(),
+            runtime: crate::teams::Runtime::default(),
+            agents: ids
+                .iter()
+                .map(|id| crate::teams::TeamAgent {
+                    id: (*id).to_string(),
+                    role: "worker".to_string(),
+                    runtime: None,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_herd_nobody_joined_is_a_failure() {
+        let v = up_verdict(4, 0, 486.2);
+        assert!(
+            v.failure.is_some(),
+            "a zero-join herd is never anything but a failure"
+        );
+        assert!(v.detail.contains("0 of 4"), "{}", v.detail);
+        assert!(
+            !v.headline.contains("live"),
+            "and it must not claim to be live: {}",
+            v.headline
+        );
+    }
+
+    #[test]
+    fn a_partial_herd_stays_exit_zero_and_says_how_partial() {
+        // The asymmetry is deliberate (spec §3.3): late joiners are a real
+        // supported state, and making a partial herd non-zero would break
+        // scripted callers that spawn a working herd.
+        let v = up_verdict(4, 2, 6.4);
+        assert!(v.failure.is_none(), "{:?}", v.failure);
+        assert!(
+            v.detail.contains("2 of 4"),
+            "the count must be honest about WHICH number it is: {}",
+            v.detail
+        );
+    }
+
+    #[test]
+    fn a_full_herd_reads_exactly_as_it_always_did() {
+        let v = up_verdict(4, 4, 6.4);
+        assert!(v.failure.is_none());
+        assert_eq!(v.detail, "4 agents in 6.4s");
+    }
+
+    #[test]
+    fn a_single_agent_is_singular() {
+        assert_eq!(up_verdict(1, 1, 2.0).detail, "1 agent in 2.0s");
+    }
+
+    #[test]
+    fn an_empty_roster_fails_and_points_at_the_roster_not_the_panes() {
+        let v = up_verdict(0, 0, 0.2);
+        let remedy = v.failure.expect("spawning nobody is not a success");
+        assert!(
+            remedy.contains("team"),
+            "nothing spawned, so 'check their panes' would send the operator nowhere: {remedy}"
+        );
+    }
+
+    #[test]
+    fn joined_count_reads_the_store_not_the_spawn_loops_flags() {
+        // An agent that registers late — after its own join deadline, while a
+        // later agent was still spawning — has joined by banner time, and the
+        // banner is what claims the herd is live.
+        let store = tmp_store();
+        let team = team_of(&["a", "b", "c"]);
+        store
+            .register_agent_unique("a", Some("worker"), None, None)
+            .unwrap();
+        store
+            .register_agent_unique("b", Some("worker"), None, None)
+            .unwrap();
+        assert_eq!(joined_count(&store, &team), 2);
+        store.unregister_agent("b").unwrap();
+        assert_eq!(
+            joined_count(&store, &team),
+            1,
+            "an archived agent is not a joined one"
+        );
     }
 }
