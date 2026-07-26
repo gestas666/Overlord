@@ -699,6 +699,83 @@ fn doctor_herd_warns_but_still_succeeds_on_two_tasks_pinned_to_one_agent() {
         ));
 }
 
+/// P6 §6.5: an on-disk brief that differs from this binary's builtin is an
+/// ADVISORY. It names the role, points at `drover init --refresh-roles`, and
+/// `doctor` still exits 0 — drover cannot tell "customized on purpose" from
+/// "predates the upgrade", and customization is a documented feature, so per the
+/// P5 doctrine this can never touch the exit code.
+#[test]
+fn doctor_warns_on_a_customized_on_disk_brief_and_still_exits_zero() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    let brief = tmp.path().join(".drover").join("roles").join("worker.md");
+    let original = std::fs::read_to_string(&brief).unwrap();
+    std::fs::write(
+        &brief,
+        format!("{original}\nLocal house rule: ship small.\n"),
+    )
+    .unwrap();
+
+    drover(tmp.path())
+        .args(["doctor"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "WARN: on-disk brief .drover/roles/worker.md differs from this binary's builtin",
+        ))
+        .stdout(predicate::str::contains("drover init --refresh-roles"));
+}
+
+/// The other half of the claim: an untouched workspace is silent. Asserted on
+/// the SPECIFIC line — `contains("WARN")` is unconditionally true of plain
+/// `doctor` output (the pane-host advisory), so it would pass either way.
+#[test]
+fn doctor_is_silent_about_briefs_on_an_untouched_workspace() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    drover(tmp.path())
+        .args(["doctor"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("on-disk brief").not());
+}
+
+/// `--herd` narrows to the herd-state section, and the brief advisory is an
+/// environment check: it must not print there.
+#[test]
+fn doctor_herd_does_not_print_the_brief_advisory() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    let brief = tmp.path().join(".drover").join("roles").join("coder.md");
+    std::fs::write(&brief, "rewritten from scratch\n").unwrap();
+
+    drover(tmp.path())
+        .args(["doctor", "--herd"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("on-disk brief").not());
+}
+
+/// The advisory is INFALLIBLE: an unreadable brief (here, invalid UTF-8) warns
+/// naming the role and still exits 0. A `?` on the read would have surfaced as
+/// an `Err` — a channel the WARN/FAIL severity tier does not govern — and would
+/// have changed the exit code through the back door.
+#[test]
+fn doctor_survives_a_brief_that_is_not_valid_utf8() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    let brief = tmp.path().join(".drover").join("roles").join("reviewer.md");
+    std::fs::write(&brief, [0x68, 0x69, 0xff, 0xfe, 0x0a]).unwrap();
+
+    drover(tmp.path())
+        .args(["doctor"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "WARN: on-disk brief .drover/roles/reviewer.md differs from this binary's builtin",
+        ));
+}
+
 #[test]
 fn loadout_subagent_add_rm_roundtrip() {
     let dir = tempfile::tempdir().unwrap();
@@ -2860,7 +2937,7 @@ fn join_warns_but_succeeds_when_the_backlog_is_unreadable() {
         .stderr(predicate::str::contains("backlog.yml"));
 }
 
-/// P5 ships as v0.16.0 in **both** crates, and adds **no** dependency.
+/// P6 ships as v0.17.0 in **both** crates, and adds **no** dependency.
 ///
 /// Two crates, because `gui/src-tauri` is a separate workspace with its own
 /// lockfile that depends on drover by path (`gui/src-tauri/Cargo.toml:15`,
@@ -2879,8 +2956,8 @@ fn join_warns_but_succeeds_when_the_backlog_is_unreadable() {
 fn version_and_dependency_surface_pinned() {
     assert_eq!(
         env!("CARGO_PKG_VERSION"),
-        "0.16.0",
-        "P5 ships as v0.16.0 — bump [package] version in Cargo.toml"
+        "0.17.0",
+        "P6 ships as v0.17.0 — bump [package] version in Cargo.toml"
     );
 
     let gui_manifest = include_str!("../gui/src-tauri/Cargo.toml");
@@ -2890,7 +2967,7 @@ fn version_and_dependency_surface_pinned() {
         .expect("gui/src-tauri/Cargo.toml declares a [package] version");
     assert_eq!(
         gui_version.trim().trim_matches('"'),
-        "0.16.0",
+        "0.17.0",
         "drover-gui moves with drover (it depends on drover by path) — \
          bump [package] version in gui/src-tauri/Cargo.toml"
     );

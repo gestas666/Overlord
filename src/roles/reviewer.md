@@ -32,3 +32,9 @@ bottleneck — be fast AND thorough.
 ## Rules
 - Be specific: file, line, what's wrong, what fixes it.
 - Small nitpicks on correct work: PASS with notes.
+- Defects outside the task under review? Queue them, don't fail on them:
+  `drover backlog add "<title>" --as <your-id>` — that flag keeps it yours
+  and held, not the operator's and auto-started.
+- Blocked on a decision only the HUMAN can make? `drover ask "<question —
+  include your recommended default>" --as <your-id> [--default "<value>"]`,
+  then receive-wait for the answer.

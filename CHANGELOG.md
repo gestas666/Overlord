@@ -1,5 +1,63 @@
 # Changelog
 
+## [0.17.0] — 2026-07-26 — P6 doctrine coverage
+
+- **Your workers can now ask you a question, and queue work without stealing
+  your name for it.** Four of the five roles were never told `drover ask` or
+  `drover backlog add --as <you>` existed. A blocked worker's brief offered only
+  "message the orchestrator" — so a decision only *you* could make had no route
+  out of the pane, and the nudge exemption that keys on an open question could
+  never be earned: the worker got nudged and eventually respawned for waiting on
+  an answer it had no verb to request. Nine doctrine lines close it, and the
+  orchestrator now learns `drover backlog show <id>` unconditionally rather than
+  only when it happens to join with an active backlog item — that is the
+  documented plan-recovery route after a respawn, and a respawned orchestrator is
+  exactly the one that never saw the conditional line.
+- **`backlog add` without `--as` was a safety hole, not a style nit.** The flagless
+  form records the item as the *operator's* and lands it `pending` — auto-started
+  unattended. The guarantee that a herd can never start work it queued for itself
+  was defended by a doctrine line four of five roles never read. All four now
+  carry the flag inline, and the invariant treats `--as` as part of the
+  obligation: teaching the bare verb does not satisfy it.
+- **A verb that no model can reach is now a build failure.** `src/verbs.rs` maps
+  all 78 shipped CLI paths to the audience meant to run them — 6 namespace
+  parents, 48 operator-only, 24 agent-facing — and two test surfaces hold it
+  shut. One walks clap's own tree and asserts set equality both ways, so a new
+  verb fails the build until it is classified and a deleted one fails until it is
+  delisted. The other asserts, per role, that every agent-facing verb is named in
+  the doctrine that role actually reads. This generalizes the one-off carrier
+  `BRIEF_DISPATCH_LINE` — hand-built for one verb family after the same thing
+  happened in v0.10.0 — into an invariant covering all of them.
+- **The gap was nine lines, and saying so is the point.** The slice's own inherited
+  headline — *"`task block`/`unblock` appear in zero model-facing text, so a live
+  orchestrator cannot use v0.15.0's flagship feature"* — is **reversed**: those
+  verbs are agentless *by design* (`docs/dep-editing.md`: *"no agent did this, you
+  did"*), their handler prints an operator-addressed note, and their absence from
+  doctrine is correct. So are most of the other 47 uncovered paths: teaching an
+  agent `drover clean` — which deletes the database and every session token,
+  including the caller's — is actively harmful. Every operator-only entry carries
+  a distinct, `file:line`-cited reason for why, and the counts *and* the
+  membership are pinned, so silencing a coverage failure by relabelling a verb
+  shows up as a reviewable diff instead of a silent rebalance.
+- **The orchestrator's brief no longer tells it to forge your signature.** When no
+  goal was recorded it said *"ask the human, then `drover goal set …`"* — but that
+  handler hardcodes `"human"` provenance, so an orchestrator that obeyed its brief
+  recorded the goal **as you**. It now routes to `drover ask` and waits: you record
+  the goal, through your own path.
+- **`drover doctor` warns when a workspace's on-disk briefs no longer match the
+  binary's.** This is the honest limit of the whole slice, made visible: `drover
+  init` seeds the briefs to `.drover/roles/`, plain `init` never overwrites them,
+  and a workspace copy replaces the builtin wholesale — so **upgrading drover does
+  not upgrade the doctrine your models read**, and a customized brief silently
+  drops every new line. The advisory names each drifted brief and points at
+  `drover init --refresh-roles`. It is a `WARN` and never touches the exit code:
+  customizing a brief is a documented feature, and a check that can fire on a herd
+  which followed drover's own doctrine is not an invariant.
+- A green coverage test proves reachability, not usage — it shows the shipped
+  doctrine names the verb for the role, not that a model ever runs it. Only a live
+  proving run can speak to that.
+- Docs: [`docs/doctrine.md`](docs/doctrine.md).
+
 ## [0.16.0] — 2026-07-25 — P5 live proving run + `doctor --herd`
 
 - **drover can now check its own herd.** `drover doctor --herd` runs five

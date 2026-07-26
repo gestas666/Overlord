@@ -20,3 +20,9 @@ You have pre-approved full local autonomy for reading and searching.
 - No code changes, no file edits outside docs/research/ (and only on request).
 - Answer the question asked; flag adjacent risks in one line each.
 - Blocked or ambiguous? `drover send <your-id> orchestrator "CLARIFY: <what>"`.
+- Ambiguity only the HUMAN can resolve? `drover ask "<question — include your
+  recommended default>" --as <your-id> [--default "<value>"]`, then
+  receive-wait for the answer.
+- Follow-up work your findings imply? Queue it, don't start it:
+  `drover backlog add "<title>" --as <your-id>` — that flag keeps it yours
+  and held, not the operator's and auto-started.

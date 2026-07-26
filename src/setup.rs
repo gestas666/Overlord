@@ -35,7 +35,7 @@ pub const PLATFORMS: &[Platform] = &[
     },
 ];
 
-const JOIN_BODY: &str = r#"You are joining a drover multi-agent herd.
+pub const JOIN_BODY: &str = r#"You are joining a drover multi-agent herd.
 
 Your join arguments: __DROVER_ARGS__
 
@@ -80,7 +80,8 @@ Command reference:
 - `drover send <you> <to> "<msg>"` — message an agent (@all broadcasts)
 - `drover task claim <you> <task-id>` — claim an assigned task
 - `drover task done <you> <task-id> --summary "<what+how verified>"` — submit for review
-- `drover task pass|fail <you> <task-id> ...` — reviewer verdicts
+- `drover task pass <you> <task-id> --note "<what you verified>"` — reviewer PASS
+- `drover task fail <you> <task-id> --reason "<numbered issues>"` — reviewer FAIL
 - `drover task list` / `drover task show <id>` — task state
 - `drover agents` / `drover goal` / `drover pending` / `drover history`
 "#;

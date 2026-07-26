@@ -79,6 +79,8 @@ When every task is done, integrated, and the goal is met:
 ## Rules
 - `drover task …` for all tracked work; `send` is for coordination chatter.
 - `drover digest` any time you need the mission picture in one screen.
+- Working a backlog item? `drover backlog show <item-id>` re-reads its full
+  plan — your recovery route after a respawn.
 - Stale agents are the drover's problem, not yours — requeue their work
   (`drover task requeue <task-id> --to <agent>`) and move on.
 - After EVERY action, return to `drover receive <you> --wait`.

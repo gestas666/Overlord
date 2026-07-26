@@ -2997,6 +2997,12 @@ fn cmd_doctor(herd_only: bool) -> Result<()> {
         for line in drover::setup::diagnose_templates_for_platforms(&installed, &home)? {
             println!("{line}");
         }
+        // The workspace analogue of the slash-template diagnosis, and an
+        // ADVISORY by design (P6 §6.5): it never touches `failures`, so a
+        // deliberately customized brief cannot move the exit code.
+        for line in drover::doctor::brief_drift(&workspace) {
+            println!("WARN: {line}");
+        }
 
         println!("RUNTIME CAPABILITIES");
         for bin in drover::loadout::KNOWN_RUNTIMES {
@@ -3243,6 +3249,60 @@ fn read_file_arg(path: &str, flag: &str, noun: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::CommandFactory;
+
+    fn clap_paths() -> Vec<String> {
+        fn walk(cmd: &clap::Command, prefix: &str, out: &mut Vec<String>) {
+            for sub in cmd.get_subcommands() {
+                let path = if prefix.is_empty() {
+                    sub.get_name().to_string()
+                } else {
+                    format!("{prefix} {}", sub.get_name())
+                };
+                out.push(path.clone());
+                walk(sub, &path, out);
+            }
+        }
+        let mut out = Vec::new();
+        // Walk the UNBUILT command: a built one also exposes clap's generated
+        // `help` subcommands (211 paths instead of 78).
+        walk(&Cli::command(), "", &mut out);
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn every_clap_verb_is_classified_and_every_classified_verb_exists() {
+        let paths = clap_paths();
+        // Assert the help-path check FIRST: on the `.build()` mistake this gives
+        // the right diagnosis, where a bare count mismatch would not.
+        assert!(
+            !paths.iter().any(|p| p.split(' ').any(|seg| seg == "help")),
+            "generated help paths present — the command was built before walking"
+        );
+        let inventory: Vec<String> = drover::verbs::ALL_VERBS
+            .iter()
+            .map(|v| v.path.to_string())
+            .collect();
+        // Set equality, no subtraction: EXTRA_INVOCABLE_FORMS are not rows.
+        assert_eq!(
+            paths, inventory,
+            "clap tree and src/verbs.rs inventory disagree"
+        );
+        assert_eq!(
+            paths.len(),
+            78,
+            "clap path count changed — classify it in src/verbs.rs"
+        );
+    }
+
+    #[test]
+    fn the_two_extra_invocable_forms_are_still_needed() {
+        // `drover goal` parses ONLY because of the argv rewrite at main.rs:489-494.
+        // If this starts succeeding, that rewrite has become dead code.
+        assert!(Cli::try_parse_from(["drover", "goal"]).is_err());
+        assert_eq!(drover::verbs::EXTRA_INVOCABLE_FORMS.len(), 2);
+    }
 
     #[test]
     fn respawn_requires_exactly_one_target() {

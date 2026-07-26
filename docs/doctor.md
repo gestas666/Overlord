@@ -112,6 +112,33 @@ production never deletes task rows.
 **"`assigned_to` names a live agent."** Unconstrained by design, and it would
 fire on legitimately archived agents.
 
+## The environment advisories: on-disk role briefs
+
+Plain `drover doctor` (never `--herd`) also compares every
+`.drover/roles/<builtin>.md` against the brief compiled into *this* binary and
+warns on each one that differs, naming the file and pointing at
+`drover init --refresh-roles`.
+
+It is the exact analogue of the slash-template staleness advisory plain `doctor`
+already prints, asked this time of the doctrine the models actually read — and
+that doctrine is now machine-checked for verb coverage (the inventory in
+`src/verbs.rs`), so a brief left behind by an upgrade can be missing verbs the
+binary expects agents to know.
+
+**It is a `WARN` and it never affects the exit code.** drover cannot distinguish
+"customized on purpose" from "predates the upgrade", and customizing a brief is
+a documented feature ("Customize the herd" in the README) — so the wording
+states both possibilities and the advisory stays out of the FAIL tier. Same
+line as ② and ③: a check that can fire on a herd which followed drover's own
+doctrine is not an invariant.
+
+A brief that is **missing** is silent (an un-inited workspace legitimately has
+none, and `roles::load_role` falls back to the builtin). A brief that exists but
+cannot be read — permissions, invalid UTF-8 — is reported as drift; the check is
+infallible by construction, because an `Err` would move the exit code through a
+channel the WARN/FAIL tier does not govern. Trailing whitespace is trimmed
+before comparing, so a cosmetic newline is not drift.
+
 ## Implementation note
 
 The checks live in `src/doctor.rs` and use only the public `Store` API — no new
@@ -119,3 +146,7 @@ The checks live in `src/doctor.rs` and use only the public `Store` API — no ne
 each check asserts against *the exact predicate the engine itself uses* rather
 than a second copy that could drift. `cmd_doctor` owns every `println!` and both
 prefixes; the module returns payloads.
+
+`brief_drift` lives beside them and follows the same split — payloads out,
+`cmd_doctor` adds the `WARN:` — with one extra rule: it returns `Vec<String>`,
+not `Result<Vec<String>>`, so no filesystem surprise can reach the exit code.
