@@ -26,7 +26,8 @@ in front of a stranger.
 
 ### 1.1 There is no off switch
 
-`drover --help` lists 36 subcommands. **Not one of them stops the herd.**
+`drover --help` lists **37** named subcommands (38 counting clap's own `help`). **Not one of them
+stops the herd.**
 
 The only code path in the tree that closes an agent pane is inside `up`'s `--fresh` branch
 (`herd.rs:1741-1755`) — so *the only way to stop a herd is to start another one*. `host.rs`
@@ -72,8 +73,18 @@ wait_ready(host.as_ref(), &pane, 90_000);        // herd.rs:1871 — 90 s
 let join_deadline = … Duration::from_secs(120);  // herd.rs:1877 — 120 s
 ```
 
-**210 seconds per agent.** The default team is four agents: **~14 minutes** of a progress
-display that looks like it is working.
+**⚠ Corrected — the two failure modes cost different amounts, and conflating them overstates the
+commoner one.** These are arithmetic bounds from the two timeouts, not stopwatch measurements:
+
+- **Runtime CLI missing (b):** the pane opens but its program never becomes ready, so
+  `wait_ready` burns its full 90 s, the injection lands on nothing, and the join deadline burns
+  120 s. **Up to 210 s per agent → ~14 min** for the default four-agent team.
+- **`drover` not on PATH (a) — the README-follower's case, and the commoner one:** the runtime
+  CLI itself starts fine, so `wait_ready` returns quickly. The cost is the join deadline alone,
+  because the agent's `drover init` / `drover join` fail inside its own pane. **~120 s per
+  agent → ~8 min.**
+
+Either way it is minutes of a progress display that looks like it is working, ending in §1.3.
 
 ### 1.3 …and then it reports that the herd is live
 
@@ -342,7 +353,15 @@ build** until it does, which is the invariant working as intended.
 
 - `drover up` in an environment missing `drover`-on-PATH fails in **seconds** with the fix,
   instead of 14 minutes with a success banner.
-- `drover down` stops a running herd, `drover up` resumes it, and no task is orphaned by either.
+- `drover down` stops a running herd and `drover up` resumes it, with **every claimed task
+  released from its lease** — no task is left `claimed` by an agent that is gone.
+
+  **⚠ Deliberately NOT claimed: "no task is orphaned."** An earlier draft said that, and it
+  contradicted §3.1(c): a **pinned** task is returned to `queued` with its assignee kept, so
+  between a `down` and the next `up` it is a queued task assigned to an archived agent — which is
+  the definition of the existing doctor orphan advisory. That is the correct trade (see §3.1(c):
+  unassigning it would make it claimable by nobody, and `up` re-registers the same agent ids), but
+  the honest claim is *"no live lease survives its agent"*, not *"nothing is ever orphaned."*
 - `drover doctor` prints the runtime/pane-host diagnosis on a fresh clone.
 - `drover clean` cannot silently orphan a live herd.
 - `LICENSE` exists; CI runs the gate.
