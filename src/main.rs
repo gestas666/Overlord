@@ -1439,11 +1439,11 @@ fn print_received(
                 let task_id = msg.task_id.as_deref().unwrap_or("unknown");
                 println!("[task {task_id}] from {}", msg.from_agent);
                 println!("  Title: {}", msg.content);
-                if let Some(task) = msg
+                let task = msg
                     .task_id
                     .as_deref()
-                    .and_then(|t| store.get_task(t).ok().flatten())
-                {
+                    .and_then(|t| store.get_task(t).ok().flatten());
+                if let Some(task) = &task {
                     if !task.body.is_empty() {
                         println!("  Body: {}", task.body);
                     }
@@ -1457,7 +1457,45 @@ fn print_received(
                         println!("  Reviewer said: {note}");
                     }
                 }
-                println!("  → Claim it: drover task claim {receiver} {task_id}");
+                // The next step has THREE arms, not one (P8 STALL A). `→ Claim it`
+                // used to be a sibling of the task lookup, so it also fired for a
+                // message whose `task_id` is `None` (printing `drover task claim
+                // <you> unknown`), for a task already claimed or done, and — the
+                // one that stalls a herd — for a task still waiting on a
+                // prerequisite, which `Store::claim_task`'s dependency gate is
+                // guaranteed to refuse. A pinned assignee's create-time message is
+                // the ONLY signal it ever gets about that task, so the lie was the
+                // first thing its first message told it to do.
+                //
+                // Order is deliberate: claimability is checked BEFORE blockers, so
+                // the "drover will message you" promise is never made about a task
+                // that is not queued. That promise is kept by
+                // `Store::notify_pinned_ready`, which sends a second
+                // `KIND_TASK_ASSIGNED` — rendered by this same arm — the moment the
+                // last prerequisite clears; without it this line would be a
+                // different lie in place of the old one.
+                //
+                // ⚠ The blockers read is NOT error-swallowed back into the claim
+                // arm. `store.task_blockers` is the public face of the private
+                // `Store::unsatisfied_deps`; degrading a store error to "no
+                // blockers" would restore the unconditional `→ Claim it` at exactly
+                // the moment drover cannot tell whether it is true, so an error
+                // falls through to silence instead — the same degradation the task
+                // lookup above already takes.
+                match task
+                    .as_ref()
+                    .filter(|t| t.status == drover::store::TASK_QUEUED)
+                    .map(|t| store.task_blockers(&t.id))
+                {
+                    Some(Ok(blockers)) if !blockers.is_empty() => println!(
+                        "  ⏳ blocked on: {} — drover will message you when it is ready.",
+                        blockers.join(", ")
+                    ),
+                    Some(Ok(_)) => {
+                        println!("  → Claim it: drover task claim {receiver} {task_id}")
+                    }
+                    Some(Err(_)) | None => {}
+                }
             }
             k if k == KIND_NUDGE => {
                 println!("⚡ [nudge from {}] {}", msg.from_agent, msg.content);

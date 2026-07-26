@@ -3764,6 +3764,116 @@ fn task_block_notes_an_existing_assignee_once() {
         .stdout(predicate::str::contains("note:").not());
 }
 
+/// STALL A end to end, at the only surface the worker ever reads.
+///
+/// A pinned dependent's assignee is messaged once, at create time, while the
+/// task is still blocked — and `main.rs:print_received` rendered that message
+/// with an unconditional `→ Claim it` for a task `Store::claim_task`'s
+/// dependency gate is guaranteed to refuse (`task … is blocked — waiting on …`).
+/// The worker's first act on its first message was a certain error, and the
+/// only signal it ever got about the task was wrong at the moment it was read.
+///
+/// Both halves of the stall are pinned here, because each is worthless without
+/// the other: the blocked render must name the blocker and offer no claim, and
+/// the message `Store::notify_pinned_ready` sends when the prerequisite passes
+/// must offer the claim — otherwise "drover will message you when it is ready"
+/// is a promise nothing keeps.
+#[test]
+fn a_blocked_assignment_names_its_blocker_and_the_ready_one_says_claim_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    init_workspace(d);
+    join(d, "orchestrator", "orchestrator");
+    join(d, "w1", "worker");
+    join(d, "w2", "worker");
+
+    let prereq = create_task(d, "orchestrator", "w1", "schema");
+    let out = drover(d)
+        .args([
+            "task",
+            "create",
+            "orchestrator",
+            "w2",
+            "--title",
+            "api",
+            "--body",
+            "body",
+            "--after",
+            &prereq,
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    // "Created task t-xxxxxx for w2: api (after t-yyyyyy)" — the FIRST `t-`
+    // token is the new id; the prerequisite trails it.
+    let dependent = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .find(|w| w.starts_with("t-"))
+        .expect("task id in output")
+        .to_string();
+
+    // w2 does exactly what `roles/worker.md` step 1 tells it to do.
+    drover(d)
+        .args(["receive", "w2"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!("blocked on: {prereq}")))
+        .stdout(predicate::str::contains("Claim it").not());
+
+    // The prerequisite completes …
+    drover(d)
+        .args(["task", "claim", "w1", &prereq])
+        .assert()
+        .success();
+    drover(d)
+        .args(["task", "done", "w1", &prereq, "--summary", "built"])
+        .assert()
+        .success();
+    drover(d)
+        .args(["task", "pass", "orchestrator", &prereq, "--note", "ok"])
+        .assert()
+        .success();
+
+    // … and the message that transition pushes is the one that says claim it.
+    drover(d)
+        .args(["receive", "w2"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "→ Claim it: drover task claim w2 {dependent}"
+        )))
+        .stdout(predicate::str::contains("blocked on").not());
+}
+
+/// The third arm: a task that is not claimable offers no claim.
+///
+/// `→ Claim it` was a sibling of the task lookup, so it also fired for a task
+/// that had been cancelled out from under an unread assignment — an instruction
+/// `Store::claim_task` refuses just as flatly (`task … is not queued`). Nothing
+/// messages the assignee on cancel, so that stale assignment is the whole of
+/// what the worker sees; the assignment itself must still render, or the worker
+/// cannot tell WHICH task it was told about.
+#[test]
+fn an_assignment_whose_task_is_no_longer_claimable_offers_no_claim() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    init_workspace(d);
+    join(d, "orchestrator", "orchestrator");
+    join(d, "w1", "worker");
+
+    let task = create_task(d, "orchestrator", "w1", "api");
+    drover(d).args(["task", "cancel", &task]).assert().success();
+
+    drover(d)
+        .args(["receive", "w1"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!("[task {task}]")))
+        .stdout(predicate::str::contains("Status: cancelled"))
+        .stdout(predicate::str::contains("Claim it").not())
+        .stdout(predicate::str::contains("blocked on").not());
+}
+
 #[test]
 fn task_create_pooled_role_targets_a_worker_role() {
     let tmp = tempfile::tempdir().unwrap();
