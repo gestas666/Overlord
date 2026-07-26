@@ -249,12 +249,16 @@ lease` → 11 passed; `cargo test --lib verbs` → 18 passed; the bin parity tes
 would otherwise create this strand once per agent.*
 
 **Anchors:** `store.rs:unregister_agent`, `main.rs:cmd_leave`, the lease-expiry loop in
-`herd.rs` around `store.expired_leases()`, and the routed-vs-pinned reclaim helper that loop
-calls (find it by name — it enforces the poison-park threshold and an assignee CAS).
+`herd.rs` around `store.expired_leases()`, `herd.rs:reclaim_or_park`, `store.rs:return_to_pool`,
+`store.rs:requeue_task`.
+
+⚠ `reclaim_or_park` is **not** a "routed-vs-pinned helper" — it handles **routed only**, and the
+assignee CAS lives in `return_to_pool`'s SQL, not in it. The routed/pinned branch is in its
+caller, `Herder::tick`. An earlier draft of this plan described it wrongly; do not re-derive that.
 
 **RED.** In `src/store.rs`'s test module, a test proving today's orphan: register an agent,
-create + claim a task, `unregister_agent`, then assert the task is back to `queued` with its
-lease cleared. It must fail now, showing the task still `claimed`.
+create + claim a task, call the **new** `retire_agent`, then assert the task is back to `queued`
+with its lease cleared. It must fail now (the fn does not exist / the task is still `claimed`).
 
 **GREEN.** Departure reclaims the departing agent's claimed task(s) **in the same transaction as
 the archival** — but **NOT by changing `unregister_agent`.** See the blocker below.
@@ -396,10 +400,29 @@ opts.fresh` blocks. So a helper taking an already-resolved `&dyn PaneHost` **can
 `up`'s tmux ordering, and `kill_session`/`session_exists` are inherent to `TmuxHost` and not on
 the trait at all.
 
-**Required shape:** the helper takes the **host name** and the **session name** and resolves what
-it needs internally — tmux arm builds its own `TmuxHost`; herdr arm needs a `&dyn PaneHost`. Pass
-the host in as an `Option<&dyn PaneHost>` (absent = herdr unreachable = nothing to close) so the
-helper never calls `choose_host` itself. Report the exact signature you land on.
+**Required shape:** the helper takes the **session name** and an `Option<&dyn PaneHost>` (absent =
+herdr unreachable = nothing to close) and resolves what it needs internally — the tmux arm builds
+its own `TmuxHost`. It must never call `choose_host` itself. Drop any separate `host_name`
+parameter: `host.name()` already carries it. Report the exact signature you land on.
+
+### ⚠⚠ ORDERING — get this wrong and `up --fresh --host tmux` breaks
+
+The tmux kill currently runs on the **string** `host_pref`, *before* `choose_host`. After
+extraction the call site must sit **after `choose_host(...)` and BEFORE the
+`host.name() == "tmux"` / `session_exists()` bail**. Put it after that bail and
+`drover up --fresh --host tmux` starts failing with *"tmux session '…' already exists"* on
+exactly the runs `--fresh` exists to serve.
+
+**Keep the `tmux.session_exists()` precondition on the kill.** It is not decoration: `kill_session`
+uses `run_ok`, which bails on a non-zero exit, so killing a session that is not there is a hard
+error. Task 3 calls this same helper on a herd with nothing running — dropping the precondition
+would make `drover down` on a tmux host **error instead of exiting 0**, breaking its idempotency
+requirement directly.
+
+⚠ **No cargo test covers `up --fresh` at all** (nothing constructs `UpOptions` or calls
+`herd::up`). `sim/simup.sh` does exercise `up --host tmux --fresh`, but **`gate.sh` never runs the
+sim**, so a regression here passes the green gate. Run `sim/simup.sh` yourself at the end of this
+task and paste its verdict line.
 
 **Test.** Use the **new recording fake** from the testability contract above — **not** the
 existing fakes, which hardcode `is_alive → true` and no-op `close` and therefore cannot express
