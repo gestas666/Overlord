@@ -501,9 +501,33 @@ the workflow `cd`-ing appropriately. Getting this wrong makes CI silently never 
 
 1. **Bump by CONTENT, never by line number.** P5's spec named `tests/cli.rs:2761/:2772` for the
    version literals; by bump time they had moved to 2882/2893 and the `sed` was a silent no-op.
-   Find every occurrence of the old version by grepping for the literal string, change each,
-   then **grep for the old version again and confirm zero hits** outside CHANGELOG history.
-   Both crate versions are pinned by a test in `tests/cli.rs` (find it by name).
+
+   **⚠⚠ A BLIND `sed s/0.17.0/0.18.0/g` WILL CORRUPT THE TREE. Measured now, so nobody
+   discovers it later.** `0.17.0` appears in three distinct roles and only the first must change:
+
+   **(a) DECLARATIONS — bump these seven:**
+   - `Cargo.toml` `version`
+   - `tests/cli.rs` — **two** pinned literals inside the version test (find it by name; its doc
+     comment naming the slice also needs updating)
+   - `gui/ui/package.json` `version`
+   - `gui/ui/package-lock.json` — the **top two** `version` fields only (root + `""` package)
+   - `gui/src-tauri/Cargo.toml` `version`
+   - `gui/src-tauri/tauri.conf.json` `version`
+
+   **(b) A COINCIDENTAL THIRD-PARTY VERSION — must NOT change:**
+   `gui/ui/package-lock.json` also pins **`react-refresh` at `0.17.0`**, with a matching
+   `resolved` URL (`react-refresh-0.17.0.tgz`) and an `^0.17.0` range. Rewriting those breaks
+   `npm ci` against the registry. **This is the trap.**
+
+   **(c) HISTORICAL REFERENCES — must NOT change**, they are statements about the past:
+   `README.md` (*"Since v0.17.0 the inventory in `src/verbs.rs` is…"*), `docs/doctrine.md`
+   (two), `sim/live.sh` (the SUPERSEDED-by-P6 report line), and all of `CHANGELOG.md`.
+
+   **Lockfiles** (`Cargo.lock`, `gui/src-tauri/Cargo.lock`) regenerate during the gate — do not
+   hand-edit them.
+
+   Verification step: after bumping, re-grep for `0.17.0` and confirm every remaining hit is in
+   category (b) or (c), **naming each one**. "Zero hits" is the wrong target here.
 2. **Gate the bump commit BEFORE merging.** P4c merged an un-gated bump and the version-pin test
    failed on merged master. Run the FULL `./gate.sh` on the bump commit. Lockfiles regenerate
    during the gate — that is exactly why it must be gated before it is committed as final.

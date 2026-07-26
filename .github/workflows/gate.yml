@@ -1,0 +1,105 @@
+# The same verdict `./gate.sh` gives locally, in CI.
+#
+# Kept as one job on purpose: gate.sh is a single green/red verdict, and
+# splitting it across jobs would let a partial pass read as success. The step
+# names mirror gate.sh's own `==` banners so a CI failure points at the same
+# stage a local run would.
+#
+# `gui/src-tauri` is a STANDALONE crate (its own Cargo.lock, NOT a workspace
+# member), so its cargo invocations run from inside that directory.
+
+name: gate
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  gate:
+    name: drover green gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            gui/src-tauri/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: gui/ui/package-lock.json
+
+      # Tauri's Rust crate needs system webkit/gtk headers to build on Linux.
+      - name: Install Tauri system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libsoup-3.0-dev \
+            libjavascriptcoregtk-4.1-dev \
+            patchelf
+
+      - name: drover — tests
+        run: cargo test --features telemetry --quiet
+
+      - name: drover — clippy
+        run: cargo clippy --all-targets --features telemetry -- -D warnings
+
+      - name: drover — fmt
+        run: cargo fmt --check
+
+      - name: drover — lean build
+        run: cargo build --no-default-features --features cli,tui --quiet
+
+      - name: drover — lib-alone build
+        run: cargo build --no-default-features --quiet
+
+      - name: gui crate — tests
+        working-directory: gui/src-tauri
+        run: cargo test --quiet
+
+      - name: gui crate — clippy
+        working-directory: gui/src-tauri
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: gui crate — fmt
+        working-directory: gui/src-tauri
+        run: cargo fmt --check
+
+      - name: ui — install
+        working-directory: gui/ui
+        run: npm ci
+
+      - name: ui — vitest
+        working-directory: gui/ui
+        run: npm test
+
+      - name: ui — vite build
+        working-directory: gui/ui
+        run: npm run build
