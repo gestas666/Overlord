@@ -1365,11 +1365,62 @@ mod deck_tests {
     /// never run in a test). Unix-only — this crate targets macOS/Linux dev
     /// machines, matching the rest of the announcer test suite.
     #[cfg(unix)]
+    /// Write an executable stub and **do not return until it can actually be
+    /// executed**.
+    ///
+    /// The wait is not superstition. `cargo test` runs these tests as threads in
+    /// ONE process, so a sibling test's `Command::spawn` forks while this thread
+    /// still holds the write descriptor for this file. The forked child inherits
+    /// a copy, and Linux refuses to `exec` any file that some process holds open
+    /// for writing — `ETXTBSY`, *"Text file busy"* — until that child reaches its
+    /// own `exec` and the inherited descriptor closes. The window is microseconds
+    /// and the file is perfectly valid on both sides of it.
+    ///
+    /// **macOS does not enforce ETXTBSY, so this can never fail locally.** It
+    /// failed exactly once, on CI, on a docs-only commit — the third
+    /// "green on the author's machine" defect this repo has found, after the
+    /// golden fixture that scanned `PATH` and the `@types/node` that resolved
+    /// from `$HOME`. A retry belongs here, in the test scaffolding, and not in
+    /// `speak_blocking`, which has no such race in production: nothing writes
+    /// `agent-voice` while drover runs it.
+    /// ⚠ The probe run must NOT reach the caller's script body. The first
+    /// version of this helper assumed it was harmless — *"every stub is an
+    /// argument-ignoring echo, so probing is free"* — and
+    /// `reprobe_if_stale_does_not_pile_up_overlapping_probes` failed
+    /// immediately: its stub appends one line per invocation to a `calls` file
+    /// and the test asserts the count. So every stub is wrapped with an
+    /// early-exit guard rather than trusted to ignore the argument.
     fn write_fake_agent_voice(dir: &Path, script: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let bin = dir.join("agent-voice");
-        std::fs::write(&bin, script).unwrap();
+        let body = script
+            .strip_prefix("#!/bin/sh\n")
+            .expect("every agent-voice stub starts with a /bin/sh shebang");
+        let guarded = format!(
+            "#!/bin/sh\n\
+             # The scaffolding execs this to wait out ETXTBSY; that probe must not\n\
+             # reach the body — one test counts invocations.\n\
+             [ \"$1\" = \"--etxtbsy-probe\" ] && exit 0\n\
+             {body}"
+        );
+        std::fs::write(&bin, guarded).unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // 26 is ETXTBSY on both Linux and macOS. Spelled numerically because
+        // adding a `libc` dependency to this crate to name one errno in a test
+        // helper is a worse trade than a comment.
+        const ETXTBSY: i32 = 26;
+        for attempt in 0..200 {
+            match std::process::Command::new(&bin)
+                .arg("--etxtbsy-probe")
+                .output()
+            {
+                Err(e) if e.raw_os_error() == Some(ETXTBSY) => {
+                    assert!(attempt < 199, "agent-voice stub stayed ETXTBSY for 1s");
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                _ => break,
+            }
+        }
         bin
     }
 
