@@ -213,7 +213,23 @@ drover reply 412 "behind a flag"    # threaded answer, delivered on its next rec
 ```
 
 The agent side is `drover ask "<question>" --as <agent>`. Both halves land in the
-event log, so `drover tail --follow` shows the whole exchange.
+event log, so `drover tail --follow` shows the whole exchange. The asker then
+**blocks** on `drover receive <it> --wait` — that is what its brief tells it to do,
+and since v0.19.0 `drover ask` says the same thing instead of "keep working".
+
+**When the asker is gone.** An answer is only ever stamped if it can be delivered,
+so a question whose asker has left cannot be answered — `drover inbox` marks it
+`⚠ no longer active`, and the fix is usually to bring the agent back (`drover up`,
+or `drover join <asker>`), which makes the question answerable again. If you would
+rather retire it:
+
+```bash
+drover reply 412 --close "shipped without it"   # closes it; delivers NO answer
+```
+
+`--close` stamps the question closed and records your reason in the chronicle. It
+never claims an answer was delivered. If the asker is still alive it is told the
+question was closed without one, so it stops waiting.
 
 Full reference: `docs/backlog.md`.
 
@@ -252,6 +268,9 @@ New role = new file: create `.drover/roles/researcher.md`, then
 | `clean` refuses: "agent pane(s) still running" | that is the point — run `drover down` first, or `drover clean --orphan-panes` to wipe anyway and leave them running |
 | `up` fails instantly: "`drover` is not on PATH" | preflight caught it before spawning — `cargo install --path .` (without it every agent burns its 120 s join deadline) |
 | `up` exits non-zero: "no agent joined" | the herd is not live; read the panes, then `drover down` before retrying |
+| an agent is idle and its task looks ready | it should have been messaged — `drover doctor --herd`, then `drover task show <id>`; since v0.19.0 a pinned assignee is told when its task readies, is cancelled, or is reassigned |
+| `reply` refuses: "no answer can be delivered" | the asker left — bring it back (`drover up` / `drover join <asker>`), or `drover reply <id> --close "<reason>"` to retire the question |
+| `doctor --herd` warns about a stranded question | nobody is waiting on it any more; answer it if the asker rejoined, otherwise `--close` it |
 | herd idle with items still queued | `drover backlog status` — `manual` mode waits for `drover backlog next` |
 | an item stuck `active`, nothing advances | you retargeted the goal by hand; `drover backlog release <id>` requeues it |
 | slash command outdated | `drover setup` (also auto-refreshed by `drover up`) |
