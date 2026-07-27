@@ -332,8 +332,8 @@ would read the last mission's goal as its assignment and do it again.
   `drover join r1 --role researcher`.
 - **Teams** — builtin presets: `dev` (orchestrator + worker-1 + worker-2 + reviewer),
   `duo` (orchestrator + worker-1), `full` (`dev` + researcher). Edit
-  `.drover/teams/<name>.yaml` — agent ids, roles, per-agent runtime (a team-level
-  override beats the class loadout's).
+  `.drover/teams/<name>.yaml` (or `.yml` — both are listed and both load) — agent
+  ids, roles, per-agent runtime (a team-level override beats the class loadout's).
 - **Workers** — `drover up --workers 4` overrides the count.
 - **Goal** — `drover goal set|show|done`.
 - **Personas** — display identity per role (name + image): Overlord (orchestrator),

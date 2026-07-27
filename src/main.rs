@@ -208,6 +208,11 @@ enum Command {
         message_id: i64,
         /// The answer — quote it, or pass it as words
         text: Vec<String>,
+        /// Retire the question instead of answering it: stamps it closed and
+        /// delivers NO answer (the text becomes the recorded reason). For a
+        /// question whose asker has left and can never receive one.
+        #[arg(long)]
+        close: bool,
     },
     /// Message history with filters
     History {
@@ -617,7 +622,11 @@ fn main() -> Result<()> {
         ),
         Command::Pending => cmd_pending(),
         Command::Inbox { json } => cmd_inbox(json),
-        Command::Reply { message_id, text } => cmd_reply(message_id, &text.join(" ")),
+        Command::Reply {
+            message_id,
+            text,
+            close,
+        } => cmd_reply(message_id, &text.join(" "), close),
         Command::History {
             agent,
             from,
@@ -1088,6 +1097,28 @@ fn cmd_respawn(agent: Option<String>, class: Option<String>) -> Result<()> {
 ///
 /// The old line said "Unread work was preserved", which was true of messages and
 /// false of the claimed task it silently orphaned. Name what actually moved.
+///
+/// P8 found the same shape one level down: "Unread messages were preserved" is
+/// true of messages and FALSE of a question this agent is still waiting on. The
+/// instant the row goes archived, `store.rs:Store::answer_question` refuses to
+/// stamp an answer that cannot be delivered (BACK-F14), so the question is
+/// frozen until the id comes back — and nothing said so.
+///
+/// `doctor.rs:check_stranded_question` DOES name this strand in the ordinary
+/// case — one agent departing a herd that keeps running — because its
+/// suppression is keyed on "no non-supervisor agent is active", not on
+/// "somebody left"; `doctor.rs:stranded_question_warns_when_the_asker_is_not_active`
+/// archives an asker with two other agents still up and the check fires. What
+/// it cannot name is the LAST departure: once this agent was the last
+/// non-supervisor row the check goes deliberately silent — unscoped it would
+/// WARN after every ordinary stop, and noise is how a WARN tier gets ignored.
+/// `drover inbox` still names it there (`cmd_inbox` marks every `!asker_active`
+/// row with the same pair of exits, `herd.rs:departed_asker_exits`), so what is
+/// unique to `cmd_leave` is not the fact but the PROMPTING: it is the only
+/// surface that says so without being asked, at the moment the strand is
+/// created. Printing on every
+/// departure costs one line and spares the operator working out which case they
+/// are in — or knowing to go looking.
 fn cmd_leave(id: &str) -> Result<()> {
     let workspace = drover::find_workspace()?;
     let store = drover::open_store(&workspace)?;
@@ -1100,6 +1131,22 @@ fn cmd_leave(id: &str) -> Result<()> {
         } else {
             println!("  ↩ {} requeued — still pinned to {id}", task.id);
         }
+    }
+    // Read-only, and it degrades to silence instead of `?`: the archival has
+    // already committed by the time this runs, so a failing projection must not
+    // report a failed `leave` over work that succeeded. Both exits are named
+    // because both are real — rejoining makes the question answerable again
+    // (measured: `ask` → `leave` → `join` → `reply` delivers and threads), so
+    // `--close` must not be offered as the only way out.
+    for question in store.open_questions().unwrap_or_default() {
+        if question.from_agent != id {
+            continue;
+        }
+        println!(
+            "  ⚠ question #{} is now unanswerable until {id} rejoins — \
+             `drover reply {} --close \"<reason>\"` retires it",
+            question.id, question.id
+        );
     }
     Ok(())
 }
@@ -1198,6 +1245,27 @@ fn cmd_down() -> Result<()> {
     }
     for (id, reason) in &retired.failed {
         println!("  \x1b[33m⚠\x1b[0m could not archive {id}: {reason}");
+    }
+    // `down` archives every asker and nothing retires their questions, so a
+    // question outlives the herd that asked it — measured on v0.18.0: `drover
+    // inbox` still listed it the moment after `State preserved` was printed.
+    // `doctor.rs:check_stranded_question` goes silent here only once the stop
+    // is COMPLETE: its suppression is keyed on "no non-supervisor agent is
+    // active" (unscoped it would warn after every ordinary stop). A PARTIAL
+    // stop — anything in `retired.failed` above, or an agent that rejoined —
+    // leaves a non-supervisor row active and the check still fires. This notice
+    // is unconditional either way, which is what makes it the surface that
+    // always speaks. The wording points at `up`, not at `--close`: the questions
+    // are preserved like everything else and become answerable again on rejoin.
+    //
+    // Degrades to silence rather than `?` — the herd is already stopped, and a
+    // projection error must not turn a successful stop into a failed verb.
+    let open_questions = store.open_questions().unwrap_or_default();
+    if !open_questions.is_empty() {
+        println!(
+            "  \x1b[33m⚠\x1b[0m {} unanswered question(s) remain — `drover inbox` (they survive `drover up`)",
+            open_questions.len()
+        );
     }
     println!(
         "  \x1b[2mState preserved — `drover up` resumes the mission; `drover clean` wipes it.\x1b[0m"
@@ -1439,11 +1507,11 @@ fn print_received(
                 let task_id = msg.task_id.as_deref().unwrap_or("unknown");
                 println!("[task {task_id}] from {}", msg.from_agent);
                 println!("  Title: {}", msg.content);
-                if let Some(task) = msg
+                let task = msg
                     .task_id
                     .as_deref()
-                    .and_then(|t| store.get_task(t).ok().flatten())
-                {
+                    .and_then(|t| store.get_task(t).ok().flatten());
+                if let Some(task) = &task {
                     if !task.body.is_empty() {
                         println!("  Body: {}", task.body);
                     }
@@ -1457,7 +1525,82 @@ fn print_received(
                         println!("  Reviewer said: {note}");
                     }
                 }
-                println!("  → Claim it: drover task claim {receiver} {task_id}");
+                // The next step has FOUR arms, not one (P8 STALL A). `→ Claim it`
+                // used to be a sibling of the task lookup, so it also fired for a
+                // message whose `task_id` is `None` (printing `drover task claim
+                // <you> unknown`), for a task already claimed or done, for a task
+                // still waiting on a prerequisite — the one that stalls a herd —
+                // and for a queued task that is no longer this receiver's.
+                // `Store::claim_task` refuses every one of them flatly. A pinned
+                // assignee's create-time message is the ONLY signal it ever gets
+                // about that task, so the lie was the first thing its first message
+                // told it to do.
+                //
+                // Both remaining lines are gated on the predicate the ENGINE
+                // honours, not on a weaker one that happens to be true today:
+                //
+                // * `→ Claim it` needs `assigned_to == receiver`, because that is
+                //   `claim_task`'s own guard — a task returned to the pool or
+                //   reassigned under an unread message is refused with `assigned to
+                //   X, not you`. Not `pinned`: a ROUTED task drover dispatched to
+                //   this receiver is assigned to it and claims normally.
+                // * the "drover will message you when it is ready" promise needs
+                //   PINNED-to-receiver (`target_role IS NULL AND assigned_to ==
+                //   receiver`), because `Store::notify_pinned_ready` — the thing
+                //   that keeps it — sends to exactly that set. For a routed task
+                //   drover dispatched and an operator then held with `task block`,
+                //   that helper will never message this receiver, so the blockers
+                //   are named with no promise attached.
+                //
+                // ⚠ This gate is a READ-TIME check, NOT a delivery guarantee. It
+                // says only that the receiver is pinned to the task at the moment
+                // it reads; whether a message ever arrives is decided later, by
+                // whatever writer moves the task next. Three of those shipped
+                // without keeping it — `pass_task`/`remove_task_dep`, then
+                // `Store::cancel_task`, then `Store::requeue_task_in_tx` — so
+                // passing this predicate has never been sufficient. The register of
+                // who owes the assignee a message lives on
+                // `Store::notify_pinned_ready`; that doc comment, not this
+                // predicate, is what makes the promise true.
+                //
+                // Order is deliberate: status is checked BEFORE blockers, so the
+                // promise is never made about a task that is not queued.
+                //
+                // ⚠ The blockers read is NOT error-swallowed back into the claim
+                // arm. `store.task_blockers` is the public face of the private
+                // `Store::unsatisfied_deps`; degrading a store error to "no
+                // blockers" would restore the unconditional `→ Claim it` at exactly
+                // the moment drover cannot tell whether it is true, so an error
+                // falls through to silence instead — the same degradation the task
+                // lookup above already takes.
+                let assignee = task.as_ref().and_then(|t| t.assigned_to.as_deref());
+                let mine = assignee == Some(receiver);
+                let promised = mine && task.as_ref().is_some_and(|t| t.target_role.is_none());
+                match task
+                    .as_ref()
+                    .filter(|t| t.status == drover::store::TASK_QUEUED)
+                    .map(|t| store.task_blockers(&t.id))
+                {
+                    Some(Ok(blockers)) if !blockers.is_empty() && promised => println!(
+                        "  ⏳ blocked on: {} — drover will message you when it is ready.",
+                        blockers.join(", ")
+                    ),
+                    Some(Ok(blockers)) if !blockers.is_empty() => {
+                        println!("  ⏳ blocked on: {}", blockers.join(", "))
+                    }
+                    Some(Ok(_)) if mine => {
+                        println!("  → Claim it: drover task claim {receiver} {task_id}")
+                    }
+                    Some(Ok(_)) => match assignee {
+                        Some(other) => println!(
+                            "  ↪ {task_id} is assigned to {other} now, not you — nothing to claim."
+                        ),
+                        None => println!(
+                            "  ↪ {task_id} is no longer assigned to anybody — nothing for you to claim."
+                        ),
+                    },
+                    Some(Err(_)) | None => {}
+                }
             }
             k if k == KIND_NUDGE => {
                 println!("⚡ [nudge from {}] {}", msg.from_agent, msg.content);
@@ -1486,10 +1629,55 @@ fn print_received(
                         None => println!("  ↳ in reply to #{quoted}"),
                     }
                 }
-                println!(
-                    "  → Reply: drover send {receiver} {} \"<response>\"",
-                    msg.from_agent
-                );
+                // A `KIND_SYSTEM` message from the supervisor is a ONE-WAY notice
+                // and gets no reply hint. The P8 notices contradicted this very
+                // renderer: the close notice says "nobody is going to reply to it"
+                // and the next line told the agent to reply, and the cancellation
+                // and reassignment notices would have done the same.
+                //
+                // The hint is not merely redundant there. `drover send <you> drover`
+                // does NOT vanish — the row is unread, so `drover pending` lists it,
+                // `drover history` lists it, and `Store::insert_message` logs a
+                // `send` event that `drover tail` and the GUI chronicle both render.
+                // What it never reaches is the operator's QUESTION queue: `drover
+                // inbox` reads `questions_for_supervisor`, which is scoped to
+                // `kind = question`. So an agent obeying the hint files its response
+                // as undifferentiated chatter while believing it has answered the
+                // operator. The agent→operator channel is `drover ask`.
+                //
+                // The predicate matches far more than the P8 notices its wording
+                // once named, and every member is correctly hint-free. The full
+                // matched set, and why each wants no reply:
+                //   * `herd.rs:publish_goal`'s mission brief and
+                //     `herd.rs:send_prompt_directive`'s operator directive —
+                //     standing instructions; the orchestrator ACTS on them.
+                //   * the tick's lease-reclaim, settle-prod, loop-break, momentum
+                //     (orchestrator and reviewer), dispatch-park and
+                //     no-idle-agent-for-this-role notices — prods and reports of
+                //     facts, each already naming the command that answers it.
+                //   * `herd.rs:up`'s shared-working-tree warning — a standing
+                //     constraint for the whole session.
+                //   * `Store::notify_pinned_cancelled` and
+                //     `Store::notify_pinned_reassigned` — terminal notices that say
+                //     in their own text that nothing more is coming.
+                //   * `Store::close_orphaned_question` — says "nobody is going to
+                //     reply to it"; a reply hint under that line is a contradiction.
+                //   * `Store::answer_question`'s ANSWER — the one that would most
+                //     tempt a reply. Doctrine deliberately routes the follow-up
+                //     through `drover ask` instead: one question, one answer.
+                // If a future sender does want a reply, NARROW the predicate rather
+                // than restoring the hint for all of them.
+                //
+                // The threading line above stays: it is how a notice is attributed
+                // to the question it retires or answers.
+                let one_way = msg.kind == drover::store::KIND_SYSTEM
+                    && msg.from_agent == drover::herd::SUPERVISOR_ID;
+                if !one_way {
+                    println!(
+                        "  → Reply: drover send {receiver} {} \"<response>\"",
+                        msg.from_agent
+                    );
+                }
             }
         }
     }
@@ -2713,7 +2901,7 @@ fn cmd_ask(
     store.touch_agent(&asker)?;
     // send_message calls require_active_agent(to), so the supervisor has to
     // exist before anything can be addressed to it (the same guard
-    // send_prompt_directive uses, herd.rs:93).
+    // `herd.rs:send_prompt_directive` uses).
     drover::herd::ensure_supervisor_registered(&store)?;
     // The active backlog item, unless the caller named one. A CACHE read
     // (META_ACTIVE_ITEM), never the backlog lock — matches the tick's contract.
@@ -2731,7 +2919,15 @@ fn cmd_ask(
         Some(question),
     )?;
     println!("Asked the operator (question #{id}, from {asker}).");
-    println!("Keep working — the answer arrives on your next `drover receive {asker}`.");
+    // The wait instruction is NOT inlined here. It lived here as a `println!`
+    // saying "Keep working — the answer arrives on your next `drover receive
+    // <you>`" while seven model-facing carriers said the opposite (see
+    // `herd.rs:ASK_WAIT_LINE` for the roll-call and the cost), and an inline
+    // literal is unpinnable: `tests/cli.rs` cannot import from this binary
+    // crate. Reading it from the lib is what lets both the agreement test and
+    // the orphan guard hold the CLI and the doctrine to one instruction.
+    let wait_line = drover::herd::ask_wait_line(&asker);
+    println!("{wait_line}");
     Ok(())
 }
 
@@ -2991,10 +3187,23 @@ fn cmd_inbox(json: bool) -> Result<()> {
     if !questions.is_empty() {
         println!("OPEN QUESTIONS  (answer: drover reply <id> \"<text>\")");
         for question in &questions {
+            // An unanswerable question used to render byte-for-byte like an
+            // answerable one, so the only way to find out its asker had left was
+            // to try answering it and read the refusal — and there was then no
+            // verb that could retire it (P8 §3.6). The marker and its exit are
+            // this HUMAN arm only: `inbox --json` rides
+            // `questions_for_supervisor`/`MessageRecord` and its schema is
+            // pinned byte-identical by
+            // `tests/cli.rs:inbox_lists_only_unanswered_questions_for_the_supervisor`.
             println!(
-                "\n  #{} from {} ({} ago)",
+                "\n  #{} from {}{} ({} ago)",
                 question.id,
                 question.from_agent,
+                if question.asker_active {
+                    ""
+                } else {
+                    "  ⚠ no longer active"
+                },
                 fmt_ago(question.created_at, now)
             );
             for line in question.content.lines() {
@@ -3002,6 +3211,17 @@ fn cmd_inbox(json: bool) -> Result<()> {
             }
             if let Some(def) = &question.default_answer {
                 println!("    recommended: {def}");
+            }
+            if !question.asker_active {
+                // Both exits, rejoin first, in the ONE shape all three departed-asker
+                // surfaces share (`herd.rs:departed_asker_exits`). This line used to
+                // read "Retire it: … --close", which is the destructive exit offered
+                // as the only one.
+                println!(
+                    "    → no answer can be delivered while {} is away. {}",
+                    question.from_agent,
+                    drover::herd::departed_asker_exits(&question.from_agent, question.id)
+                );
             }
         }
     }
@@ -3017,13 +3237,24 @@ fn cmd_inbox(json: bool) -> Result<()> {
     Ok(())
 }
 
-/// Answer one open question. Scope-checked hard: it may only ever answer an
-/// UNANSWERED `question` addressed to the supervisor, so it cannot be turned
-/// into a way to forge a message from `drover` to an arbitrary agent
-/// (BACK-F14).
-fn cmd_reply(message_id: i64, text: &str) -> Result<()> {
+/// Answer one open question — or, with `--close`, retire one that can never be
+/// answered. Scope-checked hard: it may only ever touch an UNANSWERED
+/// `question` addressed to the supervisor, so it cannot be turned into a way to
+/// forge a message from `drover` to an arbitrary agent (BACK-F14).
+///
+/// **`--close` is a flag and not automatic, and that is a safety property.**
+/// The Deck's QuestionsTray shells `drover reply` FLAGLESS and `Deck.tsx:fire`
+/// reads only `.ok`, so closing a departed asker's question automatically would
+/// turn today's loud, correct `REPLY · failed` into a green `REPLY · fired` with
+/// the answer silently undelivered — P8 manufacturing the exact failure class P8
+/// exists to kill. With a flag the GUI keeps failing honestly and unchanged, and
+/// the operator opts in to a retirement they can see.
+fn cmd_reply(message_id: i64, text: &str, close: bool) -> Result<()> {
     if text.trim().is_empty() {
-        bail!("empty reply. Usage: drover reply <message_id> \"<text>\"");
+        bail!(
+            "empty reply. Usage: drover reply <message_id> \"<text>\" \
+             (with --close the text is the reason the question is being retired)"
+        );
     }
     let workspace = drover::find_workspace()?;
     let store = drover::open_store(&workspace)?;
@@ -3048,10 +3279,51 @@ fn cmd_reply(message_id: i64, text: &str) -> Result<()> {
     // `answered_at`, NOT `read_at`: `drover receive drover` marks the
     // supervisor's mail read like any other agent's, and a delivered question
     // is still an open one.
+    //
+    // Neutral about WHICH path stamped it, because two now can:
+    // `answer_question` and `close_orphaned_question` share the one
+    // `answered_at` latch, so "was already answered" would claim a delivery
+    // that a `--close` explicitly did not make — the exact false-guarantee
+    // class this slice exists to kill.
     if question.answered_at.is_some() {
-        bail!("question #{message_id} was already answered. Open questions: `drover inbox`.");
+        bail!(
+            "question #{message_id} is already resolved (answered or closed). \
+             Open questions: `drover inbox`."
+        );
     }
     drover::herd::ensure_supervisor_registered(&store)?;
+    if close {
+        // The receipt is printed from what the STORE did, never from a read of
+        // our own. `close_orphaned_question` decides liveness inside the same
+        // transaction as the stamp, so a pre-call `agent_is_active` here could
+        // only be stale — and it printed "<asker> was told" for an asker that had
+        // left in between, or stayed silent about one that had joined. A receipt
+        // that describes a delivery the store did not make is this slice's own
+        // defect class.
+        let outcome = store
+            .close_orphaned_question(&question, text)
+            .with_context(|| {
+                format!("could not close question #{message_id} (it is still open)")
+            })?;
+        let drover::store::CloseOutcome::Closed { asker_woken } = outcome else {
+            bail!(
+                "question #{message_id} was answered or closed by somebody else just now. \
+                 Open questions: `drover inbox`."
+            );
+        };
+        println!(
+            "Closed question #{message_id} — NO answer was delivered to {}.",
+            question.from_agent
+        );
+        println!("  Reason recorded: {text}");
+        if asker_woken {
+            println!(
+                "  {} was told the question was closed without an answer.",
+                question.from_agent
+            );
+        }
+        return Ok(());
+    }
     // Stamp-deliver-log is ONE write transaction (`answer_question`). The four
     // checks above are advisory: `kind` and `to_agent` are immutable, but
     // `answered_at` is not, so the store re-tests it under the write lock and
@@ -3066,7 +3338,7 @@ fn cmd_reply(message_id: i64, text: &str) -> Result<()> {
     // for every error was a false headline on a busy-timeout or disk failure.
     let answered = store
         .answer_question(&question, text)
-        .with_context(|| format!("could not answer question #{message_id} (it is still open)"))?;
+        .with_context(|| reply_failure_context(&store, &question))?;
     if !answered {
         bail!(
             "question #{message_id} was answered by somebody else just now — \
@@ -3078,6 +3350,34 @@ fn cmd_reply(message_id: i64, text: &str) -> Result<()> {
         question.from_agent
     );
     Ok(())
+}
+
+/// The context wrapped around a failed `drover reply`, and the one place the
+/// operator is offered a way out.
+///
+/// Neutral by default, for the reason `cmd_reply` records: `answer_question`
+/// fails in the write layer as well as on the departed-asker guard, and only the
+/// guard knows which. So the remedy is named ONLY when the asker is provably
+/// gone — otherwise a busy timeout would push the operator to retire a question
+/// their agent is still waiting on. `agent_is_active` degrades to *"assume still
+/// there"*, because that is the failure whose cost is a missing hint rather than
+/// a destroyed question.
+///
+/// Both exits, rejoin first (`herd.rs:departed_asker_exits`): this message used
+/// to name `--close` alone, which is the exit that throws the question away.
+fn reply_failure_context(store: &Store, question: &MessageRecord) -> String {
+    let base = format!(
+        "could not answer question #{} (it is still open)",
+        question.id
+    );
+    if store.agent_is_active(&question.from_agent).unwrap_or(true) {
+        return base;
+    }
+    format!(
+        "{base}\n\n{} has left the herd, so no answer can reach it right now. {}.",
+        question.from_agent,
+        drover::herd::departed_asker_exits(&question.from_agent, question.id)
+    )
 }
 
 fn cmd_history(

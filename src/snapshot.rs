@@ -181,6 +181,12 @@ pub fn event_label(kind: &str) -> (&'static str, &'static str) {
         "dispatch_parked" => ("PARKED", "v-red"),
         "question_asked" => ("QUESTION", "v-amber"),
         "question_answered" => ("ANSWERED", "v-green"),
+        // P8: the third state of the question lifecycle, and the only one whose
+        // outcome is that NOTHING was delivered — amber like the ask, never the
+        // green `ANSWERED` reads as. Without an arm it dimmed to `PULSE` while
+        // both its siblings had verbs, so the one question outcome an operator
+        // most needs to see was the quietest thing on the chronicle.
+        "question_closed" => ("QUESTION CLOSED", "v-amber"),
         "task_unblocked" => ("UNBLOCKED", "v-green"),
         "task_blocked" => ("BLOCKED", "v-amber"),
         "task_dep_removed" => ("EDGE −", "v-cyan"),
@@ -416,6 +422,21 @@ mod tests {
     #[test]
     fn task_unblocked_gets_a_chronicle_label_not_pulse() {
         assert_eq!(event_label("task_unblocked"), ("UNBLOCKED", "v-green"));
+    }
+
+    /// The lifecycle's third verb. `question_asked` and `question_answered` had
+    /// labels and `question_closed` fell through to the dim `PULSE` default, so
+    /// the chronicle rendered a retirement that delivered nothing as noise.
+    /// `gui/src-tauri/src/dto.rs:verb_of` inherits this through its `_` arm.
+    #[test]
+    fn question_closed_gets_a_chronicle_label_not_pulse() {
+        assert_eq!(
+            event_label("question_closed"),
+            ("QUESTION CLOSED", "v-amber")
+        );
+        // Never green: nothing was answered, and the color is what the VOX
+        // severity map and the chronicle tint both read.
+        assert_ne!(event_label("question_closed").1, "v-green");
     }
 
     #[test]

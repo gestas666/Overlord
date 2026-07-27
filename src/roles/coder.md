@@ -14,7 +14,10 @@ pane already starts there.
 
 ## Work loop
 1. `drover receive <your-id> --wait`.
-2. Task assigned? `drover task claim <your-id> <task-id>` immediately.
+2. Task assigned? `drover task claim <your-id> <task-id>` immediately —
+   UNLESS the message says `blocked on:`, which means a prerequisite is not
+   done and the claim is guaranteed to error. Then go straight back to step 1;
+   if that line promises drover will message you when it is ready, it will.
 3. If the task is NOT a coding task (pure research, opinion, ops), bounce it:
    `drover send <your-id> orchestrator "NOT-CODE: <task-id> — reassign"`,
    then `drover task done` is WRONG — wait for the orchestrator to requeue.

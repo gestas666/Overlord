@@ -1,5 +1,95 @@
 # Changelog
 
+## [0.19.0] — 2026-07-27 — P8 silent stalls: if the herd stops, something says so
+
+Every release before this one shipped a capability. This one ships a **property**.
+A drover herd could come to a complete, permanent stop while `drover doctor --herd`
+printed all-OK — twice over, by two different routes, neither of which needed a race,
+a crash, or an unsupported operation. Both were reproduced against the shipped
+v0.18.0 binary, with controls.
+
+- **A pinned task that became ready told nobody.** A task created with an explicit
+  assignee is skipped by auto-dispatch by design, so its assignee got exactly one
+  message — at create time, before the task was ready — and that message said
+  `→ Claim it`, which the engine then refused with *"task … is blocked"*. The
+  worker's first act on its first message was a guaranteed error, and it was the only
+  signal it would ever get. **The assignee is now told the moment its task becomes
+  claimable**, on both transitions that can make it so (`task pass` completing the
+  last prerequisite, and `task unblock` removing the edge). The blocked assignment
+  now names its blockers instead of instructing an error, and the ready message is
+  distinguishable from the create-time one (`READY <id>: <title>`, on the precedent
+  `REWORK <id>: <reason>` already set).
+- **And three writers could take that promise away in silence.** Once drover promises
+  a message, every writer that can move a pinned task out from under its assignee
+  owes one. `task cancel` cascade-cancelled the dependent and said nothing;
+  `task requeue --to` handed the task to somebody else and said nothing. Both now
+  tell the departing assignee (`CANCELLED …` / `REASSIGNED …`), and
+  `Store::notify_pinned_ready` carries the register of every writer that owes the
+  message and every one deliberately exempt, with the reason — because no test and
+  no lint can see a message that nobody sends.
+- **An unanswered question could freeze a task forever.** v0.17.0 taught the four
+  claiming roles to `drover ask`, and correctly exempted an agent waiting on an
+  answer from having its lease reclaimed. But the exemption asked only *"does this
+  agent have an unanswered question?"* — never *"does this agent still exist?"* — and
+  the lease-expiry site is keyed off a raw assignee string that outlives the agent
+  row. An archived agent holding a question kept its task `claimed` **permanently**,
+  and `archived-live-lease` flipped WARN→**OK at the exact moment the strand became
+  permanent**, because it only reports leases that have not yet expired.
+- **v0.18.0 made a second version of that reachable.** `drover down` reclaims tasks;
+  it does not touch questions. So `down` then `up` carried an unanswered question
+  across the restart, and the **new** incarnation of the same agent id inherited the
+  old one's exemption — from all four supervision sweeps, forever, on the strength of
+  a question a dead process asked. One predicate closes both: an agent is awaiting an
+  answer iff it is **active** *and* the question was asked **during its current
+  registration**. All four exemption sites use it; the old predicate is gone.
+- **A question whose asker has left is no longer immortal.** It could not be answered
+  (an answer is only ever stamped if it can be delivered) and no verb could retire
+  it, so it sat in `drover inbox` forever with nothing indicating why. `drover inbox`
+  now marks it, and `drover reply <id> --close "<reason>"` retires it — stamping the
+  question closed, delivering **no** answer, and recording the reason. A live asker
+  is told the question was closed without an answer, so it stops waiting; without
+  that, closing would have stranded the very agent it was meant to unblock.
+- **`drover ask` stopped contradicting the doctrine.** It said *"Keep working — the
+  answer arrives on your next `drover receive`"* while **seven** model-facing carriers
+  said to wait for the reply before continuing. An agent that believed the CLI could
+  finish and exit, leaving exactly the dangling question above. The CLI now agrees
+  with the briefs, and a test pins the agreement by shape so they cannot drift apart.
+- **`doctor --herd` gained a sixth check** — an unanswered question that nobody is
+  waiting on, either because its asker is gone or because it predates that agent's
+  current registration. **WARN, not FAIL, and no FAIL-tier check was added**: a
+  respawn's archive-then-spawn window can produce this on a fully compliant herd, and
+  a check that fires on a doctrine-compliant herd is not an invariant. It is silent
+  once no non-supervisor agent is active, because otherwise every ordinary `drover
+  down` would warn. Each violation names its own exit — and the two states get
+  *different* exits, because a rejoined agent's question is still deliverable and
+  telling you to close it would destroy live work.
+- **`down` and `leave` say what they are leaving behind.** Stopping the herd printed
+  nothing about the questions it had just orphaned; `leave` said "Unread messages were
+  preserved", which was true of messages and false of the departing agent's question.
+- **`.yml` team files load.** They were listed by `drover team list` and then refused
+  by an error that listed them: *"unknown team: strike. Available: dev, duo, full,
+  strike"*.
+
+**Deliberately not covered, and worth knowing:**
+- A pinned assignee waiting on a prerequisite is still outside `idle_agents`, so it
+  takes no other work while it waits. This release bounds that window to the
+  prerequisite's duration instead of forever; bounding it further is a dispatch-policy
+  call. Relatedly, the ready notice does not consult work-in-progress, so an assignee
+  mid-task can be told to claim a second one — WIP=1 is a dispatch policy, not a rule,
+  and suppressing the notice would restore the silence this release exists to end.
+- A **crashed-but-still-active** asker stays exempt: its row is `active` and its
+  question is current, so nothing here reaches it. `drover inbox` remains the surface.
+- A live agent that asks and is never answered is still exempt from all four sweeps,
+  by design (that is what the exemption is for). The new WARN is silent there
+  deliberately; `drover inbox` is the surface, and `--close` is now an exit.
+- `drover task block` still does not notify an assignee it holds — its claim is
+  refused by name, which is a worse error but not silence. Unchanged from v0.15.0.
+- **Two source-breaking library changes**: `Store::agent_has_open_question` is removed
+  (superseded by `Store::agent_is_awaiting_answer`) and `QuestionRecord` gained an
+  `asker_active` field.
+- The amended `worker`/`coder`/`researcher` briefs mean `doctor`'s `brief_drift`
+  advisory will flag an existing workspace until `drover init --refresh-roles`.
+
 ## [0.18.0] — 2026-07-26 — P7 lifecycle: start it safely, stop it at all
 
 - **There is now an off switch.** `drover up` spawns four unattended AI agents

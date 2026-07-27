@@ -88,12 +88,32 @@ pub fn default_team(name: &str) -> Option<TeamConfig> {
     }
 }
 
+/// Team-file extensions, in precedence order. ONE list, read by both
+/// [`load_team`] and [`list_teams`], because two lists is exactly how the cliff
+/// this const closes was built: `list_teams` advertised `.yml`, `load_team`
+/// opened only `.yaml`, and a hand-written `.yml` team was therefore listed by
+/// `drover teams` and then refused *by an error that named it in its own
+/// `Available:` line*. `.yaml` stays first because that is what [`save_team`]
+/// writes, so a workspace holding both still resolves to the roster the dash
+/// composed.
+const TEAM_EXTS: [&str; 2] = ["yaml", "yml"];
+
+/// Load a named team: a workspace file at `.drover/teams/<name>.{yaml,yml}` if
+/// one exists, else the built-in roster from [`default_team`].
+///
+/// Both extensions are honoured (see [`TEAM_EXTS`]). `.yml` is not an exotic
+/// spelling here — every other YAML file drover owns is `.yml` (`drover.yml`,
+/// `backlog.yml`, `personas.yml`, `loadouts/*.yml`); the team file is the sole
+/// `.yaml`, because that is what [`save_team`] writes. So an operator writing
+/// their first team by hand lands on the extension this fn used to refuse, and
+/// the refusal listed the team they had just written.
 pub fn load_team(workspace: &Path, name: &str) -> Result<TeamConfig> {
-    let custom_path = workspace
-        .join(".drover")
-        .join("teams")
-        .join(format!("{name}.yaml"));
-    let mut config = if custom_path.exists() {
+    let teams_dir = workspace.join(".drover").join("teams");
+    let custom_path = TEAM_EXTS
+        .iter()
+        .map(|ext| teams_dir.join(format!("{name}.{ext}")))
+        .find(|path| path.exists());
+    let mut config = if let Some(custom_path) = custom_path {
         let content = std::fs::read_to_string(&custom_path)
             .with_context(|| format!("failed to read team: {}", custom_path.display()))?;
         serde_yaml::from_str(&content)
@@ -172,7 +192,10 @@ pub fn list_teams(workspace: &Path) -> Vec<String> {
     if let Ok(entries) = std::fs::read_dir(&custom_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().is_some_and(|e| e == "yaml" || e == "yml") {
+            if path
+                .extension()
+                .is_some_and(|e| TEAM_EXTS.iter().any(|ext| e == *ext))
+            {
                 if let Some(name) = path.file_stem() {
                     let name = name.to_string_lossy().to_string();
                     if !teams.contains(&name) {
@@ -268,6 +291,66 @@ mod tests {
         assert_eq!(
             claude.args,
             vec!["--dangerously-skip-permissions".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_yml_team_loads_like_a_yaml_one() {
+        // `list_teams` has always advertised `.yml`, so a hand-written
+        // `.drover/teams/<name>.yml` appears in `drover teams` and in the
+        // "Available:" list of `load_team`'s own unknown-team error — an error
+        // that named the very file it was refusing to read. The repo is public
+        // and this is a first-run cliff.
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        std::fs::create_dir_all(ws.join(".drover").join("teams")).unwrap();
+        std::fs::write(
+            ws.join(".drover/teams/strike.yml"),
+            "name: strike\nagents:\n  - id: orchestrator\n    role: orchestrator\n  - id: reviewer\n    role: inspector\n",
+        )
+        .unwrap();
+
+        assert!(
+            list_teams(ws).contains(&"strike".to_string()),
+            "a .yml team is advertised: {:?}",
+            list_teams(ws)
+        );
+        let loaded = load_team(ws, "strike").unwrap();
+        assert_eq!(loaded.name, "strike");
+        assert_eq!(loaded.agents.len(), 2);
+        // The `.yml` branch must run the same canonicalization as `.yaml`:
+        // "inspector" is a legacy alias (`roles::canonical_role`), and a caller
+        // matching on canonical names (herd.rs's stage-6 brief) would silently
+        // miss it otherwise.
+        assert_eq!(loaded.agents[1].role, "reviewer");
+    }
+
+    #[test]
+    fn yaml_wins_over_yml_for_the_same_team_name() {
+        // CONTROL — passes on master, where `.yml` is not read at all. It is a
+        // fence against the fallback being written the other way round: a
+        // workspace holding both extensions must keep resolving to the file
+        // `save_team` writes, or `drover up` would silently launch a roster the
+        // dash never wrote.
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        std::fs::create_dir_all(ws.join(".drover").join("teams")).unwrap();
+        std::fs::write(
+            ws.join(".drover/teams/strike.yaml"),
+            "name: strike\nagents:\n  - id: orchestrator\n    role: orchestrator\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join(".drover/teams/strike.yml"),
+            "name: strike\nagents:\n  - id: orchestrator\n    role: orchestrator\n  - id: worker-1\n    role: worker\n",
+        )
+        .unwrap();
+
+        let loaded = load_team(ws, "strike").unwrap();
+        assert_eq!(
+            loaded.agents.len(),
+            1,
+            "the .yaml file save_team writes must win"
         );
     }
 

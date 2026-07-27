@@ -15,7 +15,8 @@ capabilities, the pane host, and (since v0.16.0) the state of the herd itself.
 Only `FAIL` affects the exit code. That line is deliberate and it is the whole
 design: a check that can fire on a herd which followed drover's own doctrine is
 not an invariant, and asserting it would make `doctor --herd` refuse legitimate
-work. Two of the five checks are in exactly that position and ship as advisories.
+work. Three of the six checks are in exactly that position and ship as
+advisories.
 
 `WARN` is not a lesser `FAIL`. It is a different claim.
 
@@ -49,9 +50,16 @@ so this reports and does not refuse.
 An `archived` agent still holding a task whose `lease_expires_at` is in the
 future, so nothing reclaims it until expiry (15 minutes).
 
-Produced by the first-class `drover leave` verb, which archives an agent without
-requeuing its `claimed` task, and by `Herder::respawn`'s archive-then-spawn
-window. Untidy and self-healing, not impossible.
+`drover leave` used to be the headline producer, and v0.18.0 closed that route:
+it now goes through `Store::retire_agent`, which archives **and** reclaims in one
+transaction. What survives is `Herder::respawn`'s archive-then-spawn window,
+which archives the same id it is about to bring back and must leave the in-flight
+task alone. Untidy and self-healing, not impossible.
+
+The self-healing half was itself false until v0.19.0: an archived owner holding
+an unanswered question was exempt from lease-expiry reclaim *forever*, so the
+advisory promised a recovery that never came. Check ⑥ below is the other end of
+that fix.
 
 This is **narrower** than the neighbouring archived-orphan advisory, not a
 generalisation of it: a `queued` or `review` task on an archived agent has no
@@ -87,6 +95,64 @@ and it is the one such check `doctor --herd` carries.
 
 Each cycle is reported once, by its canonical rotation — a three-cycle is one
 line, not three.
+
+### ⑥ `WARN` — every unanswered question still has an agent waiting for it
+
+An unanswered `drover ask` whose asker is **not active**, or whose asker rejoined
+*after* asking.
+
+It re-expresses, **per question**, the incarnation clause of the predicate the
+supervisor's four sweeps use to decide an agent is legitimately waiting
+(`agent_is_awaiting_answer`) — it is neither a call to that predicate nor its
+complement, and the difference is real: the predicate answers about an *agent*,
+so an agent holding one fresh question and one leftover is legitimately awaiting
+an answer while the leftover is still stranded. The two must move together;
+narrowing one and not the other is how the exemption and the report drift apart.
+
+Both states are how a herd stops in silence. An archived asker's question used to
+exempt its expired lease from reclaim forever, so the task stayed `claimed` by an
+agent that no longer existed; and `drover down` → `drover up` re-registers the
+same ids without touching `messages`, handing the new incarnation an exemption on
+the strength of a question it never asked. v0.19.0 narrowed the exemption — this
+check is what stops the leftovers being invisible.
+
+**Two states, two remedies, and the difference matters:**
+
+| state | why | remedy |
+|---|---|---|
+| asker not active | `reply` refuses to stamp an answer nothing can receive | `drover join <asker>` (or `drover up`) brings the id back and the answer is delivered and threaded; `drover reply <id> --close "<reason>"` retires it instead, delivering nothing |
+| asker rejoined after asking | the id is back, and an answer to it **is** delivered and threaded | answer it normally |
+
+Telling the operator to `--close` the second one would destroy live, answerable
+work, so the two never share an exit string.
+
+**Rejoin is named first on the top row for the same reason.** The question is
+not dead — re-registering the id makes it answerable again — and `--close` is
+the destructive exit. This check, `drover inbox` and the `drover reply` failure
+message all print the one shape (`herd.rs:departed_asker_exits`), because all
+three used to offer `--close` alone and an operator following the only advice on
+offer destroyed recoverable work.
+
+The rejoined-asker line states the fact, not the clock: the ordinary way into
+that state is a restart, where both stamps land in the same second and
+`asked 12:00:03, rejoined 12:00:03` reads as nonsense printed over a real
+violation.
+
+**Silent when no non-supervisor agent is active.** An unscoped check would emit
+one `WARN` per outstanding question after every `drover down`. On a stopped herd
+this check reports by staying quiet; `drover inbox` is the surface for what
+`down` left behind.
+
+The scope names the supervisor explicitly rather than asking "are any agents
+active", because `retire_herd` skips the supervisor by design —
+`insert_question` requires it registered — so on the `down` path the supervisor
+row survives and the naive predicate could not fire *there*. That is a statement
+about `down`, not an absolute: `drover leave drover` archives the supervisor
+like any other id, so an entirely empty active roster with an open question is
+reachable. The check behaves identically in that state; only the reason changes.
+
+`WARN` for the usual reason: `Herder::respawn`'s archive-then-spawn window
+produces a briefly-archived asker on a herd that did everything right.
 
 ## Three checks that were considered and rejected
 
@@ -129,7 +195,7 @@ binary expects agents to know.
 "customized on purpose" from "predates the upgrade", and customizing a brief is
 a documented feature ("Customize the herd" in the README) — so the wording
 states both possibilities and the advisory stays out of the FAIL tier. Same
-line as ② and ③: a check that can fire on a herd which followed drover's own
+line as ②, ③ and ⑥: a check that can fire on a herd which followed drover's own
 doctrine is not an invariant.
 
 A brief that is **missing** is silent (an un-inited workspace legitimately has
@@ -146,6 +212,12 @@ The checks live in `src/doctor.rs` and use only the public `Store` API — no ne
 each check asserts against *the exact predicate the engine itself uses* rather
 than a second copy that could drift. `cmd_doctor` owns every `println!` and both
 prefixes; the module returns payloads.
+
+⑥ is the one departure, and it is recorded where it lives: it re-expresses
+`agent_is_awaiting_answer`'s "asked during the current registration" clause per
+*question*, because the store predicate answers about an agent while the check
+reports rows. Narrow one without the other and the exemption and the report drift
+apart.
 
 `brief_drift` lives beside them and follows the same split — payloads out,
 `cmd_doctor` adds the `WARN:` — with one extra rule: it returns `Vec<String>`,

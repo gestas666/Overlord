@@ -69,6 +69,34 @@ pub struct QuestionRecord {
     pub created_at: i64,
     pub item_id: Option<String>,
     pub default_answer: Option<String>,
+    /// Whether the asker is still `active` — i.e. whether an answer to this
+    /// question can be delivered at all. `Store::answer_question` refuses a
+    /// departed asker inside its own transaction (BACK-F14), so without this
+    /// the operator's only way to learn a question was unanswerable was to try
+    /// answering it. P8: `main.rs:cmd_inbox`'s human arm marks a `false` row and
+    /// names `drover reply --close`. Projected by [`Store::open_questions`]
+    /// alone — `MessageRecord` (and therefore `inbox --json`) is unchanged.
+    pub asker_active: bool,
+}
+
+/// What [`Store::close_orphaned_question`] actually did — every branch of it
+/// decided under the one write lock.
+///
+/// A `bool` return could only say *"I won the CAS"*, so the caller had to
+/// re-derive the rest from a read of its own; `main.rs:cmd_reply` did exactly
+/// that and could therefore print *"<asker> was told"* about a close the store
+/// had decided to deliver nothing for (the asker left between the two reads), or
+/// stay silent about one it had. Returning the outcome makes the receipt and the
+/// write the same fact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseOutcome {
+    /// Another writer stamped `answered_at` first — answered or closed. Nothing
+    /// at all was written by this call.
+    AlreadyResolved,
+    /// The question is retired. `asker_woken` is whether the asker was still
+    /// `active` under that write lock and so holds the threaded notice; an
+    /// archived asker is deliberately delivered NOTHING (BACK-F14).
+    Closed { asker_woken: bool },
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -964,6 +992,29 @@ impl Store {
         Ok(status)
     }
 
+    /// Whether `id` is a registered, `active` agent — as a value, not as a
+    /// control-flow decision.
+    ///
+    /// [`Store::require_active_agent`] BAILS, so a caller that has to *branch*
+    /// on liveness would have to read `.is_err()` — which classifies a
+    /// SQLITE_BUSY, a disk error or any other write-layer failure as "the asker
+    /// left", and would silently retire a perfectly deliverable question. Here
+    /// absence is `Ok(false)` and only a genuine store failure is `Err`, so the
+    /// caller can degrade deliberately.
+    ///
+    /// Nothing here CHOOSES between answering and closing — the operator does,
+    /// with `drover reply --close`, and P8 rejected auto-close as a safety
+    /// property (`main.rs:cmd_reply`). What the callers actually do with it:
+    /// `main.rs:reply_failure_context` decides whether to OFFER `--close` in a
+    /// failure message, and [`Store::close_orphaned_question`] decides whether to
+    /// wake the asker. Only the last is a write, and it reads this inside its own
+    /// transaction — which is why it also RETURNS the decision
+    /// ([`CloseOutcome`]) rather than leaving `cmd_reply` to take a second,
+    /// unsynchronised read to word its receipt.
+    pub fn agent_is_active(&self, id: &str) -> Result<bool> {
+        Ok(self.agent_status(id)?.as_deref() == Some("active"))
+    }
+
     pub fn require_active_agent(&self, id: &str) -> Result<()> {
         match self.agent_status(id)?.as_deref() {
             Some("active") => Ok(()),
@@ -1138,6 +1189,255 @@ impl Store {
         Ok(id)
     }
 
+    /// Tell a **pinned** assignee, inside the caller's open transaction, that its
+    /// queued task just became ready.
+    ///
+    /// A pinned task is an operator hand-assignment — an assignee and no
+    /// `target_role`, the same predicate [`Store::pinned_queued_count`] uses. Its
+    /// assignee is told once, at create time, and then never again: nothing in the
+    /// engine observes the moment its prerequisites clear. So the worker sat on
+    /// `drover receive --wait` after acting on a message whose `→ Claim it` line
+    /// was guaranteed to error, and the herd stopped in silence (P8 STALL A).
+    /// **Pooled** tasks get nothing here: [`Store::dispatch_ready`] already
+    /// messages the winner, and a second message would double-notify the default
+    /// path.
+    ///
+    /// ⚠ **Never [`Store::send_message`].** It calls `require_active_agent(to)`,
+    /// and inside an open [`ImmediateTx`] that `?` escapes and `ImmediateTx::drop`
+    /// rolls the whole verb back — `drover task pass` would hard-fail whenever a
+    /// newly-ready dependent's assignee is archived, which is three commands away.
+    /// A message to an archived assignee is the *correct* outcome: `herd.rs:up`
+    /// re-registers the same id and `main.rs:cmd_leave` already promises unread
+    /// messages are preserved. This is the raw in-tx `INSERT` the four OTHER
+    /// senders of this kind use ([`Store::create_task_with_deps`],
+    /// [`Store::dispatch_ready`], [`Store::fail_task`],
+    /// `Store::requeue_task_in_tx`), and the only form that can bind the caller's
+    /// single `now`: [`Store::insert_message`] is transaction-SAFE (it opens
+    /// none, which is why [`Store::close_orphaned_question`] calls it from inside
+    /// one) but stamps a `now` of its own.
+    ///
+    /// ⚠ **Reuses `KIND_TASK_ASSIGNED`; it does not add a kind.** A new kind falls
+    /// through `main.rs:print_received`'s `_` arm — which renders no `→ Claim it`
+    /// at all and, since this sender is the task's author rather than the
+    /// supervisor, tells the worker to send a *chat reply* instead — and renders
+    /// dim and iconless in `tui:draw_feed`.
+    ///
+    /// The body is `READY {id}: {title}`, on the precedent [`Store::fail_task`]
+    /// set with `REWORK {id}: {reason}`. Byte-identical to the create-time assign
+    /// (which is the bare title) it could not be told apart from *"you have a new
+    /// task"*, and an assignee holding both unread saw one task rendered twice
+    /// with two `→ Claim it` lines and no way to know it was one task.
+    ///
+    /// No event is logged here: each caller already narrates the transition that
+    /// triggered it (`task_unblocked` from [`Store::pass_task`], `task_dep_removed`
+    /// from [`Store::remove_task_dep`]), and a second event per transition would
+    /// double every chronicle line.
+    ///
+    /// ⚠ **Obligation, not a guarantee — and this list is the register of who owes
+    /// it.** Nothing in the type system makes a writer tell the assignee, and this
+    /// branch FOUND three writers that did not: `pass_task`/`remove_task_dep`
+    /// (the original STALL A), then `cancel_task`, then `requeue_task_in_tx`. All
+    /// three pre-date P8 — what P8 added was the promise that made their silence a
+    /// stall. The second and third were each found BY HAND, on a green gate, inside
+    /// the very commits that were fixing the one before — no test and no lint can
+    /// see a message nobody sends. So the rule, stated once, here:
+    /// **every writer that can move a PINNED task out from
+    /// under its assignee, or make the promised ready-message impossible, must tell
+    /// that assignee in the same transaction.** A new one that does not is STALL A
+    /// again, and it will be silent: no `doctor --herd` check looks at whether a
+    /// promised message was ever sent — the only one that reads the `messages`
+    /// table at all (`doctor.rs:check_stranded_question`) reads open QUESTIONS — so
+    /// every check stays OK while the agent waits forever.
+    ///
+    /// The writers that owe it, and what each sends:
+    /// * [`Store::pass_task`] — the last prerequisite passes, so a dependent goes
+    ///   queued→ready → **this helper**.
+    /// * [`Store::remove_task_dep`] (`drover task unblock`) — the edge goes, so the
+    ///   task goes queued→ready → **this helper**.
+    /// * [`Store::cancel_task`] (`drover task cancel`) — terminal, so no
+    ///   queued→ready transition can ever follow and the promised message becomes
+    ///   impossible → [`Store::notify_pinned_cancelled`].
+    /// * `Store::requeue_task_in_tx` with a `--to` that changes hands
+    ///   (`drover task requeue`) — the ready message will go to the NEW assignee →
+    ///   `Store::notify_pinned_reassigned`.
+    ///
+    /// Deliberately **exempt**, with the reason each is not a stall:
+    /// * [`Store::add_task_dep`] (`drover task block`) — the one writer that can
+    ///   make a READY pinned task un-ready under an assignee already told
+    ///   `→ Claim it`. P4f sends nothing, and P8 leaves it that way after checking:
+    ///   the assignee is not left waiting on a message that cannot come. Its claim
+    ///   is refused BY NAME ([`Store::claim_task`]'s dependency gate: `task … is
+    ///   blocked — waiting on …`), and whatever clears the block lands on
+    ///   `pass_task` or `remove_task_dep` above — so the promise is kept from there
+    ///   on. That is a worse ERROR, not silence. Measured, because the tempting
+    ///   sentence here is that `print_received` shows the blocker on the next read:
+    ///   it does not. `add_task_dep` inserts no message, so there IS no next read,
+    ///   and `drover task block` says so itself — *"note: … is assigned to … — they
+    ///   were not notified of the hold"*. (Changing it is out of P8's scope; this is
+    ///   the entry to revisit if it ever is.)
+    /// * [`Store::fail_task`] — the pinned arm keeps its assignee and already
+    ///   messages it (`REWORK {id}: {reason}`); the routed arm returns the task to
+    ///   the pool, and a routed holder was never promised anything.
+    /// * [`Store::return_to_pool`] / `Store::pool_return_in_tx` — every entry point
+    ///   into either (`Herder::reclaim_or_park`, reached from the lease-expiry arm
+    ///   and from the dispatch pass; `retire_agent`'s pooled arm) guards on
+    ///   `target_role IS NOT NULL`, so neither helper ever touches a pinned task.
+    ///   Re-check that guard before adding a caller. (`add_task_dep`'s operator
+    ///   hold is a routed-only pool-return too, but an inline one — it deliberately
+    ///   bypasses both helpers to avoid bumping `dispatch_attempts`.)
+    /// * `requeue_task_in_tx` with **no** `--to` — the supervisor's lease-expiry
+    ///   path and `retire_agent`'s pinned arm; the assignee is PRESERVED, so
+    ///   nothing was taken from anybody.
+    fn notify_pinned_ready(&self, task: &TaskRecord, now: i64) -> Result<()> {
+        let Some(assignee) = task.assigned_to.as_deref() else {
+            return Ok(());
+        };
+        if task.target_role.is_some() {
+            return Ok(());
+        }
+        self.conn.execute(
+            "INSERT INTO messages (from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to)
+             VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, NULL)",
+            params![
+                task.created_by,
+                assignee,
+                format!("READY {}: {}", task.id, task.title),
+                now,
+                KIND_TASK_ASSIGNED,
+                task.id
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Tell a **pinned** assignee, inside the caller's open transaction, that the
+    /// task it is holding has been cancelled and will never become ready.
+    ///
+    /// The other half of [`Store::notify_pinned_ready`], and it exists because
+    /// that one made a PROMISE: `main.rs:print_received` tells a pinned assignee
+    /// *"drover will message you when it is ready"* and the three worker briefs
+    /// send it back to `drover receive --wait` on the strength of it. Cancelling
+    /// is terminal, so no `pass_task` or `remove_task_dep` can ever reach
+    /// `notify_pinned_ready` for that task and the promised message can never
+    /// come — and before this fn the cascade told NOBODY. The assignee then
+    /// waited forever while `doctor --herd` printed OK on every check: STALL A,
+    /// re-manufactured by STALL A's own fix.
+    ///
+    /// Same pinned predicate as its sibling (`target_role IS NULL AND assigned_to
+    /// IS NOT NULL`, §7's *pinned*). A **pooled** task has no assignee to tell,
+    /// and a **routed** one is drover's to re-dispatch, not a worker's to wait on.
+    ///
+    /// ⚠ **`KIND_SYSTEM`, never `KIND_TASK_ASSIGNED`.** Nothing is being assigned;
+    /// the kind that renders as an assignment would put a task block with a
+    /// `Status: cancelled` line in front of a worker as though it were work.
+    ///
+    /// ⚠ **Never [`Store::send_message`]** — `require_active_agent` inside an open
+    /// [`ImmediateTx`] rolls the whole verb back, so `drover task cancel` would
+    /// hard-fail on an archived assignee. Same raw in-tx `INSERT`, bound to the
+    /// caller's single `now`, for the reasons recorded on `notify_pinned_ready`.
+    ///
+    /// From the SUPERVISOR, not `created_by`: it is a one-way notice, and
+    /// `main.rs:print_received` suppresses its reply hint on exactly that pair
+    /// (`KIND_SYSTEM` from `drover`). A reply addressed to `drover` is not lost —
+    /// it lands in `drover pending`, `drover history` and (as a `send` event)
+    /// `drover tail` and the GUI chronicle — but it never reaches the operator's
+    /// QUESTION queue: `questions_for_supervisor`, which is what `drover inbox`
+    /// reads, is scoped to `kind = question`. So the hint would send an agent to
+    /// file its response as undifferentiated chatter believing it had answered the
+    /// operator. The agent→operator channel is `drover ask`.
+    fn notify_pinned_cancelled(&self, task: &TaskRecord, root: &str, now: i64) -> Result<()> {
+        let Some(assignee) = task.assigned_to.as_deref() else {
+            return Ok(());
+        };
+        if task.target_role.is_some() {
+            return Ok(());
+        }
+        let body = if task.id == root {
+            format!(
+                "CANCELLED {}: {} — the task was cancelled. Stop work on it; \
+                 no further message about it is coming.",
+                task.id, task.title
+            )
+        } else {
+            format!(
+                "CANCELLED {}: {} — its prerequisite {root} was cancelled, so it can \
+                 never become ready. Stop waiting for it; no further message about it \
+                 is coming.",
+                task.id, task.title
+            )
+        };
+        self.conn.execute(
+            "INSERT INTO messages (from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to)
+             VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, NULL)",
+            params![crate::herd::SUPERVISOR_ID, assignee, body, now, KIND_SYSTEM, task.id],
+        )?;
+        Ok(())
+    }
+
+    /// Tell the **pinned** assignee that the task it was holding belongs to
+    /// `new_assignee` now, inside the caller's open transaction.
+    ///
+    /// The fourth entry in [`Store::notify_pinned_ready`]'s register, and the third
+    /// writer this branch FOUND breaking that promise.
+    /// `notify_pinned_ready` sends to whoever is pinned **at READY time**, so
+    /// `drover task requeue <id> --to <other>` moves the promised message to the
+    /// new holder and leaves the agent that read *"drover will message you when it
+    /// is ready"* with nothing further about that task, ever. Nothing reports it:
+    /// no `doctor --herd` check looks at whether a promised message was sent, so
+    /// all seven stay OK while the agent waits. See the register on
+    /// `notify_pinned_ready` for the full list of writers that owe this.
+    ///
+    /// Three conditions, and each is load-bearing:
+    /// * an **old assignee** to tell (`assigned_to IS NOT NULL`);
+    /// * **no `target_role`** — the same pinned predicate as its two siblings.
+    ///   A routed task's holder is drover's dispatch choice, not an operator's
+    ///   promise: `main.rs:print_received` withholds the promise line from it, so
+    ///   nothing was promised and nothing is owed. Read from the PRE-update record,
+    ///   because the `--to` UPDATE clears `target_role` (D14) and a post-update read
+    ///   would call every routed task pinned;
+    /// * the assignee actually **changes**. `requeue_task(id, None)` is the
+    ///   supervisor's lease-expiry path and PRESERVES the assignee, and `--to` can
+    ///   name the agent that already holds it; a notice on either would tell an
+    ///   agent it had lost a task it is still holding, on every expiry.
+    ///
+    /// ⚠ **`KIND_SYSTEM` from the SUPERVISOR, and never [`Store::send_message`]** —
+    /// both for the reasons recorded on [`Store::notify_pinned_cancelled`], which
+    /// this is the sibling of. The `send_message` trap bites hardest here:
+    /// `require_active_agent` inside the open [`ImmediateTx`] would roll the
+    /// requeue back whenever the OLD assignee is archived, which is precisely the
+    /// case `drover task requeue --to` exists to recover.
+    fn notify_pinned_reassigned(
+        &self,
+        task: &TaskRecord,
+        new_assignee: &str,
+        now: i64,
+    ) -> Result<()> {
+        let Some(previous) = task.assigned_to.as_deref() else {
+            return Ok(());
+        };
+        if task.target_role.is_some() || previous == new_assignee {
+            return Ok(());
+        }
+        self.conn.execute(
+            "INSERT INTO messages (from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to)
+             VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, NULL)",
+            params![
+                crate::herd::SUPERVISOR_ID,
+                previous,
+                format!(
+                    "REASSIGNED {}: {} — {new_assignee} holds it now. Stop work on it and \
+                     stop waiting for it: the ready message you were promised goes to \
+                     {new_assignee} now, unless it is assigned back to you.",
+                    task.id, task.title
+                ),
+                now,
+                KIND_SYSTEM,
+                task.id
+            ],
+        )?;
+        Ok(())
+    }
+
     /// Insert an operator question in one statement: `task_id` carries the
     /// triggering backlog item and `answer_default` the recommended answer
     /// (both optional). Requires the supervisor to be registered first (the
@@ -1291,6 +1591,91 @@ impl Store {
         Ok(true)
     }
 
+    /// Retire a question that cannot be answered, WITHOUT inventing an answer.
+    /// `reason` is why it is being retired, not a reply to it. Returns `false`
+    /// when another writer stamped it first — the same CAS, and the same
+    /// all-or-nothing transaction, as [`Store::answer_question`].
+    ///
+    /// The state it exists for is P8's STALL B tail: `answer_question` refuses a
+    /// departed asker inside its transaction (BACK-F14, and rightly — an answer
+    /// nobody can read is worse than no answer), so before this fn the question
+    /// was **immortal**. `drover inbox` listed it forever, and every operator
+    /// who tried to answer it got the same refusal. Narrowing the supervisor's
+    /// exemption ([`Store::agent_is_awaiting_answer`]) unsticks the herd but
+    /// leaves the inbox permanently dirty with no verb that can clean it.
+    ///
+    /// **A separate fn, deliberately.** `answer_question` is left byte-for-byte
+    /// alone: BACK-F14 — *never stamp an answer that cannot be delivered* —
+    /// stays checkable precisely because closing is not a mode of answering, and
+    /// the two write different events. The event is `question_closed`, carrying
+    /// `reason` in `detail` exactly as `answer_question` passes the answer:
+    /// reusing `question_answered` would make `drover tail` and the chronicle
+    /// claim a delivery that never happened.
+    ///
+    /// ⚠ **A LIVE asker is woken.** Closing is reachable on an asker that is
+    /// still running (an operator retiring a stale question), and
+    /// `main.rs:cmd_receive`'s wait loop returns only on `has_unread_messages`
+    /// or its deadline — it never observes `answered_at`. A silent close would
+    /// therefore leave the asker holding the `receive --wait` that
+    /// `herd.rs:BRIEF_ASK_LINE` MANDATES, forever, while its now-unexempted
+    /// lease is reclaimed out from under it: a fresh permanent stall
+    /// manufactured by the slice that exists to kill them. The notice is a
+    /// `KIND_SYSTEM` message threaded on the question (`reply_to`), and it says
+    /// plainly that no answer is coming — so BACK-F14 still holds.
+    /// [`Store::insert_message`], not [`Store::send_message`]: the latter's
+    /// `require_active_agent` would `?` out of the open [`ImmediateTx`], and
+    /// `ImmediateTx::drop` would roll the close back.
+    ///
+    /// Returns what it DID, not merely whether it won the CAS, because the one
+    /// fact stdout wants — was the asker woken? — is decided here under the write
+    /// lock and nowhere else. `main.rs:cmd_reply` used to re-read liveness before
+    /// the call and print from that, so an asker that left in between was
+    /// announced as told, and one that joined in between was not: a receipt for a
+    /// message the store had just decided differently about.
+    pub fn close_orphaned_question(
+        &self,
+        question: &MessageRecord,
+        reason: &str,
+    ) -> Result<CloseOutcome> {
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let stamped = tx.execute(
+            "UPDATE messages SET answered_at = ?1 WHERE id = ?2 AND answered_at IS NULL",
+            params![now_ms(), question.id],
+        )?;
+        if stamped == 0 {
+            // Dropping the guard rolls back; nothing was written.
+            return Ok(CloseOutcome::AlreadyResolved);
+        }
+        // Read inside the transaction, like `answer_question`'s asker guard: the
+        // decision to wake must be made under the same write lock that stamped
+        // the question, or an asker that left in between gets a message it can
+        // never read — and one that JOINED in between gets none at all.
+        let asker_woken = self.agent_is_active(&question.from_agent)?;
+        if asker_woken {
+            self.insert_message(
+                crate::herd::SUPERVISOR_ID,
+                &question.from_agent,
+                &format!(
+                    "Question #{} was closed without an answer: {reason}. \
+                     Nobody is going to reply to it — proceed on your own \
+                     judgement, or ask again with `drover ask`.",
+                    question.id
+                ),
+                KIND_SYSTEM,
+                None,
+                Some(question.id),
+            )?;
+        }
+        self.log_event(
+            "question_closed",
+            Some(question.from_agent.as_str()),
+            None,
+            Some(reason),
+        )?;
+        tx.commit()?;
+        Ok(CloseOutcome::Closed { asker_woken })
+    }
+
     /// Atomically read and mark messages as read (peek + mark in one write
     /// transaction). Use `peek_unread`/`mark_read` when delivery can fail.
     pub fn receive_messages(&self, agent_id: &str) -> Result<Vec<MessageRecord>> {
@@ -1382,16 +1767,77 @@ impl Store {
         Ok(messages)
     }
 
-    /// True iff `agent_id` has at least one unanswered question outstanding —
-    /// the "blocked on a human" predicate, derived from the same `answered_at`
-    /// latch `questions_for_supervisor` uses. The supervisor tick reads it to
-    /// exempt a legitimately-waiting agent from the nudge/prod passes (P4d):
-    /// an agent that asked and is holding on `receive --wait` must not be
-    /// pane-injected. Read on the read-write tick path only — no projection.
-    pub fn agent_has_open_question(&self, agent_id: &str) -> Result<bool> {
+    /// True iff `agent_id` is **actually** waiting on an operator: it is
+    /// `active` AND holds an unanswered `KIND_QUESTION` asked during its
+    /// CURRENT registration. This is the predicate the supervisor's four
+    /// exemption sites are keyed on to decide that a silent agent is
+    /// legitimately blocked rather than stuck: `herd.rs:Herder::tick`'s
+    /// expired-lease arm, its `stale_agents` nudge/loop-break arm, its
+    /// settle-prod arm, and `herd.rs:Herder::momentum_pass` — a SEPARATE fn, so
+    /// a reader grepping `Herder::tick` finds only three of the four.
+    ///
+    /// "Unanswered" is the same `answered_at` latch `questions_for_supervisor`
+    /// and `open_questions` read, so the operator's inbox and the supervisor's
+    /// exemption can never disagree about what is still outstanding.
+    ///
+    /// Each clause closes a permanent herd stall that P4d's predicate
+    /// (`agent_has_open_question`, retired in P8 with the last of its callers)
+    /// left open by asking only *"does an unanswered question exist?"*:
+    ///
+    /// * **`status = 'active'`.** An archived agent cannot read an answer, so
+    ///   its dangling question exempted its EXPIRED lease from reclaim forever:
+    ///   the task stayed `claimed` by an agent that no longer exists, while an
+    ///   identical task held by a non-asking agent self-healed. The producers
+    ///   are `herd.rs:Herder::respawn` and `herd.rs:up`, whose
+    ///   [`Store::unregister_agent`] archival is permanent on their error
+    ///   paths, and `herd.rs:retire_herd` skips non-active rows — so once the
+    ///   strand existed, not even `drover down` could clear it.
+    /// * **`created_at >= joined_at`.** [`Store::register_agent_unique`]
+    ///   rewrites `joined_at` on every reactivation and [`Store::retire_agent`]
+    ///   never touches `messages`, so the documented `drover down` → `drover
+    ///   up` cycle handed the NEW incarnation of the same id the OLD one's
+    ///   exemption — permanently, on the strength of a question it never asked
+    ///   and no longer has a process to receive.
+    ///
+    /// ⚠ `>=`, not `>`, and the difference is load-bearing. `util.rs:now_ms` is
+    /// millisecond-resolution and `register_agent_unique` and
+    /// [`Store::insert_question`] stamp it independently, so an agent that
+    /// joins and immediately asks stamps both in the SAME millisecond.
+    /// Tightening this to `>` would exempt nobody in the ordinary case the
+    /// exemption exists for.
+    ///
+    /// **And the suite would barely notice — measured, by flipping the operator
+    /// and running each candidate five times.** Exactly ONE test catches it,
+    /// `herd.rs:a_waiting_orchestrator_with_an_open_question_is_not_nudged`, and
+    /// only in 3 of 5 runs, because it is the only one that registers and asks
+    /// back to back. `herd.rs:settle_prod_exemption_defers_until_answer` and
+    /// `herd.rs:an_expired_lease_is_not_requeued_while_its_owner_awaits_an_answer`
+    /// both do real work in between, so `created_at > joined_at` holds for them
+    /// regardless and they stay green under the wrong operator. Do not read the
+    /// green suite as protection for this character.
+    ///
+    /// One statement, so "active" and "unanswered" cannot drift apart between
+    /// two reads. The `agents` probe is a correlated `EXISTS` and not a join
+    /// because both tables carry an `id` column and a joined projection fails
+    /// at runtime with *"ambiguous column name: id"*.
+    ///
+    /// Returns `Result` so the tick sites keep their `.unwrap_or(false)`
+    /// legacy-db degradation: a store too old to answer must exempt nobody.
+    ///
+    /// Every CALLER is on `herd.rs`'s read-write tick path; no projection reads
+    /// it. `doctor.rs:check_stranded_question` reports the same two states on a
+    /// read-only path but does NOT call this — it re-expresses the `active` and
+    /// `created_at >= joined_at` clauses per QUESTION, because this fn answers
+    /// about an AGENT (see the ⚠ on that fn). The two must be narrowed together
+    /// or the exemption and the report drift apart.
+    pub fn agent_is_awaiting_answer(&self, agent_id: &str) -> Result<bool> {
         let n: i64 = self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM messages \
-             WHERE from_agent = ?1 AND answered_at IS NULL AND kind = ?2)",
+            "SELECT EXISTS(\
+               SELECT 1 FROM messages m \
+                WHERE m.from_agent = ?1 AND m.answered_at IS NULL AND m.kind = ?2 \
+                  AND EXISTS(SELECT 1 FROM agents a \
+                              WHERE a.id = ?1 AND a.status = 'active' \
+                                AND m.created_at >= a.joined_at))",
             params![agent_id, KIND_QUESTION],
             |row| row.get(0),
         )?;
@@ -1399,16 +1845,25 @@ impl Store {
     }
 
     /// Unanswered questions for the operator, enriched with each question's
-    /// backlog item (`task_id`) and recommended default. Read-only-safe: a db
-    /// too old to have `answered_at` has no modern questions, so short-circuit;
-    /// `answer_default` is projected so a db between v0.9.0 and v0.13.0 reads it
-    /// as None rather than erroring. Oldest first, like `questions_for_supervisor`.
+    /// backlog item (`task_id`), recommended default and whether its asker is
+    /// still there. Read-only-safe: a db too old to have `answered_at` has no
+    /// modern questions, so short-circuit; `answer_default` is projected so a db
+    /// between v0.9.0 and v0.13.0 reads it as None rather than erroring. Oldest
+    /// first, like `questions_for_supervisor`.
+    ///
+    /// `asker_active` is a **correlated `EXISTS`, not a join** (P8): `agents`
+    /// and `messages` both carry an `id` column and the `answer_default`
+    /// projection above is interpolated unqualified, so a joined projection
+    /// fails at runtime with *"ambiguous column name: id"* — a defect no
+    /// compiler catches.
     pub fn open_questions(&self) -> Result<Vec<QuestionRecord>> {
         if !self.messages_have_answered_at {
             return Ok(Vec::new());
         }
         let sql = format!(
-            "SELECT id, from_agent, content, created_at, task_id, {} \
+            "SELECT id, from_agent, content, created_at, task_id, {}, \
+                    EXISTS(SELECT 1 FROM agents a \
+                            WHERE a.id = messages.from_agent AND a.status = 'active') \
              FROM messages \
              WHERE answered_at IS NULL AND to_agent = ?1 AND kind = ?2 \
              ORDER BY created_at, id",
@@ -1424,6 +1879,7 @@ impl Store {
                     created_at: row.get(3)?,
                     item_id: row.get(4)?,
                     default_answer: row.get(5)?,
+                    asker_active: row.get(6)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1849,8 +2305,12 @@ impl Store {
 
     /// Remove prerequisite `depends_on_id` from `task_id`. Operator verb; requires
     /// `task_id` queued (D2 — editing a claimed/terminal task's prereqs is a lie).
-    /// Read INSIDE the `BEGIN IMMEDIATE` guard (`requeue_task`, store.rs:1933) so a
-    /// task claimed concurrently cannot have an edge removed out from under it.
+    /// Read INSIDE the `BEGIN IMMEDIATE` guard (mirrors `store.rs:Store::requeue_task`)
+    /// so a task claimed concurrently cannot have an edge removed out from under it.
+    ///
+    /// This is the second queued→ready transition (`drover task unblock` and the
+    /// ObjectiveBoard's unblock rail both land here), so a pinned assignee is told
+    /// via `Store::notify_pinned_ready` — see [`Store::pass_task`] for the first.
     pub fn remove_task_dep(&self, task_id: &str, depends_on_id: &str) -> Result<RemoveDepOutcome> {
         let now = now_ms();
         let tx = ImmediateTx::begin(&self.conn)?;
@@ -1861,6 +2321,12 @@ impl Store {
                 task.status
             );
         }
+        // Readiness BEFORE the delete, under the same write lock. Removing an
+        // already-satisfied prereq from an already-ready task is legal
+        // (`depending_on_a_done_task_is_still_valid`) and changes nothing, so a
+        // post-DELETE readiness read alone would push a phantom "claim it" at a
+        // worker that was never blocked, on every such removal.
+        let was_blocked = !self.task_ready(task_id)?;
         let deleted = self.conn.execute(
             "DELETE FROM task_deps WHERE task_id = ?1 AND depends_on_id = ?2",
             params![task_id, depends_on_id],
@@ -1870,6 +2336,9 @@ impl Store {
                 "INSERT INTO events (ts, kind, agent, task_id, detail) VALUES (?1, 'task_dep_removed', NULL, ?2, ?3)",
                 params![now, task_id, format!("dep on {depends_on_id} removed")],
             )?;
+            if was_blocked && self.task_ready(task_id)? {
+                self.notify_pinned_ready(&task, now)?;
+            }
             RemoveDepOutcome::Removed
         } else {
             RemoveDepOutcome::NotPresent
@@ -2115,16 +2584,22 @@ impl Store {
         // newly ready iff it has no OTHER unsatisfied prereq — emit exactly one
         // `task_unblocked` per such dependent. A dependent still waiting on another
         // prereq is not ready and gets no event.
+        //
+        // The record is bound rather than mapped away because the same arm now also
+        // has to tell a PINNED dependent's assignee (`notify_pinned_ready`): the
+        // event is for the operator's chronicle, and nothing in it reaches the
+        // worker that is sitting on `receive --wait` (P8 STALL A). A missing row
+        // still means "not queued", exactly as the old `.unwrap_or(false)` did.
         for dependent in self.task_dependents(task_id)? {
-            let still_queued = self
-                .get_task(&dependent)?
-                .map(|t| t.status == TASK_QUEUED)
-                .unwrap_or(false);
-            if still_queued && self.task_ready(&dependent)? {
+            let Some(dependent_task) = self.get_task(&dependent)? else {
+                continue;
+            };
+            if dependent_task.status == TASK_QUEUED && self.task_ready(&dependent)? {
                 self.conn.execute(
                     "INSERT INTO events (ts, kind, agent, task_id, detail) VALUES (?1, 'task_unblocked', NULL, ?2, ?3)",
                     params![now, dependent, format!("unblocked by {task_id}")],
                 )?;
+                self.notify_pinned_ready(&dependent_task, now)?;
             }
         }
         let verdict = format!(
@@ -2259,6 +2734,13 @@ impl Store {
     /// `requeue_task` keeps its own transaction wrapper — every existing caller
     /// is unchanged, and `two_supervisor_lease_expiry_reclaims_exactly_once`
     /// depends on that.
+    ///
+    /// ⚠ With a `--to` that CHANGES HANDS this is one of the four writers that
+    /// owe a pinned assignee a message — see the register on
+    /// [`Store::notify_pinned_ready`]. It hands the promised ready-message to the
+    /// new assignee, so the old one is told via `Store::notify_pinned_reassigned`
+    /// or it waits forever. The `--to`-less form takes the task from nobody and
+    /// owes nothing.
     fn requeue_task_in_tx(
         &self,
         tx: &ImmediateTx<'_>,
@@ -2276,8 +2758,11 @@ impl Store {
         let assignee = new_assignee
             .map(str::to_string)
             .or(task.assigned_to.clone());
-        // An explicit `--to` IS a pin (orchestrator.md:82-83), so the routed
-        // marker must not survive it — otherwise a requeued routed task can sit
+        // An explicit `--to` IS a pin — `roles/orchestrator.md`'s Rules section
+        // tells the orchestrator to requeue a stale agent's work with
+        // `drover task requeue <task-id> --to <agent>`. (This comment used to cite
+        // that rule by line number; the line had already moved by two.) So the
+        // routed marker must not survive it — otherwise a requeued routed task can sit
         // assigned AND blocked, wedged out of `dispatchable_tasks` (which needs
         // `assigned_to IS NULL`) with reclaim firing only for a STALE assignee.
         // The `--to`-less form is the supervisor's lease-expiry path and stays
@@ -2310,6 +2795,14 @@ impl Store {
                  VALUES ('herder', ?1, ?2, ?3, NULL, ?4, ?5, NULL)",
                 params![to, task.title, now, KIND_TASK_ASSIGNED, task_id],
             )?;
+            // …and the SYMMETRIC half. The line above hands the task — and with it
+            // the `notify_pinned_ready` message its old assignee was promised — to
+            // somebody else, so the old assignee has to be told or it waits on
+            // `receive --wait` for a message that now belongs to another agent.
+            // Bound to the same `now`, from the PRE-update record (`task`), which
+            // is the only place the previous assignee and the pre-`--to`
+            // `target_role` still exist.
+            self.notify_pinned_reassigned(&task, to, now)?;
         }
         self.conn.execute(
             "INSERT INTO events (ts, kind, agent, task_id, detail) VALUES (?1, 'task_requeue', ?2, ?3, ?4)",
@@ -2451,6 +2944,18 @@ impl Store {
     /// it (DEP-F08): a cancelled prerequisite can never reach `done`, so its
     /// dependents are moot. Already-`done` (and already-`cancelled`) tasks are
     /// spared. One transaction; returns the ids actually cancelled.
+    ///
+    /// Every PINNED assignee among them is told, in the same transaction
+    /// ([`Store::notify_pinned_cancelled`]). A cancelled task can never become
+    /// ready, so the "drover will message you when it is ready" promise that
+    /// `main.rs:print_received` prints — and the three worker briefs act on — can
+    /// never be kept for it; a silent cascade left the assignee waiting on
+    /// `receive --wait` forever with `doctor --herd` reporting a healthy herd.
+    ///
+    /// The task row is read one per id UNDER the write lock rather than before
+    /// `BEGIN IMMEDIATE`: `assigned_to` and `target_role` decide who is told, and
+    /// a read taken outside the transaction could name an assignee a concurrent
+    /// `requeue`/`return_to_pool` had already moved.
     pub fn cancel_task(&self, task_id: &str) -> Result<Vec<String>> {
         let task = self.require_task(task_id)?;
         if task.status == TASK_DONE {
@@ -2460,6 +2965,7 @@ impl Store {
         let tx = ImmediateTx::begin(&self.conn)?;
         let mut cancelled = Vec::new();
         for id in self.transitive_dependents_including(task_id)? {
+            let doomed = self.get_task(&id)?;
             let updated = self.conn.execute(
                 "UPDATE tasks SET status = ?1, updated_at = ?2, lease_expires_at = NULL
                  WHERE id = ?3 AND status != ?1 AND status != ?4",
@@ -2470,6 +2976,9 @@ impl Store {
                     "INSERT INTO events (ts, kind, agent, task_id, detail) VALUES (?1, 'task_cancel', NULL, ?2, ?3)",
                     params![now, id, if id == task_id { "cancelled" } else { "cancelled (cascade)" }],
                 )?;
+                if let Some(doomed) = &doomed {
+                    self.notify_pinned_cancelled(doomed, task_id, now)?;
+                }
                 cancelled.push(id);
             }
         }
@@ -3566,6 +4075,504 @@ mod task_dep_tests {
             }
         }
     }
+
+    // --- P8 STALL A: a pinned assignee is TOLD when its task becomes ready ---
+
+    /// How many `KIND_TASK_ASSIGNED` messages `agent` is holding for `task_id`.
+    ///
+    /// Counted, never compared to 1: a pinned task carries a create-time assign
+    /// message from `Store::create_task_with_deps` from the moment it exists, so
+    /// every assertion below is a **delta**. An `assert_eq!(.., 1)` here would be
+    /// red for the right reason and tempt the reader into deleting that
+    /// create-time message, which is the operator's only record of the pin.
+    fn assign_msgs(s: &Store, agent: &str, task_id: &str) -> usize {
+        s.all_messages(Some(agent))
+            .unwrap()
+            .into_iter()
+            .filter(|m| {
+                m.to_agent == agent
+                    && m.kind == KIND_TASK_ASSIGNED
+                    && m.task_id.as_deref() == Some(task_id)
+            })
+            .count()
+    }
+
+    /// Every message in the store carrying `task_id`, whoever it is addressed to —
+    /// for the pooled case, where there is no assignee to scope the read by.
+    fn msgs_about(s: &Store, task_id: &str) -> usize {
+        s.all_messages(None)
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.task_id.as_deref() == Some(task_id))
+            .count()
+    }
+
+    /// STALL A, the `task pass` half: passing the last prerequisite made a pinned
+    /// dependent claimable and told nobody. The assignee sat on `receive --wait`
+    /// forever, because the one message it ever got was the create-time assign —
+    /// sent while the task was still blocked.
+    #[test]
+    fn passing_the_last_prereq_tells_a_pinned_dependent_its_task_is_ready() {
+        let s = dep_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        let b = s
+            .create_task_with_deps("orchestrator", "w2", "b", "b", 1, std::slice::from_ref(&a))
+            .unwrap();
+        let before = assign_msgs(&s, "w2", &b);
+        assert_eq!(
+            before, 1,
+            "the create-time assign message is the baseline, not the notification"
+        );
+
+        drive_to_done(&s, "w1", &a);
+
+        assert_eq!(
+            assign_msgs(&s, "w2", &b),
+            before + 1,
+            "w2 must be told exactly once that {b} became ready"
+        );
+        let last = s
+            .all_messages(Some("w2"))
+            .unwrap()
+            .into_iter()
+            .rfind(|m| m.to_agent == "w2" && m.task_id.as_deref() == Some(b.as_str()))
+            .expect("a message about b");
+        assert_eq!(
+            last.kind, KIND_TASK_ASSIGNED,
+            "reuses the kind `print_received` and `tui:draw_feed` already render"
+        );
+        assert!(
+            last.read_at.is_none(),
+            "it must land unread, or `receive` misses it"
+        );
+        // The discriminator, on `fail_task`'s `REWORK {id}: {reason}` precedent.
+        // Byte-identical to the create-time assign (the bare title), an assignee
+        // holding both unread saw ONE task rendered twice, each with its own
+        // `→ Claim it`, and could not tell "you have a new task" from "your task
+        // is now ready".
+        assert_eq!(
+            last.content,
+            format!("READY {b}: b"),
+            "the ready notice must not be byte-identical to the create-time assign"
+        );
+        let create_time = s
+            .all_messages(Some("w2"))
+            .unwrap()
+            .into_iter()
+            .find(|m| m.to_agent == "w2" && m.task_id.as_deref() == Some(b.as_str()))
+            .expect("the create-time assign");
+        assert_ne!(create_time.content, last.content);
+    }
+
+    /// STALL A, the `task unblock` half: `Store::remove_task_dep` is the GUI's
+    /// unblock button and `drover task unblock`, and it can make a task ready
+    /// without any `pass_task` ever running.
+    #[test]
+    fn removing_the_last_prereq_tells_a_pinned_assignee_its_task_is_ready() {
+        let s = dep_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        let b = s.create_task("orchestrator", "w2", "b", "b", 1).unwrap();
+        s.add_task_dep(&b, &a).unwrap();
+        let before = assign_msgs(&s, "w2", &b);
+
+        assert_eq!(
+            s.remove_task_dep(&b, &a).unwrap(),
+            RemoveDepOutcome::Removed
+        );
+
+        assert_eq!(
+            assign_msgs(&s, "w2", &b),
+            before + 1,
+            "w2 must be told {b} is claimable again"
+        );
+        let last = s
+            .all_messages(Some("w2"))
+            .unwrap()
+            .into_iter()
+            .rfind(|m| m.to_agent == "w2" && m.task_id.as_deref() == Some(b.as_str()))
+            .expect("a message about b");
+        assert_eq!(
+            last.content,
+            format!("READY {b}: b"),
+            "both ready paths carry the same discriminator, or the render differs by path"
+        );
+    }
+
+    /// The phantom guard. Removing an ALREADY-SATISFIED prereq from an
+    /// ALREADY-READY task is legal (`depending_on_a_done_task_is_still_valid`) and
+    /// changes nothing about the task — so a post-DELETE readiness read alone would
+    /// push a "claim it" at a worker that was never blocked, on the exact path the
+    /// GUI's unblock button shells.
+    #[test]
+    fn removing_a_satisfied_prereq_from_a_ready_task_says_nothing() {
+        let s = dep_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        drive_to_done(&s, "w1", &a);
+        let b = s
+            .create_task_with_deps("orchestrator", "w2", "b", "b", 1, std::slice::from_ref(&a))
+            .unwrap();
+        assert!(s.task_ready(&b).unwrap(), "born ready — the prereq is done");
+        let before = assign_msgs(&s, "w2", &b);
+
+        assert_eq!(
+            s.remove_task_dep(&b, &a).unwrap(),
+            RemoveDepOutcome::Removed
+        );
+
+        assert_eq!(
+            assign_msgs(&s, "w2", &b),
+            before,
+            "nothing became ready, so nothing is announced"
+        );
+    }
+
+    /// CONTROL — passes on master and is meant to. A ROUTED dependent has
+    /// `assigned_to = None` throughout, so the `assigned_to.is_some()` half of the
+    /// pinned predicate already suppresses this and the test CANNOT bite. It is a
+    /// regression fence against a future author reaching for `target_role`'s
+    /// assignee: `Store::dispatch_ready` already messages the winner, and a second
+    /// message would double-notify the default path.
+    #[test]
+    fn a_routed_dependent_is_never_notified_on_either_path() {
+        let s = dep_env();
+        // pass path
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        let routed = s
+            .create_pooled_task_with_deps(
+                "orchestrator",
+                "coder",
+                "r",
+                "b",
+                1,
+                std::slice::from_ref(&a),
+            )
+            .unwrap();
+        assert_eq!(msgs_about(&s, &routed), 0, "pooled create sends no message");
+        drive_to_done(&s, "w1", &a);
+        assert_eq!(
+            msgs_about(&s, &routed),
+            0,
+            "the dispatch pass owns pooled notification, not pass_task"
+        );
+
+        // unblock path
+        let a2 = s.create_task("orchestrator", "w1", "a2", "b", 1).unwrap();
+        let routed2 = s
+            .create_pooled_task_with_deps(
+                "orchestrator",
+                "coder",
+                "r2",
+                "b",
+                1,
+                std::slice::from_ref(&a2),
+            )
+            .unwrap();
+        s.remove_task_dep(&routed2, &a2).unwrap();
+        assert_eq!(msgs_about(&s, &routed2), 0, "same on the unblock path");
+    }
+
+    /// The readiness guard is not decoration: a dependent whose OTHER prerequisite
+    /// is still outstanding is not claimable, and telling its assignee otherwise
+    /// reproduces STALL A's aggravation (a message whose `→ Claim it` is guaranteed
+    /// to error) from the opposite direction.
+    #[test]
+    fn a_dependent_still_blocked_on_another_prereq_is_not_notified() {
+        let s = dep_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        let other = s
+            .create_task("orchestrator", "w1", "other", "b", 1)
+            .unwrap();
+        let c = s
+            .create_task_with_deps(
+                "orchestrator",
+                "w2",
+                "c",
+                "b",
+                1,
+                &[a.clone(), other.clone()],
+            )
+            .unwrap();
+        let before = assign_msgs(&s, "w2", &c);
+
+        drive_to_done(&s, "w1", &a);
+
+        assert_eq!(
+            assign_msgs(&s, "w2", &c),
+            before,
+            "{c} still waits on {other} — it is not claimable and must not be announced"
+        );
+    }
+
+    /// The regression that must not ship. `Store::send_message` calls
+    /// `require_active_agent(to)`, and inside `pass_task`'s open `ImmediateTx` that
+    /// `?` would escape and `ImmediateTx::drop` would roll the whole pass back — so
+    /// `drover task pass` would hard-fail whenever a newly-ready dependent's pinned
+    /// assignee happens to be archived (three commands away). P4f recorded this for
+    /// the sibling verb above `tests/cli.rs:task_block_notes_an_existing_assignee_once`
+    /// and the lesson did not transfer itself.
+    ///
+    /// A message to an archived assignee is the CORRECT outcome: `herd.rs:up`
+    /// re-registers the same id and `main.rs:cmd_leave` already promises unread
+    /// messages are preserved.
+    #[test]
+    fn passing_a_prereq_survives_an_archived_pinned_assignee_and_queues_the_notice() {
+        let s = dep_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        let b = s
+            .create_task_with_deps("orchestrator", "w2", "b", "b", 1, std::slice::from_ref(&a))
+            .unwrap();
+        let before = assign_msgs(&s, "w2", &b);
+        // The restart-shaped archive (`Herder::respawn` / `herd::up`), which leaves
+        // the pin intact — `retire_agent` would requeue and confuse the assertion.
+        s.unregister_agent("w2").unwrap();
+
+        s.claim_task("w1", &a).unwrap();
+        s.finish_task("w1", &a, "done").unwrap();
+        s.pass_task("orchestrator", &a, None)
+            .expect("task pass must not fail because the dependent's assignee left");
+
+        assert_eq!(
+            s.get_task(&a).unwrap().unwrap().status,
+            TASK_DONE,
+            "the pass committed — nothing rolled back"
+        );
+        assert_eq!(
+            assign_msgs(&s, "w2", &b),
+            before + 1,
+            "the notice waits for w2's rejoin"
+        );
+    }
+
+    /// Every `KIND_SYSTEM` notice `agent` holds about `task_id` — the one-way
+    /// channel both promise-breaking writers use (`notify_pinned_cancelled`,
+    /// `notify_pinned_reassigned`), and deliberately NOT the assignment kind:
+    /// nothing is being assigned, and `KIND_TASK_ASSIGNED` would put a task block
+    /// carrying `Status: cancelled` in front of a worker as though it were work.
+    fn system_notices(s: &Store, agent: &str, task_id: &str) -> Vec<MessageRecord> {
+        s.all_messages(Some(agent))
+            .unwrap()
+            .into_iter()
+            .filter(|m| {
+                m.to_agent == agent
+                    && m.kind == KIND_SYSTEM
+                    && m.task_id.as_deref() == Some(task_id)
+            })
+            .collect()
+    }
+
+    /// STALL A, manufactured by STALL A's own fix. `print_received` promises a
+    /// pinned assignee *"drover will message you when it is ready"* and the three
+    /// worker briefs send it back to `receive --wait` on that promise — but a
+    /// cascade cancel makes the promised message impossible (the task is terminal,
+    /// so no `pass_task`/`remove_task_dep` will ever reach `notify_pinned_ready`)
+    /// and told NOBODY. Live-reproduced: the assignee waits forever while
+    /// `doctor --herd` prints seven OKs.
+    #[test]
+    fn cancelling_a_prereq_tells_the_pinned_dependents_assignee() {
+        let s = dep_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        let b = s
+            .create_task_with_deps("orchestrator", "w2", "b", "b", 1, std::slice::from_ref(&a))
+            .unwrap();
+        assert!(system_notices(&s, "w2", &b).is_empty(), "nothing yet");
+
+        let cancelled = s.cancel_task(&a).unwrap();
+        assert!(cancelled.contains(&b), "the cascade reaches {b}");
+
+        let notices = system_notices(&s, "w2", &b);
+        assert_eq!(notices.len(), 1, "exactly one notice: {notices:?}");
+        assert_eq!(notices[0].from_agent, crate::herd::SUPERVISOR_ID);
+        assert!(
+            notices[0].read_at.is_none(),
+            "unread is what ends the `receive --wait` the brief mandates"
+        );
+        assert!(
+            notices[0].content.contains(&a),
+            "it names the CAUSE, or the assignee cannot tell which prerequisite died: {}",
+            notices[0].content
+        );
+        assert!(
+            notices[0].content.contains("CANCELLED"),
+            "and says plainly that the task is gone: {}",
+            notices[0].content
+        );
+        // The root's own assignee is told too, and by the same rule: it is holding
+        // an assignment for a task that can never be claimed now.
+        assert_eq!(
+            system_notices(&s, "w1", &a).len(),
+            1,
+            "the directly-cancelled task's assignee is stranded the same way"
+        );
+    }
+
+    /// CONTROL, mirroring `a_routed_dependent_is_never_notified_on_either_path`: a
+    /// ROUTED dependent has no assignee to tell (`assigned_to IS NULL`), and one
+    /// drover has dispatched is drover's to re-dispatch. Same pinned predicate as
+    /// `notify_pinned_ready`, so the two cannot drift apart.
+    #[test]
+    fn cancelling_a_prereq_says_nothing_about_a_routed_dependent() {
+        let s = dep_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        let routed = s
+            .create_pooled_task_with_deps(
+                "orchestrator",
+                "coder",
+                "r",
+                "b",
+                1,
+                std::slice::from_ref(&a),
+            )
+            .unwrap();
+
+        s.cancel_task(&a).unwrap();
+
+        assert_eq!(
+            msgs_about(&s, &routed),
+            0,
+            "a pooled task has nobody waiting on it"
+        );
+    }
+
+    /// The `send_message` trap, on the verb this fix touches. `require_active_agent`
+    /// inside `cancel_task`'s open `ImmediateTx` would `?` out and `ImmediateTx::drop`
+    /// would roll the whole cancel back, so `drover task cancel` would hard-fail
+    /// whenever a doomed dependent's assignee happens to be archived. The branch
+    /// has now written this trap into three verbs; the notice must simply queue.
+    #[test]
+    fn cancelling_survives_an_archived_pinned_assignee_and_queues_the_notice() {
+        let s = dep_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        let b = s
+            .create_task_with_deps("orchestrator", "w2", "b", "b", 1, std::slice::from_ref(&a))
+            .unwrap();
+        s.unregister_agent("w2").unwrap();
+
+        let cancelled = s
+            .cancel_task(&a)
+            .expect("cancel must not fail because a dependent's assignee left");
+
+        assert!(cancelled.contains(&b));
+        assert_eq!(
+            s.get_task(&b).unwrap().unwrap().status,
+            TASK_CANCELLED,
+            "the cancel committed — nothing rolled back"
+        );
+        assert_eq!(
+            system_notices(&s, "w2", &b).len(),
+            1,
+            "the notice waits for w2's rejoin"
+        );
+    }
+
+    /// STALL A, the THIRD writer. `print_received` promises a pinned assignee
+    /// *"drover will message you when it is ready"*; `notify_pinned_ready` keeps
+    /// that promise for whoever is pinned **at READY time**. So an operator running
+    /// `drover task requeue <id> --to <other>` hands the task — and the promised
+    /// message with it — to somebody else, and the agent that read the promise is
+    /// told nothing at all. Live-reproduced at HEAD: w1's `receive` says "No new
+    /// messages", w2 gets the READY message, and `doctor --herd` prints seven OKs.
+    #[test]
+    fn requeueing_a_pinned_task_to_somebody_else_tells_the_agent_it_left() {
+        let s = dep_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        let b = s
+            .create_task_with_deps("orchestrator", "w1", "b", "b", 1, std::slice::from_ref(&a))
+            .unwrap();
+        assert!(system_notices(&s, "w1", &b).is_empty(), "nothing yet");
+
+        s.requeue_task(&b, Some("w2")).unwrap();
+
+        let notices = system_notices(&s, "w1", &b);
+        assert_eq!(notices.len(), 1, "exactly one notice: {notices:?}");
+        assert_eq!(notices[0].from_agent, crate::herd::SUPERVISOR_ID);
+        assert!(
+            notices[0].read_at.is_none(),
+            "unread is what ends the `receive --wait` the brief mandates"
+        );
+        assert!(
+            notices[0].content.contains("w2"),
+            "it names who holds it now, or w1 cannot tell whether to chase it: {}",
+            notices[0].content
+        );
+        assert!(
+            system_notices(&s, "w2", &b).is_empty(),
+            "the NEW assignee lost nothing — it is told it was assigned, not stranded"
+        );
+    }
+
+    /// CONTROL, both no-op shapes of the same verb.
+    ///
+    /// `requeue_task(id, None)` is the supervisor's lease-expiry path: it PRESERVES
+    /// the assignee (`requeue_without_to_leaves_target_role_intact`), so nothing was
+    /// taken from anybody and a notice there would be a lie told on every expiry.
+    /// `--to` naming the agent that already holds it is the same non-event.
+    #[test]
+    fn a_requeue_that_takes_the_task_from_nobody_says_nothing() {
+        let s = dep_env();
+        let held = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        s.claim_task("w1", &held).unwrap();
+
+        s.requeue_task(&held, None).unwrap();
+        assert!(
+            system_notices(&s, "w1", &held).is_empty(),
+            "the lease-expiry requeue leaves w1 holding it"
+        );
+
+        s.requeue_task(&held, Some("w1")).unwrap();
+        assert!(
+            system_notices(&s, "w1", &held).is_empty(),
+            "re-pinning it to the agent that already has it takes nothing from it"
+        );
+    }
+
+    /// CONTROL, the same pinned predicate its two siblings use
+    /// (`target_role IS NULL AND assigned_to IS NOT NULL`, §7's *pinned*). A ROUTED
+    /// task's assignee is drover's dispatch choice, not an operator's promise: it
+    /// was never told "drover will message you when it is ready" (`print_received`
+    /// withholds that line for a task carrying a `target_role`), so it is owed
+    /// nothing when the operator pins the task elsewhere.
+    #[test]
+    fn requeueing_a_routed_task_says_nothing_to_the_agent_drover_had_dispatched_it_to() {
+        let s = dep_env();
+        let routed = s
+            .create_pooled_task_with_deps("orchestrator", "worker", "r", "b", 1, &[])
+            .unwrap();
+        assert!(s.dispatch_ready(&routed, "w1").unwrap(), "assigned to w1");
+
+        s.requeue_task(&routed, Some("w2")).unwrap();
+
+        assert!(
+            system_notices(&s, "w1", &routed).is_empty(),
+            "a routed task's previous holder is a dispatch detail"
+        );
+    }
+
+    /// The `send_message` trap, on the third verb to hit it. `require_active_agent`
+    /// inside the open `ImmediateTx` would `?` out and `ImmediateTx::drop` would
+    /// roll the whole requeue back — so `drover task requeue --to` would hard-fail
+    /// exactly when it is most useful: recovering a task from an agent that LEFT.
+    /// (The `--to` target is still guarded; that refusal is deliberate and is what
+    /// `requeue_in_tx_refuses_an_archived_assignee_like_the_public_wrapper` pins.)
+    #[test]
+    fn requeueing_away_from_an_archived_assignee_still_commits_and_queues_the_notice() {
+        let s = dep_env();
+        let t = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        s.unregister_agent("w1").unwrap();
+
+        s.requeue_task(&t, Some("w2"))
+            .expect("requeue must not fail because the agent it recovers from left");
+
+        assert_eq!(
+            s.get_task(&t).unwrap().unwrap().assigned_to.as_deref(),
+            Some("w2"),
+            "the requeue committed — nothing rolled back"
+        );
+        assert_eq!(
+            system_notices(&s, "w1", &t).len(),
+            1,
+            "the notice waits for w1's rejoin"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -3952,14 +4959,20 @@ mod store_p4a_tests {
         assert_eq!(ro.answer_default_projection(), "answer_default");
     }
 
+    /// P4d's original exemption test, rehomed in P8 onto
+    /// `Store::agent_is_awaiting_answer` when `agent_has_open_question` was
+    /// retired. It stays worth its line because it reaches the latch through
+    /// the PUBLIC `send_message` path rather than `insert_question` — the two
+    /// stamp `created_at` in different places, and the incarnation clause the
+    /// new predicate adds keys on that column.
     #[test]
-    fn agent_has_open_question_tracks_unanswered_questions() {
+    fn agent_is_awaiting_answer_tracks_unanswered_questions() {
         let s = open_tmp();
         s.register_agent_unique(SUPERVISOR_ID, Some("drover"), None, None)
             .unwrap();
         s.register_agent_unique("orch", Some("orchestrator"), None, None)
             .unwrap();
-        assert!(!s.agent_has_open_question("orch").unwrap(), "none yet");
+        assert!(!s.agent_is_awaiting_answer("orch").unwrap(), "none yet");
 
         let id = s
             .send_message(
@@ -3971,12 +4984,12 @@ mod store_p4a_tests {
                 None,
             )
             .unwrap();
-        assert!(s.agent_has_open_question("orch").unwrap(), "open question");
+        assert!(s.agent_is_awaiting_answer("orch").unwrap(), "open question");
 
         let q = s.get_message(id).unwrap().unwrap();
         assert!(s.answer_question(&q, "flag").unwrap());
         assert!(
-            !s.agent_has_open_question("orch").unwrap(),
+            !s.agent_is_awaiting_answer("orch").unwrap(),
             "answered → cleared"
         );
     }
@@ -5266,5 +6279,355 @@ mod store_p7_retire_tests {
         let after_refusal = s.get_task(&id).unwrap().unwrap();
         assert_eq!(after_refusal.updated_at, after_first.updated_at);
         assert_eq!(after_refusal.status, after_first.status);
+    }
+}
+
+#[cfg(test)]
+mod store_p8_awaiting_tests {
+    use super::*;
+    use crate::herd::SUPERVISOR_ID;
+
+    /// A registered supervisor (without it `insert_question` refuses) and one
+    /// worker to do the asking. The PATH comes back with the store because
+    /// every incarnation test has to backdate a message through a second
+    /// connection — see `backdate_question`.
+    fn awaiting_env() -> (Store, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("drover-p8await-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("herd.db");
+        let s = Store::open(&path).unwrap();
+        s.register_agent_unique(SUPERVISOR_ID, Some("drover"), None, None)
+            .unwrap();
+        s.register_agent_unique("w1", Some("worker"), None, None)
+            .unwrap();
+        (s, path)
+    }
+
+    /// Force a question BEHIND the asker's current `joined_at`.
+    ///
+    /// Not optional decoration: `util.rs:now_ms` is millisecond-resolution and
+    /// `insert_question` and `register_agent_unique` stamp it independently, so
+    /// an ask→archive→rejoin sequence lands `created_at >= joined_at` the large
+    /// majority of the time. A test that built the "question from a previous
+    /// incarnation" state by sequencing alone would therefore pass against a
+    /// CORRECT implementation most runs and fail the rest — the flake would be
+    /// blamed on the `>=`, and tightening it to `>` breaks the three shipped
+    /// exemption tests in `herd.rs` (register and ask land in the same
+    /// millisecond too). The skew is forced instead. Same idiom as
+    /// `doctor.rs:archived_live_lease_ignores_an_expired_lease` backdating a
+    /// lease.
+    fn backdate_question(path: &std::path::Path, id: i64) {
+        rusqlite::Connection::open(path)
+            .unwrap()
+            .execute(
+                "UPDATE messages SET created_at = created_at - 5000 WHERE id = ?1",
+                rusqlite::params![id],
+            )
+            .unwrap();
+    }
+
+    /// The ordinary case the exemption exists for: an agent that asked and is
+    /// holding on `receive --wait` must not be nudged, prodded or reclaimed.
+    #[test]
+    fn a_live_asker_with_a_current_question_is_awaiting_an_answer() {
+        let (s, _path) = awaiting_env();
+        assert!(
+            !s.agent_is_awaiting_answer("w1").unwrap(),
+            "nothing asked yet"
+        );
+
+        s.insert_question("w1", None, "flag or block?", None)
+            .unwrap();
+
+        assert!(s.agent_is_awaiting_answer("w1").unwrap());
+    }
+
+    /// STALL B's predicate half. An ARCHIVED agent cannot read an answer, so
+    /// its open question must not exempt it from lease-expiry reclaim — that
+    /// exemption is what left `w1`'s task `claimed` forever while `w2`, which
+    /// had asked nothing, self-healed.
+    #[test]
+    fn an_archived_asker_is_not_awaiting_an_answer() {
+        let (s, _path) = awaiting_env();
+        s.insert_question("w1", None, "flag or block?", None)
+            .unwrap();
+
+        s.unregister_agent("w1").unwrap();
+
+        assert!(
+            !s.agent_is_awaiting_answer("w1").unwrap(),
+            "an archived agent is waiting for nothing — nobody can deliver to it"
+        );
+    }
+
+    /// STALL B′, the one P7 made more reachable: `down` archives every agent
+    /// and never touches `messages`, `up` re-registers the SAME ids, so the new
+    /// incarnation inherited the old one's exemption — forever, on the strength
+    /// of a question a process that no longer exists asked.
+    #[test]
+    fn a_question_from_a_previous_registration_does_not_exempt_the_new_one() {
+        let (s, path) = awaiting_env();
+        let id = s
+            .insert_question("w1", None, "flag or block?", None)
+            .unwrap();
+
+        // The production shape of `down` → `up` for one agent.
+        s.unregister_agent("w1").unwrap();
+        s.register_agent_unique("w1", Some("worker"), None, None)
+            .unwrap();
+        backdate_question(&path, id);
+
+        assert!(
+            !s.agent_is_awaiting_answer("w1").unwrap(),
+            "this incarnation has never seen that question"
+        );
+    }
+
+    /// P4d's latch still clears the moment the answer is delivered — the
+    /// exemption is not permanent for a live agent either.
+    #[test]
+    fn an_answered_question_ends_the_wait() {
+        let (s, _path) = awaiting_env();
+        let id = s
+            .insert_question("w1", None, "flag or block?", None)
+            .unwrap();
+        let q = s.get_message(id).unwrap().unwrap();
+
+        assert!(s.answer_question(&q, "flag").unwrap());
+
+        assert!(!s.agent_is_awaiting_answer("w1").unwrap(), "answered");
+    }
+
+    /// The incarnation clause must not strand a LIVE waiter: an agent holding
+    /// an unanswerable leftover AND a real question of its own is genuinely
+    /// blocked, and one fresh question is enough.
+    ///
+    /// The leftover state is FORCED, not sequenced — there is no
+    /// archive-and-rejoin here. `backdate_question` pushes the stale row behind
+    /// `w1`'s existing `joined_at`, which is the state a `down` → `up` cycle
+    /// leaves, built directly for the reason that helper's doc comment gives.
+    /// Without the backdate both rows sit ahead of `joined_at` and this test
+    /// asserts nothing.
+    #[test]
+    fn a_fresh_question_outranks_a_leftover_from_a_previous_registration() {
+        let (s, path) = awaiting_env();
+        let stale = s
+            .insert_question("w1", None, "old and unanswerable", None)
+            .unwrap();
+        backdate_question(&path, stale);
+
+        s.insert_question("w1", None, "asked just now", None)
+            .unwrap();
+
+        assert!(
+            s.agent_is_awaiting_answer("w1").unwrap(),
+            "a live agent with a current question is waiting, leftovers or not"
+        );
+    }
+}
+
+/// P8 §3.6 — retiring a question nobody can answer, without ever pretending an
+/// answer was delivered.
+#[cfg(test)]
+mod store_p8_close_tests {
+    use super::*;
+    use crate::herd::SUPERVISOR_ID;
+
+    /// A registered supervisor (`insert_question` refuses without one) and two
+    /// workers, so the archived/live fork can be exercised in one store.
+    fn close_env() -> Store {
+        let dir = std::env::temp_dir().join(format!("drover-p8close-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = Store::open(&dir.join("herd.db")).unwrap();
+        s.register_agent_unique(SUPERVISOR_ID, Some("drover"), None, None)
+            .unwrap();
+        s.register_agent_unique("w1", Some("worker"), None, None)
+            .unwrap();
+        s.register_agent_unique("w2", Some("worker"), None, None)
+            .unwrap();
+        s
+    }
+
+    /// Every message threaded onto `question_id`, i.e. everything the asker
+    /// could possibly read as a response to it.
+    fn threaded(s: &Store, agent: &str, question_id: i64) -> Vec<MessageRecord> {
+        s.all_messages(Some(agent))
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.reply_to == Some(question_id))
+            .collect()
+    }
+
+    fn events_of_kind(s: &Store, kind: &str) -> Vec<EventRecord> {
+        s.recent_events(200)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == kind)
+            .collect()
+    }
+
+    /// STALL B's tail: a question whose asker is gone was immortal — `reply`
+    /// refused it forever and nothing else could touch it, so the inbox stayed
+    /// permanently dirty. Closing retires it and delivers NOTHING (BACK-F14).
+    #[test]
+    fn closing_a_departed_askers_question_retires_it_and_delivers_nothing() {
+        let s = close_env();
+        let id = s
+            .insert_question("w1", None, "flag or block?", None)
+            .unwrap();
+        s.unregister_agent("w1").unwrap();
+        let question = s.get_message(id).unwrap().unwrap();
+
+        // The outcome is the receipt `main.rs:cmd_reply` prints from: an archived
+        // asker is woken by NOBODY, and the store is the only thing that knows it
+        // (the call decides liveness under its own write lock).
+        assert_eq!(
+            s.close_orphaned_question(&question, "w1 left; decided without it")
+                .unwrap(),
+            CloseOutcome::Closed { asker_woken: false }
+        );
+
+        assert!(
+            s.get_message(id).unwrap().unwrap().answered_at.is_some(),
+            "the question is retired"
+        );
+        assert!(
+            s.open_questions().unwrap().is_empty(),
+            "and leaves the inbox"
+        );
+        assert!(
+            threaded(&s, "w1", id).is_empty(),
+            "an archived asker cannot be delivered to, so nothing may be written for it"
+        );
+
+        // A DISTINCT verb, carrying the reason: `question_answered` would make
+        // `drover tail` and the chronicle claim an answer was delivered, which
+        // is the one thing this path must never say.
+        let closed = events_of_kind(&s, "question_closed");
+        assert_eq!(closed.len(), 1, "got: {closed:?}");
+        assert_eq!(closed[0].agent.as_deref(), Some("w1"));
+        assert_eq!(
+            closed[0].detail.as_deref(),
+            Some("w1 left; decided without it")
+        );
+        assert!(
+            events_of_kind(&s, "question_answered").is_empty(),
+            "closing is not answering"
+        );
+    }
+
+    /// The same CAS `answer_question` runs, for the same reason: two operators
+    /// racing on one question must not both write. The loser is told so.
+    #[test]
+    fn only_the_first_close_wins() {
+        let s = close_env();
+        let id = s
+            .insert_question("w1", None, "flag or block?", None)
+            .unwrap();
+        s.unregister_agent("w1").unwrap();
+        let question = s.get_message(id).unwrap().unwrap();
+
+        assert_eq!(
+            s.close_orphaned_question(&question, "first").unwrap(),
+            CloseOutcome::Closed { asker_woken: false }
+        );
+        assert_eq!(
+            s.close_orphaned_question(&question, "second").unwrap(),
+            CloseOutcome::AlreadyResolved,
+            "the second close lost the CAS"
+        );
+
+        let closed = events_of_kind(&s, "question_closed");
+        assert_eq!(
+            closed.len(),
+            1,
+            "the loser wrote nothing at all: {closed:?}"
+        );
+        assert_eq!(closed[0].detail.as_deref(), Some("first"));
+    }
+
+    /// Closing a LIVE asker's question has to wake it, or the close
+    /// manufactures a brand-new permanent stall: `main.rs:cmd_receive`'s wait
+    /// loop returns on `has_unread_messages` or the deadline and never observes
+    /// `answered_at`, so the asker holds the `receive --wait` its own brief
+    /// mandates forever — while P8's narrowed exemption lets the lease-expiry
+    /// arm take its task away. The notice is not an answer and must not read as
+    /// one (BACK-F14).
+    #[test]
+    fn closing_a_live_askers_question_wakes_it_and_never_claims_an_answer() {
+        let s = close_env();
+        let id = s
+            .insert_question("w1", None, "flag or block?", None)
+            .unwrap();
+        let question = s.get_message(id).unwrap().unwrap();
+
+        assert_eq!(
+            s.close_orphaned_question(&question, "stale question, moved on")
+                .unwrap(),
+            CloseOutcome::Closed { asker_woken: true },
+            "the store REPORTS the wake it performed — `cmd_reply` prints from this, \
+             not from a read of its own"
+        );
+
+        let notices = threaded(&s, "w1", id);
+        assert_eq!(notices.len(), 1, "exactly one notice: {notices:?}");
+        assert_eq!(notices[0].to_agent, "w1");
+        assert_eq!(notices[0].from_agent, SUPERVISOR_ID);
+        assert_eq!(notices[0].kind, KIND_SYSTEM);
+        assert!(
+            notices[0].read_at.is_none(),
+            "unread is what ends the wait loop"
+        );
+        assert!(
+            notices[0].content.contains("without an answer"),
+            "got: {}",
+            notices[0].content
+        );
+        assert!(
+            notices[0].content.contains("stale question, moved on"),
+            "the asker is told why: {}",
+            notices[0].content
+        );
+    }
+
+    /// The inbox marker's projection. A correlated `EXISTS`, not a join:
+    /// `agents` and `messages` both carry an `id` column and `open_questions`
+    /// interpolates an unqualified `answer_default_projection()`, so a joined
+    /// projection fails at runtime with "ambiguous column name: id".
+    #[test]
+    fn open_questions_say_whether_the_asker_is_still_there() {
+        let s = close_env();
+        s.insert_question("w1", None, "live asker", None).unwrap();
+        s.insert_question("w2", None, "departed asker", None)
+            .unwrap();
+        s.unregister_agent("w2").unwrap();
+
+        let open = s.open_questions().unwrap();
+        assert_eq!(open.len(), 2);
+        let of = |agent: &str| {
+            open.iter()
+                .find(|q| q.from_agent == agent)
+                .unwrap_or_else(|| panic!("{agent}'s question"))
+                .asker_active
+        };
+        assert!(of("w1"), "w1 is still active — answerable as ever");
+        assert!(!of("w2"), "w2 has left — an answer cannot be delivered");
+    }
+
+    /// Why this predicate exists at all instead of
+    /// `require_active_agent(..).is_err()`: that fn BAILS, so a busy timeout or
+    /// an I/O error would classify as "the asker left" and silently close a
+    /// deliverable question. Absence is `Ok(false)`; only a real store failure
+    /// is `Err`.
+    #[test]
+    fn agent_is_active_answers_false_instead_of_erroring() {
+        let s = close_env();
+        assert!(s.agent_is_active("w1").unwrap());
+        assert!(
+            !s.agent_is_active("nobody-here").unwrap(),
+            "an unknown agent is a false, not an error"
+        );
+        s.unregister_agent("w1").unwrap();
+        assert!(!s.agent_is_active("w1").unwrap());
     }
 }

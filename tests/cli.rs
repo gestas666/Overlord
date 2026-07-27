@@ -745,6 +745,12 @@ fn doctor_prints_runtime_capability_table() {
 
 /// `doctor --herd` narrows to the herd-state section and exits 0 on a clean
 /// workspace. It must print every OK: line and none of the environment sections.
+///
+/// ⚠ P8 — it asserted FIVE while its comment claimed completeness, and the
+/// sixth line it was missing is not one of `doctor::herd_checks`' at all:
+/// `main.rs:cmd_doctor` prints `OK: no orphaned tasks on archived agents`
+/// inline, above the loop, so a regression there was invisible here. All seven
+/// now, and the count is the reason this comment names the source of each.
 #[test]
 fn doctor_herd_narrows_output_and_succeeds_on_a_clean_workspace() {
     let tmp = tempfile::tempdir().unwrap();
@@ -754,8 +760,12 @@ fn doctor_herd_narrows_output_and_succeeds_on_a_clean_workspace() {
         .assert()
         .success()
         .stdout(predicate::str::contains("HERD"))
+        // `cmd_doctor`'s own inline advisory, not a `herd_checks` entry.
+        .stdout(predicate::str::contains(
+            "OK: no orphaned tasks on archived agents",
+        ))
         // Spec section 6 requires this test to prove EVERY OK: line prints,
-        // so assert all five rather than a sample.
+        // so assert all six checks rather than a sample.
         .stdout(predicate::str::contains(
             "OK: no started task has an unsatisfied prerequisite",
         ))
@@ -769,6 +779,9 @@ fn doctor_herd_narrows_output_and_succeeds_on_a_clean_workspace() {
             "OK: no routed task is both assigned and blocked",
         ))
         .stdout(predicate::str::contains("OK: no dependency cycles"))
+        .stdout(predicate::str::contains(
+            "OK: every unanswered question still has an agent waiting for it",
+        ))
         .stdout(predicate::str::contains("RUNTIME CAPABILITIES").not());
 }
 
@@ -2157,6 +2170,32 @@ fn ask_attributes_the_question_to_the_named_agent() {
     assert!(question.reply_to.is_none());
 }
 
+/// Spec §1.4 / §3.5 — the orphan guard for `herd::ASK_WAIT_LINE`.
+///
+/// `herd.rs:ask_wait_line_agrees_with_the_brief_it_used_to_contradict` pins the
+/// const against `BRIEF_ASK_LINE`, but nothing in the lib proves the BINARY
+/// prints it — and a doctrine const the shipped command never emits teaches
+/// nobody anything. `tests/cli.rs` cannot import from `main.rs` (binary crate),
+/// so the builder in the lib is the only anchor both sides can share; this
+/// asserts real `drover ask` stdout carries it verbatim, and that the
+/// fire-and-forget line it replaced ("Keep working — the answer arrives on your
+/// next `drover receive <you>`") is gone rather than merely joined.
+#[test]
+fn ask_tells_the_asker_to_wait_for_the_answer() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "coder-1", "coder");
+
+    drover(tmp.path())
+        .args(["ask", "flag or block?", "--as", "coder-1"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(drover::herd::ask_wait_line(
+            "coder-1",
+        )))
+        .stdout(predicate::str::contains("Keep working").not());
+}
+
 #[test]
 fn ask_defaults_to_the_online_orchestrator_and_errors_when_none_is() {
     let tmp = tempfile::tempdir().unwrap();
@@ -2428,12 +2467,14 @@ fn reply_threads_answers_and_refuses_everything_else() {
         .success()
         .stdout(predicate::str::contains("question_answered coder-1"));
 
-    // (c) already answered
+    // (c) already resolved. The refusal is neutral about WHICH path stamped
+    // `answered_at`, because `--close` stamps the same latch and never
+    // delivered an answer.
     drover(tmp.path())
         .args(["reply", "1", "again"])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("already answered"));
+        .stderr(predicate::str::contains("already resolved"));
 }
 
 /// The `require_active_agent(&asker)` guard in `cmd_ask` was exercised by
@@ -2809,8 +2850,16 @@ fn concurrent_replies_deliver_exactly_one_answer() {
     assert!(store.get_message(1).unwrap().unwrap().answered_at.is_some());
 }
 
+/// This test's OLD NAME was its own assertion: a question whose asker had left
+/// was refused *and left open forever*, with no verb anywhere that could clean
+/// it — the tail of P8's STALL B. Flagless `reply` still refuses, on purpose
+/// (the Deck's QuestionsTray shells it flagless and `Deck.tsx:fire` reads only
+/// `.ok`, so an automatic close would turn today's loud `REPLY · failed` into a
+/// green `REPLY · fired` with nothing delivered). What changes is that the
+/// refusal, and the inbox, now name the exit — and `--close` takes it without
+/// inventing a delivery (BACK-F14).
 #[test]
-fn reply_fails_naming_an_archived_asker_and_leaves_the_question_open() {
+fn reply_refuses_a_departed_asker_and_names_close_which_retires_the_question() {
     let tmp = tempfile::tempdir().unwrap();
     init_workspace(tmp.path());
     join(tmp.path(), "coder-1", "coder");
@@ -2832,20 +2881,241 @@ fn reply_fails_naming_an_archived_asker_and_leaves_the_question_open() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("coder-1"))
-        .stderr(predicate::str::contains("no longer active"));
+        .stderr(predicate::str::contains("no longer active"))
+        .stderr(predicate::str::contains("--close"));
 
-    // The question survives so it can be answered once the agent is back.
+    // Both surfaces name the NON-destructive exit first. `--close` throws the
+    // question away, and it is recoverable until then — offering it as THE exit
+    // (as all three departed-asker surfaces used to) tells the operator to
+    // destroy work they could have had back with `drover join`.
+    let rejoin_leads = |s: &str| {
+        let out = s.to_string();
+        match (out.find("drover join coder-1"), out.find("--close")) {
+            (Some(join_at), Some(close_at)) => join_at < close_at,
+            _ => false,
+        }
+    };
+    drover(tmp.path())
+        .args(["reply", "1", "behind a flag"])
+        .assert()
+        .failure()
+        .stderr(predicate::function(|s: &[u8]| {
+            rejoin_leads(&String::from_utf8_lossy(s))
+        }));
+
+    // The inbox says so too: an unanswerable question used to be rendered
+    // byte-for-byte like an answerable one, so the operator could only find out
+    // by trying to answer it.
     drover(tmp.path())
         .args(["inbox"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("flag or block?"));
+        .stdout(predicate::str::contains("flag or block?"))
+        .stdout(predicate::str::contains("no longer active"))
+        .stdout(predicate::str::contains("--close"))
+        .stdout(predicate::function(|s: &[u8]| {
+            rejoin_leads(&String::from_utf8_lossy(s))
+        }));
+
+    drover(tmp.path())
+        .args(["reply", "1", "--close", "coder-1 left; decided without it"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("#1"));
 
     let store = drover::open_store(tmp.path()).unwrap();
     assert!(
-        store.get_message(1).unwrap().unwrap().answered_at.is_none(),
-        "a failed delivery must not consume the question"
+        store.get_message(1).unwrap().unwrap().answered_at.is_some(),
+        "--close retires the question"
     );
+    // BACK-F14 at CLI level, and the assertion the whole flag hangs on: closing
+    // never manufactures a delivery. Without it `--close` could ship as a
+    // silently-renamed `answer_question` and every other assertion here would
+    // still pass.
+    let delivered: Vec<_> = store
+        .all_messages(Some("coder-1"))
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.reply_to == Some(1))
+        .collect();
+    assert!(
+        delivered.is_empty(),
+        "nothing may be delivered to a departed asker, got: {delivered:?}"
+    );
+
+    // …and it leaves the inbox, which is the point of the flag.
+    drover(tmp.path())
+        .args(["inbox"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("flag or block?").not());
+}
+
+/// `--close` on a question whose asker is still ALIVE has to WAKE it, or the
+/// close manufactures a brand-new permanent stall: the asker is sitting on the
+/// `drover receive --wait` its own brief mandates, and `cmd_receive`'s wait loop
+/// returns only on `has_unread_messages` or the deadline — it never observes
+/// `answered_at`. Meanwhile P8's narrowed exemption no longer protects its lease.
+///
+/// The notice is not an answer and must never read as one (BACK-F14).
+#[test]
+fn reply_close_wakes_a_live_asker_without_delivering_an_answer() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "coder-1", "coder");
+    drover(tmp.path())
+        .args(["ask", "flag or block?", "--as", "coder-1"])
+        .assert()
+        .success();
+
+    drover(tmp.path())
+        .args(["reply", "1", "--close", "stale question, moved on"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("coder-1"));
+
+    let store = drover::open_store(tmp.path()).unwrap();
+    assert!(
+        store.get_message(1).unwrap().unwrap().answered_at.is_some(),
+        "--close retires the question for a live asker too"
+    );
+    let threaded: Vec<_> = store
+        .all_messages(Some("coder-1"))
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.reply_to == Some(1))
+        .collect();
+    assert_eq!(
+        threaded.len(),
+        1,
+        "a live asker gets exactly one notice, got: {threaded:?}"
+    );
+    assert!(
+        threaded[0].read_at.is_none(),
+        "it must be unread — that is what ends the wait"
+    );
+    assert!(
+        threaded[0].content.contains("without an answer"),
+        "the notice must not read as an answer, got: {}",
+        threaded[0].content
+    );
+    assert!(
+        threaded[0].content.contains("stale question, moved on"),
+        "the asker is told WHY, got: {}",
+        threaded[0].content
+    );
+
+    // End to end: the wait the brief mandates now ends, and what lands says
+    // plainly that no answer is coming.
+    //
+    // …and does NOT then tell the agent to reply to it. The notice says "nobody
+    // is going to reply to it" and the renderer's generic arm used to append
+    // `→ Reply: drover send <you> drover` on the very next line — a contradiction
+    // that also sends the agent somewhere nothing reads: `drover inbox` shows
+    // only `kind = question`.
+    drover(tmp.path())
+        .args(["receive", "coder-1"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("without an answer"))
+        .stdout(predicate::str::contains("in reply to #1"))
+        .stdout(predicate::str::contains("→ Reply").not());
+}
+
+/// `cmd_leave`'s one promise — "Unread messages were preserved" — is true of
+/// messages and false of the question the departing agent is still waiting on.
+/// The instant `leave` returns, [`Store::answer_question`]'s BACK-F14 guard
+/// refuses to stamp an answer nobody can receive, so the question is frozen —
+/// and nothing said so.
+///
+/// Nothing else covers it either: `doctor.rs:check_stranded_question` is
+/// deliberately silent once no non-supervisor agent is active, so on the way to
+/// an empty herd the command that strands the question is the only surface that
+/// can name it.
+#[test]
+fn leave_names_the_question_it_makes_unanswerable() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "coder-1", "coder");
+    drover(tmp.path())
+        .args(["ask", "flag or block?", "--as", "coder-1"])
+        .assert()
+        .success();
+
+    drover(tmp.path())
+        .args(["leave", "coder-1"])
+        .assert()
+        .success()
+        // The id, because `drover reply <id> --close` needs it and the operator
+        // has no other way to learn it once the asker is out of `inbox`'s reach.
+        .stdout(predicate::str::contains("question #1"))
+        // Both exits, and neither is a lie: rejoining makes it answerable again
+        // (measured — `ask` → `leave` → `join` → `reply` delivers and threads).
+        .stdout(predicate::str::contains(
+            "unanswerable until coder-1 rejoins",
+        ))
+        .stdout(predicate::str::contains("drover reply 1 --close"));
+}
+
+/// The slice's thesis applied to the verb that stops the herd: `down` archived
+/// every asker and printed `State preserved`, while `drover inbox` immediately
+/// after still listed the question. The state really is preserved — that is why
+/// the notice says the questions survive `drover up` rather than telling the
+/// operator to retire them.
+#[test]
+fn down_counts_the_questions_it_leaves_behind() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "manager", "manager");
+    join(tmp.path(), "worker-1", "worker");
+    drover(tmp.path())
+        .args(["ask", "ship it or hold?", "--as", "worker-1"])
+        .assert()
+        .success();
+
+    drover(tmp.path())
+        .arg("down")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("1 unanswered question(s) remain"))
+        .stdout(predicate::str::contains("drover inbox"))
+        .stdout(predicate::str::contains("survive"));
+}
+
+/// The other half of a notice: it has to be absent when there is nothing to
+/// notice. A `down` that warned about questions on every stop would be noise,
+/// and noise is how a warning gets ignored (the rule recorded on
+/// `doctor.rs:brief_drift_is_silent_on_missing_briefs_and_cosmetic_whitespace`)
+/// — this is the assertion that keeps the line keyed on the store rather than
+/// printed unconditionally.
+///
+/// ⚠ **A CONTROL, and it is not coverage.** It passes with the production
+/// change reverted — a `leave`/`down` that prints nothing about questions
+/// satisfies every assertion here, because there are no questions to print
+/// about. The bite lives in `leave_names_the_question_it_makes_unanswerable`
+/// and `down_counts_the_questions_it_leaves_behind`; this one only proves those
+/// two are keyed on the store. The plan forbids counting a control as coverage
+/// (§"Prove the test bites"), so do not read a green run here as protection.
+#[test]
+fn a_question_free_herd_is_stopped_without_a_question_notice() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "manager", "manager");
+    join(tmp.path(), "worker-1", "worker");
+
+    drover(tmp.path())
+        .args(["leave", "worker-1"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("worker-1 archived"))
+        .stdout(predicate::str::contains("unanswerable").not());
+
+    drover(tmp.path())
+        .arg("down")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("manager archived"))
+        .stdout(predicate::str::contains("unanswered question").not());
 }
 
 /// Exactly the shipped file format (spec §7), hand-written so the join tests
@@ -3164,7 +3434,7 @@ fn join_warns_but_succeeds_when_the_backlog_is_unreadable() {
         .stderr(predicate::str::contains("backlog.yml"));
 }
 
-/// P7 ships as v0.18.0 in **both** crates, and adds **no** dependency.
+/// P8 ships as v0.19.0 in **both** crates, and adds **no** dependency.
 ///
 /// Two crates, because `gui/src-tauri` is a separate workspace with its own
 /// lockfile that depends on drover by path (`gui/src-tauri/Cargo.toml:15`,
@@ -3183,8 +3453,8 @@ fn join_warns_but_succeeds_when_the_backlog_is_unreadable() {
 fn version_and_dependency_surface_pinned() {
     assert_eq!(
         env!("CARGO_PKG_VERSION"),
-        "0.18.0",
-        "P7 ships as v0.18.0 — bump [package] version in Cargo.toml"
+        "0.19.0",
+        "P8 ships as v0.19.0 — bump [package] version in Cargo.toml"
     );
 
     let gui_manifest = include_str!("../gui/src-tauri/Cargo.toml");
@@ -3194,7 +3464,7 @@ fn version_and_dependency_surface_pinned() {
         .expect("gui/src-tauri/Cargo.toml declares a [package] version");
     assert_eq!(
         gui_version.trim().trim_matches('"'),
-        "0.18.0",
+        "0.19.0",
         "drover-gui moves with drover (it depends on drover by path) — \
          bump [package] version in gui/src-tauri/Cargo.toml"
     );
@@ -3762,6 +4032,427 @@ fn task_block_notes_an_existing_assignee_once() {
             "Blocked {pooled} on {prereq}"
         )))
         .stdout(predicate::str::contains("note:").not());
+}
+
+/// STALL A end to end, at the only surface the worker ever reads.
+///
+/// A pinned dependent's assignee is messaged once, at create time, while the
+/// task is still blocked — and `main.rs:print_received` rendered that message
+/// with an unconditional `→ Claim it` for a task `Store::claim_task`'s
+/// dependency gate is guaranteed to refuse (`task … is blocked — waiting on …`).
+/// The worker's first act on its first message was a certain error, and the
+/// only signal it ever got about the task was wrong at the moment it was read.
+///
+/// Both halves of the stall are pinned here, because each is worthless without
+/// the other: the blocked render must name the blocker and offer no claim, and
+/// the message `Store::notify_pinned_ready` sends when the prerequisite passes
+/// must offer the claim — otherwise "drover will message you when it is ready"
+/// is a promise nothing keeps.
+#[test]
+fn a_blocked_assignment_names_its_blocker_and_the_ready_one_says_claim_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    init_workspace(d);
+    join(d, "orchestrator", "orchestrator");
+    join(d, "w1", "worker");
+    join(d, "w2", "worker");
+
+    let prereq = create_task(d, "orchestrator", "w1", "schema");
+    let out = drover(d)
+        .args([
+            "task",
+            "create",
+            "orchestrator",
+            "w2",
+            "--title",
+            "api",
+            "--body",
+            "body",
+            "--after",
+            &prereq,
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    // "Created task t-xxxxxx for w2: api (after t-yyyyyy)" — the FIRST `t-`
+    // token is the new id; the prerequisite trails it.
+    let dependent = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .find(|w| w.starts_with("t-"))
+        .expect("task id in output")
+        .to_string();
+
+    // w2 does exactly what `roles/worker.md` step 1 tells it to do.
+    drover(d)
+        .args(["receive", "w2"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!("blocked on: {prereq}")))
+        .stdout(predicate::str::contains("Claim it").not());
+
+    // The prerequisite completes …
+    drover(d)
+        .args(["task", "claim", "w1", &prereq])
+        .assert()
+        .success();
+    drover(d)
+        .args(["task", "done", "w1", &prereq, "--summary", "built"])
+        .assert()
+        .success();
+    drover(d)
+        .args(["task", "pass", "orchestrator", &prereq, "--note", "ok"])
+        .assert()
+        .success();
+
+    // … and the message that transition pushes is the one that says claim it —
+    // and says which of the two it is. Byte-identical to the create-time assign
+    // (the bare title), an assignee holding both unread saw ONE task rendered
+    // twice with two `→ Claim it` lines; `READY <id>:` is the discriminator, on
+    // `Store::fail_task`'s shipped `REWORK <id>:` precedent.
+    drover(d)
+        .args(["receive", "w2"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!("READY {dependent}: api")))
+        .stdout(predicate::str::contains(format!(
+            "→ Claim it: drover task claim w2 {dependent}"
+        )))
+        .stdout(predicate::str::contains("blocked on").not());
+}
+
+/// The promise is printed only where drover COULD keep it.
+///
+/// `Store::notify_pinned_ready` sends to PINNED assignees — `target_role IS NULL
+/// AND assigned_to = you` — but `print_received` printed "drover will message you
+/// when it is ready" for any blocked task, including one that is no longer this
+/// receiver's at all. The three worker briefs now send the agent back to
+/// `receive --wait` on the strength of that line, so a promise made where nobody
+/// will ever message is a permanent stall dressed as guidance.
+///
+/// ⚠ What is pinned here is a READ-TIME check, not delivery. It proves only that
+/// the line is withheld from an agent the task has left; whether the agent that
+/// HOLDS it is ever messaged is decided by the writers listed in the register on
+/// `Store::notify_pinned_ready`, and `requeueing_a_promised_task_tells_the_assignee_it_was_taken_from`
+/// is the test that pins this same requeue's other half.
+///
+/// One flow, both sides: the same blocked task, read by the agent it left and by
+/// the agent it moved to.
+#[test]
+fn the_ready_promise_is_printed_only_to_the_agent_currently_pinned_to_the_task() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    init_workspace(d);
+    join(d, "orchestrator", "orchestrator");
+    join(d, "w1", "worker");
+    join(d, "w2", "worker");
+
+    let prereq = create_task(d, "orchestrator", "w1", "schema");
+    let out = drover(d)
+        .args([
+            "task",
+            "create",
+            "orchestrator",
+            "w1",
+            "--title",
+            "api",
+            "--body",
+            "body",
+            "--after",
+            &prereq,
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let dependent = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .find(|w| w.starts_with("t-"))
+        .expect("task id in output")
+        .to_string();
+
+    // The task moves to w2 while w1's assignment message is still unread.
+    drover(d)
+        .args(["task", "requeue", &dependent, "--to", "w2"])
+        .assert()
+        .success();
+
+    // w1 still holds the assignment. It is blocked — and nothing will ever
+    // message w1 about it, so it is named WITHOUT the promise. (w1 also holds
+    // the prerequisite, which is genuinely its own and genuinely claimable, so
+    // the claim assertion is scoped to the dependent.)
+    drover(d)
+        .args(["receive", "w1"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!("blocked on: {prereq}")))
+        .stdout(predicate::str::contains("drover will message you").not())
+        .stdout(predicate::str::contains(format!("claim w1 {dependent}")).not());
+
+    // w2 owns it now, so w2 gets the promise — and `Store::notify_pinned_ready`
+    // is what keeps it.
+    drover(d)
+        .args(["receive", "w2"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!("blocked on: {prereq}")))
+        .stdout(predicate::str::contains(
+            "drover will message you when it is ready",
+        ));
+}
+
+/// The fourth arm `→ Claim it` still lied in: a `queued` task, unblocked and
+/// perfectly claimable — by somebody else.
+///
+/// `Store::claim_task` requires `assigned_to == you` and refuses everything else
+/// with `task … is assigned to X, not you`, so an unread assignment that has
+/// since been requeued sent the reader straight into a guaranteed error. That is
+/// the exact defect class this slice exists to kill, and the amended briefs now
+/// teach agents to trust the line.
+#[test]
+fn an_assignment_that_moved_to_another_agent_says_so_instead_of_claim_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    init_workspace(d);
+    join(d, "orchestrator", "orchestrator");
+    join(d, "w1", "worker");
+    join(d, "w2", "worker");
+
+    let task = create_task(d, "orchestrator", "w1", "api");
+    drover(d)
+        .args(["task", "requeue", &task, "--to", "w2"])
+        .assert()
+        .success();
+
+    drover(d)
+        .args(["receive", "w1"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!("[task {task}]")))
+        .stdout(predicate::str::contains("Claim it").not())
+        .stdout(predicate::str::contains(format!(
+            "{task} is assigned to w2 now, not you"
+        )));
+
+    // The control: for the agent it IS assigned to, nothing changed.
+    drover(d)
+        .args(["receive", "w2"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "→ Claim it: drover task claim w2 {task}"
+        )));
+}
+
+/// The third arm: a task that is not claimable offers no claim.
+///
+/// `→ Claim it` was a sibling of the task lookup, so it also fired for a task
+/// that had been cancelled out from under an unread assignment — an instruction
+/// `Store::claim_task` refuses just as flatly (`task … is not queued`). The
+/// assignment itself must still render, or the worker cannot tell WHICH task it
+/// was told about.
+///
+/// The cancellation notice `Store::notify_pinned_cancelled` now sends lands in
+/// the same `receive`, and it is the half that ends the wait: without it the
+/// worker holds a blocked assignment, is told nothing, and sits on
+/// `receive --wait` for a message that can never come.
+#[test]
+fn an_assignment_whose_task_is_no_longer_claimable_offers_no_claim() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    init_workspace(d);
+    join(d, "orchestrator", "orchestrator");
+    join(d, "w1", "worker");
+
+    let task = create_task(d, "orchestrator", "w1", "api");
+    drover(d).args(["task", "cancel", &task]).assert().success();
+
+    drover(d)
+        .args(["receive", "w1"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!("[task {task}]")))
+        .stdout(predicate::str::contains("Status: cancelled"))
+        .stdout(predicate::str::contains("Claim it").not())
+        .stdout(predicate::str::contains("blocked on").not())
+        .stdout(predicate::str::contains(format!("CANCELLED {task}: api")));
+}
+
+/// STALL A, manufactured by STALL A's own fix, end to end at the surface the
+/// worker reads.
+///
+/// `print_received` promises a pinned assignee that drover will message it when
+/// its blocked task is ready, and the three worker briefs send it back to
+/// `receive --wait` on that promise. `Store::cancel_task` cascades into the
+/// dependent — which can then NEVER become ready — and told nobody, so the
+/// assignee waited forever while `doctor --herd` printed OK on every check.
+///
+/// The notice is a one-way `KIND_SYSTEM` message from the supervisor, so it also
+/// pins the renderer's other half: no `→ Reply` hint, because `drover inbox` is
+/// kind-scoped (`questions_for_supervisor` reads `kind = question`) and would
+/// never show that reply. It would not vanish — `drover pending`, `drover history`
+/// and `drover tail` all carry it — it would just sit there as chatter while the
+/// agent believed it had answered the operator. That channel is `drover ask`.
+#[test]
+fn cancelling_a_prereq_tells_the_dependents_assignee_the_wait_is_over() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    init_workspace(d);
+    join(d, "orchestrator", "orchestrator");
+    join(d, "w1", "worker");
+    join(d, "w2", "worker");
+
+    let prereq = create_task(d, "orchestrator", "w1", "schema");
+    let out = drover(d)
+        .args([
+            "task",
+            "create",
+            "orchestrator",
+            "w2",
+            "--title",
+            "api",
+            "--body",
+            "body",
+            "--after",
+            &prereq,
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let dependent = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .find(|w| w.starts_with("t-"))
+        .expect("task id in output")
+        .to_string();
+
+    // w2 reads the promise and goes back to waiting, exactly as its brief says.
+    drover(d)
+        .args(["receive", "w2"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "drover will message you when it is ready",
+        ));
+
+    drover(d)
+        .args(["task", "cancel", &prereq])
+        .assert()
+        .success();
+
+    // The message the promise implied can never come. This one comes instead,
+    // and it names the cause.
+    drover(d)
+        .args(["receive", "w2"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!("CANCELLED {dependent}")))
+        .stdout(predicate::str::contains(&prereq))
+        .stdout(predicate::str::contains("→ Reply").not());
+}
+
+/// STALL A, the THIRD writer, end to end at the surface the worker reads.
+///
+/// `Store::notify_pinned_ready` sends to whoever is pinned **at READY time**, so
+/// `drover task requeue <id> --to <other>` hands the promised message to somebody
+/// else. Live-reproduced at HEAD on this transcript: w1 reads *"drover will
+/// message you when it is ready"*, the operator moves the task, the prerequisite
+/// passes — and the only thing w1 ever hears again is a `PASSED` note about the
+/// PREREQUISITE it happened to be holding. Not one word about the task it was told
+/// to wait for; w2 gets the READY message and `doctor --herd` prints all seven OKs.
+///
+/// One flow, both sides, because the fix is only half a fix without either: the
+/// agent that LOST the task must be told, and the agent that GAINED it must still
+/// get the promise kept.
+#[test]
+fn requeueing_a_promised_task_tells_the_assignee_it_was_taken_from() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    init_workspace(d);
+    join(d, "orchestrator", "orchestrator");
+    join(d, "w1", "worker");
+    join(d, "w2", "worker");
+
+    let prereq = create_task(d, "orchestrator", "w1", "schema");
+    let out = drover(d)
+        .args([
+            "task",
+            "create",
+            "orchestrator",
+            "w1",
+            "--title",
+            "api",
+            "--body",
+            "body",
+            "--after",
+            &prereq,
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let dependent = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .find(|w| w.starts_with("t-"))
+        .expect("task id in output")
+        .to_string();
+
+    // w1 reads the promise and goes back to waiting, exactly as its brief says.
+    drover(d)
+        .args(["receive", "w1"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "drover will message you when it is ready",
+        ));
+
+    // The operator moves the task to w2.
+    drover(d)
+        .args(["task", "requeue", &dependent, "--to", "w2"])
+        .assert()
+        .success();
+
+    // w1 is told the wait is over THEN — not whenever the prerequisite happens to
+    // land — and it is told who has it. A one-way `KIND_SYSTEM` notice from the
+    // supervisor, so this also pins the renderer's other half: no `→ Reply` hint,
+    // because `drover inbox` is kind-scoped and would never show that reply.
+    // (w1's mailbox holds nothing else at this point, so the negative is exact.)
+    drover(d)
+        .args(["receive", "w1"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!("REASSIGNED {dependent}")))
+        .stdout(predicate::str::contains("w2"))
+        .stdout(predicate::str::contains("→ Reply").not());
+
+    // The prerequisite lands, which is the moment the promise came due.
+    drover(d)
+        .args(["task", "claim", "w1", &prereq])
+        .assert()
+        .success();
+    drover(d)
+        .args(["task", "done", "w1", &prereq, "--summary", "built"])
+        .assert()
+        .success();
+    drover(d)
+        .args(["task", "pass", "orchestrator", &prereq, "--note", "ok"])
+        .assert()
+        .success();
+
+    // The promise itself is still kept — for the agent that holds it now.
+    drover(d)
+        .args(["receive", "w2"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!("READY {dependent}: api")))
+        .stdout(predicate::str::contains(format!(
+            "→ Claim it: drover task claim w2 {dependent}"
+        )));
+
+    // And only for that agent. w1 hears about the prerequisite it worked on and
+    // nothing whatever about the task it no longer holds.
+    drover(d)
+        .args(["receive", "w1"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!("PASSED {prereq}")))
+        .stdout(predicate::str::contains(&dependent).not());
 }
 
 #[test]
