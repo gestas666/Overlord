@@ -1235,16 +1235,19 @@ impl Store {
     ///
     /// ⚠ **Obligation, not a guarantee — and this list is the register of who owes
     /// it.** Nothing in the type system makes a writer tell the assignee, and this
-    /// branch shipped THREE writers that did not: `pass_task`/`remove_task_dep`
-    /// (the original STALL A), then `cancel_task`, then `requeue_task_in_tx`. The
-    /// second and third were each found BY HAND, on a green gate, inside the very
-    /// commits that were fixing the one before — no test and no lint can see a
-    /// message nobody sends. So the rule, stated once, here:
+    /// branch FOUND three writers that did not: `pass_task`/`remove_task_dep`
+    /// (the original STALL A), then `cancel_task`, then `requeue_task_in_tx`. All
+    /// three pre-date P8 — what P8 added was the promise that made their silence a
+    /// stall. The second and third were each found BY HAND, on a green gate, inside
+    /// the very commits that were fixing the one before — no test and no lint can
+    /// see a message nobody sends. So the rule, stated once, here:
     /// **every writer that can move a PINNED task out from
     /// under its assignee, or make the promised ready-message impossible, must tell
     /// that assignee in the same transaction.** A new one that does not is STALL A
-    /// again, and it will be silent: not one of `doctor --herd`'s checks reads a
-    /// message, so every one of them stays OK while the agent waits forever.
+    /// again, and it will be silent: no `doctor --herd` check looks at whether a
+    /// promised message was ever sent — the only one that reads the `messages`
+    /// table at all (`doctor.rs:check_stranded_question`) reads open QUESTIONS — so
+    /// every check stays OK while the agent waits forever.
     ///
     /// The writers that owe it, and what each sends:
     /// * [`Store::pass_task`] — the last prerequisite passes, so a dependent goes
@@ -1264,16 +1267,20 @@ impl Store {
     ///   `→ Claim it`. P4f sends nothing, and P8 leaves it that way after checking:
     ///   the assignee is not left waiting on a message that cannot come. Its claim
     ///   is refused BY NAME ([`Store::claim_task`]'s dependency gate: `task … is
-    ///   blocked — waiting on …`), `main.rs:print_received` renders the blocker and
-    ///   the promise on the next read, and whatever clears the block lands on
+    ///   blocked — waiting on …`), and whatever clears the block lands on
     ///   `pass_task` or `remove_task_dep` above — so the promise is kept from there
-    ///   on. That is a worse ERROR, not silence. (Changing it is out of P8's scope;
-    ///   this is the entry to revisit if it ever is.)
+    ///   on. That is a worse ERROR, not silence. Measured, because the tempting
+    ///   sentence here is that `print_received` shows the blocker on the next read:
+    ///   it does not. `add_task_dep` inserts no message, so there IS no next read,
+    ///   and `drover task block` says so itself — *"note: … is assigned to … — they
+    ///   were not notified of the hold"*. (Changing it is out of P8's scope; this is
+    ///   the entry to revisit if it ever is.)
     /// * [`Store::fail_task`] — the pinned arm keeps its assignee and already
     ///   messages it (`REWORK {id}: {reason}`); the routed arm returns the task to
     ///   the pool, and a routed holder was never promised anything.
-    /// * [`Store::return_to_pool`] / `Store::pool_return_in_tx` — both callers of
-    ///   each (`Herder::reclaim_or_park`'s two sites; `retire_agent`) guard on
+    /// * [`Store::return_to_pool`] / `Store::pool_return_in_tx` — every entry point
+    ///   into either (`Herder::reclaim_or_park`, reached from the lease-expiry arm
+    ///   and from the dispatch pass; `retire_agent`'s pooled arm) guards on
     ///   `target_role IS NOT NULL`, so neither helper ever touches a pinned task.
     ///   Re-check that guard before adding a caller. (`add_task_dep`'s operator
     ///   hold is a routed-only pool-return too, but an inline one — it deliberately
@@ -1371,14 +1378,14 @@ impl Store {
     /// `new_assignee` now, inside the caller's open transaction.
     ///
     /// The fourth entry in [`Store::notify_pinned_ready`]'s register, and the third
-    /// time this branch shipped a writer that broke that promise.
+    /// writer this branch FOUND breaking that promise.
     /// `notify_pinned_ready` sends to whoever is pinned **at READY time**, so
     /// `drover task requeue <id> --to <other>` moves the promised message to the
     /// new holder and leaves the agent that read *"drover will message you when it
     /// is ready"* with nothing further about that task, ever. Nothing reports it:
-    /// none of `doctor --herd`'s seven checks reads a message, so all seven stay
-    /// OK while the agent waits. See the register on `notify_pinned_ready` for the
-    /// full list of writers that owe this.
+    /// no `doctor --herd` check looks at whether a promised message was sent, so
+    /// all seven stay OK while the agent waits. See the register on
+    /// `notify_pinned_ready` for the full list of writers that owe this.
     ///
     /// Three conditions, and each is load-bearing:
     /// * an **old assignee** to tell (`assigned_to IS NOT NULL`);
@@ -1419,7 +1426,8 @@ impl Store {
                 previous,
                 format!(
                     "REASSIGNED {}: {} — {new_assignee} holds it now. Stop work on it and \
-                     stop waiting for it; no further message about it is coming.",
+                     stop waiting for it: the ready message you were promised goes to \
+                     {new_assignee} now, unless it is assigned back to you.",
                     task.id, task.title
                 ),
                 now,
