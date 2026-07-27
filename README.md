@@ -2,6 +2,12 @@
 
 **Herd a team of AI CLI agents at full gallop.**
 
+![The Command Deck — the live herd, each agent's action rail, and the chronicle](assets/screens/deck-command.jpg)
+
+<sub>The Command Deck: seven agents on one objective, per-unit orders (RALLY / REQUEUE /
+ABORT / RE-ARM / RECALL), and a live chronicle. Every label maps 1:1 to a real `drover`
+verb — nothing on screen is hand-authored.</sub>
+
 drover is a high-speed multi-agent orchestrator in a single Rust binary. It spawns a
 team of AI CLI agents (Claude Code, Gemini CLI, Codex, OpenCode) inside
 [herdr](https://herdr.dev) — booting the herdr server itself if it's down —
@@ -444,6 +450,20 @@ that **reads** `.drover/herd.db` read-only and — with the P3c Command Deck —
   six real fields with live `cli_caps` gating (gear/subagents claude-only; model
   off for runtimes with no `--model` flag), an atomic apply-on-next-spawn save,
   and a guarded RE-ARM NOW. Source of truth: `gui/design/deck.html`.
+
+![Compose — build a squad, name it, set an objective, and deploy a real herd](assets/screens/deck-compose.jpg)
+
+<sub>**Compose.** Pick roles into a 2/4/6/8 grid, name the team, set the objective, choose
+PLAN or CREATE — and DEPLOY runs the `drover up --team … --goal …` shown on the button. The
+squad you draft is written to `.drover/teams/<name>.yaml`, so the CLI and the GUI are looking
+at the same file.</sub>
+
+![An irreversible order routes through a confirm modal naming the exact consequence and command](assets/screens/deck-modal.jpg)
+
+<sub>**No order lies about what it does.** An irreversible action names its consequence in
+plain words — *"kills all 7 running panes … unmerged work in agent worktrees is lost"* — and
+shows the exact command it is about to run. The gamified label is a skin over a real verb, never
+a substitute for it.</sub>
 
 **Honest gamification.** Every number is derived lib-side from the real herd:
 level/XP from missions completed (a quadratic curve), model → rarity tier
