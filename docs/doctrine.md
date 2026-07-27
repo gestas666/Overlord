@@ -28,7 +28,7 @@ pub enum Audience {
   for all tracked work` teaches no leaf.
 - **`Operator`** — the human at a terminal, or the GUI/TUI acting for them. Every
   entry carries a `reason` explaining why teaching it to a model would be wrong
-  or useless, and every reason cites a `file:line`. Teaching an agent `drover
+  or useless, and every reason cites a `file:symbol`. Teaching an agent `drover
   clean` is actively harmful: it deletes `herd.db` and every session token,
   including the caller's.
 - **`Agents`** — model-facing. The verb **must** be named in the doctrine corpus
@@ -48,7 +48,7 @@ For a role `R`:
 > `BRIEF_ASK_LINE` ∪ `BRIEF_BACKLOG_LINE` ∪ `BRIEF_DISPATCH_LINE`.
 
 24 agent-facing paths expand to **83 `(verb, role)` obligations**. All 83 hold at
-v0.17.0, and still at v0.18.0; nine of them did not before v0.17.0.
+v0.17.0, and still at v0.18.0 and v0.19.0; nine of them did not before v0.17.0.
 
 The corpus is deliberately narrow. Only text that reaches a model
 **unconditionally** counts:
@@ -102,7 +102,7 @@ brief still counts.
    fails the build until it is classified and a removed verb fails until it is
    delisted.
 2. Pick the audience.
-   - `Operator` needs a `reason` that is substantive, cites a `file:line`, and is
+   - `Operator` needs a `reason` that is substantive, cites a `file:symbol`, and is
      distinct from all 48 others. Boilerplate padding fails
      `operator_reasons_are_substantive_cited_and_distinct`.
    - `Agents` needs the role list — and then the doctrine lines to satisfy it.
