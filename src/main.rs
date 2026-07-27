@@ -1103,9 +1103,17 @@ fn cmd_respawn(agent: Option<String>, class: Option<String>) -> Result<()> {
 /// instant the row goes archived, `store.rs:Store::answer_question` refuses to
 /// stamp an answer that cannot be delivered (BACK-F14), so the question is
 /// frozen until the id comes back — and nothing said so.
-/// `doctor.rs:check_stranded_question` cannot cover it either: it suppresses
-/// once no non-supervisor agent is active, deliberately, so the verb that
-/// strands the question is the last surface that can name it.
+///
+/// `doctor.rs:check_stranded_question` DOES name this strand in the ordinary
+/// case — one agent departing a herd that keeps running — because its
+/// suppression is keyed on "no non-supervisor agent is active", not on
+/// "somebody left"; `doctor.rs:stranded_question_warns_when_the_asker_is_not_active`
+/// archives an asker with two other agents still up and the check fires. What
+/// it cannot name is the LAST departure: once this agent was the last
+/// non-supervisor row the check goes deliberately silent — unscoped it would
+/// WARN after every ordinary stop, and noise is how a WARN tier gets ignored —
+/// and there `cmd_leave` is the only surface left. Printing on every departure
+/// costs one line and spares the operator working out which case they are in.
 fn cmd_leave(id: &str) -> Result<()> {
     let workspace = drover::find_workspace()?;
     let store = drover::open_store(&workspace)?;
