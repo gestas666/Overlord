@@ -214,6 +214,18 @@ isolated, per-test directory; (d) publish a supported-platform statement and an 
 document in the repo contains the words macOS, Linux or Windows, while `src/setup.rs`
 carries live `USERPROFILE` and `cfg(not(unix))` branches that nothing builds or tests.
 
+### QA-21 · The Deck's second row is unclickable while QuestionsTray is open · **HIGH** · M
+Found by the browser QA run of 2026-07-27 and sharpened by its check — **full detail in §10**,
+including the three-viewport table. In short: the app shell has a ~1364px floor while
+`tauri.conf.json` declares `"minWidth": 1024`, so the UI clips at every shipped size (43px at
+the 1440×900 default, 364px — a quarter of the interface — at the declared minimum), and below
+about 780px of height the QuestionsTray lands on Deck row two and **captures its hit-testing**,
+making every per-agent order for agents 5–8 unreachable.
+**Risk:** the operator loses the controls for half the herd, silently, with the tray looking
+perfectly normal. It is the P4f defect shape, in a shipped surface.
+**Do:** see §10 — reconcile `minWidth` with the layout's real floor, give the tray its own grid
+space, and add a real-browser regression that asserts hit-testing rather than geometry.
+
 ### QA-14 · No performance QA of any kind · **MEDIUM** · M
 No benches, no criterion, no timing bound anywhere, and a measured scaling cliff nobody has
 looked at: **`Snapshot::load` crosses the 25 ms poll interval at ~15,000 tasks** (23.3 ms at
@@ -393,3 +405,116 @@ The mutation results, the latency histogram, the `Snapshot::load` scaling curve 
 platform-divergence repros were produced by an eight-way audit on 2026-07-27; the method for
 each is recorded in that session's transcript. **They are one machine's measurements on one
 day. Re-run them before you spend a day acting on one.**
+
+## 10. Browser QA run — 2026-07-27
+
+This run covers the frontend/browser portion of QA-11 and QA-12. It used the real React
+application and CSS at `http://127.0.0.1:1420/qa-browser.html`, with the existing golden arena
+DTO plus one synthetic pending question. Tauri IPC was fixture-backed so the browser could
+exercise the renderer without claiming that the Rust commands or packaged desktop binary had
+been exercised. The browser viewport was **1280 × 720**.
+
+### Results
+
+| check | result | evidence |
+|---|---|---|
+| Fixture workspace opens | PASS | Arena rendered from the DTO; clean browser console |
+| Persona art | PASS in renderer path | 8 visible images had non-zero intrinsic dimensions; all used inline image data; no broken images |
+| Arena / Armory / HUD / Deck routing | PASS | Tab clicks rendered the expected active panel and view-specific content |
+| Deck reversible order | PASS | RALLY produced `RALLY · fired` and recorded `drover nudge orchestrator` in the Order Ledger |
+| Irreversible-order safety seam | PASS | RECALL opened a modal naming the consequence and exact `drover leave orchestrator` command; STAND DOWN dismissed it |
+| Loadout editor | PASS | Compose role selection opened the editor; runtime/model/gear/subagent controls were interactive; close action worked |
+| QuestionsTray | PASS | Synthetic question rendered with portrait; reply field accepted text and recorded `drover reply 101 "Proceed with plan"` |
+| Stale-signal indicator | PASS | After the fixture stopped emitting, the header changed to `SIGNAL STALE` after the configured 3 seconds |
+| Reduced motion | NOT RUN in browser | The runtime has no media-query emulation surface; CSS contains explicit reduced-motion rules, but this needs a browser runner with `prefers-reduced-motion: reduce` |
+
+### New finding — QA-21 · 1280px desktop layout overflows and QuestionsTray overlaps Deck row two · ~~**MEDIUM**~~ → **HIGH** (see the check below)
+
+**Measured:** at the default 1280px viewport, `document.documentElement.scrollWidth` was
+**1364px**, so the right edge of Arena, Armory, HUD, and Deck was clipped by **84px**. With
+QuestionsTray open, its top was **y=401px** while Deck row two began at **y=387px**; the tray
+therefore painted over the second row in the screenshot. The tray itself remained
+`pointer-events: auto`, and its reply controls were clickable, but the overlap is a visual and
+responsive defect.
+
+**Confidence:** High for this viewport and fixture; the values came from browser layout
+measurement and screenshots, not source inspection. This does not establish behavior at wider
+viewports. A wider viewport measurement and a real desktop window pass would update the scope
+of the finding.
+
+**Do:** make the shell/grid responsive at 1280px or declare a larger minimum supported width;
+then reserve vertical layout space for QuestionsTray instead of allowing it to cover the second
+Deck row. Add a real-browser regression at 1280 × 720 and at the declared minimum supported
+size.
+
+### ⚠ Check of this run — second pass, independent measurement
+
+The run above was re-derived rather than accepted. **Its numbers hold** — 1364px scrollWidth at
+a 1280 viewport, 84px clipped, reproduced exactly. The harness is also sound in the way that
+matters: `qa-browser.tsx` mounts the **real** `App` with the real `theme.css` and mocks only the
+Tauri IPC boundary through the official `@tauri-apps/api/mocks`, which is precisely the jsdom
+gap QA-12 exists to close. And it does **not** ship: `vite build` takes only `index.html` as an
+entry (87 modules; `dist/` contains no `qa-browser.html`), so the harness is dev-only.
+
+Three corrections, all measured:
+
+**1. It is a functional defect, not a visual one — severity raised to HIGH.** The run reported
+that the tray "painted over the second row" but that its own reply controls were clickable, and
+graded it a visual/responsive defect. It checked the tray and not the thing underneath. Hit-
+testing the cards themselves at 1280 × 720 with `document.elementFromPoint`:
+
+```
+rowTwoBlockedByTray: 4 of 4     centre of every row-two card returns div.qrow (inside the tray)
+                                the action-rail probe returns div.qrow as well
+```
+
+So **every per-agent order for agents 5–8 — RALLY, RE-ARM, REQUEUE, ABORT, RECALL — is
+unreachable while the tray is open.** That is the P4f shape exactly (an overlay eating clicks
+that jsdom cannot see), which is what QA-12 predicted a real-browser pass would find.
+
+**2. The overflow is not specific to 1280.** Measured across the three sizes that actually
+ship:
+
+| viewport | source | horizontal overflow | row-two cards blocked |
+|---|---|---|---|
+| 1440 × 900 | `tauri.conf.json` **default** | **43 px** | 0 of 4 |
+| 1280 × 720 | the run above | 84 px | **4 of 4** |
+| 1024 × 640 | `tauri.conf.json` **declared minimum** | **364 px — 26% of the UI** | **3 of 4** |
+
+The click-capture is a function of *height*, so it does not reproduce at the 900px default —
+but it reproduces at any window the user shrinks, and the declared minimum is deep inside the
+broken zone. The horizontal clipping reproduces at **every** size including the default.
+
+**3. The root cause is a shell floor, not a rogue child.** `header.head`, `div.sub`, `div.body`
+and `footer.foot` are all 1364px at a 1280 viewport. `.body` is a grid resolving to
+`246px + 1118px`, so the layout has a hard floor around 1364–1388px while
+`tauri.conf.json` declares `"minWidth": 1024` — **the window may legally be sized 340px narrower
+than the UI can render.** The tray is `position: static; z-index: auto`, so this is a
+*space* problem, not a stacking one: no z-index change fixes it, and reserving layout space (or
+making the tray a positioned overlay with `pointer-events` discipline) does.
+
+**Do**, revised: reconcile the two numbers first — either raise `minWidth`/`minHeight` to what
+the layout actually needs, or make the shell responsive below it. Then give QuestionsTray its
+own grid space instead of letting it land on the bay grid. Then a real-browser regression at
+all three sizes above that asserts *hit-testing*, not just geometry — a screenshot diff would
+have passed this defect.
+
+**Also correct the reduced-motion row.** It is recorded as NOT RUN because "the runtime has no
+media-query emulation surface" — that is not true of the tooling generally: Playwright exposes
+`emulateMedia({ reducedMotion: 'reduce' })` and Chrome DevTools exposes media emulation. The row
+is runnable and should be run, not carried as an environmental limit.
+
+### Evidence boundary
+
+The image result proves that the webview consumes valid image data and renders the bundled
+persona assets. It does **not** prove the live Rust `persona_image` command, Tauri event wiring,
+or a packaged release binary. A remaining QA-11 gap is therefore a real desktop E2E run against
+`cargo tauri dev` or a linked release build. The reproducible browser fixture is
+`gui/ui/qa-browser.html` with `gui/ui/src/qa-browser.tsx`.
+
+### Validation after the run
+
+```text
+npm test   → 27 files, 164 tests passed
+npm run build → TypeScript check and Vite production build passed
+```
