@@ -1019,7 +1019,64 @@ fn list_teams(gui: State<'_, Gui>) -> Result<Vec<String>, String> {
     Ok(drover::teams::list_teams(&ws))
 }
 
+/// Can we open a TCP connection to `host:port` within `timeout`?
+///
+/// The whole of the dev-server preflight that is worth testing. Split out
+/// because `main` cannot be called from a test and a preflight nobody can
+/// exercise is the shape this project keeps shipping by accident.
+#[cfg(debug_assertions)]
+fn dev_server_reachable(host: &str, port: u16, timeout: std::time::Duration) -> bool {
+    use std::net::ToSocketAddrs;
+    let Ok(addrs) = (host, port).to_socket_addrs() else {
+        return false;
+    };
+    addrs
+        .into_iter()
+        .any(|a| std::net::TcpStream::connect_timeout(&a, timeout).is_ok())
+}
+
+/// **A debug build embeds NO frontend.** `tauri.conf.json`'s `build.devUrl`
+/// points the webview at the vite dev server, and `frontendDist` is used only by
+/// a release build — verified against the compiled binary, which contains one
+/// reference to `localhost:1420` and zero references to any built `index-*.js`.
+///
+/// So `cargo run` without that server open shows a **white window and nothing
+/// else**: no dialog, no log line, no failed request the user can see. That is
+/// the first thing a new contributor tries, and drover's own thesis is that a
+/// thing which stops should say so. Refuse to launch instead, and name the two
+/// commands that work.
+///
+/// Debug-only by construction: a release build has a frontend inside it and no
+/// dev server to want.
+#[cfg(debug_assertions)]
+fn require_dev_server(config: &tauri::Config) {
+    let Some(url) = config.build.dev_url.as_ref() else {
+        return; // No devUrl configured: this build serves its own assets.
+    };
+    let host = url.host_str().unwrap_or("localhost");
+    let Some(port) = url.port_or_known_default() else {
+        return;
+    };
+    if dev_server_reachable(host, port, std::time::Duration::from_millis(750)) {
+        return;
+    }
+    eprintln!(
+        "\n\x1b[31m✗ drover-gui cannot start: no dev server at {url}\x1b[0m\n\n\
+         A DEBUG build loads the frontend from that URL and embeds nothing, so it \n\
+         would open a blank white window. Two ways to run it:\n\n\
+         \x20   cd gui/src-tauri && cargo tauri dev      # starts vite for you\n\
+         \x20   cd gui/src-tauri && cargo tauri build    # standalone, embeds gui/ui/dist\n\n\
+         (Or leave `npm --prefix gui/ui run dev` running and re-run this binary.)\n"
+    );
+    std::process::exit(1);
+}
+
 fn main() {
+    let context = tauri::generate_context!();
+    // Before the Builder, so the check happens before any window exists — a
+    // white window that flashes and vanishes is still a white window.
+    #[cfg(debug_assertions)]
+    require_dev_server(context.config());
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_window_state::Builder::default().build())
@@ -1064,8 +1121,58 @@ fn main() {
             loadout_options,
             list_teams
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running drover-gui");
+}
+
+#[cfg(test)]
+#[cfg(debug_assertions)]
+mod dev_server_preflight_tests {
+    use super::dev_server_reachable;
+    use std::time::Duration;
+
+    /// A socket that is listening must probe as reachable. Port 0 asks the OS
+    /// for a free port, so this cannot collide with a real vite on 1420.
+    #[test]
+    fn a_listening_port_is_reachable() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral port");
+        let port = listener.local_addr().unwrap().port();
+        assert!(
+            dev_server_reachable("127.0.0.1", port, Duration::from_millis(750)),
+            "a bound, listening port must be reachable"
+        );
+    }
+
+    /// The refusal branch — the one that stops the blank white window.
+    ///
+    /// ⚠ The obvious way to write this is to bind an ephemeral port, drop the
+    /// listener, and probe it. **That version failed in the full suite while
+    /// passing alone**: with ~126 tests in flight the OS can hand the freed port
+    /// to something else between the drop and the probe, and the closed port
+    /// answers. Port 1 is privileged — nothing can listen there without root —
+    /// so the refusal does not depend on what else the machine is running.
+    /// (The author wrote the racy version first, in the same session as fixing
+    /// an ETXTBSY flake. The lesson does not transfer itself.)
+    #[test]
+    fn a_port_nothing_can_listen_on_is_refused() {
+        assert!(
+            !dev_server_reachable("127.0.0.1", 1, Duration::from_millis(250)),
+            "with nothing listening the preflight must refuse — this is the case \
+             that would otherwise open a blank white window"
+        );
+    }
+
+    /// A hostname that cannot resolve must be a refusal, not a panic: the
+    /// preflight runs before the window exists and a panic there is a crash on
+    /// launch, which is worse than the white screen it replaces.
+    #[test]
+    fn an_unresolvable_host_is_refused_rather_than_panicking() {
+        assert!(!dev_server_reachable(
+            "drover-no-such-host.invalid",
+            1420,
+            Duration::from_millis(250)
+        ));
+    }
 }
 
 #[cfg(test)]
