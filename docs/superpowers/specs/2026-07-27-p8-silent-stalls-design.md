@@ -454,6 +454,23 @@ Call sites today: `Store::pass_task` (the only `task_unblocked` emitter) and
 `task_dep_removed`). **A test must assert both paths notify**, phrased so a future third
 transition-to-ready path cannot silently skip it.
 
+> **⚠ AMENDED in-repo after the fold verification (§0's method: a dead premise dies in the repo,
+> not only in a transcript).** *"Wherever a queued task transitions to ready"* is **not** the whole
+> obligation, and scoping the spec to it is what let the same defect ship three times. The promise
+> `main.rs:print_received` prints is broken just as completely by a writer that makes the ready
+> transition **impossible** or hands it to **somebody else** — and two such writers existed the
+> whole time:
+>
+> - `Store::cancel_task` — cascade-cancels the dependent, so no transition can ever follow.
+>   Fixed by `Store::notify_pinned_cancelled`.
+> - `Store::requeue_task_in_tx` with `--to` — the ready message goes to the NEW assignee, and the
+>   agent that read the promise is told nothing. Live-reproduced at HEAD *after* the cancel fix
+>   shipped. Fixed by `Store::notify_pinned_reassigned`.
+>
+> The obligation is therefore stated once, as a **register naming every writer** — including the
+> deliberately exempt ones and why — on `Store::notify_pinned_ready`'s doc comment. That register,
+> not this section, is the authority a fifth writer must be checked against.
+
 ### 3.4 A blocked assignment must not say "→ Claim it" (STALL A aggravation)
 
 > **⚠ AMENDED — §0.4.4.** Use `store.task_blockers` (`unsatisfied_deps` is private). Three arms,
@@ -523,10 +540,18 @@ is added, and saying so plainly is part of the deliverable.
 
 ## 4. Honest limits (stated so nobody over-trusts this)
 
-- **STALL A is fixed for pinned tasks at the two transitions that exist today.** The guard against
-  a third path is a test over the known transitions, not a type-level impossibility. A future
-  writer that readies a task by some new route can still skip the notification; the test names
-  that obligation, it does not enforce it structurally.
+- **STALL A is fixed for pinned tasks at the four writers that exist today** — `pass_task` and
+  `remove_task_dep` (ready), `cancel_task` (impossible), `requeue_task_in_tx --to` (handed away).
+  The guard against a fifth is a **register of who owes the assignee a message**, written on
+  `Store::notify_pinned_ready`, plus a test per writer. It is documentation and tests, **not a
+  type-level impossibility**. A future writer can still skip it, and this branch is the evidence
+  that it will: the register exists because the same defect shipped three times, twice inside the
+  commits that were fixing it.
+
+  > **⚠ AMENDED in-repo after the fold verification.** This bullet said *"the two transitions that
+  > exist today"* and named the guard as *"a test over the known transitions"*. Both were written
+  > before `cancel_task` and `requeue_task_in_tx` were found, and the count was wrong when it was
+  > written — those two writers pre-date the spec. See §3.3's amendment.
 - **§3.1 narrows an exemption; it does not bound it in time.** A *live* agent that asks and is
   never answered is still exempt from all four sweeps, forever, by design — that is P4d's
   intended behavior and P8 does not change it. The operator's visibility into it is `drover

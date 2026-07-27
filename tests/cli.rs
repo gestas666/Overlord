@@ -4120,7 +4120,7 @@ fn a_blocked_assignment_names_its_blocker_and_the_ready_one_says_claim_it() {
         .stdout(predicate::str::contains("blocked on").not());
 }
 
-/// The promise is printed only where drover can KEEP it.
+/// The promise is printed only where drover COULD keep it.
 ///
 /// `Store::notify_pinned_ready` sends to PINNED assignees — `target_role IS NULL
 /// AND assigned_to = you` — but `print_received` printed "drover will message you
@@ -4129,10 +4129,16 @@ fn a_blocked_assignment_names_its_blocker_and_the_ready_one_says_claim_it() {
 /// `receive --wait` on the strength of that line, so a promise made where nobody
 /// will ever message is a permanent stall dressed as guidance.
 ///
+/// ⚠ What is pinned here is a READ-TIME check, not delivery. It proves only that
+/// the line is withheld from an agent the task has left; whether the agent that
+/// HOLDS it is ever messaged is decided by the writers listed in the register on
+/// `Store::notify_pinned_ready`, and `requeueing_a_promised_task_tells_the_assignee_it_was_taken_from`
+/// is the test that pins this same requeue's other half.
+///
 /// One flow, both sides: the same blocked task, read by the agent it left and by
 /// the agent it moved to.
 #[test]
-fn the_ready_promise_is_made_only_to_the_assignee_it_will_be_kept_for() {
+fn the_ready_promise_is_printed_only_to_the_agent_currently_pinned_to_the_task() {
     let tmp = tempfile::tempdir().unwrap();
     let d = tmp.path();
     init_workspace(d);
@@ -4280,8 +4286,11 @@ fn an_assignment_whose_task_is_no_longer_claimable_offers_no_claim() {
 /// assignee waited forever while `doctor --herd` printed OK on every check.
 ///
 /// The notice is a one-way `KIND_SYSTEM` message from the supervisor, so it also
-/// pins the renderer's other half: no `→ Reply` hint, because a `drover send` to
-/// `drover` reaches no human surface.
+/// pins the renderer's other half: no `→ Reply` hint, because `drover inbox` is
+/// kind-scoped (`questions_for_supervisor` reads `kind = question`) and would
+/// never show that reply. It would not vanish — `drover pending`, `drover history`
+/// and `drover tail` all carry it — it would just sit there as chatter while the
+/// agent believed it had answered the operator. That channel is `drover ask`.
 #[test]
 fn cancelling_a_prereq_tells_the_dependents_assignee_the_wait_is_over() {
     let tmp = tempfile::tempdir().unwrap();
@@ -4337,6 +4346,113 @@ fn cancelling_a_prereq_tells_the_dependents_assignee_the_wait_is_over() {
         .stdout(predicate::str::contains(format!("CANCELLED {dependent}")))
         .stdout(predicate::str::contains(&prereq))
         .stdout(predicate::str::contains("→ Reply").not());
+}
+
+/// STALL A, the THIRD writer, end to end at the surface the worker reads.
+///
+/// `Store::notify_pinned_ready` sends to whoever is pinned **at READY time**, so
+/// `drover task requeue <id> --to <other>` hands the promised message to somebody
+/// else. Live-reproduced at HEAD on this transcript: w1 reads *"drover will
+/// message you when it is ready"*, the operator moves the task, the prerequisite
+/// passes — and the only thing w1 ever hears again is a `PASSED` note about the
+/// PREREQUISITE it happened to be holding. Not one word about the task it was told
+/// to wait for; w2 gets the READY message and `doctor --herd` prints all seven OKs.
+///
+/// One flow, both sides, because the fix is only half a fix without either: the
+/// agent that LOST the task must be told, and the agent that GAINED it must still
+/// get the promise kept.
+#[test]
+fn requeueing_a_promised_task_tells_the_assignee_it_was_taken_from() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    init_workspace(d);
+    join(d, "orchestrator", "orchestrator");
+    join(d, "w1", "worker");
+    join(d, "w2", "worker");
+
+    let prereq = create_task(d, "orchestrator", "w1", "schema");
+    let out = drover(d)
+        .args([
+            "task",
+            "create",
+            "orchestrator",
+            "w1",
+            "--title",
+            "api",
+            "--body",
+            "body",
+            "--after",
+            &prereq,
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let dependent = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .find(|w| w.starts_with("t-"))
+        .expect("task id in output")
+        .to_string();
+
+    // w1 reads the promise and goes back to waiting, exactly as its brief says.
+    drover(d)
+        .args(["receive", "w1"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "drover will message you when it is ready",
+        ));
+
+    // The operator moves the task to w2.
+    drover(d)
+        .args(["task", "requeue", &dependent, "--to", "w2"])
+        .assert()
+        .success();
+
+    // w1 is told the wait is over THEN — not whenever the prerequisite happens to
+    // land — and it is told who has it. A one-way `KIND_SYSTEM` notice from the
+    // supervisor, so this also pins the renderer's other half: no `→ Reply` hint,
+    // because `drover inbox` is kind-scoped and would never show that reply.
+    // (w1's mailbox holds nothing else at this point, so the negative is exact.)
+    drover(d)
+        .args(["receive", "w1"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!("REASSIGNED {dependent}")))
+        .stdout(predicate::str::contains("w2"))
+        .stdout(predicate::str::contains("→ Reply").not());
+
+    // The prerequisite lands, which is the moment the promise came due.
+    drover(d)
+        .args(["task", "claim", "w1", &prereq])
+        .assert()
+        .success();
+    drover(d)
+        .args(["task", "done", "w1", &prereq, "--summary", "built"])
+        .assert()
+        .success();
+    drover(d)
+        .args(["task", "pass", "orchestrator", &prereq, "--note", "ok"])
+        .assert()
+        .success();
+
+    // The promise itself is still kept — for the agent that holds it now.
+    drover(d)
+        .args(["receive", "w2"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!("READY {dependent}: api")))
+        .stdout(predicate::str::contains(format!(
+            "→ Claim it: drover task claim w2 {dependent}"
+        )));
+
+    // And only for that agent. w1 hears about the prerequisite it worked on and
+    // nothing whatever about the task it no longer holds.
+    drover(d)
+        .args(["receive", "w1"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!("PASSED {prereq}")))
+        .stdout(predicate::str::contains(&dependent).not());
 }
 
 #[test]

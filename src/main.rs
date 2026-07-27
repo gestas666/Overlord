@@ -1546,11 +1546,22 @@ fn print_received(
                 //   this receiver is assigned to it and claims normally.
                 // * the "drover will message you when it is ready" promise needs
                 //   PINNED-to-receiver (`target_role IS NULL AND assigned_to ==
-                //   receiver`), because `Store::notify_pinned_ready` — the only
-                //   thing that keeps it — sends to exactly that set. For a routed
-                //   task drover dispatched and an operator then held with `task
-                //   block`, that helper will never message this receiver, so the
-                //   blockers are named with no promise attached.
+                //   receiver`), because `Store::notify_pinned_ready` — the thing
+                //   that keeps it — sends to exactly that set. For a routed task
+                //   drover dispatched and an operator then held with `task block`,
+                //   that helper will never message this receiver, so the blockers
+                //   are named with no promise attached.
+                //
+                // ⚠ This gate is a READ-TIME check, NOT a delivery guarantee. It
+                // says only that the receiver is pinned to the task at the moment
+                // it reads; whether a message ever arrives is decided later, by
+                // whatever writer moves the task next. Three of those shipped
+                // without keeping it — `pass_task`/`remove_task_dep`, then
+                // `Store::cancel_task`, then `Store::requeue_task_in_tx` — so
+                // passing this predicate has never been sufficient. The register of
+                // who owes the assignee a message lives on
+                // `Store::notify_pinned_ready`; that doc comment, not this
+                // predicate, is what makes the promise true.
                 //
                 // Order is deliberate: status is checked BEFORE blockers, so the
                 // promise is never made about a task that is not queued.
@@ -1619,18 +1630,46 @@ fn print_received(
                     }
                 }
                 // A `KIND_SYSTEM` message from the supervisor is a ONE-WAY notice
-                // and gets no reply hint. The two P8 notices contradicted this very
+                // and gets no reply hint. The P8 notices contradicted this very
                 // renderer: the close notice says "nobody is going to reply to it"
                 // and the next line told the agent to reply, and the cancellation
-                // notice would have done the same. The hint is not merely redundant
-                // there — `drover send <you> drover` reaches NO human surface
-                // (`questions_for_supervisor` reads only `kind = question`, and
-                // `drover inbox` shows nothing else), so an agent obeying it is
-                // talking into a void it believes is the operator. The threading
-                // line above stays: it is how the notice is attributed to the
-                // question it retires. Answers (`Store::answer_question`) are the
-                // same kind and pair, and doctrine already routes a follow-up
-                // through `drover ask` — one question, one answer.
+                // and reassignment notices would have done the same.
+                //
+                // The hint is not merely redundant there. `drover send <you> drover`
+                // does NOT vanish — the row is unread, so `drover pending` lists it,
+                // `drover history` lists it, and `Store::insert_message` logs a
+                // `send` event that `drover tail` and the GUI chronicle both render.
+                // What it never reaches is the operator's QUESTION queue: `drover
+                // inbox` reads `questions_for_supervisor`, which is scoped to
+                // `kind = question`. So an agent obeying the hint files its response
+                // as undifferentiated chatter while believing it has answered the
+                // operator. The agent→operator channel is `drover ask`.
+                //
+                // The predicate matches far more than the P8 notices its wording
+                // once named, and every member is correctly hint-free. The full
+                // matched set, and why each wants no reply:
+                //   * `herd.rs:publish_goal`'s mission brief and
+                //     `herd.rs:send_prompt_directive`'s operator directive —
+                //     standing instructions; the orchestrator ACTS on them.
+                //   * the tick's lease-reclaim, settle-prod, loop-break, momentum
+                //     (orchestrator and reviewer), dispatch-park and
+                //     no-idle-agent-for-this-role notices — prods and reports of
+                //     facts, each already naming the command that answers it.
+                //   * `herd.rs:up`'s shared-working-tree warning — a standing
+                //     constraint for the whole session.
+                //   * `Store::notify_pinned_cancelled` and
+                //     `Store::notify_pinned_reassigned` — terminal notices that say
+                //     in their own text that nothing more is coming.
+                //   * `Store::close_orphaned_question` — says "nobody is going to
+                //     reply to it"; a reply hint under that line is a contradiction.
+                //   * `Store::answer_question`'s ANSWER — the one that would most
+                //     tempt a reply. Doctrine deliberately routes the follow-up
+                //     through `drover ask` instead: one question, one answer.
+                // If a future sender does want a reply, NARROW the predicate rather
+                // than restoring the hint for all of them.
+                //
+                // The threading line above stays: it is how a notice is attributed
+                // to the question it retires or answers.
                 let one_way = msg.kind == drover::store::KIND_SYSTEM
                     && msg.from_agent == drover::herd::SUPERVISOR_ID;
                 if !one_way {

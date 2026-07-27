@@ -1233,10 +1233,54 @@ impl Store {
     /// from [`Store::remove_task_dep`]), and a second event per transition would
     /// double every chronicle line.
     ///
-    /// ⚠ **Obligation, not a guarantee.** The two callers named above are the only
-    /// queued→ready transitions today. Nothing in the type system stops a third one
-    /// being added that forgets to call this, and it would reintroduce STALL A in
-    /// silence; a new transition-to-ready path must call this helper.
+    /// ⚠ **Obligation, not a guarantee — and this list is the register of who owes
+    /// it.** Nothing in the type system makes a writer tell the assignee, and this
+    /// branch shipped THREE writers that did not: `pass_task`/`remove_task_dep`
+    /// (the original STALL A), then `cancel_task`, then `requeue_task_in_tx`. The
+    /// second and third were each found BY HAND, on a green gate, inside the very
+    /// commits that were fixing the one before — no test and no lint can see a
+    /// message nobody sends. So the rule, stated once, here:
+    /// **every writer that can move a PINNED task out from
+    /// under its assignee, or make the promised ready-message impossible, must tell
+    /// that assignee in the same transaction.** A new one that does not is STALL A
+    /// again, and it will be silent: not one of `doctor --herd`'s checks reads a
+    /// message, so every one of them stays OK while the agent waits forever.
+    ///
+    /// The writers that owe it, and what each sends:
+    /// * [`Store::pass_task`] — the last prerequisite passes, so a dependent goes
+    ///   queued→ready → **this helper**.
+    /// * [`Store::remove_task_dep`] (`drover task unblock`) — the edge goes, so the
+    ///   task goes queued→ready → **this helper**.
+    /// * [`Store::cancel_task`] (`drover task cancel`) — terminal, so no
+    ///   queued→ready transition can ever follow and the promised message becomes
+    ///   impossible → [`Store::notify_pinned_cancelled`].
+    /// * `Store::requeue_task_in_tx` with a `--to` that changes hands
+    ///   (`drover task requeue`) — the ready message will go to the NEW assignee →
+    ///   `Store::notify_pinned_reassigned`.
+    ///
+    /// Deliberately **exempt**, with the reason each is not a stall:
+    /// * [`Store::add_task_dep`] (`drover task block`) — the one writer that can
+    ///   make a READY pinned task un-ready under an assignee already told
+    ///   `→ Claim it`. P4f sends nothing, and P8 leaves it that way after checking:
+    ///   the assignee is not left waiting on a message that cannot come. Its claim
+    ///   is refused BY NAME ([`Store::claim_task`]'s dependency gate: `task … is
+    ///   blocked — waiting on …`), `main.rs:print_received` renders the blocker and
+    ///   the promise on the next read, and whatever clears the block lands on
+    ///   `pass_task` or `remove_task_dep` above — so the promise is kept from there
+    ///   on. That is a worse ERROR, not silence. (Changing it is out of P8's scope;
+    ///   this is the entry to revisit if it ever is.)
+    /// * [`Store::fail_task`] — the pinned arm keeps its assignee and already
+    ///   messages it (`REWORK {id}: {reason}`); the routed arm returns the task to
+    ///   the pool, and a routed holder was never promised anything.
+    /// * [`Store::return_to_pool`] / `Store::pool_return_in_tx` — both callers of
+    ///   each (`Herder::reclaim_or_park`'s two sites; `retire_agent`) guard on
+    ///   `target_role IS NOT NULL`, so neither helper ever touches a pinned task.
+    ///   Re-check that guard before adding a caller. (`add_task_dep`'s operator
+    ///   hold is a routed-only pool-return too, but an inline one — it deliberately
+    ///   bypasses both helpers to avoid bumping `dispatch_attempts`.)
+    /// * `requeue_task_in_tx` with **no** `--to` — the supervisor's lease-expiry
+    ///   path and `retire_agent`'s pinned arm; the assignee is PRESERVED, so
+    ///   nothing was taken from anybody.
     fn notify_pinned_ready(&self, task: &TaskRecord, now: i64) -> Result<()> {
         let Some(assignee) = task.assigned_to.as_deref() else {
             return Ok(());
@@ -1287,9 +1331,13 @@ impl Store {
     ///
     /// From the SUPERVISOR, not `created_by`: it is a one-way notice, and
     /// `main.rs:print_received` suppresses its reply hint on exactly that pair
-    /// (`KIND_SYSTEM` from `drover`) — a `drover send` back to the supervisor
-    /// reaches no human surface, since `questions_for_supervisor` reads only
-    /// `kind = question`.
+    /// (`KIND_SYSTEM` from `drover`). A reply addressed to `drover` is not lost —
+    /// it lands in `drover pending`, `drover history` and (as a `send` event)
+    /// `drover tail` and the GUI chronicle — but it never reaches the operator's
+    /// QUESTION queue: `questions_for_supervisor`, which is what `drover inbox`
+    /// reads, is scoped to `kind = question`. So the hint would send an agent to
+    /// file its response as undifferentiated chatter believing it had answered the
+    /// operator. The agent→operator channel is `drover ask`.
     fn notify_pinned_cancelled(&self, task: &TaskRecord, root: &str, now: i64) -> Result<()> {
         let Some(assignee) = task.assigned_to.as_deref() else {
             return Ok(());
@@ -1315,6 +1363,69 @@ impl Store {
             "INSERT INTO messages (from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to)
              VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, NULL)",
             params![crate::herd::SUPERVISOR_ID, assignee, body, now, KIND_SYSTEM, task.id],
+        )?;
+        Ok(())
+    }
+
+    /// Tell the **pinned** assignee that the task it was holding belongs to
+    /// `new_assignee` now, inside the caller's open transaction.
+    ///
+    /// The fourth entry in [`Store::notify_pinned_ready`]'s register, and the third
+    /// time this branch shipped a writer that broke that promise.
+    /// `notify_pinned_ready` sends to whoever is pinned **at READY time**, so
+    /// `drover task requeue <id> --to <other>` moves the promised message to the
+    /// new holder and leaves the agent that read *"drover will message you when it
+    /// is ready"* with nothing further about that task, ever. Nothing reports it:
+    /// none of `doctor --herd`'s seven checks reads a message, so all seven stay
+    /// OK while the agent waits. See the register on `notify_pinned_ready` for the
+    /// full list of writers that owe this.
+    ///
+    /// Three conditions, and each is load-bearing:
+    /// * an **old assignee** to tell (`assigned_to IS NOT NULL`);
+    /// * **no `target_role`** — the same pinned predicate as its two siblings.
+    ///   A routed task's holder is drover's dispatch choice, not an operator's
+    ///   promise: `main.rs:print_received` withholds the promise line from it, so
+    ///   nothing was promised and nothing is owed. Read from the PRE-update record,
+    ///   because the `--to` UPDATE clears `target_role` (D14) and a post-update read
+    ///   would call every routed task pinned;
+    /// * the assignee actually **changes**. `requeue_task(id, None)` is the
+    ///   supervisor's lease-expiry path and PRESERVES the assignee, and `--to` can
+    ///   name the agent that already holds it; a notice on either would tell an
+    ///   agent it had lost a task it is still holding, on every expiry.
+    ///
+    /// ⚠ **`KIND_SYSTEM` from the SUPERVISOR, and never [`Store::send_message`]** —
+    /// both for the reasons recorded on [`Store::notify_pinned_cancelled`], which
+    /// this is the sibling of. The `send_message` trap bites hardest here:
+    /// `require_active_agent` inside the open [`ImmediateTx`] would roll the
+    /// requeue back whenever the OLD assignee is archived, which is precisely the
+    /// case `drover task requeue --to` exists to recover.
+    fn notify_pinned_reassigned(
+        &self,
+        task: &TaskRecord,
+        new_assignee: &str,
+        now: i64,
+    ) -> Result<()> {
+        let Some(previous) = task.assigned_to.as_deref() else {
+            return Ok(());
+        };
+        if task.target_role.is_some() || previous == new_assignee {
+            return Ok(());
+        }
+        self.conn.execute(
+            "INSERT INTO messages (from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to)
+             VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, NULL)",
+            params![
+                crate::herd::SUPERVISOR_ID,
+                previous,
+                format!(
+                    "REASSIGNED {}: {} — {new_assignee} holds it now. Stop work on it and \
+                     stop waiting for it; no further message about it is coming.",
+                    task.id, task.title
+                ),
+                now,
+                KIND_SYSTEM,
+                task.id
+            ],
         )?;
         Ok(())
     }
@@ -2615,6 +2726,13 @@ impl Store {
     /// `requeue_task` keeps its own transaction wrapper — every existing caller
     /// is unchanged, and `two_supervisor_lease_expiry_reclaims_exactly_once`
     /// depends on that.
+    ///
+    /// ⚠ With a `--to` that CHANGES HANDS this is one of the four writers that
+    /// owe a pinned assignee a message — see the register on
+    /// [`Store::notify_pinned_ready`]. It hands the promised ready-message to the
+    /// new assignee, so the old one is told via `Store::notify_pinned_reassigned`
+    /// or it waits forever. The `--to`-less form takes the task from nobody and
+    /// owes nothing.
     fn requeue_task_in_tx(
         &self,
         tx: &ImmediateTx<'_>,
@@ -2632,8 +2750,11 @@ impl Store {
         let assignee = new_assignee
             .map(str::to_string)
             .or(task.assigned_to.clone());
-        // An explicit `--to` IS a pin (orchestrator.md:82-83), so the routed
-        // marker must not survive it — otherwise a requeued routed task can sit
+        // An explicit `--to` IS a pin — `roles/orchestrator.md`'s Rules section
+        // tells the orchestrator to requeue a stale agent's work with
+        // `drover task requeue <task-id> --to <agent>`. (This comment used to cite
+        // that rule by line number; the line had already moved by two.) So the
+        // routed marker must not survive it — otherwise a requeued routed task can sit
         // assigned AND blocked, wedged out of `dispatchable_tasks` (which needs
         // `assigned_to IS NULL`) with reclaim firing only for a STALE assignee.
         // The `--to`-less form is the supervisor's lease-expiry path and stays
@@ -2666,6 +2787,14 @@ impl Store {
                  VALUES ('herder', ?1, ?2, ?3, NULL, ?4, ?5, NULL)",
                 params![to, task.title, now, KIND_TASK_ASSIGNED, task_id],
             )?;
+            // …and the SYMMETRIC half. The line above hands the task — and with it
+            // the `notify_pinned_ready` message its old assignee was promised — to
+            // somebody else, so the old assignee has to be told or it waits on
+            // `receive --wait` for a message that now belongs to another agent.
+            // Bound to the same `now`, from the PRE-update record (`task`), which
+            // is the only place the previous assignee and the pre-`--to`
+            // `target_role` still exist.
+            self.notify_pinned_reassigned(&task, to, now)?;
         }
         self.conn.execute(
             "INSERT INTO events (ts, kind, agent, task_id, detail) VALUES (?1, 'task_requeue', ?2, ?3, ?4)",
@@ -4206,11 +4335,12 @@ mod task_dep_tests {
         );
     }
 
-    /// Every `KIND_SYSTEM` notice `agent` holds about `task_id` — the cancellation
-    /// channel, which is deliberately NOT the assignment kind: nothing is being
-    /// assigned, and `KIND_TASK_ASSIGNED` would put a task block carrying
-    /// `Status: cancelled` in front of a worker as though it were work.
-    fn cancel_notices(s: &Store, agent: &str, task_id: &str) -> Vec<MessageRecord> {
+    /// Every `KIND_SYSTEM` notice `agent` holds about `task_id` — the one-way
+    /// channel both promise-breaking writers use (`notify_pinned_cancelled`,
+    /// `notify_pinned_reassigned`), and deliberately NOT the assignment kind:
+    /// nothing is being assigned, and `KIND_TASK_ASSIGNED` would put a task block
+    /// carrying `Status: cancelled` in front of a worker as though it were work.
+    fn system_notices(s: &Store, agent: &str, task_id: &str) -> Vec<MessageRecord> {
         s.all_messages(Some(agent))
             .unwrap()
             .into_iter()
@@ -4236,12 +4366,12 @@ mod task_dep_tests {
         let b = s
             .create_task_with_deps("orchestrator", "w2", "b", "b", 1, std::slice::from_ref(&a))
             .unwrap();
-        assert!(cancel_notices(&s, "w2", &b).is_empty(), "nothing yet");
+        assert!(system_notices(&s, "w2", &b).is_empty(), "nothing yet");
 
         let cancelled = s.cancel_task(&a).unwrap();
         assert!(cancelled.contains(&b), "the cascade reaches {b}");
 
-        let notices = cancel_notices(&s, "w2", &b);
+        let notices = system_notices(&s, "w2", &b);
         assert_eq!(notices.len(), 1, "exactly one notice: {notices:?}");
         assert_eq!(notices[0].from_agent, crate::herd::SUPERVISOR_ID);
         assert!(
@@ -4261,7 +4391,7 @@ mod task_dep_tests {
         // The root's own assignee is told too, and by the same rule: it is holding
         // an assignment for a task that can never be claimed now.
         assert_eq!(
-            cancel_notices(&s, "w1", &a).len(),
+            system_notices(&s, "w1", &a).len(),
             1,
             "the directly-cancelled task's assignee is stranded the same way"
         );
@@ -4320,9 +4450,119 @@ mod task_dep_tests {
             "the cancel committed — nothing rolled back"
         );
         assert_eq!(
-            cancel_notices(&s, "w2", &b).len(),
+            system_notices(&s, "w2", &b).len(),
             1,
             "the notice waits for w2's rejoin"
+        );
+    }
+
+    /// STALL A, the THIRD writer. `print_received` promises a pinned assignee
+    /// *"drover will message you when it is ready"*; `notify_pinned_ready` keeps
+    /// that promise for whoever is pinned **at READY time**. So an operator running
+    /// `drover task requeue <id> --to <other>` hands the task — and the promised
+    /// message with it — to somebody else, and the agent that read the promise is
+    /// told nothing at all. Live-reproduced at HEAD: w1's `receive` says "No new
+    /// messages", w2 gets the READY message, and `doctor --herd` prints seven OKs.
+    #[test]
+    fn requeueing_a_pinned_task_to_somebody_else_tells_the_agent_it_left() {
+        let s = dep_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        let b = s
+            .create_task_with_deps("orchestrator", "w1", "b", "b", 1, std::slice::from_ref(&a))
+            .unwrap();
+        assert!(system_notices(&s, "w1", &b).is_empty(), "nothing yet");
+
+        s.requeue_task(&b, Some("w2")).unwrap();
+
+        let notices = system_notices(&s, "w1", &b);
+        assert_eq!(notices.len(), 1, "exactly one notice: {notices:?}");
+        assert_eq!(notices[0].from_agent, crate::herd::SUPERVISOR_ID);
+        assert!(
+            notices[0].read_at.is_none(),
+            "unread is what ends the `receive --wait` the brief mandates"
+        );
+        assert!(
+            notices[0].content.contains("w2"),
+            "it names who holds it now, or w1 cannot tell whether to chase it: {}",
+            notices[0].content
+        );
+        assert!(
+            system_notices(&s, "w2", &b).is_empty(),
+            "the NEW assignee lost nothing — it is told it was assigned, not stranded"
+        );
+    }
+
+    /// CONTROL, both no-op shapes of the same verb.
+    ///
+    /// `requeue_task(id, None)` is the supervisor's lease-expiry path: it PRESERVES
+    /// the assignee (`requeue_without_to_leaves_target_role_intact`), so nothing was
+    /// taken from anybody and a notice there would be a lie told on every expiry.
+    /// `--to` naming the agent that already holds it is the same non-event.
+    #[test]
+    fn a_requeue_that_takes_the_task_from_nobody_says_nothing() {
+        let s = dep_env();
+        let held = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        s.claim_task("w1", &held).unwrap();
+
+        s.requeue_task(&held, None).unwrap();
+        assert!(
+            system_notices(&s, "w1", &held).is_empty(),
+            "the lease-expiry requeue leaves w1 holding it"
+        );
+
+        s.requeue_task(&held, Some("w1")).unwrap();
+        assert!(
+            system_notices(&s, "w1", &held).is_empty(),
+            "re-pinning it to the agent that already has it takes nothing from it"
+        );
+    }
+
+    /// CONTROL, the same pinned predicate its two siblings use
+    /// (`target_role IS NULL AND assigned_to IS NOT NULL`, §7's *pinned*). A ROUTED
+    /// task's assignee is drover's dispatch choice, not an operator's promise: it
+    /// was never told "drover will message you when it is ready" (`print_received`
+    /// withholds that line for a task carrying a `target_role`), so it is owed
+    /// nothing when the operator pins the task elsewhere.
+    #[test]
+    fn requeueing_a_routed_task_says_nothing_to_the_agent_drover_had_dispatched_it_to() {
+        let s = dep_env();
+        let routed = s
+            .create_pooled_task_with_deps("orchestrator", "worker", "r", "b", 1, &[])
+            .unwrap();
+        assert!(s.dispatch_ready(&routed, "w1").unwrap(), "assigned to w1");
+
+        s.requeue_task(&routed, Some("w2")).unwrap();
+
+        assert!(
+            system_notices(&s, "w1", &routed).is_empty(),
+            "a routed task's previous holder is a dispatch detail"
+        );
+    }
+
+    /// The `send_message` trap, on the third verb to hit it. `require_active_agent`
+    /// inside the open `ImmediateTx` would `?` out and `ImmediateTx::drop` would
+    /// roll the whole requeue back — so `drover task requeue --to` would hard-fail
+    /// exactly when it is most useful: recovering a task from an agent that LEFT.
+    /// (The `--to` target is still guarded; that refusal is deliberate and is what
+    /// `requeue_in_tx_refuses_an_archived_assignee_like_the_public_wrapper` pins.)
+    #[test]
+    fn requeueing_away_from_an_archived_assignee_still_commits_and_queues_the_notice() {
+        let s = dep_env();
+        let t = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        s.unregister_agent("w1").unwrap();
+
+        s.requeue_task(&t, Some("w2"))
+            .expect("requeue must not fail because the agent it recovers from left");
+
+        assert_eq!(
+            s.get_task(&t).unwrap().unwrap().assigned_to.as_deref(),
+            Some("w2"),
+            "the requeue committed — nothing rolled back"
+        );
+        assert_eq!(
+            system_notices(&s, "w1", &t).len(),
+            1,
+            "the notice waits for w1's rejoin"
         );
     }
 }

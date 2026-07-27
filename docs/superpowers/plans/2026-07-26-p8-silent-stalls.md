@@ -494,9 +494,9 @@ leftover is awaiting an answer *and* holding a stranded one at the same time.)
 **⚠ Suppression predicate: no NON-SUPERVISOR agent is active.** `retire_herd` skips the supervisor
 by design, so on the `down` path `list_agents(false)` is **not** empty when a question exists — a
 naive "no agents active" test cannot fire *there*, so writing that test and calling it the
-suppression would ship a check that is loud on every `down`. (**Corrected after the
-original wording said `list_agents(false)` is *never* empty and the naive test can *never* fire.
-`drover leave drover` archives the supervisor like any other id — `main.rs:cmd_leave` →
+suppression would ship a check that is loud on every `down`. (**Corrected after the whole-branch
+review:** the original wording said `list_agents(false)` is *never* empty and the naive test can
+*never* fire. `drover leave drover` archives the supervisor like any other id — `main.rs:cmd_leave` →
 `Store::retire_agent`, no supervisor guard — so an empty roster with an open question is
 reachable. The shipped scope is silent there too, so this changes no code; it stops the absolute
 being inherited.) Suppress when
