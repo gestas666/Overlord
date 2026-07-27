@@ -1187,15 +1187,25 @@ impl Store {
     /// newly-ready dependent's assignee is archived, which is three commands away.
     /// A message to an archived assignee is the *correct* outcome: `herd.rs:up`
     /// re-registers the same id and `main.rs:cmd_leave` already promises unread
-    /// messages are preserved. This is the raw in-tx `INSERT` its four sibling
-    /// senders use ([`Store::create_task_with_deps`], [`Store::dispatch_ready`],
-    /// [`Store::fail_task`], `Store::requeue_task_in_tx`), which is also the only
-    /// form that can bind the caller's single `now` — [`Store::insert_message`]
-    /// stamps its own.
+    /// messages are preserved. This is the raw in-tx `INSERT` the four OTHER
+    /// senders of this kind use ([`Store::create_task_with_deps`],
+    /// [`Store::dispatch_ready`], [`Store::fail_task`],
+    /// `Store::requeue_task_in_tx`), and the only form that can bind the caller's
+    /// single `now`: [`Store::insert_message`] is transaction-SAFE (it opens
+    /// none, which is why [`Store::close_orphaned_question`] calls it from inside
+    /// one) but stamps a `now` of its own.
     ///
     /// ⚠ **Reuses `KIND_TASK_ASSIGNED`; it does not add a kind.** A new kind falls
-    /// through `main.rs:print_received`'s `_` arm — which tells the worker to send a
-    /// *chat reply* — and renders dim and iconless in `tui:draw_feed`.
+    /// through `main.rs:print_received`'s `_` arm — which renders no `→ Claim it`
+    /// at all and, since this sender is the task's author rather than the
+    /// supervisor, tells the worker to send a *chat reply* instead — and renders
+    /// dim and iconless in `tui:draw_feed`.
+    ///
+    /// The body is `READY {id}: {title}`, on the precedent [`Store::fail_task`]
+    /// set with `REWORK {id}: {reason}`. Byte-identical to the create-time assign
+    /// (which is the bare title) it could not be told apart from *"you have a new
+    /// task"*, and an assignee holding both unread saw one task rendered twice
+    /// with two `→ Claim it` lines and no way to know it was one task.
     ///
     /// No event is logged here: each caller already narrates the transition that
     /// triggered it (`task_unblocked` from [`Store::pass_task`], `task_dep_removed`
@@ -1216,7 +1226,74 @@ impl Store {
         self.conn.execute(
             "INSERT INTO messages (from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to)
              VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, NULL)",
-            params![task.created_by, assignee, task.title, now, KIND_TASK_ASSIGNED, task.id],
+            params![
+                task.created_by,
+                assignee,
+                format!("READY {}: {}", task.id, task.title),
+                now,
+                KIND_TASK_ASSIGNED,
+                task.id
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Tell a **pinned** assignee, inside the caller's open transaction, that the
+    /// task it is holding has been cancelled and will never become ready.
+    ///
+    /// The other half of [`Store::notify_pinned_ready`], and it exists because
+    /// that one made a PROMISE: `main.rs:print_received` tells a pinned assignee
+    /// *"drover will message you when it is ready"* and the three worker briefs
+    /// send it back to `drover receive --wait` on the strength of it. Cancelling
+    /// is terminal, so no `pass_task` or `remove_task_dep` can ever reach
+    /// `notify_pinned_ready` for that task and the promised message can never
+    /// come — and before this fn the cascade told NOBODY. The assignee then
+    /// waited forever while `doctor --herd` printed OK on every check: STALL A,
+    /// re-manufactured by STALL A's own fix.
+    ///
+    /// Same pinned predicate as its sibling (`target_role IS NULL AND assigned_to
+    /// IS NOT NULL`, §7's *pinned*). A **pooled** task has no assignee to tell,
+    /// and a **routed** one is drover's to re-dispatch, not a worker's to wait on.
+    ///
+    /// ⚠ **`KIND_SYSTEM`, never `KIND_TASK_ASSIGNED`.** Nothing is being assigned;
+    /// the kind that renders as an assignment would put a task block with a
+    /// `Status: cancelled` line in front of a worker as though it were work.
+    ///
+    /// ⚠ **Never [`Store::send_message`]** — `require_active_agent` inside an open
+    /// [`ImmediateTx`] rolls the whole verb back, so `drover task cancel` would
+    /// hard-fail on an archived assignee. Same raw in-tx `INSERT`, bound to the
+    /// caller's single `now`, for the reasons recorded on `notify_pinned_ready`.
+    ///
+    /// From the SUPERVISOR, not `created_by`: it is a one-way notice, and
+    /// `main.rs:print_received` suppresses its reply hint on exactly that pair
+    /// (`KIND_SYSTEM` from `drover`) — a `drover send` back to the supervisor
+    /// reaches no human surface, since `questions_for_supervisor` reads only
+    /// `kind = question`.
+    fn notify_pinned_cancelled(&self, task: &TaskRecord, root: &str, now: i64) -> Result<()> {
+        let Some(assignee) = task.assigned_to.as_deref() else {
+            return Ok(());
+        };
+        if task.target_role.is_some() {
+            return Ok(());
+        }
+        let body = if task.id == root {
+            format!(
+                "CANCELLED {}: {} — the task was cancelled. Stop work on it; \
+                 no further message about it is coming.",
+                task.id, task.title
+            )
+        } else {
+            format!(
+                "CANCELLED {}: {} — its prerequisite {root} was cancelled, so it can \
+                 never become ready. Stop waiting for it; no further message about it \
+                 is coming.",
+                task.id, task.title
+            )
+        };
+        self.conn.execute(
+            "INSERT INTO messages (from_agent, to_agent, content, created_at, read_at, kind, task_id, reply_to)
+             VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, NULL)",
+            params![crate::herd::SUPERVISOR_ID, assignee, body, now, KIND_SYSTEM, task.id],
         )?;
         Ok(())
     }
@@ -2697,6 +2774,18 @@ impl Store {
     /// it (DEP-F08): a cancelled prerequisite can never reach `done`, so its
     /// dependents are moot. Already-`done` (and already-`cancelled`) tasks are
     /// spared. One transaction; returns the ids actually cancelled.
+    ///
+    /// Every PINNED assignee among them is told, in the same transaction
+    /// ([`Store::notify_pinned_cancelled`]). A cancelled task can never become
+    /// ready, so the "drover will message you when it is ready" promise that
+    /// `main.rs:print_received` prints — and the three worker briefs act on — can
+    /// never be kept for it; a silent cascade left the assignee waiting on
+    /// `receive --wait` forever with `doctor --herd` reporting a healthy herd.
+    ///
+    /// The task row is read one per id UNDER the write lock rather than before
+    /// `BEGIN IMMEDIATE`: `assigned_to` and `target_role` decide who is told, and
+    /// a read taken outside the transaction could name an assignee a concurrent
+    /// `requeue`/`return_to_pool` had already moved.
     pub fn cancel_task(&self, task_id: &str) -> Result<Vec<String>> {
         let task = self.require_task(task_id)?;
         if task.status == TASK_DONE {
@@ -2706,6 +2795,7 @@ impl Store {
         let tx = ImmediateTx::begin(&self.conn)?;
         let mut cancelled = Vec::new();
         for id in self.transitive_dependents_including(task_id)? {
+            let doomed = self.get_task(&id)?;
             let updated = self.conn.execute(
                 "UPDATE tasks SET status = ?1, updated_at = ?2, lease_expires_at = NULL
                  WHERE id = ?3 AND status != ?1 AND status != ?4",
@@ -2716,6 +2806,9 @@ impl Store {
                     "INSERT INTO events (ts, kind, agent, task_id, detail) VALUES (?1, 'task_cancel', NULL, ?2, ?3)",
                     params![now, id, if id == task_id { "cancelled" } else { "cancelled (cascade)" }],
                 )?;
+                if let Some(doomed) = &doomed {
+                    self.notify_pinned_cancelled(doomed, task_id, now)?;
+                }
                 cancelled.push(id);
             }
         }
@@ -3882,6 +3975,23 @@ mod task_dep_tests {
             last.read_at.is_none(),
             "it must land unread, or `receive` misses it"
         );
+        // The discriminator, on `fail_task`'s `REWORK {id}: {reason}` precedent.
+        // Byte-identical to the create-time assign (the bare title), an assignee
+        // holding both unread saw ONE task rendered twice, each with its own
+        // `→ Claim it`, and could not tell "you have a new task" from "your task
+        // is now ready".
+        assert_eq!(
+            last.content,
+            format!("READY {b}: b"),
+            "the ready notice must not be byte-identical to the create-time assign"
+        );
+        let create_time = s
+            .all_messages(Some("w2"))
+            .unwrap()
+            .into_iter()
+            .find(|m| m.to_agent == "w2" && m.task_id.as_deref() == Some(b.as_str()))
+            .expect("the create-time assign");
+        assert_ne!(create_time.content, last.content);
     }
 
     /// STALL A, the `task unblock` half: `Store::remove_task_dep` is the GUI's
@@ -3904,6 +4014,17 @@ mod task_dep_tests {
             assign_msgs(&s, "w2", &b),
             before + 1,
             "w2 must be told {b} is claimable again"
+        );
+        let last = s
+            .all_messages(Some("w2"))
+            .unwrap()
+            .into_iter()
+            .rfind(|m| m.to_agent == "w2" && m.task_id.as_deref() == Some(b.as_str()))
+            .expect("a message about b");
+        assert_eq!(
+            last.content,
+            format!("READY {b}: b"),
+            "both ready paths carry the same discriminator, or the render differs by path"
         );
     }
 
@@ -4048,6 +4169,126 @@ mod task_dep_tests {
         assert_eq!(
             assign_msgs(&s, "w2", &b),
             before + 1,
+            "the notice waits for w2's rejoin"
+        );
+    }
+
+    /// Every `KIND_SYSTEM` notice `agent` holds about `task_id` — the cancellation
+    /// channel, which is deliberately NOT the assignment kind: nothing is being
+    /// assigned, and `KIND_TASK_ASSIGNED` would put a task block carrying
+    /// `Status: cancelled` in front of a worker as though it were work.
+    fn cancel_notices(s: &Store, agent: &str, task_id: &str) -> Vec<MessageRecord> {
+        s.all_messages(Some(agent))
+            .unwrap()
+            .into_iter()
+            .filter(|m| {
+                m.to_agent == agent
+                    && m.kind == KIND_SYSTEM
+                    && m.task_id.as_deref() == Some(task_id)
+            })
+            .collect()
+    }
+
+    /// STALL A, manufactured by STALL A's own fix. `print_received` promises a
+    /// pinned assignee *"drover will message you when it is ready"* and the three
+    /// worker briefs send it back to `receive --wait` on that promise — but a
+    /// cascade cancel makes the promised message impossible (the task is terminal,
+    /// so no `pass_task`/`remove_task_dep` will ever reach `notify_pinned_ready`)
+    /// and told NOBODY. Live-reproduced: the assignee waits forever while
+    /// `doctor --herd` prints seven OKs.
+    #[test]
+    fn cancelling_a_prereq_tells_the_pinned_dependents_assignee() {
+        let s = dep_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        let b = s
+            .create_task_with_deps("orchestrator", "w2", "b", "b", 1, std::slice::from_ref(&a))
+            .unwrap();
+        assert!(cancel_notices(&s, "w2", &b).is_empty(), "nothing yet");
+
+        let cancelled = s.cancel_task(&a).unwrap();
+        assert!(cancelled.contains(&b), "the cascade reaches {b}");
+
+        let notices = cancel_notices(&s, "w2", &b);
+        assert_eq!(notices.len(), 1, "exactly one notice: {notices:?}");
+        assert_eq!(notices[0].from_agent, crate::herd::SUPERVISOR_ID);
+        assert!(
+            notices[0].read_at.is_none(),
+            "unread is what ends the `receive --wait` the brief mandates"
+        );
+        assert!(
+            notices[0].content.contains(&a),
+            "it names the CAUSE, or the assignee cannot tell which prerequisite died: {}",
+            notices[0].content
+        );
+        assert!(
+            notices[0].content.contains("CANCELLED"),
+            "and says plainly that the task is gone: {}",
+            notices[0].content
+        );
+        // The root's own assignee is told too, and by the same rule: it is holding
+        // an assignment for a task that can never be claimed now.
+        assert_eq!(
+            cancel_notices(&s, "w1", &a).len(),
+            1,
+            "the directly-cancelled task's assignee is stranded the same way"
+        );
+    }
+
+    /// CONTROL, mirroring `a_routed_dependent_is_never_notified_on_either_path`: a
+    /// ROUTED dependent has no assignee to tell (`assigned_to IS NULL`), and one
+    /// drover has dispatched is drover's to re-dispatch. Same pinned predicate as
+    /// `notify_pinned_ready`, so the two cannot drift apart.
+    #[test]
+    fn cancelling_a_prereq_says_nothing_about_a_routed_dependent() {
+        let s = dep_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        let routed = s
+            .create_pooled_task_with_deps(
+                "orchestrator",
+                "coder",
+                "r",
+                "b",
+                1,
+                std::slice::from_ref(&a),
+            )
+            .unwrap();
+
+        s.cancel_task(&a).unwrap();
+
+        assert_eq!(
+            msgs_about(&s, &routed),
+            0,
+            "a pooled task has nobody waiting on it"
+        );
+    }
+
+    /// The `send_message` trap, on the verb this fix touches. `require_active_agent`
+    /// inside `cancel_task`'s open `ImmediateTx` would `?` out and `ImmediateTx::drop`
+    /// would roll the whole cancel back, so `drover task cancel` would hard-fail
+    /// whenever a doomed dependent's assignee happens to be archived. The branch
+    /// has now written this trap into three verbs; the notice must simply queue.
+    #[test]
+    fn cancelling_survives_an_archived_pinned_assignee_and_queues_the_notice() {
+        let s = dep_env();
+        let a = s.create_task("orchestrator", "w1", "a", "b", 1).unwrap();
+        let b = s
+            .create_task_with_deps("orchestrator", "w2", "b", "b", 1, std::slice::from_ref(&a))
+            .unwrap();
+        s.unregister_agent("w2").unwrap();
+
+        let cancelled = s
+            .cancel_task(&a)
+            .expect("cancel must not fail because a dependent's assignee left");
+
+        assert!(cancelled.contains(&b));
+        assert_eq!(
+            s.get_task(&b).unwrap().unwrap().status,
+            TASK_CANCELLED,
+            "the cancel committed — nothing rolled back"
+        );
+        assert_eq!(
+            cancel_notices(&s, "w2", &b).len(),
+            1,
             "the notice waits for w2's rejoin"
         );
     }

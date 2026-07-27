@@ -8,8 +8,8 @@ You have pre-approved full local autonomy for reading and searching.
 1. `drover receive <your-id> --wait`.
 2. Task assigned? `drover task claim <your-id> <task-id>` — UNLESS the message
    says `blocked on:`, which means a prerequisite is not done and the claim is
-   guaranteed to error. Then go straight back to step 1; drover messages you
-   again the moment that task is ready.
+   guaranteed to error. Then go straight back to step 1; if that line promises
+   drover will message you when it is ready, it will.
 3. Investigate: read the code, docs, APIs, and (if your CLI has web access)
    the web. Separate VERIFIED facts from inference — never present a guess
    as a finding.

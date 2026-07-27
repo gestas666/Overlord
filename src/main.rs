@@ -1524,23 +1524,35 @@ fn print_received(
                         println!("  Reviewer said: {note}");
                     }
                 }
-                // The next step has THREE arms, not one (P8 STALL A). `→ Claim it`
+                // The next step has FOUR arms, not one (P8 STALL A). `→ Claim it`
                 // used to be a sibling of the task lookup, so it also fired for a
                 // message whose `task_id` is `None` (printing `drover task claim
-                // <you> unknown`), for a task already claimed or done, and — the
-                // one that stalls a herd — for a task still waiting on a
-                // prerequisite, which `Store::claim_task`'s dependency gate is
-                // guaranteed to refuse. A pinned assignee's create-time message is
-                // the ONLY signal it ever gets about that task, so the lie was the
-                // first thing its first message told it to do.
+                // <you> unknown`), for a task already claimed or done, for a task
+                // still waiting on a prerequisite — the one that stalls a herd —
+                // and for a queued task that is no longer this receiver's.
+                // `Store::claim_task` refuses every one of them flatly. A pinned
+                // assignee's create-time message is the ONLY signal it ever gets
+                // about that task, so the lie was the first thing its first message
+                // told it to do.
                 //
-                // Order is deliberate: claimability is checked BEFORE blockers, so
-                // the "drover will message you" promise is never made about a task
-                // that is not queued. That promise is kept by
-                // `Store::notify_pinned_ready`, which sends a second
-                // `KIND_TASK_ASSIGNED` — rendered by this same arm — the moment the
-                // last prerequisite clears; without it this line would be a
-                // different lie in place of the old one.
+                // Both remaining lines are gated on the predicate the ENGINE
+                // honours, not on a weaker one that happens to be true today:
+                //
+                // * `→ Claim it` needs `assigned_to == receiver`, because that is
+                //   `claim_task`'s own guard — a task returned to the pool or
+                //   reassigned under an unread message is refused with `assigned to
+                //   X, not you`. Not `pinned`: a ROUTED task drover dispatched to
+                //   this receiver is assigned to it and claims normally.
+                // * the "drover will message you when it is ready" promise needs
+                //   PINNED-to-receiver (`target_role IS NULL AND assigned_to ==
+                //   receiver`), because `Store::notify_pinned_ready` — the only
+                //   thing that keeps it — sends to exactly that set. For a routed
+                //   task drover dispatched and an operator then held with `task
+                //   block`, that helper will never message this receiver, so the
+                //   blockers are named with no promise attached.
+                //
+                // Order is deliberate: status is checked BEFORE blockers, so the
+                // promise is never made about a task that is not queued.
                 //
                 // ⚠ The blockers read is NOT error-swallowed back into the claim
                 // arm. `store.task_blockers` is the public face of the private
@@ -1549,18 +1561,32 @@ fn print_received(
                 // the moment drover cannot tell whether it is true, so an error
                 // falls through to silence instead — the same degradation the task
                 // lookup above already takes.
+                let assignee = task.as_ref().and_then(|t| t.assigned_to.as_deref());
+                let mine = assignee == Some(receiver);
+                let promised = mine && task.as_ref().is_some_and(|t| t.target_role.is_none());
                 match task
                     .as_ref()
                     .filter(|t| t.status == drover::store::TASK_QUEUED)
                     .map(|t| store.task_blockers(&t.id))
                 {
-                    Some(Ok(blockers)) if !blockers.is_empty() => println!(
+                    Some(Ok(blockers)) if !blockers.is_empty() && promised => println!(
                         "  ⏳ blocked on: {} — drover will message you when it is ready.",
                         blockers.join(", ")
                     ),
-                    Some(Ok(_)) => {
+                    Some(Ok(blockers)) if !blockers.is_empty() => {
+                        println!("  ⏳ blocked on: {}", blockers.join(", "))
+                    }
+                    Some(Ok(_)) if mine => {
                         println!("  → Claim it: drover task claim {receiver} {task_id}")
                     }
+                    Some(Ok(_)) => match assignee {
+                        Some(other) => println!(
+                            "  ↪ {task_id} is assigned to {other} now, not you — nothing to claim."
+                        ),
+                        None => println!(
+                            "  ↪ {task_id} is no longer assigned to anybody — nothing for you to claim."
+                        ),
+                    },
                     Some(Err(_)) | None => {}
                 }
             }
@@ -1591,10 +1617,27 @@ fn print_received(
                         None => println!("  ↳ in reply to #{quoted}"),
                     }
                 }
-                println!(
-                    "  → Reply: drover send {receiver} {} \"<response>\"",
-                    msg.from_agent
-                );
+                // A `KIND_SYSTEM` message from the supervisor is a ONE-WAY notice
+                // and gets no reply hint. The two P8 notices contradicted this very
+                // renderer: the close notice says "nobody is going to reply to it"
+                // and the next line told the agent to reply, and the cancellation
+                // notice would have done the same. The hint is not merely redundant
+                // there — `drover send <you> drover` reaches NO human surface
+                // (`questions_for_supervisor` reads only `kind = question`, and
+                // `drover inbox` shows nothing else), so an agent obeying it is
+                // talking into a void it believes is the operator. The threading
+                // line above stays: it is how the notice is attributed to the
+                // question it retires. Answers (`Store::answer_question`) are the
+                // same kind and pair, and doctrine already routes a follow-up
+                // through `drover ask` — one question, one answer.
+                let one_way = msg.kind == drover::store::KIND_SYSTEM
+                    && msg.from_agent == drover::herd::SUPERVISOR_ID;
+                if !one_way {
+                    println!(
+                        "  → Reply: drover send {receiver} {} \"<response>\"",
+                        msg.from_agent
+                    );
+                }
             }
         }
     }

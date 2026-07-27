@@ -16,7 +16,7 @@ pane already starts there. All your work happens here.
 2. Task assigned? `drover task claim <your-id> <task-id>` immediately —
    UNLESS the message says `blocked on:`, which means a prerequisite is not
    done and the claim is guaranteed to error. Then go straight back to step 1;
-   drover messages you again the moment that task is ready.
+   if that line promises drover will message you when it is ready, it will.
 3. Do the work. Fully. Fix what you break. Run the tests. No placeholders,
    no TODOs — the reviewer rejects those on sight.
 4. `drover task done <your-id> <task-id> --summary "<what changed, files,

@@ -2985,12 +2985,19 @@ fn reply_close_wakes_a_live_asker_without_delivering_an_answer() {
 
     // End to end: the wait the brief mandates now ends, and what lands says
     // plainly that no answer is coming.
+    //
+    // …and does NOT then tell the agent to reply to it. The notice says "nobody
+    // is going to reply to it" and the renderer's generic arm used to append
+    // `→ Reply: drover send <you> drover` on the very next line — a contradiction
+    // that also sends the agent somewhere nothing reads: `drover inbox` shows
+    // only `kind = question`.
     drover(tmp.path())
         .args(["receive", "coder-1"])
         .assert()
         .success()
         .stdout(predicate::str::contains("without an answer"))
-        .stdout(predicate::str::contains("in reply to #1"));
+        .stdout(predicate::str::contains("in reply to #1"))
+        .stdout(predicate::str::contains("→ Reply").not());
 }
 
 /// `cmd_leave`'s one promise — "Unread messages were preserved" — is true of
@@ -4075,25 +4082,150 @@ fn a_blocked_assignment_names_its_blocker_and_the_ready_one_says_claim_it() {
         .assert()
         .success();
 
-    // … and the message that transition pushes is the one that says claim it.
+    // … and the message that transition pushes is the one that says claim it —
+    // and says which of the two it is. Byte-identical to the create-time assign
+    // (the bare title), an assignee holding both unread saw ONE task rendered
+    // twice with two `→ Claim it` lines; `READY <id>:` is the discriminator, on
+    // `Store::fail_task`'s shipped `REWORK <id>:` precedent.
     drover(d)
         .args(["receive", "w2"])
         .assert()
         .success()
+        .stdout(predicate::str::contains(format!("READY {dependent}: api")))
         .stdout(predicate::str::contains(format!(
             "→ Claim it: drover task claim w2 {dependent}"
         )))
         .stdout(predicate::str::contains("blocked on").not());
 }
 
+/// The promise is printed only where drover can KEEP it.
+///
+/// `Store::notify_pinned_ready` sends to PINNED assignees — `target_role IS NULL
+/// AND assigned_to = you` — but `print_received` printed "drover will message you
+/// when it is ready" for any blocked task, including one that is no longer this
+/// receiver's at all. The three worker briefs now send the agent back to
+/// `receive --wait` on the strength of that line, so a promise made where nobody
+/// will ever message is a permanent stall dressed as guidance.
+///
+/// One flow, both sides: the same blocked task, read by the agent it left and by
+/// the agent it moved to.
+#[test]
+fn the_ready_promise_is_made_only_to_the_assignee_it_will_be_kept_for() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    init_workspace(d);
+    join(d, "orchestrator", "orchestrator");
+    join(d, "w1", "worker");
+    join(d, "w2", "worker");
+
+    let prereq = create_task(d, "orchestrator", "w1", "schema");
+    let out = drover(d)
+        .args([
+            "task",
+            "create",
+            "orchestrator",
+            "w1",
+            "--title",
+            "api",
+            "--body",
+            "body",
+            "--after",
+            &prereq,
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let dependent = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .find(|w| w.starts_with("t-"))
+        .expect("task id in output")
+        .to_string();
+
+    // The task moves to w2 while w1's assignment message is still unread.
+    drover(d)
+        .args(["task", "requeue", &dependent, "--to", "w2"])
+        .assert()
+        .success();
+
+    // w1 still holds the assignment. It is blocked — and nothing will ever
+    // message w1 about it, so it is named WITHOUT the promise. (w1 also holds
+    // the prerequisite, which is genuinely its own and genuinely claimable, so
+    // the claim assertion is scoped to the dependent.)
+    drover(d)
+        .args(["receive", "w1"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!("blocked on: {prereq}")))
+        .stdout(predicate::str::contains("drover will message you").not())
+        .stdout(predicate::str::contains(format!("claim w1 {dependent}")).not());
+
+    // w2 owns it now, so w2 gets the promise — and `Store::notify_pinned_ready`
+    // is what keeps it.
+    drover(d)
+        .args(["receive", "w2"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!("blocked on: {prereq}")))
+        .stdout(predicate::str::contains(
+            "drover will message you when it is ready",
+        ));
+}
+
+/// The fourth arm `→ Claim it` still lied in: a `queued` task, unblocked and
+/// perfectly claimable — by somebody else.
+///
+/// `Store::claim_task` requires `assigned_to == you` and refuses everything else
+/// with `task … is assigned to X, not you`, so an unread assignment that has
+/// since been requeued sent the reader straight into a guaranteed error. That is
+/// the exact defect class this slice exists to kill, and the amended briefs now
+/// teach agents to trust the line.
+#[test]
+fn an_assignment_that_moved_to_another_agent_says_so_instead_of_claim_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    init_workspace(d);
+    join(d, "orchestrator", "orchestrator");
+    join(d, "w1", "worker");
+    join(d, "w2", "worker");
+
+    let task = create_task(d, "orchestrator", "w1", "api");
+    drover(d)
+        .args(["task", "requeue", &task, "--to", "w2"])
+        .assert()
+        .success();
+
+    drover(d)
+        .args(["receive", "w1"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!("[task {task}]")))
+        .stdout(predicate::str::contains("Claim it").not())
+        .stdout(predicate::str::contains(format!(
+            "{task} is assigned to w2 now, not you"
+        )));
+
+    // The control: for the agent it IS assigned to, nothing changed.
+    drover(d)
+        .args(["receive", "w2"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "→ Claim it: drover task claim w2 {task}"
+        )));
+}
+
 /// The third arm: a task that is not claimable offers no claim.
 ///
 /// `→ Claim it` was a sibling of the task lookup, so it also fired for a task
 /// that had been cancelled out from under an unread assignment — an instruction
-/// `Store::claim_task` refuses just as flatly (`task … is not queued`). Nothing
-/// messages the assignee on cancel, so that stale assignment is the whole of
-/// what the worker sees; the assignment itself must still render, or the worker
-/// cannot tell WHICH task it was told about.
+/// `Store::claim_task` refuses just as flatly (`task … is not queued`). The
+/// assignment itself must still render, or the worker cannot tell WHICH task it
+/// was told about.
+///
+/// The cancellation notice `Store::notify_pinned_cancelled` now sends lands in
+/// the same `receive`, and it is the half that ends the wait: without it the
+/// worker holds a blocked assignment, is told nothing, and sits on
+/// `receive --wait` for a message that can never come.
 #[test]
 fn an_assignment_whose_task_is_no_longer_claimable_offers_no_claim() {
     let tmp = tempfile::tempdir().unwrap();
@@ -4112,7 +4244,77 @@ fn an_assignment_whose_task_is_no_longer_claimable_offers_no_claim() {
         .stdout(predicate::str::contains(format!("[task {task}]")))
         .stdout(predicate::str::contains("Status: cancelled"))
         .stdout(predicate::str::contains("Claim it").not())
-        .stdout(predicate::str::contains("blocked on").not());
+        .stdout(predicate::str::contains("blocked on").not())
+        .stdout(predicate::str::contains(format!("CANCELLED {task}: api")));
+}
+
+/// STALL A, manufactured by STALL A's own fix, end to end at the surface the
+/// worker reads.
+///
+/// `print_received` promises a pinned assignee that drover will message it when
+/// its blocked task is ready, and the three worker briefs send it back to
+/// `receive --wait` on that promise. `Store::cancel_task` cascades into the
+/// dependent — which can then NEVER become ready — and told nobody, so the
+/// assignee waited forever while `doctor --herd` printed OK on every check.
+///
+/// The notice is a one-way `KIND_SYSTEM` message from the supervisor, so it also
+/// pins the renderer's other half: no `→ Reply` hint, because a `drover send` to
+/// `drover` reaches no human surface.
+#[test]
+fn cancelling_a_prereq_tells_the_dependents_assignee_the_wait_is_over() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    init_workspace(d);
+    join(d, "orchestrator", "orchestrator");
+    join(d, "w1", "worker");
+    join(d, "w2", "worker");
+
+    let prereq = create_task(d, "orchestrator", "w1", "schema");
+    let out = drover(d)
+        .args([
+            "task",
+            "create",
+            "orchestrator",
+            "w2",
+            "--title",
+            "api",
+            "--body",
+            "body",
+            "--after",
+            &prereq,
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let dependent = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .find(|w| w.starts_with("t-"))
+        .expect("task id in output")
+        .to_string();
+
+    // w2 reads the promise and goes back to waiting, exactly as its brief says.
+    drover(d)
+        .args(["receive", "w2"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "drover will message you when it is ready",
+        ));
+
+    drover(d)
+        .args(["task", "cancel", &prereq])
+        .assert()
+        .success();
+
+    // The message the promise implied can never come. This one comes instead,
+    // and it names the cause.
+    drover(d)
+        .args(["receive", "w2"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!("CANCELLED {dependent}")))
+        .stdout(predicate::str::contains(&prereq))
+        .stdout(predicate::str::contains("→ Reply").not());
 }
 
 #[test]
