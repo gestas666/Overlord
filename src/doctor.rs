@@ -6,6 +6,11 @@
 //! public `Store` API: no new `Store` methods, no raw SQL outside tests. The
 //! N+1 reads are irrelevant for a one-shot diagnostic.
 //!
+//! One check departs from that and says so where it lives:
+//! `check_stranded_question` re-expresses `Store::agent_is_awaiting_answer`'s
+//! incarnation clause per QUESTION, because the store predicate answers about
+//! an agent and this check reports rows.
+//!
 //! `Fail` means "drover's own rules say this state is impossible" and decides
 //! the exit code. `Warn` means "untidy, reachable through a supported verb,
 //! self-healing or operator-caused" and never affects it. That line is the
@@ -48,6 +53,7 @@ pub fn herd_checks(store: &Store) -> Result<Vec<HerdCheck>> {
         check_archived_live_lease(store)?,
         check_routed_wedge(store)?,
         check_dep_cycles(store)?,
+        check_stranded_question(store)?,
     ])
 }
 
@@ -133,6 +139,17 @@ fn check_agent_wip(store: &Store) -> Result<HerdCheck> {
 /// only then spawns the replacement pane. A respawn that never rejoins leaves
 /// exactly this state until the lease expires (15 min, `store.rs:TASK_LEASE_MS`),
 /// which is why the check stays a WARN and self-heals.
+///
+/// **P8 made that last clause true again — it was false, and it mattered.**
+/// Whenever the archived owner held an unanswered question, nothing reclaimed
+/// the task at expiry either: `herd.rs:Herder::tick`'s lease-expiry arm skipped
+/// it on the strength of P4d's `agent_has_open_question`, which asked only
+/// whether an unanswered question EXISTED, never whether anybody could still
+/// receive the answer. The WARN then advertised a self-heal that was never
+/// coming, over a herd that had permanently stopped (STALL B).
+/// `store.rs:Store::agent_is_awaiting_answer` replaced that predicate — an
+/// archived agent is awaiting nothing — so expiry reclaims this state exactly
+/// as the sentence above promises.
 ///
 /// Richer than the neighbouring orphan advisory — a LIVE lease, not merely a
 /// held task — and strictly narrower than it, not a generalisation (C4): a
@@ -244,6 +261,92 @@ fn check_dep_cycles(store: &Store) -> Result<HerdCheck> {
         name: "dep-cycles",
         severity: HerdSeverity::Fail,
         ok: "no dependency cycles".to_string(),
+        violations,
+    })
+}
+
+/// (6) WARN — every unanswered question still has an agent waiting for it.
+///
+/// The exact complement of `store.rs:Store::agent_is_awaiting_answer`, asked
+/// per QUESTION instead of per agent: a question is stranded when its asker is
+/// not `active`, or when it was asked before that asker's current
+/// registration. P8 stopped the four supervision sweeps from *trusting* those
+/// two states; this is what stops them being SILENT. Both were live-reproduced
+/// on v0.18.0 with `doctor --herd` printing `OK:` over the top of a herd that
+/// had permanently stopped.
+///
+/// **Two states, two remedies, and never one exit string.**
+///
+/// * Asker not `active` — [`Store::answer_question`] refuses it inside its own
+///   transaction (BACK-F14: never stamp an answer that cannot be delivered), so
+///   the only way out is `drover reply <id> --close`, which retires the
+///   question and delivers nothing.
+/// * Asker active, question older than its `joined_at` — the process that asked
+///   is gone, but the id is BACK, and an answer is delivered and threaded to it
+///   normally (measured: `ask` → `down` → `join` → `reply` lands, and the
+///   asker's `receive` shows it under `↳ in reply to #N`). Offering `--close`
+///   here would destroy live, answerable work, so this arm says answer it.
+///
+/// **Silent when no NON-SUPERVISOR agent is active.** `herd.rs:retire_herd`
+/// skips `SUPERVISOR_ID` by design — [`Store::insert_question`] requires it
+/// active — so `list_agents(false)` is *never* empty while a question exists,
+/// and a naive "no agents active" suppression could never fire. Unscoped, this
+/// check would emit one WARN per outstanding question after every `drover
+/// down`, the most ordinary operator action there is, and noise is how a WARN
+/// tier gets ignored ([`brief_drift`] records the same rule). The honest limit
+/// is therefore that a stopped herd is reported by silence: `drover inbox` is
+/// the surface for the questions `down` leaves behind.
+///
+/// **WARN, not FAIL, and the P5 rule is why.** `herd.rs:Herder::respawn`
+/// archives with [`Store::unregister_agent`] and only then spawns the
+/// replacement, so a fully doctrine-compliant herd holds a briefly-archived
+/// asker for the width of that window. A check that can fire on a herd which
+/// followed drover's own doctrine is not an invariant.
+///
+/// ⚠ The `created_at >= joined_at` comparison here is a SECOND expression of
+/// the store predicate's clause, not a call to it, and that is deliberate:
+/// `agent_is_awaiting_answer` answers about an AGENT, so an agent holding one
+/// fresh question and one leftover is awaiting an answer while the leftover is
+/// still stranded. The two must move together — narrowing one and not the other
+/// is how the exemption and the report drift apart.
+fn check_stranded_question(store: &Store) -> Result<HerdCheck> {
+    let mut violations = Vec::new();
+    // Liveness comes from `open_questions`' own `asker_active` projection, the
+    // same one `main.rs:cmd_inbox` marks a row with, so the two operator
+    // surfaces cannot disagree about who has left. Only `joined_at` needs the
+    // agent row.
+    let herd_running = store
+        .list_agents(false)?
+        .iter()
+        .any(|a| a.id != crate::herd::SUPERVISOR_ID);
+    if herd_running {
+        for question in store.open_questions()? {
+            let joined_at = store.get_agent(&question.from_agent)?.map(|a| a.joined_at);
+            match joined_at {
+                // Somebody is genuinely waiting: P4d's intended state, not a defect.
+                Some(joined) if question.asker_active && question.created_at >= joined => {}
+                Some(joined) if question.asker_active => violations.push(format!(
+                    "question #{} from {} predates that agent's current registration \
+                     (asked {}, rejoined {}) — the process that asked it is gone, but {} is back, \
+                     so answer it: the answer WILL be delivered",
+                    question.id,
+                    question.from_agent,
+                    fmt_rfc3339(question.created_at),
+                    fmt_rfc3339(joined),
+                    question.from_agent
+                )),
+                _ => violations.push(format!(
+                    "question #{} from {} is unanswered and its asker is not active — no answer \
+                     can be delivered; `drover reply {} --close \"<reason>\"` retires it",
+                    question.id, question.from_agent, question.id
+                )),
+            }
+        }
+    }
+    Ok(HerdCheck {
+        name: "stranded-question",
+        severity: HerdSeverity::Warn,
+        ok: "every unanswered question still has an agent waiting for it".to_string(),
         violations,
     })
 }
@@ -921,6 +1024,148 @@ mod doctor_tests {
                 && lines[0].contains("drover init --refresh-roles"),
             "{}",
             lines[0]
+        );
+    }
+
+    /// `doctor_env` plus a registered supervisor, because
+    /// `store.rs:Store::insert_question` refuses to record a question without
+    /// one — every test below needs a real question, and none of them can
+    /// build it on the bare env.
+    fn question_env() -> (Store, std::path::PathBuf) {
+        let (s, path) = doctor_env();
+        s.register_agent_unique(crate::herd::SUPERVISOR_ID, Some("drover"), None, None)
+            .unwrap();
+        (s, path)
+    }
+
+    /// Force a question BEHIND its asker's current `joined_at`, the same idiom
+    /// `store.rs:backdate_question` and
+    /// `archived_live_lease_ignores_an_expired_lease` use for a lease.
+    ///
+    /// Not decoration: `util.rs:now_ms` is millisecond-resolution and
+    /// `register_agent_unique` and `insert_question` stamp it independently, so
+    /// a rejoin built from real calls alone lands `created_at >= joined_at` most
+    /// of the time and the test would pass against a check that has no
+    /// incarnation clause at all.
+    fn backdate_question(path: &std::path::Path, id: i64) {
+        rusqlite::Connection::open(path)
+            .unwrap()
+            .execute(
+                "UPDATE messages SET created_at = created_at - 5000 WHERE id = ?1",
+                rusqlite::params![id],
+            )
+            .unwrap();
+    }
+
+    /// (6) WARN, first half — the state STALL B leaves behind. `w1` asked and
+    /// was archived the respawn-shaped way, so nothing can deliver an answer
+    /// and nothing retires the question either. Before P8 `doctor --herd`
+    /// certified this herd as healthy at exactly the moment the strand became
+    /// permanent.
+    #[test]
+    fn stranded_question_warns_when_the_asker_is_not_active() {
+        let (s, _path) = question_env();
+        let id = s
+            .insert_question("w1", None, "flag or block?", None)
+            .unwrap();
+        s.unregister_agent("w1").unwrap();
+
+        let checks = herd_checks(&s).unwrap();
+        let c = find(&checks, "stranded-question");
+        assert_eq!(c.severity, HerdSeverity::Warn);
+        assert_eq!(c.violations.len(), 1, "{:?}", c.violations);
+        assert!(
+            c.violations[0].contains(&format!("#{id}")) && c.violations[0].contains("w1"),
+            "names the question and its asker: {}",
+            c.violations[0]
+        );
+        assert!(
+            c.violations[0].contains("--close"),
+            "an unanswerable question's remedy is the one verb that can retire it: {}",
+            c.violations[0]
+        );
+    }
+
+    /// (6) WARN, second half — STALL B′. `down` → `up` re-registers the SAME id
+    /// and never touches `messages`, so the question outlives the process that
+    /// asked it. The remedy INVERTS here: `w1` is back and
+    /// `store.rs:Store::answer_question` will deliver, so telling the operator
+    /// to `--close` this one would destroy live, answerable work.
+    #[test]
+    fn stranded_question_names_the_answer_remedy_for_a_rejoined_asker() {
+        let (s, path) = question_env();
+        let id = s
+            .insert_question("w1", None, "flag or block?", None)
+            .unwrap();
+        s.unregister_agent("w1").unwrap();
+        s.register_agent_unique("w1", Some("worker"), None, None)
+            .unwrap();
+        backdate_question(&path, id);
+
+        let checks = herd_checks(&s).unwrap();
+        let c = find(&checks, "stranded-question");
+        assert_eq!(c.violations.len(), 1, "{:?}", c.violations);
+        assert!(
+            c.violations[0].contains(&format!("#{id}")),
+            "names the question: {}",
+            c.violations[0]
+        );
+        assert!(
+            !c.violations[0].contains("--close"),
+            "a rejoined asker's question is still deliverable — never offer to destroy it: {}",
+            c.violations[0]
+        );
+        assert!(
+            c.violations[0].contains("answer"),
+            "names the answer remedy: {}",
+            c.violations[0]
+        );
+    }
+
+    /// The ordinary healthy herd P4d built: an agent asked, is holding on
+    /// `receive --wait`, and IS waiting for the answer. Reporting it would fire
+    /// on the doctrine-blessed use of `drover ask` on every run, and noise is
+    /// how a WARN tier gets ignored (`brief_drift`'s own rule).
+    #[test]
+    fn stranded_question_is_silent_while_a_live_asker_waits() {
+        let (s, _path) = question_env();
+        s.insert_question("w1", None, "flag or block?", None)
+            .unwrap();
+
+        let checks = herd_checks(&s).unwrap();
+        assert!(
+            find(&checks, "stranded-question").violations.is_empty(),
+            "a live agent waiting on its own question is the state the exemption exists for: {:?}",
+            find(&checks, "stranded-question").violations
+        );
+    }
+
+    /// The suppression that keeps the check honest, and the one a naive
+    /// predicate gets wrong. `herd.rs:retire_herd` skips `SUPERVISOR_ID` BY
+    /// DESIGN — `insert_question` needs it active — so `list_agents(false)` is
+    /// never empty while a question exists, and a "no agents active" test could
+    /// never fire. Every question is stranded on a stopped herd; saying so once
+    /// per `drover down` is noise, not news.
+    #[test]
+    fn stranded_question_is_silent_on_a_stopped_herd() {
+        let (s, _path) = question_env();
+        s.insert_question("w1", None, "flag or block?", None)
+            .unwrap();
+        crate::herd::retire_herd(&s).unwrap();
+
+        let still_active = s.list_agents(false).unwrap();
+        assert_eq!(
+            still_active
+                .iter()
+                .map(|a| a.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![crate::herd::SUPERVISOR_ID],
+            "`down` leaves the supervisor active — that is what makes the naive predicate dead"
+        );
+        let checks = herd_checks(&s).unwrap();
+        assert!(
+            find(&checks, "stranded-question").violations.is_empty(),
+            "a stopped herd has nothing to advise: `drover inbox` is the surface for what it left"
         );
     }
 }

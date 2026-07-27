@@ -745,6 +745,12 @@ fn doctor_prints_runtime_capability_table() {
 
 /// `doctor --herd` narrows to the herd-state section and exits 0 on a clean
 /// workspace. It must print every OK: line and none of the environment sections.
+///
+/// ⚠ P8 — it asserted FIVE while its comment claimed completeness, and the
+/// sixth line it was missing is not one of `doctor::herd_checks`' at all:
+/// `main.rs:cmd_doctor` prints `OK: no orphaned tasks on archived agents`
+/// inline, above the loop, so a regression there was invisible here. All seven
+/// now, and the count is the reason this comment names the source of each.
 #[test]
 fn doctor_herd_narrows_output_and_succeeds_on_a_clean_workspace() {
     let tmp = tempfile::tempdir().unwrap();
@@ -754,8 +760,12 @@ fn doctor_herd_narrows_output_and_succeeds_on_a_clean_workspace() {
         .assert()
         .success()
         .stdout(predicate::str::contains("HERD"))
+        // `cmd_doctor`'s own inline advisory, not a `herd_checks` entry.
+        .stdout(predicate::str::contains(
+            "OK: no orphaned tasks on archived agents",
+        ))
         // Spec section 6 requires this test to prove EVERY OK: line prints,
-        // so assert all five rather than a sample.
+        // so assert all six checks rather than a sample.
         .stdout(predicate::str::contains(
             "OK: no started task has an unsatisfied prerequisite",
         ))
@@ -769,6 +779,9 @@ fn doctor_herd_narrows_output_and_succeeds_on_a_clean_workspace() {
             "OK: no routed task is both assigned and blocked",
         ))
         .stdout(predicate::str::contains("OK: no dependency cycles"))
+        .stdout(predicate::str::contains(
+            "OK: every unanswered question still has an agent waiting for it",
+        ))
         .stdout(predicate::str::contains("RUNTIME CAPABILITIES").not());
 }
 
