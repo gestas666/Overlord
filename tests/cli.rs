@@ -2991,6 +2991,93 @@ fn reply_close_wakes_a_live_asker_without_delivering_an_answer() {
         .stdout(predicate::str::contains("in reply to #1"));
 }
 
+/// `cmd_leave`'s one promise — "Unread messages were preserved" — is true of
+/// messages and false of the question the departing agent is still waiting on.
+/// The instant `leave` returns, [`Store::answer_question`]'s BACK-F14 guard
+/// refuses to stamp an answer nobody can receive, so the question is frozen —
+/// and nothing said so.
+///
+/// Nothing else covers it either: `doctor.rs:check_stranded_question` is
+/// deliberately silent once no non-supervisor agent is active, so on the way to
+/// an empty herd the command that strands the question is the only surface that
+/// can name it.
+#[test]
+fn leave_names_the_question_it_makes_unanswerable() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "coder-1", "coder");
+    drover(tmp.path())
+        .args(["ask", "flag or block?", "--as", "coder-1"])
+        .assert()
+        .success();
+
+    drover(tmp.path())
+        .args(["leave", "coder-1"])
+        .assert()
+        .success()
+        // The id, because `drover reply <id> --close` needs it and the operator
+        // has no other way to learn it once the asker is out of `inbox`'s reach.
+        .stdout(predicate::str::contains("question #1"))
+        // Both exits, and neither is a lie: rejoining makes it answerable again
+        // (measured — `ask` → `leave` → `join` → `reply` delivers and threads).
+        .stdout(predicate::str::contains(
+            "unanswerable until coder-1 rejoins",
+        ))
+        .stdout(predicate::str::contains("drover reply 1 --close"));
+}
+
+/// The slice's thesis applied to the verb that stops the herd: `down` archived
+/// every asker and printed `State preserved`, while `drover inbox` immediately
+/// after still listed the question. The state really is preserved — that is why
+/// the notice says the questions survive `drover up` rather than telling the
+/// operator to retire them.
+#[test]
+fn down_counts_the_questions_it_leaves_behind() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "manager", "manager");
+    join(tmp.path(), "worker-1", "worker");
+    drover(tmp.path())
+        .args(["ask", "ship it or hold?", "--as", "worker-1"])
+        .assert()
+        .success();
+
+    drover(tmp.path())
+        .arg("down")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("1 unanswered question(s) remain"))
+        .stdout(predicate::str::contains("drover inbox"))
+        .stdout(predicate::str::contains("survive"));
+}
+
+/// The other half of a notice: it has to be absent when there is nothing to
+/// notice. A `down` that warned about questions on every stop would be noise,
+/// and noise is how a warning gets ignored (`doctor.rs:brief_drift` records the
+/// same rule) — this is the assertion that keeps the line keyed on the store
+/// rather than printed unconditionally.
+#[test]
+fn a_question_free_herd_is_stopped_without_a_question_notice() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "manager", "manager");
+    join(tmp.path(), "worker-1", "worker");
+
+    drover(tmp.path())
+        .args(["leave", "worker-1"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("worker-1 archived"))
+        .stdout(predicate::str::contains("unanswerable").not());
+
+    drover(tmp.path())
+        .arg("down")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("manager archived"))
+        .stdout(predicate::str::contains("unanswered question").not());
+}
+
 /// Exactly the shipped file format (spec §7), hand-written so the join tests
 /// do not depend on the herder tick.
 ///

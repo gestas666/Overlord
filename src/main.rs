@@ -1097,6 +1097,15 @@ fn cmd_respawn(agent: Option<String>, class: Option<String>) -> Result<()> {
 ///
 /// The old line said "Unread work was preserved", which was true of messages and
 /// false of the claimed task it silently orphaned. Name what actually moved.
+///
+/// P8 found the same shape one level down: "Unread messages were preserved" is
+/// true of messages and FALSE of a question this agent is still waiting on. The
+/// instant the row goes archived, `store.rs:Store::answer_question` refuses to
+/// stamp an answer that cannot be delivered (BACK-F14), so the question is
+/// frozen until the id comes back — and nothing said so.
+/// `doctor.rs:check_stranded_question` cannot cover it either: it suppresses
+/// once no non-supervisor agent is active, deliberately, so the verb that
+/// strands the question is the last surface that can name it.
 fn cmd_leave(id: &str) -> Result<()> {
     let workspace = drover::find_workspace()?;
     let store = drover::open_store(&workspace)?;
@@ -1109,6 +1118,22 @@ fn cmd_leave(id: &str) -> Result<()> {
         } else {
             println!("  ↩ {} requeued — still pinned to {id}", task.id);
         }
+    }
+    // Read-only, and it degrades to silence instead of `?`: the archival has
+    // already committed by the time this runs, so a failing projection must not
+    // report a failed `leave` over work that succeeded. Both exits are named
+    // because both are real — rejoining makes the question answerable again
+    // (measured: `ask` → `leave` → `join` → `reply` delivers and threads), so
+    // `--close` must not be offered as the only way out.
+    for question in store.open_questions().unwrap_or_default() {
+        if question.from_agent != id {
+            continue;
+        }
+        println!(
+            "  ⚠ question #{} is now unanswerable until {id} rejoins — \
+             `drover reply {} --close \"<reason>\"` retires it",
+            question.id, question.id
+        );
     }
     Ok(())
 }
@@ -1207,6 +1232,24 @@ fn cmd_down() -> Result<()> {
     }
     for (id, reason) in &retired.failed {
         println!("  \x1b[33m⚠\x1b[0m could not archive {id}: {reason}");
+    }
+    // `down` archives every asker and nothing retires their questions, so a
+    // question outlives the herd that asked it — measured on v0.18.0: `drover
+    // inbox` still listed it the moment after `State preserved` was printed.
+    // `doctor.rs:check_stranded_question` is SILENT here by design (it
+    // suppresses once no non-supervisor agent is active, or it would warn after
+    // every ordinary stop), which is precisely what makes this the surface that
+    // has to speak. The wording points at `up`, not at `--close`: the questions
+    // are preserved like everything else and become answerable again on rejoin.
+    //
+    // Degrades to silence rather than `?` — the herd is already stopped, and a
+    // projection error must not turn a successful stop into a failed verb.
+    let open_questions = store.open_questions().unwrap_or_default();
+    if !open_questions.is_empty() {
+        println!(
+            "  \x1b[33m⚠\x1b[0m {} unanswered question(s) remain — `drover inbox` (they survive `drover up`)",
+            open_questions.len()
+        );
     }
     println!(
         "  \x1b[2mState preserved — `drover up` resumes the mission; `drover clean` wipes it.\x1b[0m"
