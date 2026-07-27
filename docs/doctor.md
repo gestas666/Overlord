@@ -99,8 +99,15 @@ line, not three.
 ### ⑥ `WARN` — every unanswered question still has an agent waiting for it
 
 An unanswered `drover ask` whose asker is **not active**, or whose asker rejoined
-*after* asking — the exact complement of the predicate the supervisor's four
-sweeps use to decide an agent is legitimately waiting (`agent_is_awaiting_answer`).
+*after* asking.
+
+It re-expresses, **per question**, the incarnation clause of the predicate the
+supervisor's four sweeps use to decide an agent is legitimately waiting
+(`agent_is_awaiting_answer`) — it is neither a call to that predicate nor its
+complement, and the difference is real: the predicate answers about an *agent*,
+so an agent holding one fresh question and one leftover is legitimately awaiting
+an answer while the leftover is still stranded. The two must move together;
+narrowing one and not the other is how the exemption and the report drift apart.
 
 Both states are how a herd stops in silence. An archived asker's question used to
 exempt its expired lease from reclaim forever, so the task stayed `claimed` by an
@@ -113,11 +120,23 @@ check is what stops the leftovers being invisible.
 
 | state | why | remedy |
 |---|---|---|
-| asker not active | `reply` refuses to stamp an answer nothing can receive | `drover reply <id> --close "<reason>"` retires it |
+| asker not active | `reply` refuses to stamp an answer nothing can receive | `drover join <asker>` (or `drover up`) brings the id back and the answer is delivered and threaded; `drover reply <id> --close "<reason>"` retires it instead, delivering nothing |
 | asker rejoined after asking | the id is back, and an answer to it **is** delivered and threaded | answer it normally |
 
 Telling the operator to `--close` the second one would destroy live, answerable
 work, so the two never share an exit string.
+
+**Rejoin is named first on the top row for the same reason.** The question is
+not dead — re-registering the id makes it answerable again — and `--close` is
+the destructive exit. This check, `drover inbox` and the `drover reply` failure
+message all print the one shape (`herd.rs:departed_asker_exits`), because all
+three used to offer `--close` alone and an operator following the only advice on
+offer destroyed recoverable work.
+
+The rejoined-asker line states the fact, not the clock: the ordinary way into
+that state is a restart, where both stamps land in the same second and
+`asked 12:00:03, rejoined 12:00:03` reads as nonsense printed over a real
+violation.
 
 **Silent when no non-supervisor agent is active.** An unscoped check would emit
 one `WARN` per outstanding question after every `drover down`. On a stopped herd
@@ -127,7 +146,7 @@ this check reports by staying quiet; `drover inbox` is the surface for what
 The scope names the supervisor explicitly rather than asking "are any agents
 active", because `retire_herd` skips the supervisor by design —
 `insert_question` requires it registered — so on the `down` path the supervisor
-row survives and the naive question could not fire *there*. That is a statement
+row survives and the naive predicate could not fire *there*. That is a statement
 about `down`, not an absolute: `drover leave drover` archives the supervisor
 like any other id, so an entirely empty active roster with an open question is
 reachable. The check behaves identically in that state; only the reason changes.

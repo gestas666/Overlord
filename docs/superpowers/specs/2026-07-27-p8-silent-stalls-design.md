@@ -146,8 +146,21 @@ never told they were asked, which is the exact defeat of P4d that §2.7 already 
 9. **§3.7's new WARN would fire on every stopped herd** — `down` archives everyone *except the
    supervisor* (`retire_herd` skips `SUPERVISOR_ID`, by design and by test), and nothing retires a
    question. So the scoping predicate is **"no non-supervisor agent is active"** — a naive "no
-   agents active" test can never fire, because `insert_question` refuses unless the supervisor is
-   registered. The check also covers the §0.3 state (a question predating its asker's current
+   agents active" test could not fire **on the `down` path**, because `retire_herd` leaves the
+   supervisor row active.
+
+   > **⚠ AMENDED in-repo after the whole-branch review.** This item originally read *"a naive 'no
+   > agents active' test can **never** fire, because `insert_question` refuses unless the
+   > supervisor is registered"*. **The absolute is false and so was its reason.**
+   > `insert_question` requires the supervisor active *at the moment the question is asked* and
+   > says nothing about later; and `drover leave drover` archives the supervisor like any other id
+   > (`main.rs:cmd_leave` → `Store::retire_agent`, which has no supervisor guard). An entirely
+   > empty `list_agents(false)` with an open question outstanding is therefore **reachable**. The
+   > shipped predicate is silent in that state too, so the *behaviour* the item asks for is
+   > unchanged — what narrows is the justification: the naive test is dead on the ordinary path,
+   > not everywhere, and a spec that says "never" invites the next writer to rely on it.
+
+   The check also covers the §0.3 state (a question predating its asker's current
    registration), since that is the other half of "a question nobody is waiting on" — but it must
    emit a **different remedy** for it: that question is still answerable *and deliverable* to the
    rejoined agent, so telling the operator to `--close` it would destroy live work.
@@ -474,6 +487,17 @@ BACK-F14's intent is preserved exactly: we still never claim a delivery that can
 changes is that a question whose asker is gone stops being immortal. Without this, §3.1 leaves
 the strand fixed but the inbox permanently dirty, with no verb that can clean it.
 
+> **⚠ AMENDED in-repo after the whole-branch review — "immortal" overstated it, and the overstatement
+> shipped.** A departed asker's question is undeliverable, not dead: **re-registering the id makes
+> it answerable again**. Measured on both routes back — `ask` → `leave` → `join` → `reply` delivers
+> and threads, and `ask` → `down` → `join` → `reply` lands with the asker's `receive` showing it
+> under `↳ in reply to #N`. Written as though `--close` were the only exit, this bullet produced three
+> surfaces — `cmd_inbox`, the `reply` failure message and the new `doctor` check — that offered the
+> **destructive** exit alone, so an operator following the only advice on offer threw away
+> recoverable work. All three now print one shape, rejoin first (`herd.rs:departed_asker_exits`).
+> `--close` remains what this section adds, and it is still the only way to retire a question
+> nothing will ever answer.
+
 ### 3.7 `doctor --herd`: one new WARN, and one rationale that becomes true again
 
 > **⚠ AMENDED — §0.1, §0.4.9–10.** The new WARN covers *both* halves of "a question nobody is
@@ -505,8 +529,28 @@ is added, and saying so plainly is part of the deliverable.
   that obligation, it does not enforce it structurally.
 - **§3.1 narrows an exemption; it does not bound it in time.** A *live* agent that asks and is
   never answered is still exempt from all four sweeps, forever, by design — that is P4d's
-  intended behavior and P7 does not change it. The operator's visibility into it is `drover
-  inbox` and the new WARN, not a timeout.
+  intended behavior and P8 does not change it. The operator's visibility into it is `drover
+  inbox` — the P4d surfaces, unchanged — not a timeout and **not** the new WARN.
+
+  > **⚠ AMENDED in-repo after the whole-branch review (§0's method: a dead premise dies in the
+  > repo, not only in a transcript).** This bullet originally said the visibility was *"`drover
+  > inbox` **and the new WARN**"*. **The new WARN is silent for exactly this state, deliberately
+  > and by test** (`doctor.rs:stranded_question_is_silent_while_a_live_asker_waits`): a live agent
+  > waiting on a question it asked during its current registration is the doctrine-blessed use of
+  > `drover ask`, and a check that fires on it is noise — the same P5 rule §3.7 is built on. What
+  > shows this state is therefore only what already showed it before P8: `drover inbox` (and
+  > `--json`), the Deck's QuestionsTray and the VOX hail when it landed — every one of them a
+  > listing, none of them an escalation. Nothing ages it, nothing re-raises it.
+  >
+  > What P8 *did* add here is not visibility but an **exit**: `drover reply <id> --close
+  > "<reason>"` (§3.6) resolves the question, and because this asker is alive it is woken with a
+  > `KIND_SYSTEM` notice saying no answer is coming — so the operator's position on a never-answered
+  > live asker is no longer read-only. The limit this bullet exists to state survives intact: the
+  > operator still has to look.
+  >
+  > (The first sentence's *"P7 does not change it"* now reads **P8** — it is a claim about THIS
+  > slice's behaviour. "P7" elsewhere in §1–§6 is this spec's working name for the slice, and §0's
+  > opening records why.)
 - **A crashed-but-not-archived asker stays exempt.** Its DB row is still `active`, so §3.1 does
   not reach it. It remains answerable (`reply` works while active), so the operator has a way out
   — but nothing pushes them toward it. Bounding the exemption for a non-heartbeating agent is

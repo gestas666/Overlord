@@ -97,9 +97,17 @@ exempt* **fails against a correct implementation**, ~86% of the time.
 **`drover down` leaves the supervisor ACTIVE.** `herd.rs:retire_herd` skips `SUPERVISOR_ID` by
 design, pinned by `herd.rs:retire_herd_leaves_the_supervisor…`. Live-verified: after `down`,
 `drover agents` still lists `drover ● active`. Any "is the herd stopped?" predicate must therefore
-mean **no non-supervisor agent is active**. (And `insert_question` refuses unless the supervisor is
-registered, so "a question exists but no agent is active" is unreachable — a naive predicate can
-never fire.)
+mean **no non-supervisor agent is active** — on the `down` path a naive `list_agents(false)`
+emptiness test could not fire at all, because the supervisor row survives it.
+
+> **⚠ CORRECTED after the whole-branch review.** This block originally added: *"And
+> `insert_question` refuses unless the supervisor is registered, so 'a question exists but no agent
+> is active' is unreachable — a naive predicate can **never** fire."* **Falsifiable, and false.**
+> `insert_question` requires the supervisor active *when the question is asked*, not afterwards,
+> and `drover leave drover` archives the supervisor like any other id (`main.rs:cmd_leave` →
+> `Store::retire_agent`, no supervisor guard). So an empty active roster holding an open question
+> is reachable. It changes no code — the shipped `!= SUPERVISOR_ID` scope is silent there too —
+> but "never" would have licensed the next writer to drop the scope.
 
 **Do not touch these — they are shipped or deliberate**
 - `Store::retire_agent` (archive + reclaim in one tx) and `main.rs:cmd_leave`'s reclaim — spec
@@ -464,19 +472,34 @@ point; it sits below `cmd_doctor`'s workspace early-return, so it cannot run in 
 path — verify rather than assume).
 
 It reports **a question nobody is waiting on**: unanswered, and either its asker is not active or it
-predates the asker's current registration — exactly the complement of Task 1's predicate, which is
-what keeps the check and the exemption from drifting apart.
+predates the asker's current registration — a second, per-question expression of Task 1's predicate,
+which is what keeps the check and the exemption from drifting apart. (**Corrected after the
+whole-branch review:** this said *"exactly the complement of Task 1's predicate"*, and the shipped
+doc comment inherited the phrase word for word before the fold dropped it. It is not a complement:
+`agent_is_awaiting_answer` answers about an AGENT, so an agent holding one fresh question and one
+leftover is awaiting an answer *and* holding a stranded one at the same time.)
 
 **Two states, two remedies. Never one exit string.**
-- asker **not active** → unanswerable: `drover reply <id> --close` retires it.
+- asker **not active** → not answerable *right now*: rejoining the id (`drover join <asker>`, or
+  `drover up`) makes it answerable and deliverable again, and `drover reply <id> --close` retires it
+  instead, delivering nothing. **Rejoin is named first** — `--close` is the destructive exit, and
+  this bullet originally named it alone. All three shipped surfaces followed (`cmd_inbox`, the
+  `reply` failure message, this check), so the only advice on offer told operators to throw away
+  recoverable work.
 - asker **active but the question predates its current registration** → fully answerable **and
   deliverable** (measured live: `ask` → `down` → `join` → `reply` delivers, and the asker's
   `receive` shows it threaded under `↳ in reply to #N`). Telling the operator to `--close` this one
   would destroy a live, deliverable question. Say "answer it — the answer WILL be delivered".
 
 **⚠ Suppression predicate: no NON-SUPERVISOR agent is active.** `retire_herd` skips the supervisor
-by design, so `list_agents(false)` is **never** empty when a question exists — a naive "no agents
-active" test can never fire, and the doc comment saying it does would ship as a lie. Suppress when
+by design, so on the `down` path `list_agents(false)` is **not** empty when a question exists — a
+naive "no agents active" test cannot fire *there*, so writing that test and calling it the
+suppression would ship a check that is loud on every `down`. (**Corrected after the
+original wording said `list_agents(false)` is *never* empty and the naive test can *never* fire.
+`drover leave drover` archives the supervisor like any other id — `main.rs:cmd_leave` →
+`Store::retire_agent`, no supervisor guard — so an empty roster with an open question is
+reachable. The shipped scope is silent there too, so this changes no code; it stops the absolute
+being inherited.) Suppress when
 `store.list_agents(false)?.iter().all(|a| a.id == herd::SUPERVISOR_ID)`, because `down` archives
 everyone else and nothing retires a question, so an unscoped check fires on the most ordinary
 operator action — and `doctor.rs:brief_drift`'s own doc comment names that failure: *"noise is how a
