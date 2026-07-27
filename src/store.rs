@@ -79,6 +79,26 @@ pub struct QuestionRecord {
     pub asker_active: bool,
 }
 
+/// What [`Store::close_orphaned_question`] actually did — every branch of it
+/// decided under the one write lock.
+///
+/// A `bool` return could only say *"I won the CAS"*, so the caller had to
+/// re-derive the rest from a read of its own; `main.rs:cmd_reply` did exactly
+/// that and could therefore print *"<asker> was told"* about a close the store
+/// had decided to deliver nothing for (the asker left between the two reads), or
+/// stay silent about one it had. Returning the outcome makes the receipt and the
+/// write the same fact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseOutcome {
+    /// Another writer stamped `answered_at` first — answered or closed. Nothing
+    /// at all was written by this call.
+    AlreadyResolved,
+    /// The question is retired. `asker_woken` is whether the asker was still
+    /// `active` under that write lock and so holds the threaded notice; an
+    /// archived asker is deliberately delivered NOTHING (BACK-F14).
+    Closed { asker_woken: bool },
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct TaskRecord {
     pub id: String,
@@ -986,10 +1006,11 @@ impl Store {
     /// with `drover reply --close`, and P8 rejected auto-close as a safety
     /// property (`main.rs:cmd_reply`). What the callers actually do with it:
     /// `main.rs:reply_failure_context` decides whether to OFFER `--close` in a
-    /// failure message, `main.rs:cmd_reply`'s `--close` arm words the line it
-    /// prints, and [`Store::close_orphaned_question`] decides whether to wake
-    /// the asker. Only the last is a write, and it reads this inside its own
-    /// transaction.
+    /// failure message, and [`Store::close_orphaned_question`] decides whether to
+    /// wake the asker. Only the last is a write, and it reads this inside its own
+    /// transaction — which is why it also RETURNS the decision
+    /// ([`CloseOutcome`]) rather than leaving `cmd_reply` to take a second,
+    /// unsynchronised read to word its receipt.
     pub fn agent_is_active(&self, id: &str) -> Result<bool> {
         Ok(self.agent_status(id)?.as_deref() == Some("active"))
     }
@@ -1485,7 +1506,18 @@ impl Store {
     /// [`Store::insert_message`], not [`Store::send_message`]: the latter's
     /// `require_active_agent` would `?` out of the open [`ImmediateTx`], and
     /// `ImmediateTx::drop` would roll the close back.
-    pub fn close_orphaned_question(&self, question: &MessageRecord, reason: &str) -> Result<bool> {
+    ///
+    /// Returns what it DID, not merely whether it won the CAS, because the one
+    /// fact stdout wants — was the asker woken? — is decided here under the write
+    /// lock and nowhere else. `main.rs:cmd_reply` used to re-read liveness before
+    /// the call and print from that, so an asker that left in between was
+    /// announced as told, and one that joined in between was not: a receipt for a
+    /// message the store had just decided differently about.
+    pub fn close_orphaned_question(
+        &self,
+        question: &MessageRecord,
+        reason: &str,
+    ) -> Result<CloseOutcome> {
         let tx = ImmediateTx::begin(&self.conn)?;
         let stamped = tx.execute(
             "UPDATE messages SET answered_at = ?1 WHERE id = ?2 AND answered_at IS NULL",
@@ -1493,13 +1525,14 @@ impl Store {
         )?;
         if stamped == 0 {
             // Dropping the guard rolls back; nothing was written.
-            return Ok(false);
+            return Ok(CloseOutcome::AlreadyResolved);
         }
         // Read inside the transaction, like `answer_question`'s asker guard: the
         // decision to wake must be made under the same write lock that stamped
         // the question, or an asker that left in between gets a message it can
         // never read — and one that JOINED in between gets none at all.
-        if self.agent_is_active(&question.from_agent)? {
+        let asker_woken = self.agent_is_active(&question.from_agent)?;
+        if asker_woken {
             self.insert_message(
                 crate::herd::SUPERVISOR_ID,
                 &question.from_agent,
@@ -1521,7 +1554,7 @@ impl Store {
             Some(reason),
         )?;
         tx.commit()?;
-        Ok(true)
+        Ok(CloseOutcome::Closed { asker_woken })
     }
 
     /// Atomically read and mark messages as read (peek + mark in one write
@@ -6197,9 +6230,14 @@ mod store_p8_close_tests {
         s.unregister_agent("w1").unwrap();
         let question = s.get_message(id).unwrap().unwrap();
 
-        assert!(s
-            .close_orphaned_question(&question, "w1 left; decided without it")
-            .unwrap());
+        // The outcome is the receipt `main.rs:cmd_reply` prints from: an archived
+        // asker is woken by NOBODY, and the store is the only thing that knows it
+        // (the call decides liveness under its own write lock).
+        assert_eq!(
+            s.close_orphaned_question(&question, "w1 left; decided without it")
+                .unwrap(),
+            CloseOutcome::Closed { asker_woken: false }
+        );
 
         assert!(
             s.get_message(id).unwrap().unwrap().answered_at.is_some(),
@@ -6241,9 +6279,13 @@ mod store_p8_close_tests {
         s.unregister_agent("w1").unwrap();
         let question = s.get_message(id).unwrap().unwrap();
 
-        assert!(s.close_orphaned_question(&question, "first").unwrap());
-        assert!(
-            !s.close_orphaned_question(&question, "second").unwrap(),
+        assert_eq!(
+            s.close_orphaned_question(&question, "first").unwrap(),
+            CloseOutcome::Closed { asker_woken: false }
+        );
+        assert_eq!(
+            s.close_orphaned_question(&question, "second").unwrap(),
+            CloseOutcome::AlreadyResolved,
             "the second close lost the CAS"
         );
 
@@ -6271,9 +6313,13 @@ mod store_p8_close_tests {
             .unwrap();
         let question = s.get_message(id).unwrap().unwrap();
 
-        assert!(s
-            .close_orphaned_question(&question, "stale question, moved on")
-            .unwrap());
+        assert_eq!(
+            s.close_orphaned_question(&question, "stale question, moved on")
+                .unwrap(),
+            CloseOutcome::Closed { asker_woken: true },
+            "the store REPORTS the wake it performed — `cmd_reply` prints from this, \
+             not from a read of its own"
+        );
 
         let notices = threaded(&s, "w1", id);
         assert_eq!(notices.len(), 1, "exactly one notice: {notices:?}");

@@ -267,20 +267,26 @@ fn check_dep_cycles(store: &Store) -> Result<HerdCheck> {
 
 /// (6) WARN — every unanswered question still has an agent waiting for it.
 ///
-/// The exact complement of `store.rs:Store::agent_is_awaiting_answer`, asked
-/// per QUESTION instead of per agent: a question is stranded when its asker is
-/// not `active`, or when it was asked before that asker's current
-/// registration. P8 stopped the four supervision sweeps from *trusting* those
-/// two states; this is what stops them being SILENT. Both were live-reproduced
-/// on v0.18.0 with `doctor --herd` printing `OK:` over the top of a herd that
-/// had permanently stopped.
+/// A question is stranded in either of the two ways no live process can be
+/// waiting on it: its asker is not `active`, or it was asked before that asker's
+/// current registration. P8 stopped the four supervision sweeps from *trusting*
+/// those two states; this is what stops them being SILENT. Both were
+/// live-reproduced on v0.18.0 with `doctor --herd` printing `OK:` over the top of
+/// a herd that had permanently stopped.
+///
+/// It re-expresses the incarnation clause of
+/// `store.rs:Store::agent_is_awaiting_answer` per QUESTION — it is neither a call
+/// to that predicate nor its complement, and the ⚠ below says where the two
+/// legitimately disagree.
 ///
 /// **Two states, two remedies, and never one exit string.**
 ///
 /// * Asker not `active` — [`Store::answer_question`] refuses it inside its own
 ///   transaction (BACK-F14: never stamp an answer that cannot be delivered), so
-///   the only way out is `drover reply <id> --close`, which retires the
-///   question and delivers nothing.
+///   the ways out are `herd.rs:departed_asker_exits`: rejoin the id and answer
+///   it, or `drover reply <id> --close`, which retires the question and delivers
+///   nothing. Rejoin is named FIRST because `--close` is the destructive one and
+///   this check used to offer it alone.
 /// * Asker active, question older than its `joined_at` — the process that asked
 ///   is gone, but the id is BACK, and an answer is delivered and threaded to it
 ///   normally (measured: `ask` → `down` → `join` → `reply` lands, and the
@@ -334,20 +340,23 @@ fn check_stranded_question(store: &Store) -> Result<HerdCheck> {
             match joined_at {
                 // Somebody is genuinely waiting: P4d's intended state, not a defect.
                 Some(joined) if question.asker_active && question.created_at >= joined => {}
-                Some(joined) if question.asker_active => violations.push(format!(
-                    "question #{} from {} predates that agent's current registration \
-                     (asked {}, rejoined {}) — the process that asked it is gone, but {} is back, \
-                     so answer it: the answer WILL be delivered",
-                    question.id,
-                    question.from_agent,
-                    fmt_rfc3339(question.created_at),
-                    fmt_rfc3339(joined),
-                    question.from_agent
+                // No timestamps. The most ordinary way into this state is a
+                // restart (`down` → `up`, `Herder::respawn`), where both stamps
+                // land in the same second and `asked 12:00:03, rejoined 12:00:03`
+                // reads as nonsense over a real violation. The FACT is what the
+                // operator acts on, and it is not a time.
+                Some(_) if question.asker_active => violations.push(format!(
+                    "question #{} from {} predates that agent's current registration — the \
+                     process that asked it is gone, but {} is back, so answer it: the answer \
+                     WILL be delivered",
+                    question.id, question.from_agent, question.from_agent
                 )),
                 _ => violations.push(format!(
                     "question #{} from {} is unanswered and its asker is not active — no answer \
-                     can be delivered; `drover reply {} --close \"<reason>\"` retires it",
-                    question.id, question.from_agent, question.id
+                     can be delivered while it is away. {}",
+                    question.id,
+                    question.from_agent,
+                    crate::herd::departed_asker_exits(&question.from_agent, question.id)
                 )),
             }
         }
@@ -1093,6 +1102,19 @@ mod doctor_tests {
             "an unanswerable question's remedy is the one verb that can retire it: {}",
             c.violations[0]
         );
+        // And the NON-destructive exit is named first. `--close` throws the
+        // question away; rejoining makes it answerable again, so a diagnostic that
+        // offers only `--close` advises destroying recoverable work — and this is
+        // the surface built to be trusted.
+        let join_at = c.violations[0]
+            .find("drover join w1")
+            .unwrap_or_else(|| panic!("names the rejoin exit: {}", c.violations[0]));
+        let close_at = c.violations[0].find("--close").unwrap();
+        assert!(
+            join_at < close_at,
+            "rejoin comes before the destructive exit: {}",
+            c.violations[0]
+        );
     }
 
     /// (6) WARN, second half — STALL B′. `down` → `up` re-registers the SAME id
@@ -1127,6 +1149,14 @@ mod doctor_tests {
         assert!(
             c.violations[0].contains("answer"),
             "names the answer remedy: {}",
+            c.violations[0]
+        );
+        // No timestamps. `down` → `up` lands both stamps in the same second on the
+        // most ordinary route into this state, and `asked 12:00:03, rejoined
+        // 12:00:03` reads as nonsense printed over a real violation.
+        assert!(
+            !c.violations[0].contains("rejoined"),
+            "the FACT, not two identical clock readings (`asked <t>, rejoined <t>`): {}",
             c.violations[0]
         );
     }

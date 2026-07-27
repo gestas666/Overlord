@@ -1113,9 +1113,10 @@ fn cmd_respawn(agent: Option<String>, class: Option<String>) -> Result<()> {
 /// non-supervisor row the check goes deliberately silent — unscoped it would
 /// WARN after every ordinary stop, and noise is how a WARN tier gets ignored.
 /// `drover inbox` still names it there (`cmd_inbox` marks every `!asker_active`
-/// row with the same `--close` remedy), so what is unique to `cmd_leave` is not
-/// the fact but the PROMPTING: it is the only surface that says so without
-/// being asked, at the moment the strand is created. Printing on every
+/// row with the same pair of exits, `herd.rs:departed_asker_exits`), so what is
+/// unique to `cmd_leave` is not the fact but the PROMPTING: it is the only
+/// surface that says so without being asked, at the moment the strand is
+/// created. Printing on every
 /// departure costs one line and spares the operator working out which case they
 /// are in — or knowing to go looking.
 fn cmd_leave(id: &str) -> Result<()> {
@@ -3173,9 +3174,14 @@ fn cmd_inbox(json: bool) -> Result<()> {
                 println!("    recommended: {def}");
             }
             if !question.asker_active {
+                // Both exits, rejoin first, in the ONE shape all three departed-asker
+                // surfaces share (`herd.rs:departed_asker_exits`). This line used to
+                // read "Retire it: … --close", which is the destructive exit offered
+                // as the only one.
                 println!(
-                    "    → no answer can be delivered. Retire it: drover reply {} --close \"<reason>\"",
-                    question.id
+                    "    → no answer can be delivered while {} is away. {}",
+                    question.from_agent,
+                    drover::herd::departed_asker_exits(&question.from_agent, question.id)
                 );
             }
         }
@@ -3248,29 +3254,30 @@ fn cmd_reply(message_id: i64, text: &str, close: bool) -> Result<()> {
     }
     drover::herd::ensure_supervisor_registered(&store)?;
     if close {
-        // Read for the WORDING only. The store makes its own liveness decision
-        // under the write lock, inside the same transaction as the stamp; this
-        // read can only be stale, and the worst it can do is describe the close
-        // slightly wrong. No WRITE branches on it — the one branch below picks
-        // a line of stdout, nothing more.
-        let asker_was_live = store.agent_is_active(&question.from_agent).unwrap_or(false);
-        let closed = store
+        // The receipt is printed from what the STORE did, never from a read of
+        // our own. `close_orphaned_question` decides liveness inside the same
+        // transaction as the stamp, so a pre-call `agent_is_active` here could
+        // only be stale — and it printed "<asker> was told" for an asker that had
+        // left in between, or stayed silent about one that had joined. A receipt
+        // that describes a delivery the store did not make is this slice's own
+        // defect class.
+        let outcome = store
             .close_orphaned_question(&question, text)
             .with_context(|| {
                 format!("could not close question #{message_id} (it is still open)")
             })?;
-        if !closed {
+        let drover::store::CloseOutcome::Closed { asker_woken } = outcome else {
             bail!(
                 "question #{message_id} was answered or closed by somebody else just now. \
                  Open questions: `drover inbox`."
             );
-        }
+        };
         println!(
             "Closed question #{message_id} — NO answer was delivered to {}.",
             question.from_agent
         );
         println!("  Reason recorded: {text}");
-        if asker_was_live {
+        if asker_woken {
             println!(
                 "  {} was told the question was closed without an answer.",
                 question.from_agent
@@ -3316,6 +3323,9 @@ fn cmd_reply(message_id: i64, text: &str, close: bool) -> Result<()> {
 /// their agent is still waiting on. `agent_is_active` degrades to *"assume still
 /// there"*, because that is the failure whose cost is a missing hint rather than
 /// a destroyed question.
+///
+/// Both exits, rejoin first (`herd.rs:departed_asker_exits`): this message used
+/// to name `--close` alone, which is the exit that throws the question away.
 fn reply_failure_context(store: &Store, question: &MessageRecord) -> String {
     let base = format!(
         "could not answer question #{} (it is still open)",
@@ -3325,10 +3335,9 @@ fn reply_failure_context(store: &Store, question: &MessageRecord) -> String {
         return base;
     }
     format!(
-        "{base}\n\n{} has left the herd, so no answer can reach it. \
-         `drover reply {} --close \"<reason>\"` retires the question \
-         (it delivers nothing).",
-        question.from_agent, question.id
+        "{base}\n\n{} has left the herd, so no answer can reach it right now. {}.",
+        question.from_agent,
+        drover::herd::departed_asker_exits(&question.from_agent, question.id)
     )
 }
 

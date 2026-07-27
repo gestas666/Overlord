@@ -2884,6 +2884,25 @@ fn reply_refuses_a_departed_asker_and_names_close_which_retires_the_question() {
         .stderr(predicate::str::contains("no longer active"))
         .stderr(predicate::str::contains("--close"));
 
+    // Both surfaces name the NON-destructive exit first. `--close` throws the
+    // question away, and it is recoverable until then — offering it as THE exit
+    // (as all three departed-asker surfaces used to) tells the operator to
+    // destroy work they could have had back with `drover join`.
+    let rejoin_leads = |s: &str| {
+        let out = s.to_string();
+        match (out.find("drover join coder-1"), out.find("--close")) {
+            (Some(join_at), Some(close_at)) => join_at < close_at,
+            _ => false,
+        }
+    };
+    drover(tmp.path())
+        .args(["reply", "1", "behind a flag"])
+        .assert()
+        .failure()
+        .stderr(predicate::function(|s: &[u8]| {
+            rejoin_leads(&String::from_utf8_lossy(s))
+        }));
+
     // The inbox says so too: an unanswerable question used to be rendered
     // byte-for-byte like an answerable one, so the operator could only find out
     // by trying to answer it.
@@ -2893,7 +2912,10 @@ fn reply_refuses_a_departed_asker_and_names_close_which_retires_the_question() {
         .success()
         .stdout(predicate::str::contains("flag or block?"))
         .stdout(predicate::str::contains("no longer active"))
-        .stdout(predicate::str::contains("--close"));
+        .stdout(predicate::str::contains("--close"))
+        .stdout(predicate::function(|s: &[u8]| {
+            rejoin_leads(&String::from_utf8_lossy(s))
+        }));
 
     drover(tmp.path())
         .args(["reply", "1", "--close", "coder-1 left; decided without it"])

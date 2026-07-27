@@ -237,8 +237,10 @@ pub const BRIEF_ASK_LINE: &str = "BLOCKED on a decision only the human can make?
 /// receive its answer — the dangling question the rest of P8 has to clean up
 /// (spec §1.2, STALL B).
 ///
-/// Deliberately NOT in `verbs::doctrine_corpus`: that corpus is role prompts
-/// plus `setup::JOIN_BODY`, and CLI stdout is never scored. (That is NOT the
+/// Deliberately NOT in `verbs::doctrine_corpus`: that corpus is one role's
+/// prompt plus `setup::JOIN_BODY` — plus, for the ORCHESTRATOR only,
+/// `BRIEF_ASK_LINE`, `BRIEF_BACKLOG_LINE` and `BRIEF_DISPATCH_LINE` — and CLI
+/// stdout is never scored in any of them. (That is NOT the
 /// reason recorded on `BRIEF_NO_GOAL_LINE`, which is out of the corpus for a
 /// different one — it is CONDITIONAL, so it could never satisfy an
 /// unconditional obligation.) The two tests that stand in for
@@ -257,6 +259,29 @@ pub const ASK_WAIT_LINE: &str = "WAIT for the answer on `drover receive {agent} 
 /// silently drift apart, which is the exact failure this const exists to end.
 pub fn ask_wait_line(agent: &str) -> String {
     ASK_WAIT_LINE.replace("{agent}", agent)
+}
+
+/// The two ways out of a question whose asker is not `active`, in the order that
+/// cannot destroy work: **rejoin first, `--close` second.**
+///
+/// One shape, three callers — `main.rs:cmd_inbox`, `main.rs:reply_failure_context`
+/// and `doctor.rs:check_stranded_question` — because all three used to offer
+/// `drover reply --close` as THE exit, and it is the destructive one. The
+/// question is not dead: re-registering the id makes it answerable again
+/// (measured: `ask` → `leave` → `join` → `reply` delivers and threads, which is
+/// why `main.rs:cmd_leave` already says so), and `--close` retires it with
+/// nothing delivered. An operator following the only advice on offer therefore
+/// destroyed recoverable work — three surfaces saying it, one of them the
+/// diagnostic whose whole job is to be trusted.
+///
+/// `drover up` is named alongside `join` because it is how a whole herd comes
+/// back, and it re-registers the same ids.
+pub fn departed_asker_exits(asker: &str, question_id: i64) -> String {
+    format!(
+        "`drover join {asker}` (or `drover up`) brings it back and the answer is \
+         delivered and threaded; `drover reply {question_id} --close \"<reason>\"` \
+         retires the question instead, delivering nothing"
+    )
 }
 
 /// Standing brief line (BACK-F15 / D8a): an item added without `--as` is
