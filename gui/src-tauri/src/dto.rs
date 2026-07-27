@@ -1354,10 +1354,17 @@ mod tests {
         );
     }
 
+    /// The third lifecycle kind is NOT an arm here on purpose: `verb_of`'s `_`
+    /// delegates to `snapshot::event_label`, which owns it, and a second arm
+    /// would be the second map VOX-N03 forbids. This is the pin that the
+    /// delegation actually reaches it — if the two ever stop agreeing, the GUI
+    /// would render a closed question as the dim `PULSE` while the CLI names it.
     #[test]
     fn question_events_have_chronicle_verbs() {
         assert_eq!(verb_of("question_asked").0, "QUESTION");
         assert_eq!(verb_of("question_answered").0, "ANSWERED");
+        assert_eq!(verb_of("question_closed").0, "QUESTION CLOSED");
+        assert_ne!(verb_of("question_closed"), ("PULSE", "v-dim"));
     }
 
     #[test]

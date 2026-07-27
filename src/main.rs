@@ -1111,9 +1111,13 @@ fn cmd_respawn(agent: Option<String>, class: Option<String>) -> Result<()> {
 /// archives an asker with two other agents still up and the check fires. What
 /// it cannot name is the LAST departure: once this agent was the last
 /// non-supervisor row the check goes deliberately silent — unscoped it would
-/// WARN after every ordinary stop, and noise is how a WARN tier gets ignored —
-/// and there `cmd_leave` is the only surface left. Printing on every departure
-/// costs one line and spares the operator working out which case they are in.
+/// WARN after every ordinary stop, and noise is how a WARN tier gets ignored.
+/// `drover inbox` still names it there (`cmd_inbox` marks every `!asker_active`
+/// row with the same `--close` remedy), so what is unique to `cmd_leave` is not
+/// the fact but the PROMPTING: it is the only surface that says so without
+/// being asked, at the moment the strand is created. Printing on every
+/// departure costs one line and spares the operator working out which case they
+/// are in — or knowing to go looking.
 fn cmd_leave(id: &str) -> Result<()> {
     let workspace = drover::find_workspace()?;
     let store = drover::open_store(&workspace)?;
@@ -1244,10 +1248,13 @@ fn cmd_down() -> Result<()> {
     // `down` archives every asker and nothing retires their questions, so a
     // question outlives the herd that asked it — measured on v0.18.0: `drover
     // inbox` still listed it the moment after `State preserved` was printed.
-    // `doctor.rs:check_stranded_question` is SILENT here by design (it
-    // suppresses once no non-supervisor agent is active, or it would warn after
-    // every ordinary stop), which is precisely what makes this the surface that
-    // has to speak. The wording points at `up`, not at `--close`: the questions
+    // `doctor.rs:check_stranded_question` goes silent here only once the stop
+    // is COMPLETE: its suppression is keyed on "no non-supervisor agent is
+    // active" (unscoped it would warn after every ordinary stop). A PARTIAL
+    // stop — anything in `retired.failed` above, or an agent that rejoined —
+    // leaves a non-supervisor row active and the check still fires. This notice
+    // is unconditional either way, which is what makes it the surface that
+    // always speaks. The wording points at `up`, not at `--close`: the questions
     // are preserved like everything else and become answerable again on rejoin.
     //
     // Degrades to silence rather than `?` — the herd is already stopped, and a
@@ -2811,7 +2818,7 @@ fn cmd_ask(
     store.touch_agent(&asker)?;
     // send_message calls require_active_agent(to), so the supervisor has to
     // exist before anything can be addressed to it (the same guard
-    // send_prompt_directive uses, herd.rs:93).
+    // `herd.rs:send_prompt_directive` uses).
     drover::herd::ensure_supervisor_registered(&store)?;
     // The active backlog item, unless the caller named one. A CACHE read
     // (META_ACTIVE_ITEM), never the backlog lock — matches the tick's contract.
@@ -3184,15 +3191,25 @@ fn cmd_reply(message_id: i64, text: &str, close: bool) -> Result<()> {
     // `answered_at`, NOT `read_at`: `drover receive drover` marks the
     // supervisor's mail read like any other agent's, and a delivered question
     // is still an open one.
+    //
+    // Neutral about WHICH path stamped it, because two now can:
+    // `answer_question` and `close_orphaned_question` share the one
+    // `answered_at` latch, so "was already answered" would claim a delivery
+    // that a `--close` explicitly did not make — the exact false-guarantee
+    // class this slice exists to kill.
     if question.answered_at.is_some() {
-        bail!("question #{message_id} was already answered. Open questions: `drover inbox`.");
+        bail!(
+            "question #{message_id} is already resolved (answered or closed). \
+             Open questions: `drover inbox`."
+        );
     }
     drover::herd::ensure_supervisor_registered(&store)?;
     if close {
         // Read for the WORDING only. The store makes its own liveness decision
         // under the write lock, inside the same transaction as the stamp; this
         // read can only be stale, and the worst it can do is describe the close
-        // slightly wrong. Nothing branches on it.
+        // slightly wrong. No WRITE branches on it — the one branch below picks
+        // a line of stdout, nothing more.
         let asker_was_live = store.agent_is_active(&question.from_agent).unwrap_or(false);
         let closed = store
             .close_orphaned_question(&question, text)

@@ -238,8 +238,10 @@ pub const BRIEF_ASK_LINE: &str = "BLOCKED on a decision only the human can make?
 /// (spec §1.2, STALL B).
 ///
 /// Deliberately NOT in `verbs::doctrine_corpus`: that corpus is role prompts
-/// plus `setup::JOIN_BODY`, and CLI stdout is not scored — the same reason
-/// already recorded on `BRIEF_NO_GOAL_LINE`. The two tests that stand in for
+/// plus `setup::JOIN_BODY`, and CLI stdout is never scored. (That is NOT the
+/// reason recorded on `BRIEF_NO_GOAL_LINE`, which is out of the corpus for a
+/// different one — it is CONDITIONAL, so it could never satisfy an
+/// unconditional obligation.) The two tests that stand in for
 /// that scoring are `herd.rs:ask_wait_line_agrees_with_the_brief_it_used_to_contradict`
 /// (shape agreement with `BRIEF_ASK_LINE`) and, so the const cannot be
 /// orphaned, `tests/cli.rs:ask_tells_the_asker_to_wait_for_the_answer` against
@@ -3619,7 +3621,12 @@ line one\nline two"
         assert_eq!(p.status, "queued");
     }
 
-    /// P6: the FIFTH open-question exemption. P4d exempted a waiting agent from
+    /// P6: the FOURTH open-question exemption SITE — the fifth gated action,
+    /// because the `stale_agents` arm's one `continue` gates both the nudge and
+    /// the loop-break. (The count is the one `Herder::tick`'s expired-lease arm
+    /// records; this doc said "the FIFTH exemption" while the production comment
+    /// said the fourth SITE, and only one of them could be right.) P4d exempted
+    /// a waiting agent from
     /// the nudge, settle-prod and momentum sweeps but NOT from lease expiry —
     /// latent while only the orchestrator (which never claims) was taught
     /// `drover ask`. P6 teaches it to the four claiming roles, so a worker that

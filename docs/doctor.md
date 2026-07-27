@@ -119,12 +119,18 @@ check is what stops the leftovers being invisible.
 Telling the operator to `--close` the second one would destroy live, answerable
 work, so the two never share an exit string.
 
-**Silent when no non-supervisor agent is active.** `retire_herd` skips the
-supervisor by design — `insert_question` requires it registered — so a naive "no
-agents active" scope could never fire, while an unscoped check would emit one
-`WARN` per outstanding question after every `drover down`. On a stopped herd this
-check reports by staying quiet; `drover inbox` is the surface for what `down`
-left behind.
+**Silent when no non-supervisor agent is active.** An unscoped check would emit
+one `WARN` per outstanding question after every `drover down`. On a stopped herd
+this check reports by staying quiet; `drover inbox` is the surface for what
+`down` left behind.
+
+The scope names the supervisor explicitly rather than asking "are any agents
+active", because `retire_herd` skips the supervisor by design —
+`insert_question` requires it registered — so on the `down` path the supervisor
+row survives and the naive question could not fire *there*. That is a statement
+about `down`, not an absolute: `drover leave drover` archives the supervisor
+like any other id, so an entirely empty active roster with an open question is
+reachable. The check behaves identically in that state; only the reason changes.
 
 `WARN` for the usual reason: `Herder::respawn`'s archive-then-spawn window
 produces a briefly-archived asker on a herd that did everything right.

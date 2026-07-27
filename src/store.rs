@@ -976,13 +976,20 @@ impl Store {
     /// control-flow decision.
     ///
     /// [`Store::require_active_agent`] BAILS, so a caller that has to *branch*
-    /// on liveness (`main.rs:cmd_reply` choosing between an answer and a close,
-    /// [`Store::close_orphaned_question`] choosing whether to wake the asker)
-    /// would have to read `.is_err()` — which classifies a SQLITE_BUSY, a disk
-    /// error or any other write-layer failure as "the asker left", and would
-    /// silently retire a perfectly deliverable question. Here absence is
-    /// `Ok(false)` and only a genuine store failure is `Err`, so the caller can
-    /// degrade deliberately.
+    /// on liveness would have to read `.is_err()` — which classifies a
+    /// SQLITE_BUSY, a disk error or any other write-layer failure as "the asker
+    /// left", and would silently retire a perfectly deliverable question. Here
+    /// absence is `Ok(false)` and only a genuine store failure is `Err`, so the
+    /// caller can degrade deliberately.
+    ///
+    /// Nothing here CHOOSES between answering and closing — the operator does,
+    /// with `drover reply --close`, and P8 rejected auto-close as a safety
+    /// property (`main.rs:cmd_reply`). What the callers actually do with it:
+    /// `main.rs:reply_failure_context` decides whether to OFFER `--close` in a
+    /// failure message, `main.rs:cmd_reply`'s `--close` arm words the line it
+    /// prints, and [`Store::close_orphaned_question`] decides whether to wake
+    /// the asker. Only the last is a write, and it reads this inside its own
+    /// transaction.
     pub fn agent_is_active(&self, id: &str) -> Result<bool> {
         Ok(self.agent_status(id)?.as_deref() == Some("active"))
     }
@@ -1587,7 +1594,13 @@ impl Store {
     ///
     /// Returns `Result` so the tick sites keep their `.unwrap_or(false)`
     /// legacy-db degradation: a store too old to answer must exempt nobody.
-    /// Read on the read-write tick path only — no projection.
+    ///
+    /// Every CALLER is on `herd.rs`'s read-write tick path; no projection reads
+    /// it. `doctor.rs:check_stranded_question` reports the same two states on a
+    /// read-only path but does NOT call this — it re-expresses the `active` and
+    /// `created_at >= joined_at` clauses per QUESTION, because this fn answers
+    /// about an AGENT (see the ⚠ on that fn). The two must be narrowed together
+    /// or the exemption and the report drift apart.
     pub fn agent_is_awaiting_answer(&self, agent_id: &str) -> Result<bool> {
         let n: i64 = self.conn.query_row(
             "SELECT EXISTS(\
@@ -5863,10 +5876,16 @@ mod store_p8_awaiting_tests {
         assert!(!s.agent_is_awaiting_answer("w1").unwrap(), "answered");
     }
 
-    /// The incarnation clause must not strand a LIVE waiter: an agent that
-    /// rejoined carrying an unanswerable leftover and then asked a real
-    /// question of its own is genuinely blocked, and one fresh question is
-    /// enough. The stale row is backdated, or this test asserts nothing.
+    /// The incarnation clause must not strand a LIVE waiter: an agent holding
+    /// an unanswerable leftover AND a real question of its own is genuinely
+    /// blocked, and one fresh question is enough.
+    ///
+    /// The leftover state is FORCED, not sequenced — there is no
+    /// archive-and-rejoin here. `backdate_question` pushes the stale row behind
+    /// `w1`'s existing `joined_at`, which is the state a `down` → `up` cycle
+    /// leaves, built directly for the reason that helper's doc comment gives.
+    /// Without the backdate both rows sit ahead of `joined_at` and this test
+    /// asserts nothing.
     #[test]
     fn a_fresh_question_outranks_a_leftover_from_a_previous_registration() {
         let (s, path) = awaiting_env();

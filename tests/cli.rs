@@ -2467,12 +2467,14 @@ fn reply_threads_answers_and_refuses_everything_else() {
         .success()
         .stdout(predicate::str::contains("question_answered coder-1"));
 
-    // (c) already answered
+    // (c) already resolved. The refusal is neutral about WHICH path stamped
+    // `answered_at`, because `--close` stamps the same latch and never
+    // delivered an answer.
     drover(tmp.path())
         .args(["reply", "1", "again"])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("already answered"));
+        .stderr(predicate::str::contains("already resolved"));
 }
 
 /// The `require_active_agent(&asker)` guard in `cmd_ask` was exercised by
@@ -3053,9 +3055,18 @@ fn down_counts_the_questions_it_leaves_behind() {
 
 /// The other half of a notice: it has to be absent when there is nothing to
 /// notice. A `down` that warned about questions on every stop would be noise,
-/// and noise is how a warning gets ignored (`doctor.rs:brief_drift` records the
-/// same rule) — this is the assertion that keeps the line keyed on the store
-/// rather than printed unconditionally.
+/// and noise is how a warning gets ignored (the rule recorded on
+/// `doctor.rs:brief_drift_is_silent_on_missing_briefs_and_cosmetic_whitespace`)
+/// — this is the assertion that keeps the line keyed on the store rather than
+/// printed unconditionally.
+///
+/// ⚠ **A CONTROL, and it is not coverage.** It passes with the production
+/// change reverted — a `leave`/`down` that prints nothing about questions
+/// satisfies every assertion here, because there are no questions to print
+/// about. The bite lives in `leave_names_the_question_it_makes_unanswerable`
+/// and `down_counts_the_questions_it_leaves_behind`; this one only proves those
+/// two are keyed on the store. The plan forbids counting a control as coverage
+/// (§"Prove the test bites"), so do not read a green run here as protection.
 #[test]
 fn a_question_free_herd_is_stopped_without_a_question_notice() {
     let tmp = tempfile::tempdir().unwrap();

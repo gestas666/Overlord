@@ -287,15 +287,24 @@ fn check_dep_cycles(store: &Store) -> Result<HerdCheck> {
 ///   asker's `receive` shows it under `↳ in reply to #N`). Offering `--close`
 ///   here would destroy live, answerable work, so this arm says answer it.
 ///
-/// **Silent when no NON-SUPERVISOR agent is active.** `herd.rs:retire_herd`
-/// skips `SUPERVISOR_ID` by design — [`Store::insert_question`] requires it
-/// active — so `list_agents(false)` is *never* empty while a question exists,
-/// and a naive "no agents active" suppression could never fire. Unscoped, this
-/// check would emit one WARN per outstanding question after every `drover
-/// down`, the most ordinary operator action there is, and noise is how a WARN
-/// tier gets ignored ([`brief_drift`] records the same rule). The honest limit
-/// is therefore that a stopped herd is reported by silence: `drover inbox` is
-/// the surface for the questions `down` leaves behind.
+/// **Silent when no NON-SUPERVISOR agent is active.** Unscoped, this check
+/// would emit one WARN per outstanding question after every `drover down`, the
+/// most ordinary operator action there is, and noise is how a WARN tier gets
+/// ignored (`doctor.rs:brief_drift_is_silent_on_missing_briefs_and_cosmetic_whitespace`
+/// records the same rule). The honest limit is therefore that a stopped herd is
+/// reported by silence: `drover inbox` is the surface for the questions `down`
+/// leaves behind.
+///
+/// The scope is `!= SUPERVISOR_ID` and not merely "no agents active" because
+/// `herd.rs:retire_herd` skips `SUPERVISOR_ID` by design —
+/// [`Store::insert_question`] requires it active — so on the `down` path the
+/// supervisor row survives and a naive `list_agents(false).is_empty()` could
+/// not fire THERE. Not an absolute: `drover leave drover` archives the
+/// supervisor like any other id (`main.rs:cmd_leave` → [`Store::retire_agent`],
+/// which has no supervisor guard), so an empty `list_agents(false)` with an
+/// open question is reachable. Behaviour is unaffected — the shipped predicate
+/// is silent in that state too — but the naive one is dead only on the ordinary
+/// path, not everywhere.
 ///
 /// **WARN, not FAIL, and the P5 rule is why.** `herd.rs:Herder::respawn`
 /// archives with [`Store::unregister_agent`] and only then spawns the
@@ -1125,7 +1134,8 @@ mod doctor_tests {
     /// The ordinary healthy herd P4d built: an agent asked, is holding on
     /// `receive --wait`, and IS waiting for the answer. Reporting it would fire
     /// on the doctrine-blessed use of `drover ask` on every run, and noise is
-    /// how a WARN tier gets ignored (`brief_drift`'s own rule).
+    /// how a WARN tier gets ignored (the rule recorded on
+    /// `brief_drift_is_silent_on_missing_briefs_and_cosmetic_whitespace`).
     #[test]
     fn stranded_question_is_silent_while_a_live_asker_waits() {
         let (s, _path) = question_env();
@@ -1141,11 +1151,13 @@ mod doctor_tests {
     }
 
     /// The suppression that keeps the check honest, and the one a naive
-    /// predicate gets wrong. `herd.rs:retire_herd` skips `SUPERVISOR_ID` BY
-    /// DESIGN — `insert_question` needs it active — so `list_agents(false)` is
-    /// never empty while a question exists, and a "no agents active" test could
-    /// never fire. Every question is stranded on a stopped herd; saying so once
-    /// per `drover down` is noise, not news.
+    /// predicate gets wrong ON THIS PATH. `herd.rs:retire_herd` skips
+    /// `SUPERVISOR_ID` BY DESIGN — `insert_question` needs it active — so after
+    /// a `down` the supervisor row is still there and a "no agents active" test
+    /// would not fire. (It is not unfireable in general: `drover leave drover`
+    /// archives the supervisor too. Same outcome, different reason.) Every
+    /// question is stranded on a stopped herd; saying so once per `drover down`
+    /// is noise, not news.
     #[test]
     fn stranded_question_is_silent_on_a_stopped_herd() {
         let (s, _path) = question_env();
@@ -1160,7 +1172,7 @@ mod doctor_tests {
                 .map(|a| a.id.as_str())
                 .collect::<Vec<_>>(),
             vec![crate::herd::SUPERVISOR_ID],
-            "`down` leaves the supervisor active — that is what makes the naive predicate dead"
+            "`down` leaves the supervisor active — that is what would keep a naive predicate quiet here"
         );
         let checks = herd_checks(&s).unwrap();
         assert!(

@@ -102,10 +102,11 @@ const TEAM_EXTS: [&str; 2] = ["yaml", "yml"];
 /// one exists, else the built-in roster from [`default_team`].
 ///
 /// Both extensions are honoured (see [`TEAM_EXTS`]). `.yml` is not an exotic
-/// spelling here — every other hand-editable file drover owns is `.yml`
-/// (`drover.yml`, `backlog.yml`, `personas.yml`, `loadouts/*.yml`), so an
-/// operator writing their first team by hand lands on the extension this fn
-/// used to refuse, and the refusal listed the team they had just written.
+/// spelling here — every other YAML file drover owns is `.yml` (`drover.yml`,
+/// `backlog.yml`, `personas.yml`, `loadouts/*.yml`); the team file is the sole
+/// `.yaml`, because that is what [`save_team`] writes. So an operator writing
+/// their first team by hand lands on the extension this fn used to refuse, and
+/// the refusal listed the team they had just written.
 pub fn load_team(workspace: &Path, name: &str) -> Result<TeamConfig> {
     let teams_dir = workspace.join(".drover").join("teams");
     let custom_path = TEAM_EXTS
