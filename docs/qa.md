@@ -185,6 +185,12 @@ at least compiles and links; (c) stand up one real E2E — tauri-driver or Playw
 the vite build — that opens a seeded workspace and asserts the four views render; (d) decide
 whether `bundle.active` should be true for releases.
 
+**A manual E2E now exists and is executable today: [`qa-e2e-pong.md`](qa-e2e-pong.md)** — build
+Pong with a four-agent herd, driven entirely from the GUI. It is the only test in this repo
+that watches drover do its job rather than testing its parts, and it doubles as the live proving
+run that has never executed. It does not replace (c); it is what to run until (c) exists, and it
+is the source of the acceptance criteria (c) should automate.
+
 ### QA-12 · jsdom cannot see the CSS this GUI depends on · **HIGH** · M
 P4f's lesson (a `pointer-events: none` defect that destroyed the edit session passed two
 jsdom tests) has not been institutionalised: **24 `pointer-events` declarations, 38
