@@ -23,5 +23,17 @@
       "csp": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'"
     }
   },
-  "bundle": { "active": false }
+  "bundle": {
+    "active": true,
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "category": "DeveloperTool",
+    "shortDescription": "The arena — mission control for a drover herd",
+    "longDescription": "Compose a squad, DEPLOY it, and steer a live multi-agent herd from one console."
+  }
 }

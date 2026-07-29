@@ -229,9 +229,8 @@ img{display:block;max-width:100%}
 .stage{position:relative;overflow:hidden;background:var(--bg1)}
 .stage .plate{position:absolute;inset:-6% -6% -6% -6%;background-size:cover;background-position:52% 22%;
   filter:blur(26px) brightness(.4) saturate(1.1);
-  transform:translate3d(calc(var(--mx)*-8px),calc(var(--my)*-6px),0) scale(1.12)}
-.splash-wrap{position:absolute;inset:0;
-  transform:translate3d(calc(var(--mx)*-16px),calc(var(--my)*-11px),0)}
+  transform:scale(1.12)}
+.splash-wrap{position:absolute;inset:0}
 .splash{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:52% 20%;
   filter:saturate(1.08) contrast(1.05)
     drop-shadow(0 0 40px color-mix(in srgb,var(--accent) 30%,transparent));
@@ -409,12 +408,11 @@ img{display:block;max-width:100%}
 #armory{grid-template-columns:1fr 470px}
 .arm-splash{position:relative;overflow:hidden;background:var(--bg1)}
 .arm-splash .plate{position:absolute;inset:-6%;background-size:cover;background-position:52% 22%;
-  filter:blur(30px) brightness(.32) saturate(.9);transform:scale(1.14)
-    translate3d(calc(var(--mx)*-6px),calc(var(--my)*-4px),0)}
+  filter:blur(30px) brightness(.32) saturate(.9);transform:scale(1.14)}
 .arm-splash .fig{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:52% 18%;
   filter:saturate(.72) contrast(1.04) brightness(.94)
     drop-shadow(0 0 34px color-mix(in srgb,var(--accent) 26%,transparent));
-  transform:scale(1.04) translate3d(calc(var(--mx)*-10px),calc(var(--my)*-7px),0)}
+  transform:scale(1.04)}
 .arm-splash .fig.down{filter:grayscale(.85) brightness(.58) contrast(1.04)}
 .arm-splash .vig{position:absolute;inset:0;pointer-events:none;
   background:radial-gradient(120% 90% at 45% 32%,transparent 44%,rgba(3,6,12,.9) 100%),
@@ -629,7 +627,16 @@ img{display:block;max-width:100%}
 .bay:focus-within{outline:2px solid var(--nc);outline-offset:2px}
 .bay .ph{position:absolute;inset:0;display:grid;place-items:center;font-size:60px;color:color-mix(in srgb,var(--nc) 35%,transparent);
   background:radial-gradient(circle at 50% 35%,color-mix(in srgb,var(--nc) 14%,transparent),var(--bg1) 72%)}
-.bay .art{position:absolute;inset:0;width:100%;height:100%;background-size:cover;background-position:50% 28%;filter:saturate(1.05) contrast(1.03)}
+/* Vertical anchor is 12%, not the ported 28%, because the bay is a FIXED 210px
+   tall and its width is whatever the grid gives it — at 2 columns on a wide
+   display each card is ~6:1, and `cover` then scales the art to the card's
+   width and crops away most of its height. 28% put that surviving band on the
+   figure's chest and cut every head off, which is the one part of a persona
+   that identifies it. 12% keeps the head in frame at both extremes and for
+   both art shapes in the pack (the personas are ~1.74:1 scenes; drover's
+   portrait is 0.8:1). Anchoring is the fix rather than a taller card: the
+   210px height is what makes four bays legible without scrolling. */
+.bay .art{position:absolute;inset:0;width:100%;height:100%;background-size:cover;background-position:50% 12%;filter:saturate(1.05) contrast(1.03)}
 .bay .scrim{position:absolute;inset:0;background:linear-gradient(180deg,rgba(5,7,13,0) 26%,rgba(5,7,13,.72) 62%,rgba(5,7,13,.97) 100%)}
 .bay .rim{position:absolute;inset:0;border-radius:14px;pointer-events:none;
   box-shadow:inset 0 0 0 1.5px color-mix(in srgb,var(--nc) 60%,transparent),inset 0 -60px 58px -30px color-mix(in srgb,var(--nc) 42%,transparent)}
@@ -838,7 +845,12 @@ button.es:hover{color:var(--amber)}
 /* reduced motion — freeze drift/particles/pulse/sweeps/reveals */
 @media (prefers-reduced-motion:reduce){
   *{animation:none !important;transition:none !important}
-  .splash-wrap,.arm-splash .fig,.arm-splash .plate,.stage .plate{transform:none !important}
+  /* The `transform:none` that used to sit here existed to freeze the pointer
+     parallax on .splash-wrap / .arm-splash .fig / .arm-splash .plate /
+     .stage .plate. That parallax is gone for everyone (HeroStage.tsx), and the
+     only transforms those elements still carry are static `scale()`s that
+     compose the shot — nulling them now would flatten the artwork for
+     reduced-motion users instead of calming it. */
   .field::before{transition:none}
   .live .dot,.st-DEPLOYED .sd,.statepill.st-DEPLOYED .d{animation:none !important}
   .embers{display:none}

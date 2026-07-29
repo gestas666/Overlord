@@ -45,15 +45,15 @@ export default function HeroStage() {
       void lockring.offsetWidth;
       lockring.classList.add("go");
     }
-    const onMove = (e: PointerEvent) => {
-      const r = stage.getBoundingClientRect();
-      const mx = ((e.clientX - r.left) / r.width - 0.5) * 2;
-      const my = ((e.clientY - r.top) / r.height - 0.5) * 2;
-      stage.style.setProperty("--mx", mx.toFixed(3));
-      stage.style.setProperty("--my", my.toFixed(3));
-    };
-    stage.addEventListener("pointermove", onMove);
-    return () => stage.removeEventListener("pointermove", onMove);
+    // There WAS a pointer parallax here, feeding --mx/--my off pointermove.
+    // It is gone. Undamped, it moved the splash 1:1 with the cursor, and on a
+    // large display the stage is most of the window — so simply moving the
+    // mouse across the screen dragged the artwork with it, with no transition
+    // to soften it. Reported from actual use as "the image moves when the
+    // cursor goes over it", which is exactly what it did. The reveal sweep and
+    // the ken-burns drift stay: those are the stage's own motion, on the
+    // stage's own timing, and neither asks the operator to hold still to look
+    // at a picture. --mx/--my remain defined (theme.css :root) at 0.
   }, [selected]);
 
   if (!arena || !agent) return null;
