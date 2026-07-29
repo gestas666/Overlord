@@ -1,0 +1,119 @@
+// The supervisor is the arena's overseer, not a crew bay.
+//
+// ⚠ Why this file exists at all: when the split was written, the entire
+// 164-test suite stayed green — because NO fixture contains a `drover`-class
+// agent, so `splitOverseer` was a no-op everywhere and the change was invisible
+// to every existing test. A suite that cannot see the change cannot defend it.
+// These cases inject the supervisor deliberately.
+import { render, screen } from "@testing-library/react";
+import Deck from "../views/Deck";
+import { useGui } from "../store";
+import arenaFixture from "../fixtures/arena.json";
+import type { Arena, AgentCard } from "../types";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { splitOverseer, OVERSEER_CLASS } from "./Overseer";
+
+vi.mock("../api", () => ({
+  initListeners: vi.fn(async () => () => {}),
+  listRecents: vi.fn(async () => ({ recents: [], last_valid: null })),
+  openWorkspace: vi.fn(async () => {}),
+  pickFolder: vi.fn(async () => null),
+  personaImage: vi.fn(async () => null),
+  setSelectedHero: vi.fn(),
+  herdAction: vi.fn(async () => ({ ok: true, code: 0, stdout: "", stderr: "" })),
+  saveTeam: vi.fn(async () => "/ws/.drover/teams/squad.yaml"),
+  saveLoadout: vi.fn(async () => {}),
+  loadoutOptions: vi.fn(async () => ({
+    roles: ["orchestrator", "worker"], runtimes: ["claude"], models: ["opus"],
+    mcp: [], subagents: [], caps: { claude: { model: true, mcp: true, subagents: true } },
+  })),
+  listTeams: vi.fn(async () => ["dev"]),
+  announcerStatus: vi.fn(async () => ({ available: true, reason: null, muted: false })),
+  setAnnouncerMuted: vi.fn(async () => {}),
+}));
+
+const arena = arenaFixture as unknown as Arena;
+
+/** A supervisor row shaped exactly like `drover up` registers one: no runtime,
+ *  no task, class `drover`. */
+function supervisor(over: Partial<AgentCard> = {}): AgentCard {
+  return {
+    ...(arena.roster[0] as AgentCard),
+    id: "drover",
+    name: "drover",
+    class: OVERSEER_CLASS,
+    state: "DEPLOYED",
+    unread: 0,
+    ...over,
+  };
+}
+
+describe("splitOverseer", () => {
+  it("separates the supervisor from the crew the operator composed", () => {
+    const crewIn = arena.roster.slice(0, 3) as AgentCard[];
+    const { overseer, crew } = splitOverseer([supervisor(), ...crewIn]);
+
+    expect(overseer?.class).toBe(OVERSEER_CLASS);
+    expect(crew).toHaveLength(crewIn.length);
+    expect(crew.some((c) => c.class === OVERSEER_CLASS)).toBe(false);
+  });
+
+  it("is a no-op on a roster that has no supervisor", () => {
+    const crewIn = arena.roster.slice(0, 2) as AgentCard[];
+    const { overseer, crew } = splitOverseer(crewIn);
+    expect(overseer).toBeNull();
+    expect(crew).toEqual(crewIn);
+  });
+});
+
+describe("Deck COMMAND mode", () => {
+  beforeEach(() => {
+    useGui.setState({
+      workspace: "/ws",
+      arena: { ...arena, roster: [supervisor(), ...(arena.roster.slice(0, 2) as AgentCard[])] },
+      deckMode: "command",
+      personas: {},
+    } as never);
+  });
+
+  it("renders the supervisor as the overseer and keeps it out of the bay grid", () => {
+    render(<Deck />);
+
+    const overseer = screen.getByTestId("overseer");
+    expect(overseer).toBeTruthy();
+    // It reports what it actually does — watching the two crew units — rather
+    // than the bay card's "idle — awaiting task", which was true forever.
+    expect(overseer.textContent).toContain("OVERSEER");
+    expect(overseer.textContent).toContain("watching 2 units");
+
+    // The grid holds only the composed crew. BayCard renders `bay-<id>`
+    // (BayCard.tsx:26), so this is the assertion that actually bites: drop the
+    // `cards={crew}` prop and `bay-drover` reappears.
+    //
+    // ⚠ The first version of this check queried `.baycard *`, a class that does
+    // not exist — it matched nothing, passed, and SURVIVED the mutation. Every
+    // assertion here was run against a deliberately broken build before being
+    // trusted.
+    expect(screen.queryByTestId("bay-drover")).toBeNull();
+    // and the crew IS on the grid, so the check above is not passing merely
+    // because nothing rendered at all.
+    const crewBays = screen
+      .getByTestId("deck-command")
+      .querySelectorAll('[data-testid^="bay-"]');
+    expect(crewBays.length).toBe(2);
+  });
+
+  it("says so loudly when the supervisor itself is down", () => {
+    useGui.setState({
+      arena: {
+        ...arena,
+        roster: [supervisor({ state: "DOWN" }), ...(arena.roster.slice(0, 2) as AgentCard[])],
+      },
+    } as never);
+    render(<Deck />);
+
+    const overseer = screen.getByTestId("overseer");
+    expect(overseer.className).toContain("down");
+    expect(overseer.textContent).toContain("nothing is watching the herd");
+  });
+});

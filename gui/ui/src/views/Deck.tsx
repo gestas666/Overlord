@@ -4,11 +4,12 @@
 // live herd orders) / COMPOSE (build + DEPLOY a squad, Tasks 11/12). The default
 // mode is derived from herd liveness on open (DECK-F01), then user-toggled via
 // the sub-bar buttons or key "C" (handled in App). Ports gui/design/deck.html.
-import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { useGui } from "../store";
 import { herdAction, saveTeam, loadoutOptions, listTeams } from "../api";
 import { LONG, commandLabel, consequence, type ActionDef } from "../lib/actions";
 import SquadGrid from "../components/SquadGrid";
+import Overseer, { splitOverseer } from "../components/Overseer";
 import ComposeSlot from "../components/ComposeSlot";
 import ActionRail from "../components/ActionRail";
 import OrderLedger from "../components/OrderLedger";
@@ -103,6 +104,12 @@ export default function Deck() {
   // Text-taking herd orders (REDIRECT/PROMPT/PLAN/CREATE) open the inline entry.
   const onText = useCallback((action: ActionDef, def = "") => setText({ action, def }), []);
 
+  // The supervisor is present in every herd by default and is not something the
+  // operator composes, so it is lifted out of the bay grid and rendered as the
+  // arena's overseer. See Overseer.tsx for why it is not a crew member.
+  const roster = useGui((s) => s.arena?.roster ?? []);
+  const { overseer, crew } = useMemo(() => splitOverseer(roster), [roster]);
+
   return (
     <div className="deck-full-inner">
       <div className="sub">
@@ -126,7 +133,8 @@ export default function Deck() {
 
       {deckMode === "command" ? (
         <div className="deckbody" data-testid="deck-command">
-          <SquadGrid gridSize={gridSize} onGridSize={setGridSize}
+          {overseer && <Overseer card={overseer} watching={crew.length} />}
+          <SquadGrid cards={crew} gridSize={gridSize} onGridSize={setGridSize}
             control={<MissionControlBar onText={onText} onOrder={(a, args) => onOrder(a, args)} />}
             renderRail={(c) => (
               <ActionRail card={c}

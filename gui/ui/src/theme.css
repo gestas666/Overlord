@@ -1623,3 +1623,55 @@ button.es:hover{color:var(--amber)}
    the rail the operator was working in. jsdom does no hit-testing, so the vitest
    suite cannot see that difference; only a real browser can. */
 .dag-node.inelig { opacity: .16; cursor: not-allowed; }
+
+/* ── Overseer ────────────────────────────────────────────────────────────────
+   The supervisor sits above the crew, not among them: it is present in every
+   herd by default, runs no AI runtime and claims no tasks, so it gets its own
+   chrome instead of a bay card. See components/Overseer.tsx. */
+.overseer {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin: 0 0 10px;
+  padding: 10px 14px;
+  border: 1px solid rgba(226, 183, 61, 0.28);
+  border-left: 3px solid var(--gold, #e2b73d);
+  border-radius: 6px;
+  background:
+    linear-gradient(90deg, rgba(226, 183, 61, 0.09), rgba(10, 14, 20, 0) 62%);
+}
+.overseer.down {
+  border-color: rgba(226, 74, 74, 0.5);
+  border-left-color: #e24a4a;
+  background: linear-gradient(90deg, rgba(226, 74, 74, 0.12), rgba(10, 14, 20, 0) 62%);
+}
+.overseer-art {
+  flex: 0 0 auto;
+  width: 46px;
+  height: 46px;
+  border-radius: 4px;
+  overflow: hidden;
+  border: 1px solid rgba(226, 183, 61, 0.35);
+  background: #070a0e;
+}
+.overseer-art img {
+  width: 100%;
+  height: 100%;
+  /* Portrait art, and the face is in the upper third — anchor to the top so the
+     crop keeps the head rather than centring on the robe. */
+  object-fit: cover;
+  object-position: 50% 12%;
+  display: block;
+}
+.overseer-art-fallback { width: 100%; height: 100%; background: #0d1218; }
+.overseer-meta { display: flex; align-items: baseline; gap: 12px; min-width: 0; flex-wrap: wrap; }
+.overseer-kicker {
+  font-size: 10px;
+  letter-spacing: 0.18em;
+  color: var(--gold, #e2b73d);
+  opacity: 0.85;
+}
+.overseer-name { font-size: 13px; letter-spacing: 0.06em; text-transform: uppercase; }
+.overseer-state { font-size: 11px; opacity: 0.72; }
+.overseer.down .overseer-state { color: #e24a4a; opacity: 1; }
+.overseer-note { font-size: 10px; opacity: 0.42; letter-spacing: 0.04em; }

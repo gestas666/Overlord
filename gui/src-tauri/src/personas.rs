@@ -30,6 +30,16 @@ fn announcer_asset(key: &str) -> Option<(&'static str, &'static [u8])> {
 /// Bundled defaults — same files `drover/assets/personas/` ships in-repo.
 fn bundled(role: &str) -> Option<(&'static str, &'static [u8])> {
     match role {
+        // The supervisor. It is NOT a crew member — it runs no AI runtime and
+        // claims no tasks (`drover agents` shows a runtime tag on every agent
+        // except this one) — so it is rendered as the arena's overseer rather
+        // than as a bay card. It still needs a face: before this arm existed it
+        // was the only row in the roster with no art at all, which read as
+        // missing rather than deliberate.
+        "drover" => Some((
+            "image/png",
+            include_bytes!("../../../assets/personas/drover.png"),
+        )),
         "orchestrator" => Some((
             "image/jpeg",
             include_bytes!("../../../assets/personas/overlord-2.jpg"),
