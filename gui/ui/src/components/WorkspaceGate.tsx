@@ -7,7 +7,7 @@
 import { useEffect } from "react";
 import { useGui } from "../store";
 import { personaImage } from "../api";
-import { OVERSEER_CLASS } from "./Overseer";
+import { OVERSEER_CLASS } from "../lib/overseer";
 
 interface WorkspaceGateProps {
   /** Chosen workspace path, or "" to request the native folder picker. */

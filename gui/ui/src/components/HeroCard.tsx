@@ -6,15 +6,8 @@
 
 import type { CSSProperties } from "react";
 import type { AgentCard } from "../types";
+import { portraitPos } from "../lib/portrait";
 
-/** Per-class portrait framing, mirroring arena-blend.html `IMG[cls].pos`. */
-const PORTRAIT_POS: Record<string, string> = {
-  orchestrator: "50% 30%",
-  worker: "50% 24%",
-  coder: "50% 24%",
-  reviewer: "50% 24%",
-  researcher: "50% 24%",
-};
 
 export default function HeroCard({
   agent,
@@ -29,7 +22,7 @@ export default function HeroCard({
   index: number;
   onSelect: (id: string, toArmory: boolean) => void;
 }) {
-  const pos = PORTRAIT_POS[agent.class] ?? "50% 30%";
+  const pos = portraitPos(agent.class);
   const style = { "--rc": agent.color, "--i": index } as CSSProperties;
 
   return (

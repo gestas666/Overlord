@@ -5,6 +5,7 @@
 
 import { create } from "zustand";
 import type { Announce, Arena, ComposeDraft, DeckMode, FeedItem, InitialPayload, Order, VoxState } from "./types";
+import { withoutOverseer } from "./lib/overseer";
 
 /** Chronicle ring-buffer cap (spec GUI-F03). */
 export const FEED_CAP = 500;
@@ -188,9 +189,9 @@ export const useGui = create<GuiState>((set) => ({
   applyInitial: (p) =>
     set({
       workspace: p.workspace,
-      arena: p.arena,
+      arena: withoutOverseer(p.arena),
       feed: p.feed.slice(-FEED_CAP),
-      selected: anchorSelection(p.selected, p.arena),
+      selected: anchorSelection(p.selected, withoutOverseer(p.arena)),
       conn: "live",
       view: "arena",
       // A compose draft belongs to the workspace it was composed against — its
@@ -201,8 +202,13 @@ export const useGui = create<GuiState>((set) => ({
       composeDraft: emptyCompose(),
     }),
 
+  // Sanitised on the way in (lib/overseer): the supervisor is a background
+  // process and must never reach a view as a unit of the herd.
   applySnapshot: (a) =>
-    set((s) => ({ arena: a, selected: anchorSelection(s.selected, a) })),
+    set((s) => {
+      const arena = withoutOverseer(a);
+      return { arena, selected: anchorSelection(s.selected, arena) };
+    }),
 
   appendEvents: (batch) =>
     set((s) => {

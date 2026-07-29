@@ -9,7 +9,6 @@ import { useGui } from "../store";
 import { herdAction, saveTeam, loadoutOptions, listTeams } from "../api";
 import { LONG, commandLabel, consequence, type ActionDef } from "../lib/actions";
 import SquadGrid from "../components/SquadGrid";
-import Overseer from "../components/Overseer";
 import ComposeSlot from "../components/ComposeSlot";
 import ActionRail from "../components/ActionRail";
 import OrderLedger from "../components/OrderLedger";
@@ -108,13 +107,11 @@ export default function Deck() {
   // Text-taking herd orders (REDIRECT/PROMPT/PLAN/CREATE) open the inline entry.
   const onText = useCallback((action: ActionDef, def = "") => setText({ action, def }), []);
 
-  // The supervisor is present in every herd by default and is not something the
-  // operator composes, so it arrives as arena chrome rather than in the roster.
-  // The split is done in `dto.rs:build_arena_dto`, not here: a client-side
-  // filter has to be repeated by every consumer, and the first view that forgets
-  // puts the supervisor back among the crew. See Overseer.tsx for why.
+  // Crew only. The supervisor is a background process and the UI shows nothing
+  // of it — `dto.rs` keeps it out of `roster`, and the store sanitises the
+  // payload again on the way in (`lib/overseer.ts`), so there is nothing to
+  // filter here and nowhere for it to reappear.
   const crew = useGui((s) => s.arena?.roster ?? []);
-  const overseer = useGui((s) => s.arena?.overseer ?? null);
 
   return (
     <div className="deck-full-inner">
@@ -139,7 +136,6 @@ export default function Deck() {
 
       {deckMode === "command" ? (
         <div className="deckbody" data-testid="deck-command">
-          {overseer && <Overseer card={overseer} watching={crew.length} />}
           <SquadGrid cards={crew} gridSize={gridSize} onGridSize={setGridSize}
             control={<MissionControlBar onText={onText} onOrder={(a, args) => onOrder(a, args)} />}
             renderRail={(c) => (

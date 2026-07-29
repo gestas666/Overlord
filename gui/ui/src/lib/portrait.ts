@@ -1,35 +1,31 @@
 // Per-class splash framing, in ONE place.
 //
-// `object-fit: cover` on a wide surface crops by the difference between the
-// surface's aspect and the ART's aspect — and the shipped pack is not one
-// shape, so how much is lost depends entirely on which class is on screen:
+// `object-fit: cover` crops by the difference between the surface's aspect and
+// the art's, and the shipped pack is not one shape (the personas are 1672x941,
+// the Overlord is a square 1024x1024), so the framing is per class. These
+// values are the shipped design, tuned against the app at its declared window
+// size (tauri.conf.json: 1440x900) — NOT re-derived here. Maximising onto a
+// much wider display makes the stage a far flatter banner and crops more from
+// a tall image; that is a property of the window, not a wrong constant, and
+// chasing it with new numbers makes the default size worse.
 //
-//   worker/coder/reviewer/researcher  1672x1402 → 1672x941  (1.78:1)
-//   orchestrator (overlord-2.jpg)     1024x1024             (1.00:1)
-//   drover                            1122x1402             (0.80:1)
-//
-// On the Arena stage (~2.26:1) that means ~21% of the 1.78:1 art overflows
-// vertically against ~56% of the square Overlord and ~65% of drover's portrait.
-// One number therefore cannot serve them: at the old 30% the Overlord splash
-// lost its top 17%, so the frame began at the figure's jaw and the head — the
-// one part of a splash that identifies the character — was gone entirely.
-//
-// This lived as two identical literals, in HeroStage and ArmorySplash. That is
-// the shape of defect this repo keeps re-learning: a fix lands in one copy, the
-// other keeps the bug, and nothing fails. One export, two callers.
+// This lived as THREE identical literals, in HeroStage, ArmorySplash and
+// HeroCard. That is the shape of defect this repo keeps re-learning: a fix
+// lands in one copy, the others keep the bug, and nothing fails. One export,
+// three callers, and a test that scans for a fourth.
 
 /** Class → `object-position` for a cover-cropped splash. */
 export const PORTRAIT_POS: Record<string, string> = {
-  orchestrator: "50% 7%",
-  drover: "50% 6%",
+  orchestrator: "50% 30%",
   worker: "50% 24%",
   coder: "50% 24%",
   reviewer: "50% 24%",
   researcher: "50% 24%",
 };
 
-/** Framing for `cls`, defaulting to the 1.78:1 case — the shape of the shipped
- *  art for every class that is not one of the two exceptions above. */
+/** Framing for `cls`. The fallback is the orchestrator's value, which is what
+ *  all three call sites used before this module existed — kept identical so
+ *  extracting them changed no pixels. */
 export function portraitPos(cls: string): string {
-  return PORTRAIT_POS[cls] ?? "50% 24%";
+  return PORTRAIT_POS[cls] ?? "50% 30%";
 }

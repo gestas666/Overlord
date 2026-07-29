@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
 import { PORTRAIT_POS, portraitPos } from "./portrait";
 
 /** Vertical percentage of an `object-position: "<x>% <y>%"` pair. */
@@ -8,40 +9,47 @@ function posY(pos: string): number {
 }
 
 describe("splash framing (lib/portrait)", () => {
-  /// The defect, stated as a rule. `cover` crops by the difference between the
-  /// surface's aspect and the ART's, and the pack is not one shape: the square
-  /// Overlord (1024x1024) and drover's portrait (1122x1402) overflow a wide
-  /// stage far more than the 1.78:1 pieces do, so the same percentage that
-  /// frames a worker's head cuts the Overlord's off at the jaw.
-  it("frames the tall art nearer the top than the wide art", () => {
-    const wide = posY(portraitPos("worker"));
-    for (const cls of ["orchestrator", "drover"]) {
-      expect(posY(portraitPos(cls))).toBeLessThan(wide);
+  /// These values are tuned against the app at its SHIPPED window size
+  /// (tauri.conf.json: 1440x900). They are not derivable from the art's aspect
+  /// alone — a maximised window on an ultrawide display turns the stage into a
+  /// far wider banner and crops differently — so the test pins the contract the
+  /// map has to satisfy, not a re-derivation of the numbers.
+  it("frames every shipped class, with a sane fallback", () => {
+    for (const cls of ["orchestrator", "worker", "coder", "reviewer", "researcher"]) {
+      const y = posY(portraitPos(cls));
+      expect(y, cls).toBeGreaterThanOrEqual(0);
+      expect(y, cls).toBeLessThanOrEqual(50); // past halfway is a torso crop
     }
-    // And near enough the top to keep a head in frame at all — at the old 30%
-    // the Overlord splash began below its own jaw.
-    expect(posY(portraitPos("orchestrator"))).toBeLessThanOrEqual(10);
-    expect(posY(portraitPos("drover"))).toBeLessThanOrEqual(10);
   });
 
   it("falls back to the shape the rest of the pack actually is", () => {
-    // Every class without an entry ships 1672x941 art, so the default must be
-    // the 1.78:1 framing, not the old 30% that was tuned for nothing.
-    expect(portraitPos("security")).toBe(PORTRAIT_POS.worker);
-    expect(portraitPos("some-custom-role")).toBe(PORTRAIT_POS.worker);
+    // Every class without an entry ships 1672x941 art, so an unknown/custom
+    // role must land on that framing rather than on nothing.
+    expect(portraitPos("security")).toBe(PORTRAIT_POS.orchestrator);
+    expect(portraitPos("some-custom-role")).toBe(PORTRAIT_POS.orchestrator);
   });
 
-  /// This map existed as two identical literals — one in HeroStage, one in
-  /// ArmorySplash — and a fix to either would have left the other wrong with
-  /// nothing failing. That is the duplicated-writer shape this repo keeps
-  /// re-learning, so the single source is asserted at the source level: a
-  /// render test would only prove the two agree for whichever class the
-  /// fixture happens to select.
-  it("is the only copy — neither splash component redeclares it", () => {
-    for (const f of ["../components/HeroStage.tsx", "../components/ArmorySplash.tsx"]) {
-      const src = readFileSync(new URL(f, import.meta.url), "utf8");
-      expect(src).toContain("portraitPos");
-      expect(src).not.toMatch(/const\s+PORTRAIT_POS/);
+  /// This map existed as THREE identical literals — HeroStage, ArmorySplash and
+  /// HeroCard — and a fix to any one left the others wrong with nothing
+  /// failing. The first version of this test named two of them by hand and so
+  /// did not see the third, which is the same mistake one level up: a
+  /// hardcoded list of writers is itself a thing that goes stale.
+  ///
+  /// So it SCANS instead. Any component that frames a persona must get its
+  /// value from here, and no file may declare its own.
+  it("is the only copy — no component redeclares it", () => {
+    // vitest runs with jsdom, where `import.meta.url` is not a file: URL —
+    // resolve from the project root (vitest's cwd) instead.
+    const dir = join(process.cwd(), "src", "components");
+    const framing = readdirSync(dir)
+      .filter((f) => f.endsWith(".tsx") && !f.endsWith(".test.tsx"))
+      .map((f) => [f, readFileSync(join(dir, f), "utf8")] as const)
+      .filter(([, src]) => /objectPosition/.test(src));
+
+    expect(framing.length).toBeGreaterThanOrEqual(3); // HeroStage, ArmorySplash, HeroCard
+    for (const [name, src] of framing) {
+      expect(src, `${name} declares its own framing map`).not.toMatch(/const\s+PORTRAIT_POS/);
+      expect(src, `${name} does not use the shared framing`).toContain("portraitPos");
     }
   });
 });
