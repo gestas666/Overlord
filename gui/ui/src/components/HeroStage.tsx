@@ -3,22 +3,17 @@
 // `DRV // {ID}` stage HUD and the STRIKE <LowerThird>. Ports the mockup's
 // `#stage` markup and `selectHero` stage wiring. The persona art comes from the
 // store cache (blurred `.plate` backdrop + sharp `.splash`, desaturated when the
-// hero is DOWN). `--accent` follows the selected hero; pointer parallax feeds
-// `--mx/--my` unless reduced motion is requested.
+// hero is DOWN). `--accent` follows the selected hero. Splash framing is
+// per-class (`lib/portrait.ts`) because the art pack is not one aspect ratio.
+// There is NO pointer parallax — see the note in the effect below.
 
 import { useEffect, useRef } from "react";
 import type { CSSProperties } from "react";
 import { useGui } from "../store";
 import { reduceMotion } from "../lib/motion";
+import { portraitPos } from "../lib/portrait";
 import LowerThird from "./LowerThird";
 
-const PORTRAIT_POS: Record<string, string> = {
-  orchestrator: "50% 30%",
-  worker: "50% 24%",
-  coder: "50% 24%",
-  reviewer: "50% 24%",
-  researcher: "50% 24%",
-};
 
 export default function HeroStage() {
   const arena = useGui((s) => s.arena);
@@ -28,7 +23,7 @@ export default function HeroStage() {
 
   const agent = arena?.roster.find((a) => a.id === selected);
 
-  // Pointer parallax → --mx/--my (skipped under reduced motion).
+  // Replay the stage's signature motion when the selected hero changes.
   useEffect(() => {
     const stage = stageRef.current;
     if (!stage || reduceMotion) return;
@@ -59,7 +54,7 @@ export default function HeroStage() {
   if (!arena || !agent) return null;
 
   const image = personas[agent.class] ?? null;
-  const pos = PORTRAIT_POS[agent.class] ?? "50% 30%";
+  const pos = portraitPos(agent.class);
   const down = agent.state === "DOWN";
   const style = { "--accent": agent.color } as CSSProperties;
 
