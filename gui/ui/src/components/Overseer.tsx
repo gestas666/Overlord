@@ -23,14 +23,13 @@ import type { AgentCard } from "../types";
 /** The role name the supervisor registers under (`drover up`). */
 export const OVERSEER_CLASS = "drover";
 
-/** Split a roster into the overseer and the crew the operator composed. */
-export function splitOverseer(roster: AgentCard[]): {
-  overseer: AgentCard | null;
-  crew: AgentCard[];
-} {
-  const overseer = roster.find((a) => a.class === OVERSEER_CLASS) ?? null;
-  return { overseer, crew: roster.filter((a) => a.class !== OVERSEER_CLASS) };
-}
+// The split itself lives in `dto.rs:build_arena_dto`, which partitions the
+// supervisor out of `roster` into `ArenaDto.overseer`. It was briefly a
+// client-side `splitOverseer` here, and that was the weaker half of the idea: a
+// filter in one view leaves every other consumer — the HUD flow-graph, the
+// roster rail, the engine roster — still holding a roster with the supervisor
+// in it, and the first one that forgets to filter puts it back among the crew.
+// This const is what the two sides agree on, checked by `overseer.test.tsx`.
 
 export default function Overseer({ card, watching }: {
   card: AgentCard;

@@ -166,7 +166,10 @@ export interface Arena {
   idle: boolean;
   activity_ago: string | null;
   objective: ObjectiveDto;
+  /** The crew the operator composed — the supervisor is NOT in here. */
   roster: AgentCard[];
+  /** The supervisor, projected as arena chrome rather than a crew bay (E2E-01-6). */
+  overseer: AgentCard | null;
   loadouts: LoadoutDto[];
   board: TaskLane[];
   engines: EngineRoster;

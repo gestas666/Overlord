@@ -11,7 +11,7 @@ import { useGui } from "../store";
 import arenaFixture from "../fixtures/arena.json";
 import type { Arena, AgentCard } from "../types";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { splitOverseer, OVERSEER_CLASS } from "./Overseer";
+import { OVERSEER_CLASS } from "./Overseer";
 
 vi.mock("../api", () => ({
   initListeners: vi.fn(async () => () => {}),
@@ -48,32 +48,32 @@ function supervisor(over: Partial<AgentCard> = {}): AgentCard {
   };
 }
 
-describe("splitOverseer", () => {
-  it("separates the supervisor from the crew the operator composed", () => {
-    const crewIn = arena.roster.slice(0, 3) as AgentCard[];
-    const { overseer, crew } = splitOverseer([supervisor(), ...crewIn]);
-
-    expect(overseer?.class).toBe(OVERSEER_CLASS);
-    expect(crew).toHaveLength(crewIn.length);
-    expect(crew.some((c) => c.class === OVERSEER_CLASS)).toBe(false);
-  });
-
-  it("is a no-op on a roster that has no supervisor", () => {
-    const crewIn = arena.roster.slice(0, 2) as AgentCard[];
-    const { overseer, crew } = splitOverseer(crewIn);
-    expect(overseer).toBeNull();
-    expect(crew).toEqual(crewIn);
-  });
-});
-
+// The split now happens in `dto.rs:build_arena_dto`, which partitions the
+// supervisor out of `roster` into its own `overseer` field, so every consumer —
+// the Deck grid, the HUD flow-graph, the roster rail, the engine roster — gets a
+// crew-only roster without doing anything. A client-side filter had to be
+// repeated by each of them, and the first one that forgot put the supervisor
+// back among the crew.
 describe("Deck COMMAND mode", () => {
   beforeEach(() => {
     useGui.setState({
       workspace: "/ws",
-      arena: { ...arena, roster: [supervisor(), ...(arena.roster.slice(0, 2) as AgentCard[])] },
+      arena: {
+        ...arena,
+        roster: arena.roster.slice(0, 2) as AgentCard[],
+        overseer: supervisor(),
+      },
       deckMode: "command",
       personas: {},
     } as never);
+  });
+
+  it("keeps the supervisor out of the roster the views iterate", () => {
+    // The property the Rust projection now guarantees, asserted where the
+    // frontend can see it: nothing downstream has to filter.
+    const { roster, overseer } = useGui.getState().arena!;
+    expect(overseer?.class).toBe(OVERSEER_CLASS);
+    expect(roster.some((c) => c.class === OVERSEER_CLASS)).toBe(false);
   });
 
   it("renders the supervisor as the overseer and keeps it out of the bay grid", () => {
@@ -107,7 +107,8 @@ describe("Deck COMMAND mode", () => {
     useGui.setState({
       arena: {
         ...arena,
-        roster: [supervisor({ state: "DOWN" }), ...(arena.roster.slice(0, 2) as AgentCard[])],
+        roster: arena.roster.slice(0, 2) as AgentCard[],
+        overseer: supervisor({ state: "DOWN" }),
       },
     } as never);
     render(<Deck />);

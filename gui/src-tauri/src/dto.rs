@@ -102,6 +102,12 @@ pub struct CommDto {
     pub ago: String,
 }
 
+/// The canonical role the supervisor registers under (`herd.rs:SUPERVISOR_ID`
+/// is the id; this is the class). Mirrored in the frontend as
+/// `Overseer.tsx:OVERSEER_CLASS` — the two are pinned together by
+/// `overseer.test.tsx`, which reads it off the DTO rather than restating it.
+const OVERSEER_CLASS: &str = "drover";
+
 const TASK_LEASE_MS: i64 = 15 * 60_000; // mirror the supervisor lease window
 
 fn agent_task(snap: &Snapshot, id: &str) -> Option<AgentTaskDto> {
@@ -495,7 +501,32 @@ pub struct ArenaDto {
     pub idle: bool,
     pub activity_ago: Option<String>,
     pub objective: ObjectiveDto,
+    /// The crew the operator composed. The supervisor is NOT in here — see
+    /// [`overseer`](Self::overseer).
     pub roster: Vec<AgentCardDto>,
+    /// The supervisor, projected separately because it is arena chrome rather
+    /// than a unit you field (Albert, 2026-07-29).
+    ///
+    /// `drover up` registers it as an agent row so it can act — publish the
+    /// goal, nudge, break loops, prod momentum, reclaim leases — and until now
+    /// every consumer of `roster` inherited that as "a crew member". The live
+    /// run measured what that costs: `drover agents` tags every crew member with
+    /// its runtime and the supervisor with nothing, because it runs no model and
+    /// spends no tokens; it never claims a task, so its bay read "idle —
+    /// awaiting task" forever; and bay order is `ORDER BY joined_at`
+    /// (`store.rs:list_agents`), so the one unit nobody composed kept winning
+    /// BAY 01.
+    ///
+    /// The split is HERE and not in the views on purpose. A client-side filter
+    /// has to be repeated by every consumer — the Deck grid, the HUD
+    /// flow-graph, the roster rail, the engine roster — and the first one that
+    /// forgets puts the supervisor back among the crew. Projecting it out once
+    /// means a view can only get it by asking for it.
+    ///
+    /// `Option` because a workspace whose herd has never been up has no
+    /// supervisor row yet, and `ensure_supervisor_registered` only runs when
+    /// something needs it.
+    pub overseer: Option<AgentCardDto>,
     pub loadouts: Vec<LoadoutDto>,
     pub board: Vec<TaskLaneDto>,
     pub engines: EngineRosterDto,
@@ -563,8 +594,13 @@ pub fn build_arena_dto(snap: &Snapshot, workspace: &Path) -> ArenaDto {
     let now = snap.now;
     let total_missions: i64 = snap.done_by_agent.values().copied().sum::<i64>().max(1);
 
-    // roster — keyed by agent
-    let roster: Vec<AgentCardDto> = snap
+    // roster — keyed by agent. Every agent row is built the same way; the
+    // supervisor is partitioned out afterwards rather than skipped here, so the
+    // overseer card carries the same live state (DOWN, seen_ago, unread) the
+    // crew cards do. A DOWN supervisor is the one supervisor state an operator
+    // must act on: nothing nudges, nothing reclaims, and the herd can stall in
+    // silence — which is the property v0.19.0 exists to prevent.
+    let all_cards: Vec<AgentCardDto> = snap
         .agents
         .iter()
         .map(|a| {
@@ -606,6 +642,10 @@ pub fn build_arena_dto(snap: &Snapshot, workspace: &Path) -> ArenaDto {
             }
         })
         .collect();
+    let (overseer_cards, roster): (Vec<AgentCardDto>, Vec<AgentCardDto>) = all_cards
+        .into_iter()
+        .partition(|c| c.class == OVERSEER_CLASS);
+    let overseer = overseer_cards.into_iter().next();
 
     // loadouts — keyed by class (builtins ∪ live roles), class missions = Σ agent missions
     let mut classes: Vec<String> = loadout::BUILTIN_CLASSES
@@ -768,6 +808,7 @@ pub fn build_arena_dto(snap: &Snapshot, workspace: &Path) -> ArenaDto {
             reaction_ms: snap.avg_delivery_ms,
         },
         roster,
+        overseer,
         loadouts,
         board,
         engines: EngineRosterDto {
@@ -817,6 +858,7 @@ pub mod test_support {
 
     pub fn empty_arena() -> ArenaDto {
         ArenaDto {
+            overseer: None,
             workspace: String::new(),
             now: 0,
             idle: false,
@@ -1216,6 +1258,70 @@ mod tests {
             .any(|x| x.kind == "bottleneck" && x.agent == "reviewer-1"));
         // a loop-guard warn exists (fixture logs loop_break for worker-1)
         assert!(a.iter().any(|x| x.kind == "loop" && x.agent == "worker-1"));
+    }
+
+    /// A snapshot with the supervisor row `drover up` actually registers.
+    ///
+    /// ⚠ `fixture_snapshot` has no `drover`-class agent, and neither did any
+    /// frontend fixture — which is why the first, client-side version of this
+    /// split landed with all 164 GUI tests green: the change was invisible to
+    /// every test that existed. A suite that cannot see a change cannot defend
+    /// it, so this builds the state the projection is about instead of hoping
+    /// the shared fixture contains it.
+    fn snapshot_with_supervisor() -> Snapshot {
+        let mut snap = fixture_snapshot();
+        let mut supervisor = snap.agents[0].clone();
+        supervisor.id = "drover".into();
+        supervisor.role = "drover".into();
+        // No runtime, and that is the whole argument: `drover agents` tags every
+        // crew member with one and the supervisor with nothing, because it runs
+        // no model and spends no tokens.
+        supervisor.client_type = None;
+        supervisor.branch = None;
+        supervisor.worktree = None;
+        // `ORDER BY joined_at` is what kept handing the one unit nobody composed
+        // BAY 01, so the fixture reproduces that: it joined FIRST.
+        supervisor.joined_at = snap.agents.iter().map(|a| a.joined_at).min().unwrap() - 1;
+        snap.agents.insert(0, supervisor);
+        snap
+    }
+
+    #[test]
+    fn the_supervisor_is_projected_as_the_overseer_and_never_into_the_roster() {
+        let ws = seed_workspace();
+        let dto = build_arena_dto(&snapshot_with_supervisor(), ws.path());
+
+        let overseer = dto.overseer.as_ref().expect("supervisor is registered");
+        assert_eq!(overseer.id, "drover");
+        assert_eq!(overseer.class, OVERSEER_CLASS);
+
+        // The property every downstream view depends on. The Deck grid, the HUD
+        // flow-graph, the roster rail and the engine roster all iterate `roster`
+        // and none of them filters — that is the point of doing it here.
+        assert!(
+            !dto.roster.iter().any(|c| c.class == OVERSEER_CLASS),
+            "supervisor leaked into the roster: {:?}",
+            dto.roster.iter().map(|c| &c.id).collect::<Vec<_>>()
+        );
+        // And nothing else was dropped on the way through: the composed crew is
+        // intact, so an empty roster cannot pass the assertion above.
+        assert_eq!(dto.roster.len(), fixture_snapshot().agents.len());
+
+        // It carries the same live state a crew card does, because a DOWN
+        // supervisor is the one supervisor state an operator must act on:
+        // nothing nudges, nothing reclaims, and the herd can stall in silence.
+        assert!(!overseer.state.is_empty());
+        assert!(!overseer.seen_ago.is_empty());
+    }
+
+    #[test]
+    fn a_herd_that_has_never_been_up_has_no_overseer() {
+        let ws = seed_workspace();
+        // `ensure_supervisor_registered` only runs when something needs it, so
+        // the field is an Option rather than a card with invented state.
+        let dto = build_arena_dto(&fixture_snapshot(), ws.path());
+        assert!(dto.overseer.is_none());
+        assert_eq!(dto.roster.len(), fixture_snapshot().agents.len());
     }
 
     #[test]
