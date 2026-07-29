@@ -2361,7 +2361,7 @@ fn ask_attributes_the_question_to_the_named_agent() {
 
 /// Spec §1.4 / §3.5 — the orphan guard for `herd::ASK_WAIT_LINE`.
 ///
-/// `herd.rs:ask_wait_line_agrees_with_the_brief_it_used_to_contradict` pins the
+/// `herd.rs:the_brief_promises_the_block_and_the_no_wait_line_does_not` pins the
 /// const against `BRIEF_ASK_LINE`, but nothing in the lib proves the BINARY
 /// prints it — and a doctrine const the shipped command never emits teaches
 /// nobody anything. `tests/cli.rs` cannot import from `main.rs` (binary crate),
@@ -2370,7 +2370,7 @@ fn ask_attributes_the_question_to_the_named_agent() {
 /// fire-and-forget line it replaced ("Keep working — the answer arrives on your
 /// next `drover receive <you>`") is gone rather than merely joined.
 #[test]
-fn ask_tells_the_asker_to_wait_for_the_answer() {
+fn ask_no_wait_prints_the_no_wait_line() {
     let tmp = tempfile::tempdir().unwrap();
     init_workspace(tmp.path());
     join(tmp.path(), "coder-1", "coder");

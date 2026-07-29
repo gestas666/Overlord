@@ -1470,7 +1470,19 @@ mod tests {
         assert_eq!(verb_of("question_asked").0, "QUESTION");
         assert_eq!(verb_of("question_answered").0, "ANSWERED");
         assert_eq!(verb_of("question_closed").0, "QUESTION CLOSED");
-        assert_ne!(verb_of("question_closed"), ("PULSE", "v-dim"));
+        // E2E-01-8's outcome. It shipped with no arm and rendered as the dim
+        // `PULSE` in the GUI feed — the same defect this test was written for
+        // one release earlier, which is why the loop below enumerates all four
+        // rather than naming the newest one and stopping again.
+        assert_eq!(verb_of("question_defaulted").0, "DEFAULTED");
+        for kind in [
+            "question_asked",
+            "question_answered",
+            "question_closed",
+            "question_defaulted",
+        ] {
+            assert_ne!(verb_of(kind), ("PULSE", "v-dim"), "{kind}");
+        }
     }
 
     #[test]

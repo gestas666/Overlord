@@ -169,10 +169,13 @@ The backlog gives the herd work; the question channel gives it a way to reach
 you.
 
 ```bash
-drover ask "ship the migration behind a flag, or block release on it?" --as orchestrator
+drover ask "flag it, or block release?" --as orchestrator --default "behind a flag"
 drover inbox                       # unanswered questions addressed to the drover
 drover reply 412 "behind a flag"   # threaded answer, marks the question ANSWERED
 ```
+
+`--default` is not optional: `drover ask` BLOCKS until you answer, so it needs
+something to fall back on if you never do (`--no-wait` opts out of both).
 
 `inbox` lists only **unanswered** messages **of kind `question`** addressed to
 the supervisor. It is kind-scoped because `drover` is a permanently registered
@@ -185,9 +188,16 @@ still open and still answerable. (`drover receive drover` prints
 plain note that neither threads nor closes the question.) `reply` refuses
 anything that is not an **unanswered** question addressed to the supervisor, and
 fails (leaving the question unanswered) if the original asker is no longer
-active. Both halves log events — `question_asked` and `question_answered`
-— so a question appears in `drover tail` and the GUI chronicle. Nothing blocks on
-an unanswered question; the herd keeps working.
+active. All three outcomes log events — `question_asked`, then `question_answered` or
+`question_defaulted` — so a question appears in `drover tail` and the GUI
+chronicle, and a decision a TIMER made is never recorded as one a person made.
+
+**The asker blocks.** Until E2E-01-8 it did not, and nothing but doctrine asked
+it to: in the first live run an orchestrator asked a question, published a whole
+plan, and let a worker commit against it before the answer arrived four minutes
+later. `drover ask` now waits — for your reply, or for `policy.ask_timeout_s`
+(300s) to resolve the question with the asker's own `--default`. The rest of the
+herd keeps working; only the agent that asked is stopped.
 
 ## When things go wrong
 

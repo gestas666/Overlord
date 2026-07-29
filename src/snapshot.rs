@@ -187,6 +187,14 @@ pub fn event_label(kind: &str) -> (&'static str, &'static str) {
         // both its siblings had verbs, so the one question outcome an operator
         // most needs to see was the quietest thing on the chronicle.
         "question_closed" => ("QUESTION CLOSED", "v-amber"),
+        // E2E-01-8: the fourth, and the only one where a TIMER decided rather
+        // than a person — the whole reason `Store::default_question` logs its
+        // own kind instead of reusing `question_answered`. Amber, never green:
+        // an operator scanning the chronicle has to be able to pick out every
+        // decision that was made in their absence, because those are exactly
+        // the ones worth revisiting. It shipped without an arm and dimmed to
+        // `PULSE`, which is the `question_closed` defect above, one release on.
+        "question_defaulted" => ("DEFAULTED", "v-amber"),
         "task_unblocked" => ("UNBLOCKED", "v-green"),
         "task_blocked" => ("BLOCKED", "v-amber"),
         "task_dep_removed" => ("EDGE −", "v-cyan"),
@@ -424,19 +432,26 @@ mod tests {
         assert_eq!(event_label("task_unblocked"), ("UNBLOCKED", "v-green"));
     }
 
-    /// The lifecycle's third verb. `question_asked` and `question_answered` had
-    /// labels and `question_closed` fell through to the dim `PULSE` default, so
-    /// the chronicle rendered a retirement that delivered nothing as noise.
+    /// The lifecycle's third and fourth verbs. `question_asked` and
+    /// `question_answered` had labels; `question_closed` fell through to the dim
+    /// `PULSE` default, so the chronicle rendered a retirement that delivered
+    /// nothing as noise. `question_defaulted` then shipped with the same gap one
+    /// release later — a green suite cannot see a missing match arm, so the
+    /// enumeration is asserted here explicitly rather than inferred.
     /// `gui/src-tauri/src/dto.rs:verb_of` inherits this through its `_` arm.
     #[test]
-    fn question_closed_gets_a_chronicle_label_not_pulse() {
+    fn every_question_outcome_gets_a_chronicle_label_not_pulse() {
         assert_eq!(
             event_label("question_closed"),
             ("QUESTION CLOSED", "v-amber")
         );
-        // Never green: nothing was answered, and the color is what the VOX
-        // severity map and the chronicle tint both read.
-        assert_ne!(event_label("question_closed").1, "v-green");
+        assert_eq!(event_label("question_defaulted"), ("DEFAULTED", "v-amber"));
+        // Never green: in neither case did a person answer, and the color is
+        // what the VOX severity map and the chronicle tint both read.
+        for kind in ["question_closed", "question_defaulted"] {
+            assert_ne!(event_label(kind).1, "v-green", "{kind}");
+            assert_ne!(event_label(kind), ("PULSE", "v-dim"), "{kind}");
+        }
     }
 
     #[test]

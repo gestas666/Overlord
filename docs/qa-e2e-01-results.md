@@ -3,7 +3,7 @@
 **Executed 2026-07-28/29 against v0.19.0 + master `67cdadb`.** Scenario:
 `docs/qa-e2e-pong.md`. Four real `claude` agents, driven from the GUI, building Pong.
 
-This is the run that had never happened in nine releases. It found **ten defects**, four of
+This is the run that had never happened in nine releases. It found **ten defects**, five of
 them HIGH, and every one of them is in drover — not in the artifact the herd produced.
 
 ---
@@ -84,11 +84,11 @@ authored without the answer it had asked for.
 | E2E-01-2 | QUICKSTART now has a GUI section with prerequisites | — |
 | E2E-01-6 | `assets/personas/drover.png` + a `"drover"` arm in `personas.rs` | — |
 | E2E-01-5 (part) | supervisor lifted out of the Deck bay grid into `Overseer.tsx` | new `overseer.test.tsx`; **mutation-checked** — see below |
-| E2E-01-10 | `PolicyConfig::default()` `stale_after_s` 120→300, `nudge_cooldown_s` 90→300, with the measurement in the doc comment | 433 lib tests green |
-| (found while fixing) | `a_cli_installed_only_under_home_is_found_and_not_reported_missing` used the literal name `drover`, so it asserted a precondition it never established and **failed the moment anyone followed the project's own install step**. Now uses a unique probe name. | 12 preflight tests green with `drover` on PATH |
+| E2E-01-10 | `PolicyConfig::default()` `stale_after_s` 120→300, `nudge_cooldown_s` 90→300, with the measurement in the doc comment | 433 lib tests green at `b856b33` |
+| (found while fixing) | `a_cli_installed_only_under_home_is_found_and_not_reported_missing` used the literal name `drover`, so it asserted a precondition it never established and **failed the moment anyone followed the project's own install step**. Now uses a unique probe name. | 12 preflight tests green with `drover` on PATH, at `f3f75b7` |
 | E2E-01-9 | the Deck's DEPLOY chain records the goal (`plan`/`create`) BEFORE `up`, and skips the goal step entirely when no objective was typed | order asserted as an order in `deck.test.tsx`; 3 mutants killed (swap the steps back, revert the button preview, drop the empty guard) |
-| E2E-01-7 | `verbs::nearest_verb` — a token one edit from any of the 36 top-level paths is refused with "did you mean", naming `drover join <id> --role <role>` as the escape | `tests/cli.rs` asserts the ABSENCE of the agent row; the walk is checked against a reference Levenshtein over the whole inventory × role-name cross product |
-| E2E-01-8 | `drover ask` BLOCKS until answered or until `policy.ask_timeout_s` (300s) falls back to `--default`, which is now required unless `--no-wait`; doctrine follows across all six carriers and `verbs.rs` carries `--default` as a SAFETY flag | the blocking test asserts the process is still running after the answer would have been useful; mutants killed (never block, log the default as `question_answered`) |
+| E2E-01-7 | `verbs::nearest_verb` — a token one edit from any top-level path is refused with "did you mean", naming `drover join <id> --role <role>` as the escape | `tests/cli.rs` asserts the ABSENCE of the agent row; the walk is checked against a reference Levenshtein over the whole inventory × role-name cross product |
+| E2E-01-8 | `drover ask` BLOCKS until answered or until `policy.ask_timeout_s` (300s) falls back to `--default`, which is now required unless `--no-wait`; doctrine follows across all seven carriers and `verbs.rs` carries `--default` as a SAFETY flag | the blocking test asserts the process is still running after the answer would have been useful; mutants killed (never block, log the default as `question_answered`) |
 | E2E-01-6 / -5 (rest) | `build_arena_dto` partitions the supervisor out of `roster` into `ArenaDto.overseer`, so the HUD flow-graph, roster rail and engine roster lose it too — and the portrait is now the intro splash behind the workspace gate | `dto.rs` tests build a snapshot WITH a supervisor (no fixture had one); mutant killed (copy it out, leave it in the roster); splash checked in a real browser for hit-testing and short-window survival |
 
 ### ⚠ The mutation lesson, again

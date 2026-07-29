@@ -1196,11 +1196,12 @@ mod dev_server_preflight_tests {
 /// | `frontendDist` | the **config file** (`gui/src-tauri/`) | `gui/ui` ✅ |
 /// | `before*Command` | the **app dir** (`gui/`), as a shell cwd | `drover/ui` ❌ |
 ///
-/// No existing test could see it: CI runs `npm --prefix gui/ui run build`
-/// directly and never invokes the tauri CLI, so the whole launch path was
-/// exercised by nobody. These tests read the shipped config and check that the
-/// paths in it point at files that exist, from the directory each is actually
-/// resolved against.
+/// No existing test could see it: CI runs `npm run build` with
+/// `working-directory: gui/ui` (`.github/workflows/gate.yml`), and `gate.sh`
+/// does the same with a `cd` — neither ever invokes the tauri CLI, so the whole
+/// launch path was exercised by nobody. These tests read the shipped config and
+/// check that the paths in it point at files that exist, from the directory each
+/// is actually resolved against.
 #[cfg(test)]
 mod launch_command_tests {
     use std::path::{Path, PathBuf};

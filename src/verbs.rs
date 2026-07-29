@@ -781,7 +781,7 @@ fn distance_at_most_1(a: &str, b: &str) -> bool {
 /// P7 met the same defect one word at a time: `drover down` used to fall through
 /// to `cmd_join` and print "Joined as down (role: down)", and the fix was to
 /// make `down` a real verb. That reclaimed exactly one token. This is the
-/// general form of it — every one of the 36 top-level paths in [`ALL_VERBS`]
+/// general form of it — every top-level path in [`ALL_VERBS`]
 /// now defends its own neighbourhood, and a verb added later is covered the day
 /// it is added, because the inventory is the source and the gate keeps the
 /// inventory equal to the clap tree.

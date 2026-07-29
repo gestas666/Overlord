@@ -99,10 +99,26 @@ impl Default for PolicyConfig {
     ///
     /// So the staleness window is the time an agent may legitimately spend
     /// heads-down, not the time a human is willing to wait. 300 s covers a test
-    /// run or a multi-file edit; a genuinely dead agent is still caught, just
-    /// one cycle later — and a dead *pane* is detected directly, not by this
-    /// timer. `nudge_cooldown_s` rises with it so a stale agent is not re-poked
-    /// three times inside one window.
+    /// run or a multi-file edit. `nudge_cooldown_s` rises with it so a stale
+    /// agent is not re-poked three times inside one window.
+    ///
+    /// ⚠ **What this costs, stated plainly.** A genuinely dead agent is caught
+    /// LATER — and by exactly the same amount. There is no independent
+    /// pane-death detector: the only runtime `PaneHost::is_alive` probe on the
+    /// tick path sits INSIDE `for agent in store.stale_agents(stale_after_ms)`
+    /// (`herd.rs:Herder::tick`), so an agent is not even considered for respawn
+    /// until this window has already elapsed. Respawn then additionally needs
+    /// `max_nudges_before_restart` nudges at `nudge_cooldown_s` apart, so the
+    /// floor moves from `120 + 2×90` ≈ 300 s to `300 + 2×300` ≈ 900 s.
+    ///
+    /// That trade is deliberate — E2E-01-10 measured 61 nudges in a 682-row
+    /// chronicle against ZERO agents that were actually dead — but it is a
+    /// trade, not a free win. An earlier version of this comment claimed a dead
+    /// pane was "detected directly, not by this timer"; it is not, and nothing
+    /// in the suite would have caught the claim. If 900 s is too slow, the fix
+    /// is to hoist the `pane_known && !pane_alive` probe out of the staleness
+    /// loop into an unconditional per-tick sweep — not to shrink this window
+    /// back onto working agents.
     fn default() -> Self {
         Self {
             stale_after_s: 300,

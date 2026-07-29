@@ -256,9 +256,9 @@ pub const BRIEF_ASK_LINE: &str = "BLOCKED on a decision only the human can make?
 /// reason recorded on `BRIEF_NO_GOAL_LINE`, which is out of the corpus for a
 /// different one — it is CONDITIONAL, so it could never satisfy an
 /// unconditional obligation.) The two tests that stand in for
-/// that scoring are `herd.rs:ask_wait_line_agrees_with_the_brief_it_used_to_contradict`
+/// that scoring are `herd.rs:the_brief_promises_the_block_and_the_no_wait_line_does_not`
 /// (shape agreement with `BRIEF_ASK_LINE`) and, so the const cannot be
-/// orphaned, `tests/cli.rs:ask_tells_the_asker_to_wait_for_the_answer` against
+/// orphaned, `tests/cli.rs:ask_no_wait_prints_the_no_wait_line` against
 /// the real binary's stdout.
 pub const ASK_WAIT_LINE: &str = "You passed --no-wait, so nothing is blocking: the answer will arrive on your next `drover receive {agent} --wait`, possibly after the work it should have shaped. Doctrine is to WAIT — drop --no-wait and pass `--default \"<value>\"` instead. One question, one answer: re-ask if you need more.";
 
