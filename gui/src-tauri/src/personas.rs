@@ -96,7 +96,22 @@ pub fn persona_data_url(workspace: &Path, class: &str) -> Option<String> {
             return Some(data_url(mime_for(&candidate), &bytes));
         }
     }
-    bundled(role).map(|(mime, bytes)| data_url(mime, bytes))
+    bundled_data_url(role)
+}
+
+/// The bundled art for `class`, with no workspace consulted at all.
+///
+/// The workspace gate is the FIRST screen the app shows, and it now shows the
+/// overseer's portrait — but on a genuinely first run there is no remembered
+/// workspace for `persona_data_url` to resolve against, so the gate would have
+/// rendered art-less on exactly the launch that most wants it. Bundled bytes
+/// need no workspace by definition; a manifest override is meaningless before a
+/// workspace exists, so nothing is lost by skipping the lookup.
+pub fn bundled_data_url(class: &str) -> Option<String> {
+    if let Some((mime, bytes)) = announcer_asset(class) {
+        return Some(data_url(mime, bytes));
+    }
+    bundled(canonical_role(class)).map(|(mime, bytes)| data_url(mime, bytes))
 }
 
 #[cfg(test)]

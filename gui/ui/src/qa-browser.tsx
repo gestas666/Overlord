@@ -9,6 +9,7 @@ import workerImage from "../../../assets/personas/worker.png?inline";
 import coderImage from "../../../assets/personas/coder.png?inline";
 import reviewerImage from "../../../assets/personas/reviewer.png?inline";
 import researcherImage from "../../../assets/personas/researcher.png?inline";
+import droverImage from "../../../assets/personas/drover.png?inline";
 import "./theme.css";
 
 const arena = arenaFixture as unknown as Arena;
@@ -29,6 +30,10 @@ const personaImages: Record<string, string> = {
   coder: coderImage,
   reviewer: reviewerImage,
   researcher: researcherImage,
+  // The overseer: the Deck's overseer chrome and the gate's intro splash both
+  // ask for it, and both are things only a real browser can check (the splash
+  // is a mask + object-position problem, which jsdom does not compute).
+  drover: droverImage,
 };
 const options: OptionSources = {
   roles: ["orchestrator", "worker", "coder", "reviewer", "researcher"],
@@ -55,11 +60,18 @@ function isRecord(value: InvokeArgs | undefined): value is Record<string, unknow
     !(value instanceof ArrayBuffer) && !(value instanceof Uint8Array);
 }
 
+// `?gate` holds the app at the WorkspaceGate — the first screen, and the only
+// one that shows the overseer's portrait whole. Without this the harness always
+// auto-opens a workspace and the gate is unreachable in a real browser.
+const gateOnly = new URLSearchParams(window.location.search).has("gate");
+
 mockWindows("main");
 mockIPC((command: string, args?: InvokeArgs) => {
   switch (command) {
     case "list_recents":
-      return { recents: [initial.workspace], last_valid: initial.workspace };
+      return gateOnly
+        ? { recents: [], last_valid: null }
+        : { recents: [initial.workspace], last_valid: initial.workspace };
     case "open_workspace":
       return initial;
     case "persona_image":

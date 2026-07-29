@@ -7,6 +7,7 @@
 // These cases inject the supervisor deliberately.
 import { render, screen } from "@testing-library/react";
 import Deck from "../views/Deck";
+import WorkspaceGate from "./WorkspaceGate";
 import { useGui } from "../store";
 import arenaFixture from "../fixtures/arena.json";
 import type { Arena, AgentCard } from "../types";
@@ -116,5 +117,37 @@ describe("Deck COMMAND mode", () => {
     const overseer = screen.getByTestId("overseer");
     expect(overseer.className).toContain("down");
     expect(overseer.textContent).toContain("nothing is watching the herd");
+  });
+});
+
+// The overseer's portrait is the intro splash (Albert, 2026-07-29): he is part
+// of the arena by default rather than a unit you field, so he is what the app
+// opens on — before any workspace, before any roster. The Deck chip crops the
+// same art to 46px; the gate is the only place it is shown whole.
+describe("the intro splash", () => {
+  beforeEach(() => {
+    useGui.setState({ workspace: null, recents: [], personas: {} } as never);
+  });
+
+  it("shows the overseer behind the workspace gate", () => {
+    useGui.setState({ personas: { [OVERSEER_CLASS]: "data:image/png;base64,AAA" } } as never);
+    render(<WorkspaceGate onPick={() => {}} />);
+
+    const splash = screen.getByTestId("gate-splash");
+    expect(splash.querySelector("img")?.getAttribute("src")).toBe(
+      "data:image/png;base64,AAA",
+    );
+    // Decorative: the gate's real content is the heading and the picker, and a
+    // screen reader must not be handed a portrait in front of them.
+    expect(splash.getAttribute("aria-hidden")).toBe("true");
+    expect(screen.getByRole("heading")).toBeTruthy();
+  });
+
+  it("renders the gate normally when the art has not resolved", () => {
+    // `persona_image` returns None for a class with no bundled art, and the
+    // gate must still be usable — it is the only way into the app.
+    render(<WorkspaceGate onPick={() => {}} />);
+    expect(screen.queryByTestId("gate-splash")).toBeNull();
+    expect(screen.getByRole("button", { name: /choose folder/i })).toBeTruthy();
   });
 });

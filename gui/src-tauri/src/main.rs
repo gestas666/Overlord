@@ -444,8 +444,13 @@ fn open_workspace(
 #[tauri::command]
 fn persona_image(gui: State<'_, Gui>, class: String) -> Option<String> {
     let prefs = load_prefs(&gui.data_dir);
-    let workspace = prefs.last.as_deref().map(PathBuf::from)?;
-    personas::persona_data_url(&workspace, &class)
+    match prefs.last.as_deref().map(PathBuf::from) {
+        Some(workspace) => personas::persona_data_url(&workspace, &class),
+        // First run: no workspace is remembered yet, and the gate — the first
+        // screen there is — asks for the overseer's portrait. Bundled art needs
+        // no workspace, and a manifest override cannot exist before one does.
+        None => personas::bundled_data_url(&class),
+    }
 }
 
 /// Persist the GUI-local hero selection (spec GUI-N03 — never in herd.db).
