@@ -121,6 +121,50 @@ fn unknown_subcommand_joins_as_that_role() {
         .stdout(predicate::str::contains("Joined as cto (role: cto)"));
 }
 
+/// E2E-01-7. Measured in the first live run: an operator typed `drover tasks`
+/// against a running four-agent herd and it registered a SIXTH agent. Nothing
+/// failed — `doctor --herd` printed seven OKs with the phantom among them.
+///
+/// The assertion that matters is the ABSENCE: no agent row is created. A
+/// refusal that still joined would pass a message-only test.
+#[test]
+fn a_mistyped_verb_is_refused_instead_of_joining_the_herd() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "worker-1", "worker");
+
+    drover(tmp.path())
+        .arg("tasks")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("did you mean `drover task`"))
+        .stderr(predicate::str::contains("drover join tasks --role"));
+
+    // The herd is exactly as composed — `tasks` is not on it.
+    drover(tmp.path())
+        .arg("agents")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("worker-1"))
+        .stdout(predicate::str::contains("tasks").not());
+}
+
+/// The complement, and the reason the threshold is 1: `drover <role>` is a
+/// shipped feature, and refusing a legitimate role would trade one silent
+/// defect for a loud one.
+#[test]
+fn a_role_that_merely_resembles_a_verb_still_joins() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    for role in ["qa", "ops", "lead", "docs"] {
+        drover(tmp.path())
+            .arg(role)
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(format!("Joined as {role}")));
+    }
+}
+
 #[test]
 fn send_receive_cycle() {
     let tmp = tempfile::tempdir().unwrap();

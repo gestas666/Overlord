@@ -692,6 +692,19 @@ fn main() -> Result<()> {
             if id.is_empty() || id.starts_with('-') {
                 bail!("unknown command. Run `drover help`.");
             }
+            // A token one keystroke from a real verb is a typo, not a roster
+            // addition. `drover tasks` registered a SIXTH agent in a running
+            // four-agent herd and `doctor --herd` then certified all seven
+            // (E2E-01-7). See `verbs::nearest_verb` for the threshold and for
+            // what this deliberately does not close.
+            if let Some(verb) = drover::verbs::nearest_verb(&id) {
+                bail!(
+                    "`{id}` is not a command — did you mean `drover {verb}`?\n\
+                     Joining is `drover <id>`, so an unrecognised word would otherwise \
+                     have added an agent called `{id}` to the herd.\n\
+                     If that is what you meant, say it outright: `drover join {id} --role <role>`."
+                );
+            }
             cmd_join(&id, Some(&id), None)
         }
     }

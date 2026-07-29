@@ -720,6 +720,103 @@ pub fn names_verb_with(text: &str, form: &str, required: &[&str]) -> bool {
     })
 }
 
+/// Levenshtein distance, capped: returns `None` as soon as it is provably > 1.
+///
+/// Only the "did you mean" check below uses it, and that check only ever cares
+/// about distance 1, so the full matrix is never needed — but the early exit is
+/// not the reason it is capped. The CAP IS THE POLICY, and it lives here so it
+/// cannot be loosened by accident somewhere else.
+fn distance_at_most_1(a: &str, b: &str) -> bool {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let (long, short) = if a.len() >= b.len() {
+        (&a, &b)
+    } else {
+        (&b, &a)
+    };
+    if long.len() - short.len() > 1 {
+        return false;
+    }
+    // One walk with at most one allowed divergence: on a mismatch, either both
+    // advance (a substitution) or only `long` does (an insertion). Equal lengths
+    // can only ever be substitutions, so the branch is decided by the lengths.
+    let mut edits = 0;
+    let (mut i, mut j) = (0, 0);
+    while i < long.len() && j < short.len() {
+        if long[i] == short[j] {
+            i += 1;
+            j += 1;
+            continue;
+        }
+        edits += 1;
+        if edits > 1 {
+            return false;
+        }
+        if long.len() == short.len() {
+            i += 1;
+            j += 1;
+        } else {
+            i += 1;
+        }
+    }
+    edits + (long.len() - i) + (short.len() - j) <= 1
+}
+
+/// The verb a mistyped token was probably meant to be, if any.
+///
+/// ## Why this exists
+///
+/// Joining is `drover <id>` via clap's `external_subcommand`
+/// (`src/main.rs:Command::External`), so **every token drover does not recognise
+/// is a valid join**. In the first live run an operator typed `drover tasks` —
+/// the plural of a real verb — and it registered a SIXTH agent in a running
+/// four-agent herd. `doctor --herd` then printed seven OKs with the phantom
+/// sitting among them. Nothing failed; the herd simply grew a member nobody
+/// composed (E2E-01-7).
+///
+/// P7 met the same defect one word at a time: `drover down` used to fall through
+/// to `cmd_join` and print "Joined as down (role: down)", and the fix was to
+/// make `down` a real verb. That reclaimed exactly one token. This is the
+/// general form of it — every one of the 36 top-level paths in [`ALL_VERBS`]
+/// now defends its own neighbourhood, and a verb added later is covered the day
+/// it is added, because the inventory is the source and the gate keeps the
+/// inventory equal to the clap tree.
+///
+/// ## Why distance 1, and not 2
+///
+/// Measured against the inventory rather than guessed. Distance 1 catches every
+/// realistic slip — `tasks`→`task`, `dow`→`down`, `docter`→`doctor`,
+/// `replys`→`reply`, `goals`→`goal`, `plans`→`plan`, `creates`→`create`,
+/// `stat`→`stats` — and among plausible role names collides only with
+/// `judge`→`nudge`. Distance 2 would additionally refuse `qa`, `ops`, `pm`,
+/// `lead` and `docs`, all of which are ordinary things to call an agent, and
+/// buys only rarer transposition typos in return. The trade is not symmetric,
+/// but it is not free either, which is why the escape hatch is named in the
+/// refusal: `drover join <id> --role <role>` states the intent explicitly and is
+/// never second-guessed.
+///
+/// ## What this does NOT close
+///
+/// A token that resembles no verb at all — `drover tsk`, `drover statuz` — still
+/// joins silently. The discriminator here is "looks like a verb", which is the
+/// only structural signal separating a typo from a deliberate `drover cto`. The
+/// remaining general case is a detection problem, not a parsing one: an agent
+/// registered outside the composed roster is what `doctor --herd` should notice.
+///
+/// Compares against TOP-LEVEL paths only. `backlog add` is not reachable as a
+/// bare token, and its first segment `backlog` is already in the set.
+pub fn nearest_verb(token: &str) -> Option<&'static str> {
+    // Two-character tokens have too many neighbours at distance 1 to judge
+    // ("up" would swallow "ip", "op", "us"), and no verb that short is worth
+    // defending — `up` is one keystroke from correct anyway.
+    if token.chars().count() < 3 {
+        return None;
+    }
+    ALL_VERBS
+        .iter()
+        .map(|v| v.path.split(' ').next().unwrap_or(v.path))
+        .find(|top| *top != token && distance_at_most_1(token, top))
+}
+
 /// The doctrine a model in `role` actually reads at ship time (spec §4).
 ///
 /// `JOIN_BODY` is universal — the slash-command body every agent expands before
@@ -793,6 +890,149 @@ pub fn obligation_met(verb: &Verb, role: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The measured typo: `drover tasks` registered a sixth agent in a live
+    /// four-agent herd, and `doctor --herd` certified all seven (E2E-01-7).
+    #[test]
+    fn the_typo_that_joined_a_live_herd_is_recognised_as_a_verb() {
+        assert_eq!(nearest_verb("tasks"), Some("task"));
+    }
+
+    #[test]
+    fn ordinary_slips_across_the_inventory_resolve_to_their_verb() {
+        for (typo, want) in [
+            ("dow", "down"),
+            ("docter", "doctor"),
+            ("replys", "reply"),
+            ("goals", "goal"),
+            ("plans", "plan"),
+            ("creates", "create"),
+            ("stat", "stats"),
+            ("agent", "agents"),
+            ("teams", "team"), // an exact verb never reaches here; the pair is still distance 1
+        ] {
+            assert_eq!(nearest_verb(typo), Some(want), "{typo}");
+        }
+    }
+
+    /// The other half of the trade, and the reason the threshold is 1 rather
+    /// than 2: these are ordinary things to call an agent, and `drover <role>`
+    /// must keep working for them. Measured against the whole inventory — every
+    /// one of these is within distance 2 of some verb.
+    #[test]
+    fn plausible_role_names_still_join() {
+        for role in [
+            "cto",
+            "qa",
+            "ops",
+            "pm",
+            "lead",
+            "docs",
+            "architect",
+            "orchestrator",
+            "worker",
+            "coder",
+            "reviewer",
+            "researcher",
+            "analyst",
+            "designer",
+        ] {
+            assert_eq!(nearest_verb(role), None, "{role} must still be joinable");
+        }
+    }
+
+    /// Every verb defends itself, including ones added after this was written —
+    /// the inventory is the source, and the gate keeps it equal to the clap tree.
+    /// Guards against a `find` that silently matched nothing.
+    #[test]
+    fn every_top_level_verb_has_a_defended_neighbourhood() {
+        let tops: Vec<&str> = ALL_VERBS
+            .iter()
+            .map(|v| v.path.split(' ').next().unwrap())
+            .collect();
+        for top in &tops {
+            if top.chars().count() < 3 {
+                continue; // `up` — see nearest_verb's guard
+            }
+            let plural = format!("{top}s");
+            if tops.contains(&plural.as_str()) {
+                continue; // `team`/`teams` both exist; the plural is not a typo
+            }
+            assert_eq!(nearest_verb(&plural), Some(*top), "{plural}");
+        }
+    }
+
+    /// `distance_at_most_1` is a hand-rolled single-divergence walk, not a
+    /// matrix — cheaper, and wrong in ways that are easy to miss by inspection
+    /// (a transposition is distance 2 but *looks* like one edit; a trailing
+    /// insertion has to be counted after the loop ends). So it is checked
+    /// against a textbook Levenshtein over every pair drawn from the real verb
+    /// inventory plus the role names and typos this module reasons about —
+    /// agreement on the whole cross product, not on chosen examples.
+    #[test]
+    fn the_walk_agrees_with_a_reference_levenshtein() {
+        fn levenshtein(a: &str, b: &str) -> usize {
+            let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+            let mut prev: Vec<usize> = (0..=b.len()).collect();
+            for (i, ca) in a.iter().enumerate() {
+                let mut cur = vec![i + 1];
+                for (j, cb) in b.iter().enumerate() {
+                    cur.push(
+                        (prev[j + 1] + 1)
+                            .min(cur[j] + 1)
+                            .min(prev[j] + usize::from(ca != cb)),
+                    );
+                }
+                prev = cur;
+            }
+            prev[b.len()]
+        }
+
+        let mut corpus: Vec<&str> = ALL_VERBS
+            .iter()
+            .map(|v| v.path.split(' ').next().unwrap())
+            .collect();
+        corpus.extend([
+            "",
+            "a",
+            "ab",
+            "tasks",
+            "dow",
+            "docter",
+            "recieve",
+            "replys",
+            "stat",
+            "qa",
+            "ops",
+            "lead",
+            "docs",
+            "judge",
+            "cto",
+            "orchestrator",
+            "reviewer",
+            "taks",   // transposition
+            "taskss", // two insertions
+        ]);
+
+        for x in &corpus {
+            for y in &corpus {
+                assert_eq!(
+                    distance_at_most_1(x, y),
+                    levenshtein(x, y) <= 1,
+                    "disagreed on {x:?} vs {y:?} (reference distance {})",
+                    levenshtein(x, y)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn distance_2_is_not_close_enough() {
+        // `recieve` is a real typo and is deliberately NOT caught — the cost of
+        // catching it is refusing `qa`, `ops`, `pm`, `lead` and `docs` as roles.
+        assert_eq!(nearest_verb("recieve"), None);
+        assert_eq!(nearest_verb("wholly-unrelated"), None);
+    }
 
     #[test]
     fn matcher_requires_a_right_word_boundary() {
