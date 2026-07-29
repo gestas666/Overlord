@@ -64,6 +64,18 @@ who stalls. When the orchestrator declares the goal done you get the 🏁 banner
 
 `drover dash` — redraws at 30fps, re-queries only when the DB actually changes.
 
+> **There is also a desktop app.** Everything below can be done from a GUI — the
+> Command Deck composes and deploys a squad, answers clarification questions, and
+> fires supervisor orders. It needs **Node ≥ 20** and
+> `cargo install tauri-cli --version "^2"`, then:
+>
+> ```bash
+> cd gui/src-tauri && cargo tauri dev
+> ```
+>
+> Pick a workspace in the gate; it renders persisted state even with no drover
+> process running. See the GUI section of `README.md` for what each view does.
+
 | Key | Does |
 |---|---|
 | `:` | **command palette** (IOS-style exec line) |
