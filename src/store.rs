@@ -1591,6 +1591,131 @@ impl Store {
         Ok(true)
     }
 
+    /// The text a question was resolved with, or `None` while it is still open.
+    ///
+    /// `answered_at` records THAT a question was resolved; the text lives in the
+    /// threaded reply. All three resolvers write one — [`Store::answer_question`]
+    /// the operator's answer, [`Store::default_question`] the timed-out default,
+    /// [`Store::close_orphaned_question`] the "nobody is going to reply" notice —
+    /// so a blocking `drover ask` can print what actually happened without
+    /// knowing which of them ran, and without consuming the message from the
+    /// agent's own `drover receive`.
+    ///
+    /// The two reads are deliberately in this order and NOT in a transaction:
+    /// `answered_at` is stamped first inside each resolver's `ImmediateTx`, and
+    /// the reply is inserted before that transaction commits, so a reader that
+    /// sees the stamp sees the reply. Reading the reply first could see neither.
+    ///
+    /// `ORDER BY id DESC LIMIT 1` rather than the only row:
+    /// `close_orphaned_question` skips its notice for a departed asker, and a
+    /// legacy database can hold a stamp with no thread at all. Both degrade to
+    /// the sentinel rather than to `None`, which would tell a waiting asker the
+    /// question is still open — and it would then wait out its whole deadline
+    /// against a question that is already closed.
+    pub fn question_resolution(&self, question_id: i64) -> Result<Option<String>> {
+        if !self.messages_have_answered_at {
+            return Ok(None);
+        }
+        let resolved: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE id = ?1 AND answered_at IS NOT NULL)",
+            params![question_id],
+            |row| row.get(0),
+        )?;
+        if !resolved {
+            return Ok(None);
+        }
+        let text: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT content FROM messages WHERE reply_to = ?1 ORDER BY id DESC LIMIT 1",
+                params![question_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(Some(text.unwrap_or_else(|| {
+            "(resolved, with no reply recorded)".to_string()
+        })))
+    }
+
+    /// Resolve a question with the fallback its asker supplied, because the
+    /// deadline passed before a human answered (E2E-01-8).
+    ///
+    /// ## Why this is a write at all
+    ///
+    /// A blocking `drover ask` has to terminate, and the only two ways to stop
+    /// waiting are to resolve the question or to abandon it. Abandoning it is
+    /// what the old advisory `ask` effectively did, and it costs twice: the
+    /// question stays open, so [`Store::agent_is_awaiting_answer`] keeps
+    /// exempting an agent that has gone back to work, and the operator can
+    /// still answer it minutes later — delivering a decision into a herd that
+    /// has already built on the other one. That second cost IS E2E-01-8: the
+    /// answer arrived at 23:32:34, four and a half minutes after a full plan
+    /// had been published and worker-2 had committed T1 against it.
+    ///
+    /// So the deadline resolves the question. The default is not a guess — it
+    /// is the value the asker itself nominated and doctrine already required it
+    /// to include, which is what makes stopping safe.
+    ///
+    /// ## Why it is a separate fn
+    ///
+    /// Same reason [`Store::close_orphaned_question`] is: the event differs, and
+    /// the event is the honest part. Logging `question_answered` here would make
+    /// `drover tail`, the chronicle and the GUI feed all claim a human decided
+    /// something a timer decided. `question_defaulted` is the whole point — an
+    /// operator reading the log must be able to find every decision that was
+    /// made in their absence, because those are exactly the ones worth
+    /// revisiting.
+    ///
+    /// The CAS is [`Store::answer_question`]'s, so an operator replying in the
+    /// same instant WINS and this returns `false` having written nothing: a real
+    /// answer always beats the fallback, whatever order the two arrive in.
+    ///
+    /// The delivered message is threaded on the question like a real answer, and
+    /// says plainly that it was defaulted. The asker is blocked in `cmd_ask` and
+    /// learns the outcome from its return value, so this message is for the
+    /// agent's NEXT `drover receive` — it is the durable record, not the
+    /// notification. [`Store::insert_message`], not `send_message`, so a
+    /// `require_active_agent` cannot `?` out of the open transaction and roll
+    /// the whole resolution back.
+    pub fn default_question(&self, question: &MessageRecord, default: &str) -> Result<bool> {
+        let tx = ImmediateTx::begin(&self.conn)?;
+        let stamped = tx.execute(
+            "UPDATE messages SET answered_at = ?1 WHERE id = ?2 AND answered_at IS NULL",
+            params![now_ms(), question.id],
+        )?;
+        if stamped == 0 {
+            // Dropping the guard rolls back; nothing was written. An operator
+            // answered inside the deadline after all.
+            return Ok(false);
+        }
+        // Unlike `answer_question` there is no `require_active_agent` on the
+        // asker: this path is reached from the asker's OWN process, so it is
+        // alive by construction, and refusing here would leave the question
+        // open — the exact latch this exists to prevent.
+        self.insert_message(
+            crate::herd::SUPERVISOR_ID,
+            &question.from_agent,
+            &format!(
+                "Question #{} timed out with no answer from the operator, and was \
+                 resolved with the default you supplied: {default}. If that turns \
+                 out to be wrong, it is a decision nobody made — say so rather than \
+                 building further on it.",
+                question.id
+            ),
+            KIND_SYSTEM,
+            None,
+            Some(question.id),
+        )?;
+        self.log_event(
+            "question_defaulted",
+            Some(question.from_agent.as_str()),
+            None,
+            Some(default),
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// Retire a question that cannot be answered, WITHOUT inventing an answer.
     /// `reason` is why it is being retired, not a reply to it. Returns `false`
     /// when another writer stamped it first — the same CAS, and the same

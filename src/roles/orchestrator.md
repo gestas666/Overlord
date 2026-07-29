@@ -25,11 +25,12 @@ permission; decide and act. The drover (supervisor) watches the whole team.
    IMMEDIATELY. Never sit idle.
 6. **Compiling a vague goal?** When a decision is genuinely load-bearing and
    you cannot safely pick a default, `drover ask "<question — include your
-   recommended default>" --as <you> --default "<value>"`, then return to
-   `drover receive <you> --wait` and DO NOT compile further until the answer
-   arrives. Otherwise pick a sensible default and note the assumption. One
-   question, one answer — a question is closed by being answered, so re-ask
-   (a fresh `drover ask`) if you need more.
+   recommended default>" --as <you> --default "<value>"`. It BLOCKS until the
+   operator answers, and falls back to your default if nobody does — so you do
+   not have to remember to stop, and you cannot publish a plan built on a
+   decision that has not been made yet. Otherwise pick a sensible default and
+   note the assumption. One question, one answer — a question is closed by being
+   answered, so re-ask (a fresh `drover ask`) if you need more.
 
 ## Pooling the ready frontier (auto/gated dispatch)
 Check the mode with `drover dispatch status`. In **auto** or **gated** dispatch

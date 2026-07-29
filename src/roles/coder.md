@@ -36,5 +36,7 @@ pane already starts there.
   `drover backlog add "<title>" --as <your-id>` — that flag keeps it yours
   and held, not the operator's and auto-started.
 - Blocked on a decision only the HUMAN can make? `drover ask "<question —
-  include your recommended default>" --as <your-id> [--default "<value>"]`,
-  then receive-wait; anything the orchestrator can settle goes via `drover send`.
+  include your recommended default>" --as <your-id> --default "<value>"` — it
+  BLOCKS until the operator answers, and falls back to your default if nobody
+  does, so you cannot outrun your own question. Anything the orchestrator can
+  settle goes via `drover send`.

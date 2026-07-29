@@ -60,6 +60,17 @@ pub struct PolicyConfig {
     pub loop_break_after: i64,
     /// Minimum gap between momentum nudges (queue-unclaimed / review-bottleneck) sent to the same role.
     pub momentum_cooldown_s: i64,
+    /// How long a blocking `drover ask` waits before falling back to its
+    /// `--default` (E2E-01-8). Overridable per call with `--timeout`.
+    ///
+    /// The asker is stopped for this long, and the asker is usually the
+    /// orchestrator — so this is not "how long should a human get", it is "how
+    /// long may the herd starve". 300 s matches `stale_after_s`, which is the
+    /// other place a number stands for *how long silence is still normal*, and
+    /// it bounds the damage: the live run's operator answered in 4m30s, so a
+    /// present operator lands inside it and an absent one costs five minutes,
+    /// not the four hours E2E-01 actually cost.
+    pub ask_timeout_s: u64,
 }
 
 impl Default for PolicyConfig {
@@ -100,6 +111,7 @@ impl Default for PolicyConfig {
             restart_cooldown_s: 300,
             loop_break_after: 2,
             momentum_cooldown_s: 300,
+            ask_timeout_s: 300,
         }
     }
 }

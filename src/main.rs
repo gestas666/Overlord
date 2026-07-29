@@ -189,12 +189,18 @@ enum Command {
         /// and unverified, like every other agent-facing verb.
         #[arg(long = "as")]
         as_agent: Option<String>,
-        /// The recommended answer, so the operator can one-click Accept.
+        /// The answer to fall back on if nobody replies in time. Required unless --no-wait.
         #[arg(long)]
         default: Option<String>,
         /// The backlog item this question is about (defaults to the active item).
         #[arg(long)]
         about: Option<String>,
+        /// Record the question and return immediately, without waiting for an answer
+        #[arg(long)]
+        no_wait: bool,
+        /// Seconds to block before falling back to --default (default: policy.ask_timeout_s)
+        #[arg(long)]
+        timeout: Option<u64>,
     },
     /// All unread messages across the herd
     Pending,
@@ -614,11 +620,15 @@ fn main() -> Result<()> {
             as_agent,
             default,
             about,
+            no_wait,
+            timeout,
         } => cmd_ask(
             &question.join(" "),
             as_agent.as_deref(),
             default.as_deref(),
             about.as_deref(),
+            no_wait,
+            timeout,
         ),
         Command::Pending => cmd_pending(),
         Command::Inbox { json } => cmd_inbox(json),
@@ -2857,14 +2867,54 @@ fn cmd_export(_flush: bool) -> Result<()> {
 ///
 /// `--as` is self-declared and unverified (D8a): drover has no ambient caller
 /// identity, so every agent-facing verb takes the caller explicitly.
+/// Ask the operator a question and — unless `--no-wait` — BLOCK until it is
+/// answered or the deadline falls back to `--default` (E2E-01-8).
+///
+/// ## Why this blocks
+///
+/// It did not, and doctrine said it did. `roles/orchestrator.md` step 6 has read
+/// *"DO NOT compile further until the answer arrives"* since v0.19.0, and P8
+/// built [`drover::store::Store::agent_is_awaiting_answer`] on the assumption
+/// that askers block — four supervisor behaviours exempt an asker because it is
+/// believed to be stopped. In the first live run the orchestrator asked at
+/// 23:28:04 and was answered at 23:32:34, and in between it published a full
+/// plan, two agents ACKed it, and worker-2 finished and committed T1. The
+/// decomposition was authored without the answer it had asked for.
+///
+/// Nothing enforced the wait, so the instruction was advice, and the model took
+/// the other option. Making the CLI block is the only version of this that is
+/// true by construction — an instruction a model can decline is not a
+/// guarantee, and every carrier of that instruction was already correct.
+///
+/// ## Why `--default` is required
+///
+/// Blocking without a fallback is how E2E-01 overran a 45-minute ceiling by four
+/// hours: a question went unanswered and the herd sat behind it with nobody
+/// watching. A deadline is only safe if something happens at the end of it, so
+/// the fallback is not optional — which also turns doctrine's long-standing
+/// "include a recommended default" from an instruction into a structural
+/// barrier. `--no-wait` is the honest escape for a caller that genuinely wants
+/// fire-and-forget (scripts, tests, and an agent that has already decided it
+/// will proceed regardless); it is refused as a pair with `--default` only in
+/// the sense that the default then has nothing to fall back FROM.
 fn cmd_ask(
     question: &str,
     as_agent: Option<&str>,
     default: Option<&str>,
     about: Option<&str>,
+    no_wait: bool,
+    timeout: Option<u64>,
 ) -> Result<()> {
     if question.trim().is_empty() {
         bail!("empty question. Usage: drover ask \"<question>\" [--as <agent>]");
+    }
+    if !no_wait && default.is_none() {
+        bail!(
+            "`drover ask` waits for the answer, so it needs something to fall back on \
+             if nobody replies: pass `--default \"<value>\"`.\n\
+             To record the question and keep working instead, pass `--no-wait` — but \
+             then the answer may arrive after the work it should have shaped."
+        );
     }
     let workspace = drover::find_workspace()?;
     let store = drover::open_store(&workspace)?;
@@ -2932,16 +2982,70 @@ fn cmd_ask(
         Some(question),
     )?;
     println!("Asked the operator (question #{id}, from {asker}).");
-    // The wait instruction is NOT inlined here. It lived here as a `println!`
-    // saying "Keep working — the answer arrives on your next `drover receive
-    // <you>`" while seven model-facing carriers said the opposite (see
-    // `herd.rs:ASK_WAIT_LINE` for the roll-call and the cost), and an inline
-    // literal is unpinnable: `tests/cli.rs` cannot import from this binary
-    // crate. Reading it from the lib is what lets both the agreement test and
-    // the orphan guard hold the CLI and the doctrine to one instruction.
-    let wait_line = drover::herd::ask_wait_line(&asker);
-    println!("{wait_line}");
-    Ok(())
+    if no_wait {
+        // The wait instruction is NOT inlined here. It lived here as a `println!`
+        // saying "Keep working — the answer arrives on your next `drover
+        // receive <you>`" while seven model-facing carriers said the opposite
+        // (see `herd.rs:ASK_WAIT_LINE` for the roll-call and the cost), and an
+        // inline literal is unpinnable: `tests/cli.rs` cannot import from this
+        // binary crate. Reading it from the lib is what lets both the agreement
+        // test and the orphan guard hold the CLI and the doctrine to one
+        // instruction.
+        let wait_line = drover::herd::ask_wait_line(&asker);
+        println!("{wait_line}");
+        return Ok(());
+    }
+
+    let default = default.expect("guarded above: a waiting ask requires --default");
+    let timeout_secs =
+        timeout.unwrap_or_else(|| drover::config::load(&workspace).policy.ask_timeout_s);
+    println!("Waiting up to {timeout_secs}s — `drover reply {id} \"<answer>\"` to unblock.");
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let mut last_heartbeat = Instant::now();
+    loop {
+        // `answered_at`, not message delivery: the answer is ALSO delivered as a
+        // threaded message, and consuming it here would steal it from the
+        // agent's own `drover receive`. The stamp is the resolution; the message
+        // is the record.
+        if let Some(text) = store.question_resolution(id)? {
+            println!("ANSWER: {text}");
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            let Some(q) = store.get_message(id)? else {
+                bail!("question #{id} disappeared while waiting for an answer");
+            };
+            // The CAS inside `default_question` decides this, not the clock: an
+            // operator who replied in this same instant WINS, and we re-read
+            // rather than announce a default that was never written.
+            if !store.default_question(&q, default)? {
+                let text = store
+                    .question_resolution(id)?
+                    .unwrap_or_else(|| "(answered)".to_string());
+                println!("ANSWER: {text}");
+                return Ok(());
+            }
+            println!(
+                "TIMED OUT after {timeout_secs}s — proceeding with your default: {default}\n\
+                 Nobody decided this. Say so if it turns out to matter, rather than \
+                 building further on it."
+            );
+            return Ok(());
+        }
+        // Same heartbeat cadence `receive --wait` keeps. The supervisor already
+        // exempts an agent with an open question, but the exemption turns on
+        // `created_at >= joined_at` (store.rs:agent_is_awaiting_answer) and a
+        // heartbeat is the direct statement rather than the inferred one.
+        let sub_deadline = std::cmp::min(deadline, Instant::now() + Duration::from_secs(1));
+        watch::wait_for_change(&store, sub_deadline, || {
+            if last_heartbeat.elapsed() >= watch::HEARTBEAT_INTERVAL {
+                store.touch_agent(&asker)?;
+                last_heartbeat = Instant::now();
+            }
+            Ok(())
+        })?;
+    }
 }
 
 fn cmd_pending() -> Result<()> {

@@ -224,10 +224,16 @@ drover inbox                        # questions waiting for you
 drover reply 412 "behind a flag"    # threaded answer, delivered on its next receive
 ```
 
-The agent side is `drover ask "<question>" --as <agent>`. Both halves land in the
-event log, so `drover tail --follow` shows the whole exchange. The asker then
-**blocks** on `drover receive <it> --wait` — that is what its brief tells it to do,
-and since v0.19.0 `drover ask` says the same thing instead of "keep working".
+The agent side is `drover ask "<question>" --as <agent> --default "<value>"`, and
+it **blocks** — it returns when you reply, or falls back to the default after
+`policy.ask_timeout_s` (300s). Both halves land in the event log, so `drover tail
+--follow` shows the whole exchange.
+
+v0.19.0 made `drover ask` *say* wait instead of "keep working"; the first live run
+then showed an orchestrator publish a whole plan between asking and being
+answered, so it now waits rather than advising it. `--default` is required for
+that reason — a block with no way out is what held that run four hours past its
+ceiling. `--no-wait` opts out for scripts and one-way notifications.
 
 **When the asker is gone.** An answer is only ever stamped if it can be delivered,
 so a question whose asker has left cannot be answered — `drover inbox` marks it

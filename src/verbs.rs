@@ -63,9 +63,14 @@ pub const ALL_VERBS: &[Verb] = &[
         audience: Audience::Agents { roles: EVERY_ROLE },
     },
     Verb {
+        // `--default` joined `--as` as a SAFETY flag in E2E-01-8: `ask` now
+        // blocks, and a blocking call with no fallback is what let one
+        // unanswered question hold the herd for four hours past its ceiling
+        // (`main.rs:cmd_ask` refuses the pair). Doctrine that taught `ask`
+        // without it would teach a command the CLI rejects.
         path: "ask",
         terminal_aliases: &[],
-        required_flags: &["--as"],
+        required_flags: &["--as", "--default"],
         audience: Audience::Agents { roles: EVERY_ROLE },
     },
     Verb {
@@ -1522,15 +1527,22 @@ mod tests {
 
     #[test]
     fn safety_flag_obligations_are_taught_with_their_flag() {
-        // Not merely a naming obligation: an `--as`-less `backlog add` records
+        // Not merely a naming obligation. An `--as`-less `backlog add` records
         // the item as the OPERATOR's and it auto-starts unattended (spec §4).
-        for path in ["backlog add", "ask"] {
+        // A `--default`-less `ask` is refused outright by `main.rs:cmd_ask`
+        // since E2E-01-8, because the call now BLOCKS and a block with no
+        // fallback is what held the live herd four hours past its ceiling — so
+        // doctrine teaching it without one would teach a rejected command.
+        for (path, flags) in [
+            ("backlog add", &["--as"][..]),
+            ("ask", &["--as", "--default"][..]),
+        ] {
             let v = ALL_VERBS.iter().find(|v| v.path == path).expect("in table");
-            assert_eq!(v.required_flags, &["--as"], "{path} must require --as");
+            assert_eq!(v.required_flags, flags, "{path} required_flags");
             for role in crate::roles::BUILTIN_ROLES {
                 assert!(
-                    names_verb_with(&doctrine_corpus(role), path, &["--as"]),
-                    "{role} doctrine teaches `drover {path}` without --as"
+                    names_verb_with(&doctrine_corpus(role), path, flags),
+                    "{role} doctrine teaches `drover {path}` without {flags:?}"
                 );
             }
         }

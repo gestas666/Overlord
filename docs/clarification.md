@@ -17,8 +17,7 @@ of the state as it is now, not of a question that was once asked.
    inbox:
 
    ```
-   drover ask "<question — include a recommended default>" --as <agent-id> [--default "<value>"]
-   drover receive <agent-id> --wait
+   drover ask "<question — include a recommended default>" --as <agent-id> --default "<value>"
    ```
 
    `--as` is self-declared (drover has no ambient caller identity — every
@@ -27,13 +26,19 @@ of the state as it is now, not of a question that was once asked.
    `--about <item>`. `--default` records a recommended answer the operator can
    accept as-is.
 
-   `drover ask`'s own last line says the same thing the briefs do — wait on
-   `drover receive <you> --wait`, do not continue past this decision. Until
-   v0.19.0 it said the opposite (*"Keep working — the answer arrives on your
-   next `drover receive`"*) against seven model-facing carriers that all said
-   wait: the two standing brief lines (`herd.rs:BRIEF_ASK_LINE`,
+   `drover ask` BLOCKS until the question is resolved: by the operator's reply,
+   or by falling back to `--default` after `policy.ask_timeout_s`. `--default` is
+   therefore required unless `--no-wait` is passed.
+
+   It did not always. Until v0.19.0 its last line said *"Keep working — the answer
+   arrives on your next `drover receive`"* against seven model-facing carriers
+   that all said wait: the two standing brief lines (`herd.rs:BRIEF_ASK_LINE`,
    `herd.rs:BRIEF_NO_GOAL_LINE`) and the five role briefs that teach `ask`
-   (`roles/orchestrator.md` and the four P6-amended worker roles). An agent that
+   (`roles/orchestrator.md` and the four P6-amended worker roles). P8 made all
+   eight agree — and E2E-01-8 then showed that agreement is not enforcement: the
+   live orchestrator asked at 23:28:04, published a full plan, took two ACKs and
+   let worker-2 commit T1, and was answered at 23:32:34. An instruction a model
+   can decline is not a guarantee, so the wait became the behaviour. An agent that
    believes the CLI keeps working may finish and exit, leaving a question with
    nobody left to receive its answer — one of the ways the dangling questions §3
    and §4 deal with get made. The line is a const in the lib

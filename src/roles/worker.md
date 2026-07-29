@@ -37,7 +37,8 @@ EVERY point, resubmit. Don't argue via chat — fix it.
   "BLOCKED: <what and why>"` — then receive-wait.
 - Blocked on a decision only the HUMAN can make (not the orchestrator)?
   `drover ask "<question — include your recommended default>" --as <your-id>
-  [--default "<value>"]`, then receive-wait for the answer.
+  --default "<value>"` — it BLOCKS until the operator answers, and falls back to
+  your default if nobody does, so you cannot outrun your own question.
 - Never retry the same failing command more than twice; change approach or
   report BLOCKED.
 - "Session replaced" → re-join as `drover join <your-id>-2 --role worker`.
