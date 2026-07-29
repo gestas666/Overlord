@@ -239,10 +239,8 @@ img{display:block;max-width:100%}
 .splash{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:52% 20%;
   filter:saturate(1.08) contrast(1.05)
     drop-shadow(0 0 40px color-mix(in srgb,var(--accent) 30%,transparent));
-  transform:scale(1.05);transform-origin:52% 36%;
-  animation:kenburns 26s ease-in-out infinite alternate}
+  transform:scale(1.05);transform-origin:52% 36%}
 .splash.down{filter:grayscale(.85) brightness(.6) contrast(1.05)}
-@keyframes kenburns{from{transform:scale(1.05) translate(0,0)}to{transform:scale(1.12) translate(-1.5%,-1.5%)}}
 .stage .vig{position:absolute;inset:0;pointer-events:none;
   background:
     radial-gradient(115% 88% at 50% 34%, transparent 40%, rgba(3,6,12,.86) 100%),
@@ -259,7 +257,15 @@ img{display:block;max-width:100%}
   transform:translateX(-120%)}
 .stage.reveal .sweep{animation:sweep .7s ease-out}
 @keyframes sweep{to{transform:translateX(120%)}}
-.stage.reveal .splash{animation:kenburns 26s ease-in-out infinite alternate, popin .55s var(--ease)}
+/* One-shot entrance only. There WAS a `kenburns 26s infinite alternate` here
+   and on `.splash` above, slowly zooming and panning the splash for as long as
+   the Arena was open. Reported from use — three times — as the image moving.
+   It was the last spontaneous motion on the artwork, after the pointer parallax
+   and the card hover transforms: the picture drifted while you were simply
+   looking at it, which is not an affordance, it is a distraction. `popin` fires
+   only when the operator selects a different hero, so it is a response to an
+   action rather than movement of its own accord — that stays. */
+.stage.reveal .splash{animation:popin .55s var(--ease)}
 @keyframes popin{from{opacity:0;transform:scale(1.11) translateY(14px)}to{opacity:1}}
 /* lock-in ring pulse (STRIKE) */
 .lockring{position:absolute;inset:0;z-index:4;pointer-events:none;border:2px solid var(--accent);opacity:0}
