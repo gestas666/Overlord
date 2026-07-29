@@ -48,7 +48,7 @@ For a role `R`:
 > `BRIEF_ASK_LINE` ∪ `BRIEF_BACKLOG_LINE` ∪ `BRIEF_DISPATCH_LINE`.
 
 24 agent-facing paths expand to **83 `(verb, role)` obligations**. All 83 hold at
-v0.17.0, and still at v0.18.0 and v0.19.0; nine of them did not before v0.17.0.
+v0.17.0, and still at v0.18.0, v0.19.0 and v0.20.0; nine of them did not before v0.17.0.
 
 The corpus is deliberately narrow. Only text that reaches a model
 **unconditionally** counts:

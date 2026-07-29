@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.20.0] — 2026-07-29 — E2E-01: the live proving run, and what it forced
+
+The first full live run (four real agents, GUI-driven, building Pong) finally
+happened. The product worked — every task finished, the operator's power-up
+landed with the exact parameters given. The instrumentation around it did not.
+This release is the five HIGH findings from that run, plus the product call that
+the supervisor is arena chrome, not a unit you field.
+
+- **`cargo tauri dev` / `build` actually launch** (E2E-01-1). `tauri.conf.json`
+  mixed two base directories; hooks now run against `ui` from the app dir, with a
+  mutation-checked preflight that fails the moment they do not.
+- **A mistyped verb no longer joins the herd** (E2E-01-7). Distance-1 tokens
+  refuse with "did you mean" instead of registering a phantom agent.
+- **`drover ask` BLOCKS** (E2E-01-8). Waiting was doctrine; it is now behaviour.
+  `--default` is required unless `--no-wait`; timeout resolves via
+  `question_defaulted` (never silently as `question_answered`); chronicle label
+  `DEFAULTED`.
+- **GUI DEPLOY records the goal before `up`** (E2E-01-9). The live run briefed
+  "No goal set yet" in the same second the goal was set — because `up` always
+  ran first. Order inverted; empty objective skips the goal step.
+- **Stop nudging working agents** (E2E-01-10). Staleness / nudge cooldown
+  120→300 / 90→300; presence and `Policy::default` share that 300s clock so the
+  GUI no longer paints AGENT DOWN while the supervisor correctly stays quiet.
+- **The supervisor is the overseer, not a bay.** Partitioned out of the roster
+  DTO into arena chrome; portrait is the intro splash. Still a store row (it
+  has to send mail); never a unit you compose.
+
 ## [0.19.0] — 2026-07-27 — P8 silent stalls: if the herd stops, something says so
 
 Every release before this one shipped a capability. This one ships a **property**.
