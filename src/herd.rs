@@ -5656,15 +5656,31 @@ mod preflight_tests {
         // `resolve_bin` documents exactly that. A PATH-only preflight would hard
         // -bail on every `cargo install`ed drover while the agents, which
         // inherit the herdr SERVER's environment, would have found it fine.
+        //
+        // ⚠ The probe name must be one that CANNOT be on the real PATH.
+        // `resolve_binary_in` searches the live `PATH` first and the home tier
+        // only after (that ordering is deliberate — `path_wins_over_the_home_tier`
+        // pins it). This test used the literal name `drover`, so it asserted a
+        // precondition it never established: that the developer running it has
+        // no `drover` installed. It passed on a clean machine and FAILED the
+        // moment anyone followed the project's own install step
+        // (`cargo install --path .`, QUICKSTART §2 / README) — resolving to the
+        // real `~/.cargo/bin/drover` instead of the fixture. Measured, not
+        // supposed: that is how this was found, on a green CI, by installing
+        // drover to run the GUI E2E.
+        //
+        // The tier logic is name-agnostic, so a unique name measures exactly the
+        // thing under test and nothing about the machine it runs on.
         let home = std::env::temp_dir().join(format!("drover-home-{}", uuid::Uuid::new_v4()));
         let bin_dir = home.join(".local").join("bin");
         std::fs::create_dir_all(&bin_dir).unwrap();
-        std::fs::write(bin_dir.join("drover"), b"#!/bin/sh\n").unwrap();
+        let probe = format!("drover-home-tier-probe-{}", uuid::Uuid::new_v4());
+        std::fs::write(bin_dir.join(&probe), b"#!/bin/sh\n").unwrap();
         let dirs = vec![bin_dir.clone(), home.join(".cargo").join("bin")];
 
         assert_eq!(
-            resolve_binary_in("drover", &dirs).as_deref(),
-            Some(bin_dir.join("drover").as_path()),
+            resolve_binary_in(&probe, &dirs).as_deref(),
+            Some(bin_dir.join(&probe).as_path()),
             "found under the home tier, not reported missing"
         );
         assert!(
