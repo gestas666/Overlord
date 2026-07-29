@@ -199,32 +199,80 @@ describe("Deck compose — DEPLOY orchestration (DECK-F07/N04/N07, T-13/T-16)", 
     (api.herdAction as ReturnType<typeof vi.fn>).mockResolvedValue({ ok: true, code: 0, stdout: "", stderr: "" });
   });
 
-  it("runs save_team → up --team → create, ledgering each step", async () => {
+  it("runs save_team → create → up --team, ledgering each step", async () => {
     await fillTwoAndName();
     fireEvent.click(screen.getByRole("button", { name: /deploy/i }));
-    await waitFor(() => expect(api.herdAction).toHaveBeenCalledWith("create", ["ship the deck"]));
+    await waitFor(() => expect(api.herdAction).toHaveBeenCalledWith("up", ["--team", "squad"]));
     expect(api.saveTeam).toHaveBeenCalledWith("squad", [
       { id: "orchestrator", role: "orchestrator", runtime: null },
       { id: "worker", role: "worker", runtime: null },
     ]);
-    expect(api.herdAction).toHaveBeenCalledWith("up", ["--team", "squad"]);
+    expect(api.herdAction).toHaveBeenCalledWith("create", ["ship the deck"]);
     const ledger = useGui.getState().ledger;
-    expect(ledger.length).toBeGreaterThanOrEqual(3);          // save + up + create
+    expect(ledger.length).toBeGreaterThanOrEqual(3);          // save + create + up
     expect(ledger.every((o) => o.ok)).toBe(true);
   });
 
-  it("stops at the failed step and names it (up fails → create never runs)", async () => {
+  // E2E-01-9, HIGH. The first live run produced three chronicle rows in the SAME
+  // second: the no-goal brief, `goal_set`, then the goal. `up` briefs the
+  // orchestrator at join time (herd.rs stage 7), and a brief composed before the
+  // goal lands carries BRIEF_NO_GOAL_LINE — "ask the human to SET one" — to a herd
+  // whose operator has ALREADY typed the mission. That herd went and asked what to
+  // build at all, so the deliberately-ambiguous part of the scenario was never
+  // surfaced. The CLI never had this: its documented path is one command,
+  // `drover up --goal "…"`, which writes the goal at stage 2.
+  //
+  // The order is the whole fix, so it is asserted as an order — `toHaveBeenCalledWith`
+  // is order-blind and passed against the defect.
+  it("records the goal BEFORE up, so the orchestrator is never briefed 'no goal' (E2E-01-9)", async () => {
+    await fillTwoAndName();
+    fireEvent.click(screen.getByRole("button", { name: /deploy/i }));
+    await waitFor(() => expect(api.herdAction).toHaveBeenCalledWith("up", ["--team", "squad"]));
+    const verbs = (api.herdAction as ReturnType<typeof vi.fn>).mock.calls.map((c) => c[0]);
+    expect(verbs).toEqual(["create", "up"]);
+    // The ledger prepends (store.ts:pushOrder), so it reads newest-first: UP sits
+    // ABOVE the goal row it followed. Asserted as an exact pair rather than an
+    // index comparison, which would have to encode that inversion to mean anything.
+    const labels = useGui.getState().ledger.map((o) => o.label);
+    expect(labels.slice(0, 2)).toEqual(["UP squad", "CREATE GOAL"]);
+    // and the button says so: the preview is the operator's only reading of the
+    // chain, and §4 of the E2E accepts against it.
+    const chain = screen.getByTestId("mf-chain").textContent ?? "";
+    expect(chain.indexOf("drover create")).toBeLessThan(chain.indexOf("drover up"));
+  });
+
+  // The complement: BRIEF_NO_GOAL_LINE is not the defect — briefing it over a goal
+  // that exists is. With no objective typed there IS no goal, so the herd must
+  // launch without one and get the honest brief. Recording `create ""` instead
+  // would leave `store.goal()` as `Some("")` and render "GOAL (create mode): "
+  // with nothing after it — a lie where the no-goal line was true.
+  it("skips the goal step entirely when no objective was typed", async () => {
+    await mountCompose();
+    fireEvent.click(screen.getByRole("button", { name: "4" }));
+    fireEvent.click(within(screen.getAllByRole("menu")[0]).getByText("orchestrator"));
+    fireEvent.click(within(screen.getAllByRole("menu")[0]).getByText("worker"));
+    fireEvent.click(screen.getByRole("button", { name: /deploy/i }));
+    await waitFor(() => expect(api.herdAction).toHaveBeenCalledWith("up", ["--team", "squad"]));
+    const verbs = (api.herdAction as ReturnType<typeof vi.fn>).mock.calls.map((c) => c[0]);
+    expect(verbs).toEqual(["up"]);
+  });
+
+  it("stops at the failed step and names it (goal fails → up never runs)", async () => {
+    // Inverted with the order: a goal that cannot be recorded must not spawn four
+    // agents. Previously `up` came first, so a failed goal step left a live herd
+    // running with no mission — the expensive half succeeded and the cheap half
+    // was what broke.
     (api.herdAction as ReturnType<typeof vi.fn>).mockImplementation(
-      async (verb: string) => verb === "up"
-        ? { ok: false, code: 1, stdout: "", stderr: "no host" }
+      async (verb: string) => verb === "create"
+        ? { ok: false, code: 1, stdout: "", stderr: "no workspace" }
         : { ok: true, code: 0, stdout: "", stderr: "" });
     await fillTwoAndName();
     fireEvent.click(screen.getByRole("button", { name: /deploy/i }));
     await waitFor(() => expect(useGui.getState().pending).toBeNull()); // cleared on failure
-    expect(api.herdAction).toHaveBeenCalledWith("up", ["--team", "squad"]);
-    expect(api.herdAction).not.toHaveBeenCalledWith("create", expect.anything());
+    expect(api.herdAction).toHaveBeenCalledWith("create", ["ship the deck"]);
+    expect(api.herdAction).not.toHaveBeenCalledWith("up", expect.anything());
     const led = useGui.getState().ledger;
-    expect(led.some((o) => /up/i.test(o.label) && !o.ok)).toBe(true);
+    expect(led.some((o) => /goal/i.test(o.label) && !o.ok)).toBe(true);
   });
 
   it("surfaces a compose-phase UP failure: ledgers ok:false AND shows a toast even when the IPC rejects (N06/N07)", async () => {
@@ -243,8 +291,11 @@ describe("Deck compose — DEPLOY orchestration (DECK-F07/N04/N07, T-13/T-16)", 
       expect(useGui.getState().ledger.some((o) => /up/i.test(o.label) && !o.ok)).toBe(true));
     // and the failure is visible in COMPOSE mode via the toast (pre-fix: command-only).
     expect(await screen.findByRole("alert")).toHaveTextContent(/failed/i);
-    // the chain stopped at up — the goal verb never ran.
-    expect(api.herdAction).not.toHaveBeenCalledWith("create", expect.anything());
+    // The goal ran first and succeeded, so the recorded mission outlives the failed
+    // launch: `drover up --team squad` by hand resumes it, and the orchestrator is
+    // briefed with the goal rather than told to go ask for one (E2E-01-9).
+    expect(api.herdAction).toHaveBeenCalledWith("create", ["ship the deck"]);
+    expect(useGui.getState().ledger.some((o) => o.label === "CREATE GOAL" && o.ok)).toBe(true);
   });
 
   it("confirms before overwriting an existing team file", async () => {

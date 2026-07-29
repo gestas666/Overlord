@@ -317,12 +317,33 @@ function ComposeBranch({ gridSize, onGridSize, onEditLoadout, onDeployed, onFail
         pushOrder(order(`SAVE TEAM ${name}`, detail, false));
         throw new Error(`teams::save_team ${name} — ${detail}`);
       }
-      // (3) launch the herd (long verb — may block for tens of seconds)
+      // (3) record the goal BEFORE anything is spawned (E2E-01-9).
+      //     `up` briefs the orchestrator at join time (herd.rs stage 7), composing
+      //     the brief from whatever `store.goal()` says AT THAT MOMENT. Launching
+      //     first therefore hands a herd whose operator has already typed the
+      //     mission the BRIEF_NO_GOAL_LINE — "ask the human to SET one" — and the
+      //     goal lands milliseconds later. The first live run caught all three
+      //     rows in the same second, and the herd went and asked what to build at
+      //     all. `drover plan|create` with no orchestrator online writes the goal
+      //     and says so ("no orchestrator online yet; `drover up` will brief it",
+      //     main.rs:cmd_goal_mode) — the CLI was already written for this order;
+      //     only the Deck ran it backwards.
+      //
+      //     Failing this step now aborts before four agents are spawned, which is
+      //     the right way round: a goal that cannot be recorded should not cost a
+      //     herd, whereas the old order left a live herd running with no mission.
+      //
+      //     An EMPTY objective skips the step. BRIEF_NO_GOAL_LINE is not the
+      //     defect — briefing it over a goal that exists is; with nothing typed it
+      //     is simply true. Recording `create ""` would leave `store.goal()` as
+      //     `Some("")` and render "GOAL (create mode): " with nothing after it.
+      if (goal) {
+        const verb = planMode === "plan" ? "plan" : "create";
+        await step(verb, [goal], `${verb.toUpperCase()} GOAL`, `drover ${verb} "${goal}"`);
+      }
+      // (4) launch the herd (long verb — may block for tens of seconds)
       await step("up", ["--team", name], `UP ${name}`, `drover up --team ${name}`);
       onDeployed(name); // record the launched squad name — Deck names it in the FRESH RESTART consequence (R7/N03)
-      // (4) set the goal in the chosen mode (plan/create)
-      const verb = planMode === "plan" ? "plan" : "create";
-      await step(verb, [goal], `${verb.toUpperCase()} GOAL`, `drover ${verb} "${goal}"`);
     } catch (e) {
       deployingRef.current = false;
       // (N06/N07) surface the failure as a toast — the per-step Order-Ledger row is
@@ -411,7 +432,14 @@ function ComposeBranch({ gridSize, onGridSize, onEditLoadout, onDeployed, onFail
             aria-label={`DEPLOY ${units} units as ${squadName.trim() || "squad"}`}
             onClick={() => void deploy()}>
             DEPLOY SQUAD
-            <span className="cc">teams::save_team · drover up --team {squadName.trim() || "…"} · {planMode}</span>
+            {/* The chain, in EXECUTION order — this is the only place an operator can
+                read what DEPLOY is about to run, and it is what §4 of the E2E accepts
+                against. It said `up` before the mode for as long as the code ran them
+                that way; keeping the two in step is what makes it evidence. The goal
+                step disappears when there is no objective, because then it is skipped. */}
+            <span className="cc" data-testid="mf-chain">
+              teams::save_team{objective.trim() ? ` · drover ${planMode}` : ""} · drover up --team {squadName.trim() || "…"}
+            </span>
           </button>
         </div>
       </aside>

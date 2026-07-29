@@ -454,9 +454,11 @@ that **reads** `.drover/herd.db` read-only and — with the P3c Command Deck —
 ![Compose — build a squad, name it, set an objective, and deploy a real herd](assets/screens/deck-compose.jpg)
 
 <sub>**Compose.** Pick roles into a 2/4/6/8 grid, name the team, set the objective, choose
-PLAN or CREATE — and DEPLOY runs the `drover up --team … --goal …` shown on the button. The
-squad you draft is written to `.drover/teams/<name>.yaml`, so the CLI and the GUI are looking
-at the same file.</sub>
+PLAN or CREATE — and DEPLOY runs the chain shown on the button, in that order: write the team
+file, record the goal (`drover plan|create`), then launch (`drover up --team …`). The goal goes
+first because `up` briefs the orchestrator the moment it joins, and a brief composed before the
+goal exists tells a herd that has a mission to go and ask for one. The squad you draft is
+written to `.drover/teams/<name>.yaml`, so the CLI and the GUI are looking at the same file.</sub>
 
 ![An irreversible order routes through a confirm modal naming the exact consequence and command](assets/screens/deck-modal.jpg)
 
