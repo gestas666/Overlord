@@ -5176,3 +5176,39 @@ fn init_in_a_plain_subdirectory_still_creates_its_own_workspace() {
         "a subproject directory still gets its own workspace"
     );
 }
+
+/// The hard spend ceiling (`up --deadline`), at the command line.
+///
+/// A ceiling exists to bound what a herd spends while nobody is watching, so
+/// the one thing a typo must never do is produce an UNBOUNDED run that reports
+/// itself as protected. `--deadline 45x` has to fail here, in front of the
+/// person who typed it, before a single agent is spawned.
+#[test]
+fn a_malformed_spend_ceiling_refuses_the_launch_and_names_the_flag() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    drover(tmp.path())
+        .args(["up", "--team", "dev", "--deadline", "45x"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("45x"));
+    // and nothing was launched on the way to failing
+    drover(tmp.path())
+        .arg("agents")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("orchestrator").not());
+}
+
+#[test]
+fn the_spend_ceiling_flag_is_documented_in_up_help() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    drover(tmp.path())
+        .args(["up", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("--deadline"))
+        // The help text has to say the part that matters: it fires unattended.
+        .stdout(predicate::str::contains("watching"));
+}

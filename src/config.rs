@@ -71,6 +71,23 @@ pub struct PolicyConfig {
     /// present operator lands inside it and an absent one costs five minutes,
     /// not the four hours E2E-01 actually cost.
     pub ask_timeout_s: u64,
+    /// A hard wall-clock ceiling on one herd run, in seconds. `None` (the
+    /// default) means no ceiling. Armed at `drover up`, which stamps the
+    /// resulting absolute deadline; `up --deadline <duration>` overrides it for
+    /// one run, and `--deadline 0` disarms it.
+    ///
+    /// **This is a spend limit, and it is here because a spend limit that lives
+    /// in a person's attention is not a limit.** E2E-01 agreed a 45-minute
+    /// ceiling and ran ~5 hours (`23:27:06` → `04:42:13`): a blocking question
+    /// went unanswered, the operator was asleep, and four agents kept running
+    /// against it. Nothing in the system was wrong — nothing in the system was
+    /// watching the clock, because the clock was the human's job.
+    ///
+    /// Off by default because a ceiling that fires on someone who did not ask
+    /// for one destroys work, and because the safe default for a supervisor is
+    /// to supervise, not to kill. Turning it on is the operator saying "stop
+    /// this even if I am not here to say so".
+    pub max_runtime_s: Option<u64>,
 }
 
 impl Default for PolicyConfig {
@@ -128,6 +145,7 @@ impl Default for PolicyConfig {
             loop_break_after: 2,
             momentum_cooldown_s: 300,
             ask_timeout_s: 300,
+            max_runtime_s: None,
         }
     }
 }
@@ -734,6 +752,10 @@ fn header_comment() -> String {
 # `backlog.mode` (auto|manual) picks whether the next `.drover/backlog.yml`
 # item is briefed automatically when the herd settles the active one, or waits
 # for `drover backlog next`. Override for one run with `drover backlog mode`.
+# `policy.max_runtime_s` is a HARD spend ceiling: the supervisor stops the herd
+# when it is reached, whether or not anyone is watching. Off unless you set it.
+# Add it under `policy:` (e.g. `max_runtime_s: 2700` for 45 minutes), or pass
+# `drover up --deadline 45m` for one run.
 "
     .to_string()
 }

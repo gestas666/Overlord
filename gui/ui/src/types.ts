@@ -232,6 +232,22 @@ export interface SlotDraft {
   runtime: string | null;
 }
 
+/** Everything the operator has composed but not yet DEPLOYed (SP-01).
+ *
+ *  This is unsent work — the only state in the GUI that a person typed and the
+ *  backend has never seen — so it is the one thing the client must not lose to
+ *  its own navigation. It is held in the store rather than in the Compose
+ *  component because that component is unmounted by a COMMAND/COMPOSE flip and
+ *  by every view change, either of which used to discard a whole squad in
+ *  silence. `slots` is always 8 long (the largest grid); only the first
+ *  `gridSize` are shown, so shrinking the grid hides bays without erasing them. */
+export interface ComposeDraft {
+  slots: (SlotDraft | null)[];
+  squadName: string;
+  objective: string;
+  planMode: "plan" | "create";
+}
+
 /** Mirrors `AnnounceDto` — one announcer decision (spec VOX-F01/F08).
  *  `id` is a monotonic correlation id (Phase D reconciliation): `announce` is
  *  emitted from the watcher thread and the matching `announce_done` from a

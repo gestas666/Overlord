@@ -4,7 +4,7 @@
 // this store stays trivially testable against the golden fixture.
 
 import { create } from "zustand";
-import type { Announce, Arena, DeckMode, FeedItem, InitialPayload, Order, VoxState } from "./types";
+import type { Announce, Arena, ComposeDraft, DeckMode, FeedItem, InitialPayload, Order, VoxState } from "./types";
 
 /** Chronicle ring-buffer cap (spec GUI-F03). */
 export const FEED_CAP = 500;
@@ -29,6 +29,23 @@ export interface LoggedAnnounce extends Announce {
 export type Conn = "gate" | "live" | "stale";
 export type View = "arena" | "armory" | "hud" | "deck";
 
+/** The number of compose bays, which is also the largest grid the Deck offers.
+ *  `slots` is always this long so shrinking the grid hides bays rather than
+ *  truncating (and losing) what is in them. */
+export const COMPOSE_BAYS = 8;
+
+/** A fresh, empty compose draft. A factory, not a shared const: the draft is
+ *  replaced wholesale on every workspace swap and reset, and two callers must
+ *  never end up holding the same `slots` array. */
+export function emptyCompose(): ComposeDraft {
+  return {
+    slots: Array<null>(COMPOSE_BAYS).fill(null),
+    squadName: "",
+    objective: "",
+    planMode: "create",
+  };
+}
+
 export interface GuiState {
   workspace: string | null;
   conn: Conn;
@@ -39,6 +56,8 @@ export interface GuiState {
   recents: string[];
   personas: Record<string, string>;
   deckMode: DeckMode;   // deck-local presentation only (spec DECK-F01)
+  gridSize: number;     // bays shown by BOTH deck grids (spec DECK R6)
+  composeDraft: ComposeDraft; // unsent composed squad — survives navigation (SP-01)
   ledger: Order[];      // session Order Ledger, newest-first (spec DECK-F09)
   pending: string | null; // long-verb in-flight command label (spec DECK-N04)
 
@@ -67,6 +86,8 @@ export interface GuiState {
   setRecents: (r: string[]) => void;
   setPersona: (cls: string, url: string) => void;
   setDeckMode: (m: DeckMode) => void;
+  setGridSize: (n: number) => void;
+  patchCompose: (p: Partial<ComposeDraft> | ((d: ComposeDraft) => Partial<ComposeDraft>)) => void;
   pushOrder: (o: Order) => void;
   setPending: (p: string | null) => void;
   applyAnnounce: (a: Announce) => void;
@@ -86,6 +107,8 @@ interface BaseState {
   recents: string[];
   personas: Record<string, string>;
   deckMode: DeckMode;
+  gridSize: number;
+  composeDraft: ComposeDraft;
   ledger: Order[];
   pending: string | null;
   voxState: VoxState;
@@ -115,6 +138,8 @@ const INITIAL: BaseState = {
   recents: [],
   personas: {},
   deckMode: "command",
+  gridSize: COMPOSE_BAYS,
+  composeDraft: emptyCompose(),
   ledger: [],
   pending: null,
   voxState: "ready",
@@ -168,6 +193,12 @@ export const useGui = create<GuiState>((set) => ({
       selected: anchorSelection(p.selected, p.arena),
       conn: "live",
       view: "arena",
+      // A compose draft belongs to the workspace it was composed against — its
+      // roles come from that workspace's loadouts and its squad name is checked
+      // against that workspace's team files. Carrying it across a swap would
+      // offer to DEPLOY it somewhere it was never meant to run, so opening a
+      // workspace is where the draft's life ends (SP-01).
+      composeDraft: emptyCompose(),
     }),
 
   applySnapshot: (a) =>
@@ -190,6 +221,11 @@ export const useGui = create<GuiState>((set) => ({
   setPersona: (cls, url) =>
     set((s) => ({ personas: { ...s.personas, [cls]: url } })),
   setDeckMode: (m) => set({ deckMode: m }),
+  setGridSize: (n) => set({ gridSize: n }),
+  patchCompose: (p) =>
+    set((s) => ({
+      composeDraft: { ...s.composeDraft, ...(typeof p === "function" ? p(s.composeDraft) : p) },
+    })),
   pushOrder: (o) => set((s) => ({ ledger: [o, ...s.ledger] })),
   setPending: (p) => set({ pending: p }),
 
@@ -273,5 +309,5 @@ export const useGui = create<GuiState>((set) => ({
       voxState: voxRank(available, s.voxMuted, isSpeaking(s.voxCurrentId)),
     })),
 
-  reset: () => set({ ...INITIAL }),
+  reset: () => set({ ...INITIAL, composeDraft: emptyCompose() }),
 }));

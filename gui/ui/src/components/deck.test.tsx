@@ -320,3 +320,107 @@ describe("Deck compose — DEPLOY orchestration (DECK-F07/N04/N07, T-13/T-16)", 
     await waitFor(() => expect(useGui.getState().deckMode).toBe("command"));
   });
 });
+
+// SP-01 (Super Pac-Man QA, 2026-07-29). The compose draft was `useState` INSIDE
+// ComposeBranch, which is mounted only while `deckMode === "compose"`
+// (Deck.tsx) and inside a Deck that App mounts only while `view === "deck"`.
+// So one stray click on COMMAND — or the "C" hotkey, or a glance at the HUD —
+// silently destroyed a whole composed squad, with nothing on screen to say it
+// had gone. That is what stopped the four-agent GUI mission: the run needs the
+// operator to hold a 4-bay draft steady through every other thing they must
+// look at, and the draft could not survive being looked away from.
+//
+// The draft now lives in the store, which is also where its lifetime is
+// stated: a workspace swap clears it, because a squad drafted against one
+// workspace's roles must never be deployed into another's.
+describe("Deck compose — the draft survives navigation (SP-01)", () => {
+  beforeEach(() => {
+    useGui.getState().reset();
+    vi.clearAllMocks();
+    (api.herdAction as ReturnType<typeof vi.fn>).mockResolvedValue({ ok: true, code: 0, stdout: "", stderr: "" });
+  });
+
+  it("survives a COMMAND/COMPOSE round trip — units, bays, name, objective, mode", async () => {
+    await mountCompose();
+    fireEvent.click(screen.getByRole("button", { name: "4" }));
+    fireEvent.click(within(screen.getAllByRole("menu")[0]).getByText("orchestrator"));
+    fireEvent.click(within(screen.getAllByRole("menu")[0]).getByText("worker"));
+    fireEvent.change(screen.getByLabelText(/squad name/i), { target: { value: "super-pac-squad" } });
+    fireEvent.change(screen.getByLabelText(/objective/i), { target: { value: "review Super Pac-Man" } });
+    fireEvent.click(screen.getByRole("button", { name: "PLAN" }));
+    expect(screen.getByTestId("mf-units")).toHaveTextContent("2");
+
+    // The whole defect, in two clicks.
+    fireEvent.click(screen.getByRole("button", { name: /^command$/i }));
+    expect(screen.getByTestId("deck-command")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /^compose$/i }));
+    await screen.findByLabelText(/objective/i);
+
+    expect(screen.getByTestId("mf-units")).toHaveTextContent("2");
+    expect(screen.getByTestId("mf-open")).toHaveTextContent("2");   // 4 bays, not the 8 default
+    expect(screen.getByLabelText(/squad name/i)).toHaveValue("super-pac-squad");
+    expect(screen.getByLabelText(/objective/i)).toHaveValue("review Super Pac-Man");
+    expect(screen.getByRole("button", { name: "PLAN" })).toHaveAttribute("aria-pressed", "true");
+    // and DEPLOY still describes the same chain it did before the round trip
+    expect(screen.getByTestId("mf-chain")).toHaveTextContent("drover up --team super-pac-squad");
+  });
+
+  it("survives leaving the Deck entirely for another view and coming back", async () => {
+    useGui.getState().applyInitial({ workspace: "/ws", arena: { ...arena, roster: [] }, feed: [], selected: null });
+    render(<App />);
+    fireEvent.keyDown(window, { key: "4" });                        // → deck (idle herd ⇒ compose)
+    await screen.findByLabelText(/objective/i);
+    fireEvent.click(screen.getByRole("button", { name: "4" }));     // 4 bays
+    fireEvent.click(within(screen.getAllByRole("menu")[0]).getByText("orchestrator"));
+    fireEvent.change(screen.getByLabelText(/objective/i), { target: { value: "hold this" } });
+
+    fireEvent.keyDown(window, { key: "3" });                        // → HUD: Deck unmounts
+    expect(screen.queryByTestId("mf-units")).toBeNull();
+    fireEvent.keyDown(window, { key: "4" });                        // → back
+    await screen.findByLabelText(/objective/i);
+
+    expect(screen.getByTestId("mf-units")).toHaveTextContent("1");
+    expect(screen.getByLabelText(/objective/i)).toHaveValue("hold this");
+    // The bay count is the operator's choice too, and it is what the grid is
+    // SHAPED by — silently restoring 8 puts the deck back to a layout nobody
+    // picked. Asserted here because this is the round trip that unmounts the
+    // Deck itself, which is the only one that used to lose it.
+    expect(screen.getByRole("button", { name: "4" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("mf-open")).toHaveTextContent("3");   // 4 bays − 1 unit
+  });
+
+  it("a deployable draft survives, and DEPLOY after a round trip sends the SAME specs", async () => {
+    await mountCompose();
+    fireEvent.click(screen.getByRole("button", { name: "4" }));
+    fireEvent.click(within(screen.getAllByRole("menu")[0]).getByText("orchestrator"));
+    fireEvent.click(within(screen.getAllByRole("menu")[0]).getByText("worker"));
+    fireEvent.click(within(screen.getAllByRole("menu")[0]).getByText("worker"));
+    fireEvent.click(within(screen.getAllByRole("menu")[0]).getByText("reviewer"));
+    fireEvent.change(screen.getByLabelText(/objective/i), { target: { value: "review Super Pac-Man" } });
+
+    fireEvent.click(screen.getByRole("button", { name: /^command$/i }));
+    fireEvent.click(screen.getByRole("button", { name: /^compose$/i }));
+    await screen.findByLabelText(/objective/i);
+
+    fireEvent.click(screen.getByRole("button", { name: /deploy/i }));
+    await waitFor(() => expect(api.herdAction).toHaveBeenCalledWith("up", ["--team", "squad"]));
+    expect(api.saveTeam).toHaveBeenCalledWith("squad", [
+      { id: "orchestrator", role: "orchestrator", runtime: null },
+      { id: "worker-1", role: "worker", runtime: null },
+      { id: "worker-2", role: "worker", runtime: null },
+      { id: "reviewer", role: "reviewer", runtime: null },
+    ]);
+  });
+
+  it("is cleared by a workspace swap — a draft is scoped to the workspace it was composed against", async () => {
+    await mountCompose();
+    fireEvent.click(screen.getByRole("button", { name: "4" }));
+    fireEvent.click(within(screen.getAllByRole("menu")[0]).getByText("orchestrator"));
+    fireEvent.change(screen.getByLabelText(/objective/i), { target: { value: "for workspace A" } });
+    expect(screen.getByTestId("mf-units")).toHaveTextContent("1");
+
+    useGui.getState().applyInitial({ workspace: "/other", arena: { ...arena, roster: [] }, feed: [], selected: null });
+    await waitFor(() => expect(screen.getByTestId("mf-units")).toHaveTextContent("0"));
+    expect(screen.getByLabelText(/objective/i)).toHaveValue("");
+  });
+});
