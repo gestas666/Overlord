@@ -2862,14 +2862,13 @@ fn cmd_export(_flush: bool) -> Result<()> {
     Ok(())
 }
 
-/// Ask the operator something only they can decide. The question rides the
-/// existing message bus as a `question`-kind message to the supervisor, and is
-/// logged so it shows up in the chronicle without any GUI work (D7).
-///
-/// `--as` is self-declared and unverified (D8a): drover has no ambient caller
-/// identity, so every agent-facing verb takes the caller explicitly.
 /// Ask the operator a question and — unless `--no-wait` — BLOCK until it is
 /// answered or the deadline falls back to `--default` (E2E-01-8).
+///
+/// The question rides the existing message bus as a `question`-kind message to
+/// the supervisor, and is logged so it shows up in the chronicle (D7). `--as`
+/// is self-declared and unverified (D8a): drover has no ambient caller
+/// identity, so every agent-facing verb takes the caller explicitly.
 ///
 /// ## Why this blocks
 ///

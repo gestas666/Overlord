@@ -1593,25 +1593,32 @@ impl Store {
 
     /// The text a question was resolved with, or `None` while it is still open.
     ///
-    /// `answered_at` records THAT a question was resolved; the text lives in the
-    /// threaded reply. All three resolvers write one — [`Store::answer_question`]
-    /// the operator's answer, [`Store::default_question`] the timed-out default,
-    /// [`Store::close_orphaned_question`] the "nobody is going to reply" notice —
-    /// so a blocking `drover ask` can print what actually happened without
-    /// knowing which of them ran, and without consuming the message from the
-    /// agent's own `drover receive`.
+    /// `answered_at` records THAT a question was resolved; the text, when a
+    /// delivery was possible, lives in the threaded reply. Each resolver tries
+    /// to leave one when the asker can still receive it:
+    /// [`Store::answer_question`] writes the operator's answer (and refuses the
+    /// whole transaction if the asker is gone — BACK-F14),
+    /// [`Store::default_question`] writes the timed-out default when the asker
+    /// is still active, and [`Store::close_orphaned_question`] writes the
+    /// "nobody is going to reply" notice when the asker is still active.
+    /// A blocking `drover ask` can print what actually happened without knowing
+    /// which of them ran, and without consuming the message from the agent's
+    /// own `drover receive`.
     ///
     /// The two reads are deliberately in this order and NOT in a transaction:
     /// `answered_at` is stamped first inside each resolver's `ImmediateTx`, and
-    /// the reply is inserted before that transaction commits, so a reader that
-    /// sees the stamp sees the reply. Reading the reply first could see neither.
+    /// any reply is inserted before that transaction commits, so a reader that
+    /// sees the stamp and a reply sees both. Reading the reply first could see
+    /// neither.
     ///
-    /// `ORDER BY id DESC LIMIT 1` rather than the only row:
-    /// `close_orphaned_question` skips its notice for a departed asker, and a
-    /// legacy database can hold a stamp with no thread at all. Both degrade to
-    /// the sentinel rather than to `None`, which would tell a waiting asker the
-    /// question is still open — and it would then wait out its whole deadline
-    /// against a question that is already closed.
+    /// `ORDER BY id DESC LIMIT 1` rather than "the only row":
+    /// `default_question` and `close_orphaned_question` skip their notice for a
+    /// departed asker (stamp + event still land), and a legacy database can
+    /// hold a stamp with no thread at all. Both degrade to the sentinel
+    /// `"(resolved, with no reply recorded)"` rather than to `None`, which
+    /// would tell a waiting asker the question is still open — and it would
+    /// then wait out its whole deadline against a question that is already
+    /// closed.
     pub fn question_resolution(&self, question_id: i64) -> Result<Option<String>> {
         if !self.messages_have_answered_at {
             return Ok(None);
@@ -1677,6 +1684,19 @@ impl Store {
     /// notification. [`Store::insert_message`], not `send_message`, so a
     /// `require_active_agent` cannot `?` out of the open transaction and roll
     /// the whole resolution back.
+    ///
+    /// ## Liveness (BACK-F14 class)
+    ///
+    /// The asker is alive when the wait *starts*, not necessarily when the 300s
+    /// deadline fires. If it has been archived in between, writing a
+    /// `KIND_SYSTEM` into its inbox is the same undeliverable-delivery defect
+    /// `answer_question` refuses and `close_orphaned_question` skips. Only the
+    /// inbox insert is gated on [`Store::agent_is_active`]; the CAS stamp and
+    /// the `question_defaulted` event stay unconditional — refusing either
+    /// would leave the question open and reintroduce the latch this path
+    /// exists to break. A departed asker still learns the outcome through
+    /// `cmd_ask`'s return value when the process is still waiting; if the
+    /// process is already gone, the event is the durable record.
     pub fn default_question(&self, question: &MessageRecord, default: &str) -> Result<bool> {
         let tx = ImmediateTx::begin(&self.conn)?;
         let stamped = tx.execute(
@@ -1688,24 +1708,24 @@ impl Store {
             // answered inside the deadline after all.
             return Ok(false);
         }
-        // Unlike `answer_question` there is no `require_active_agent` on the
-        // asker: this path is reached from the asker's OWN process, so it is
-        // alive by construction, and refusing here would leave the question
-        // open — the exact latch this exists to prevent.
-        self.insert_message(
-            crate::herd::SUPERVISOR_ID,
-            &question.from_agent,
-            &format!(
-                "Question #{} timed out with no answer from the operator, and was \
-                 resolved with the default you supplied: {default}. If that turns \
-                 out to be wrong, it is a decision nobody made — say so rather than \
-                 building further on it.",
-                question.id
-            ),
-            KIND_SYSTEM,
-            None,
-            Some(question.id),
-        )?;
+        // Only the delivery is liveness-gated. Stamp + event stay unconditional
+        // (see rustdoc above) so a departed asker cannot re-open the latch.
+        if self.agent_is_active(&question.from_agent)? {
+            self.insert_message(
+                crate::herd::SUPERVISOR_ID,
+                &question.from_agent,
+                &format!(
+                    "Question #{} timed out with no answer from the operator, and was \
+                     resolved with the default you supplied: {default}. If that turns \
+                     out to be wrong, it is a decision nobody made — say so rather than \
+                     building further on it.",
+                    question.id
+                ),
+                KIND_SYSTEM,
+                None,
+                Some(question.id),
+            )?;
+        }
         self.log_event(
             "question_defaulted",
             Some(question.from_agent.as_str()),
@@ -6755,5 +6775,136 @@ mod store_p8_close_tests {
         );
         s.unregister_agent("w1").unwrap();
         assert!(!s.agent_is_active("w1").unwrap());
+    }
+}
+
+/// E2E-01-8 / handoff post-v0.20.0 — `default_question` resolves on the
+/// deadline, delivers only to a live asker, and loses cleanly to a human reply.
+#[cfg(test)]
+mod store_default_question_tests {
+    use super::*;
+    use crate::herd::SUPERVISOR_ID;
+
+    fn default_env() -> Store {
+        let dir = std::env::temp_dir().join(format!("drover-default-q-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = Store::open(&dir.join("herd.db")).unwrap();
+        s.register_agent_unique(SUPERVISOR_ID, Some("drover"), None, None)
+            .unwrap();
+        s.register_agent_unique("orch", Some("orchestrator"), None, None)
+            .unwrap();
+        s
+    }
+
+    fn threaded(s: &Store, agent: &str, question_id: i64) -> Vec<MessageRecord> {
+        s.all_messages(Some(agent))
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.reply_to == Some(question_id))
+            .collect()
+    }
+
+    fn events_of_kind(s: &Store, kind: &str) -> Vec<EventRecord> {
+        s.recent_events(200)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == kind)
+            .collect()
+    }
+
+    #[test]
+    fn default_question_delivers_to_a_live_asker_and_logs_defaulted() {
+        let s = default_env();
+        let id = s
+            .insert_question("orch", None, "power pellet or weapon?", Some("weapon"))
+            .unwrap();
+        let question = s.get_message(id).unwrap().unwrap();
+
+        assert!(s.default_question(&question, "weapon").unwrap());
+        assert!(s.get_message(id).unwrap().unwrap().answered_at.is_some());
+        assert!(s.open_questions().unwrap().is_empty());
+
+        let notices = threaded(&s, "orch", id);
+        assert_eq!(notices.len(), 1, "got: {notices:?}");
+        assert_eq!(notices[0].kind, KIND_SYSTEM);
+        assert!(
+            notices[0].content.contains("weapon"),
+            "got: {}",
+            notices[0].content
+        );
+        assert!(
+            notices[0].content.contains("timed out") || notices[0].content.contains("default"),
+            "got: {}",
+            notices[0].content
+        );
+
+        let events = events_of_kind(&s, "question_defaulted");
+        assert_eq!(events.len(), 1, "got: {events:?}");
+        assert_eq!(events[0].detail.as_deref(), Some("weapon"));
+
+        assert_eq!(
+            s.question_resolution(id).unwrap().as_deref(),
+            Some(notices[0].content.as_str())
+        );
+    }
+
+    /// BACK-F14 class: stamp + event unconditional; inbox insert only when
+    /// the asker is still active. Leaving a `KIND_SYSTEM` in an archived
+    /// inbox is the defect; leaving the question open is the latch.
+    #[test]
+    fn default_question_skips_inbox_for_a_departed_asker_but_still_resolves() {
+        let s = default_env();
+        let id = s
+            .insert_question("orch", None, "power pellet or weapon?", Some("weapon"))
+            .unwrap();
+        s.unregister_agent("orch").unwrap();
+        let question = s.get_message(id).unwrap().unwrap();
+
+        assert!(s.default_question(&question, "weapon").unwrap());
+        assert!(
+            s.get_message(id).unwrap().unwrap().answered_at.is_some(),
+            "stamp is unconditional — the latch must break"
+        );
+        assert!(
+            threaded(&s, "orch", id).is_empty(),
+            "an archived asker must not receive a KIND_SYSTEM"
+        );
+        let events = events_of_kind(&s, "question_defaulted");
+        assert_eq!(events.len(), 1, "event is unconditional: {events:?}");
+        assert_eq!(
+            s.question_resolution(id).unwrap().as_deref(),
+            Some("(resolved, with no reply recorded)"),
+            "sentinel so a waiting process does not re-wait a closed question"
+        );
+    }
+
+    /// Same CAS as `answer_question` / `close_orphaned_question`: an operator
+    /// replying in the same instant wins; the timer writes nothing.
+    #[test]
+    fn default_question_loses_to_a_human_answer_on_the_cas() {
+        let s = default_env();
+        let id = s
+            .insert_question("orch", None, "power pellet or weapon?", Some("weapon"))
+            .unwrap();
+        let question = s.get_message(id).unwrap().unwrap();
+
+        assert!(s.answer_question(&question, "power pellet").unwrap());
+        assert!(
+            !s.default_question(&question, "weapon").unwrap(),
+            "CAS loser must write nothing"
+        );
+
+        let delivered = threaded(&s, "orch", id);
+        assert_eq!(delivered.len(), 1, "got: {delivered:?}");
+        assert_eq!(delivered[0].content, "power pellet");
+        assert!(
+            events_of_kind(&s, "question_defaulted").is_empty(),
+            "timer must not claim a default that lost"
+        );
+        assert_eq!(events_of_kind(&s, "question_answered").len(), 1);
+        assert_eq!(
+            s.question_resolution(id).unwrap().as_deref(),
+            Some("power pellet")
+        );
     }
 }

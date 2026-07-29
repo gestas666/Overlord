@@ -11,5 +11,18 @@ sim/reports/
 # macOS Finder metadata — never track
 .DS_Store
 
+# editor / OS / junk (whitelist gaps — do NOT blanket-ignore .claude/;
+# loadout reads project subagents from <workspace>/.claude/agents/)
+*.orig
+*.rej
+*.bak
+*.swp
+*~
+.idea/
+.vscode/
+coverage/
+Thumbs.db
+.claude/worktrees/
+
 # transient visual-companion mockups
 .superpowers/brainstorm/
