@@ -16,7 +16,12 @@ use crate::util::now_ms;
 /// Silence below this is a live agent (pulsing dot).
 pub const FRESH_MS: i64 = 15_000;
 /// Silence below this is stale (hollow dot); beyond it, dead.
-pub const STALE_MS: i64 = 120_000;
+///
+/// Kept in lockstep with [`crate::config::PolicyConfig::default`]'s
+/// `stale_after_s` (300s): E2E-01-10 showed that 120s paints working agents
+/// as DOWN / AGENT DOWN while the supervisor correctly stays quiet. One clock
+/// for "silence that is still normal" — presence and nudges agree.
+pub const STALE_MS: i64 = 300_000;
 
 #[derive(Serialize)]
 pub struct Snapshot {
@@ -103,7 +108,7 @@ impl Snapshot {
     }
 }
 
-/// Presence bucket for an agent: the TUI roster's 15s/120s silence thresholds.
+/// Presence bucket for an agent: the TUI roster's 15s/300s silence thresholds.
 pub fn presence(last_seen: Option<i64>, joined_at: i64, now: i64) -> &'static str {
     let seen = last_seen.unwrap_or(joined_at);
     let silent = now - seen;
@@ -251,8 +256,14 @@ mod tests {
         let now = 1_000_000;
         assert_eq!(presence(Some(now - 14_999), 0, now), "fresh");
         assert_eq!(presence(Some(now - 15_000), 0, now), "stale");
-        assert_eq!(presence(Some(now - 119_999), 0, now), "stale");
-        assert_eq!(presence(Some(now - 120_000), 0, now), "dead");
+        assert_eq!(presence(Some(now - 299_999), 0, now), "stale");
+        assert_eq!(presence(Some(now - 300_000), 0, now), "dead");
+        // Locked to the supervisor's staleness window so presence and nudges
+        // share one "silence that is still normal" number (E2E-01-10).
+        assert_eq!(
+            STALE_MS,
+            crate::config::PolicyConfig::default().stale_after_s * 1000
+        );
         // No last_seen → joined_at is the reference, exactly like the TUI roster.
         assert_eq!(presence(None, now - 5_000, now), "fresh");
     }

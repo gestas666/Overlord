@@ -1783,7 +1783,8 @@ impl Store {
                 &format!(
                     "Question #{} was closed without an answer: {reason}. \
                      Nobody is going to reply to it — proceed on your own \
-                     judgement, or ask again with `drover ask`.",
+                     judgement, or ask again with \
+                     `drover ask \"<question>\" --as <you> --default \"<value>\"`.",
                     question.id
                 ),
                 KIND_SYSTEM,

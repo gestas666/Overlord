@@ -691,14 +691,19 @@ pub struct Policy {
 }
 
 impl Default for Policy {
+    /// Same numbers as [`crate::config::PolicyConfig::default`] — derived, not
+    /// restated, so `dispatch status` and the herder cannot drift the way they
+    /// did after E2E-01-10 (Policy stayed at 120s/90s while PolicyConfig moved
+    /// to 300s/300s).
     fn default() -> Self {
+        let cfg = crate::config::PolicyConfig::default();
         Self {
-            stale_after_ms: 120_000,
-            nudge_cooldown_ms: 90_000,
-            max_nudges_before_restart: 2,
-            restart_cooldown_ms: 300_000,
-            loop_break_after: 2,
-            momentum_cooldown_ms: 300_000,
+            stale_after_ms: cfg.stale_after_s * 1000,
+            nudge_cooldown_ms: cfg.nudge_cooldown_s * 1000,
+            max_nudges_before_restart: cfg.max_nudges_before_restart,
+            restart_cooldown_ms: cfg.restart_cooldown_s * 1000,
+            loop_break_after: cfg.loop_break_after,
+            momentum_cooldown_ms: cfg.momentum_cooldown_s * 1000,
             max_dispatch_attempts: 5,
         }
     }

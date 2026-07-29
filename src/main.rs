@@ -791,7 +791,8 @@ fn cmd_join(id: &str, role: Option<&str>, client: Option<&str>) -> Result<()> {
             println!(
                 "  ...and that goal is already recorded complete (`drover goal show`) — it is the \
                  previous mission's, not your assignment. Wait for the next brief rather than \
-                 redoing it; `drover ask \"<question>\"` reaches the operator."
+                 redoing it; `drover ask \"<question>\" --as <you> --default \"<value>\"` reaches \
+                 the operator (it BLOCKS until they answer)."
             );
         }
     }
@@ -2906,7 +2907,10 @@ fn cmd_ask(
     timeout: Option<u64>,
 ) -> Result<()> {
     if question.trim().is_empty() {
-        bail!("empty question. Usage: drover ask \"<question>\" [--as <agent>]");
+        bail!(
+            "empty question. Usage: drover ask \"<question>\" --default \"<value>\" \
+             [--as <agent>]  (or pass --no-wait instead of --default)"
+        );
     }
     if !no_wait && default.is_none() {
         bail!(

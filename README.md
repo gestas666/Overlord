@@ -225,8 +225,8 @@ should have shaped, which is exactly what the first live run measured.
 All three outcomes log events (`question_asked` / `question_answered` /
 `question_defaulted`), so a question shows up in `drover tail` and in the GUI
 chronicle with no extra wiring — and a decision a timer made is never recorded as
-one a person made. Nothing
-blocks on an unanswered question — the herd keeps working.
+one a person made. Only the asker blocks on an unanswered question — the rest of
+the herd keeps working.
 
 ## The task lifecycle
 
