@@ -63,10 +63,39 @@ pub struct PolicyConfig {
 }
 
 impl Default for PolicyConfig {
+    /// Defaults tuned against a measured live run, not guessed.
+    ///
+    /// The first real 4-agent session (E2E-01, a 4-hour Pong build) produced
+    /// **61 nudge events in a 682-row chronicle — 9% of the entire event log was
+    /// the supervisor poking agents that were working.** worker-1 alone was
+    /// nudged 31 times. The clearest instance, from the chronicle:
+    ///
+    /// ```text
+    /// 23:57:04  send   worker-1 → orchestrator: Confirming the trap and adding a refinement...
+    /// 23:57:29  broadcast orchestrator → @all: REFINEMENT — worker-1 measured the headless throttl...
+    /// 23:59:06  send   drover → worker-1: You have been silent for 2m. Run `drover receive worker-1` now...
+    /// ```
+    ///
+    /// worker-1 had demonstrably been alive 2 minutes earlier, and the whole
+    /// herd was acting on its measurement. `last_seen` only advances when an
+    /// agent touches the drover CLI, so an agent that is *working* — running a
+    /// test suite, editing a file, thinking — is indistinguishable from one that
+    /// has died. At 120 s that is not an edge case, it is the normal case.
+    ///
+    /// The cost is not just noise: every nudge is a message delivered into an
+    /// agent's context (tokens), and `max_nudges_before_restart` meant working
+    /// agents were being queued for respawn.
+    ///
+    /// So the staleness window is the time an agent may legitimately spend
+    /// heads-down, not the time a human is willing to wait. 300 s covers a test
+    /// run or a multi-file edit; a genuinely dead agent is still caught, just
+    /// one cycle later — and a dead *pane* is detected directly, not by this
+    /// timer. `nudge_cooldown_s` rises with it so a stale agent is not re-poked
+    /// three times inside one window.
     fn default() -> Self {
         Self {
-            stale_after_s: 120,
-            nudge_cooldown_s: 90,
+            stale_after_s: 300,
+            nudge_cooldown_s: 300,
             max_nudges_before_restart: 2,
             restart_cooldown_s: 300,
             loop_break_after: 2,
