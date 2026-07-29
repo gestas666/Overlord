@@ -76,7 +76,7 @@ authored without the answer it had asked for.
 
 ---
 
-## 2. Fixed in this session
+## 2. Fixed
 
 | finding | fix | proof |
 |---|---|---|
@@ -86,6 +86,10 @@ authored without the answer it had asked for.
 | E2E-01-5 (part) | supervisor lifted out of the Deck bay grid into `Overseer.tsx` | new `overseer.test.tsx`; **mutation-checked** — see below |
 | E2E-01-10 | `PolicyConfig::default()` `stale_after_s` 120→300, `nudge_cooldown_s` 90→300, with the measurement in the doc comment | 433 lib tests green |
 | (found while fixing) | `a_cli_installed_only_under_home_is_found_and_not_reported_missing` used the literal name `drover`, so it asserted a precondition it never established and **failed the moment anyone followed the project's own install step**. Now uses a unique probe name. | 12 preflight tests green with `drover` on PATH |
+| E2E-01-9 | the Deck's DEPLOY chain records the goal (`plan`/`create`) BEFORE `up`, and skips the goal step entirely when no objective was typed | order asserted as an order in `deck.test.tsx`; 3 mutants killed (swap the steps back, revert the button preview, drop the empty guard) |
+| E2E-01-7 | `verbs::nearest_verb` — a token one edit from any of the 36 top-level paths is refused with "did you mean", naming `drover join <id> --role <role>` as the escape | `tests/cli.rs` asserts the ABSENCE of the agent row; the walk is checked against a reference Levenshtein over the whole inventory × role-name cross product |
+| E2E-01-8 | `drover ask` BLOCKS until answered or until `policy.ask_timeout_s` (300s) falls back to `--default`, which is now required unless `--no-wait`; doctrine follows across all six carriers and `verbs.rs` carries `--default` as a SAFETY flag | the blocking test asserts the process is still running after the answer would have been useful; mutants killed (never block, log the default as `question_answered`) |
+| E2E-01-6 / -5 (rest) | `build_arena_dto` partitions the supervisor out of `roster` into `ArenaDto.overseer`, so the HUD flow-graph, roster rail and engine roster lose it too — and the portrait is now the intro splash behind the workspace gate | `dto.rs` tests build a snapshot WITH a supervisor (no fixture had one); mutant killed (copy it out, leave it in the roster); splash checked in a real browser for hit-testing and short-window survival |
 
 ### ⚠ The mutation lesson, again
 
@@ -119,17 +123,18 @@ composed kept winning the race for BAY 01.
 own face cannot be repainted by a roster. The supervisor wants the same treatment: arena chrome,
 not a roster row.
 
-**What exists today is a partial step** — `Overseer.tsx` lifts it out of the Deck's bay grid and
-renders it as overseer chrome with the new art, but it is still an agent row underneath, so it
-still appears in the HUD flow-graph and still occupies a roster slot. Finishing the call means
-taking it out of the roster projection itself.
+**Both halves are now built.** `Overseer.tsx` lifts it out of the Deck's bay grid, and
+`build_arena_dto` partitions it out of `roster` into `ArenaDto.overseer` — so every consumer that
+iterates the roster (the HUD flow-graph, the roster rail, the engine roster) loses it without
+doing anything. The split is deliberately in Rust: a client-side filter has to be repeated by
+every view, and the first one that forgets puts the supervisor back among the crew.
 
-**And the art carries further than a chip.** `assets/personas/drover.png` (1122×1402, added this
-session from `~/Pictures/agent-images/drover.png`) is **to become the intro splash screen** —
-the hooded overseer holding the green city in one palm is the first thing the app should show,
-which is exactly the "he is part of the arena by default" framing rather than a unit you field.
-Today it is only cropped into a 46px chip in the Deck; the splash is next session's work, and it
-wants the full portrait, not the crop.
+**And the art carries further than a chip.** `assets/personas/drover.png` (1122×1402) is the
+**intro splash** behind the workspace gate — the hooded overseer holding the green city in one
+palm is the first thing the app shows, which is exactly the "he is part of the arena by default"
+framing rather than a unit you field. The gate card sits in the lower third so it does not land
+on the palm, and `persona_image` now resolves bundled art with no workspace, because on a first
+run there is no workspace to resolve against and that is precisely the launch that wants it.
 
 ---
 
@@ -142,3 +147,22 @@ wants the full portrait, not the crop.
   it went unanswered. Any future live run must arm a hard timer that stops the herd at the
   ceiling regardless of whether anyone is watching.
 - **One runtime, one platform, one goal.** As §14 already states.
+
+---
+
+## 5. Still open
+
+- **E2E-01-5 (bay order).** `ORDER BY joined_at` is still a join race between the crew, so cards
+  can still move between renders — the supervisor no longer wins BAY 01, but the composed order
+  is not what the grid shows. Wants the team file's order projected through.
+- **E2E-01-4.** `drover tail --json` does not exist, so §12's own evidence pack cannot be
+  produced. `drover tail` itself does (it is what proved `question_defaulted` above).
+- **E2E-01-3.** The protocol's P8 baseline is vacuous — a brand-new empty workspace prints the
+  same seven OKs QA-01 measured on a destroyed database. Wants `integrity_check`.
+- **The general case behind E2E-01-7.** A token resembling no verb at all (`drover tsk`) still
+  joins silently. That is a detection problem: an agent registered outside the composed roster
+  is what `doctor --herd` should notice, as a WARN — a legitimate late `drover cto` is outside it
+  too, and a check that fires on a doctrine-compliant herd is not an invariant.
+- **`bundle.active` is `false`**, so `cargo tauri build` never produces a distributable `.app`.
+- **Spend discipline.** No hard timer stops a live run at its agreed ceiling. `ask` no longer
+  blocks forever, which removes one route to the overrun, but not the general one.
