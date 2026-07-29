@@ -4,7 +4,10 @@
 // Pure props: it renders the guided empty state + a recents list and reports the
 // chosen path (or "" to trigger the native folder picker) via `onPick`.
 
+import { useEffect } from "react";
 import { useGui } from "../store";
+import { personaImage } from "../api";
+import { OVERSEER_CLASS } from "./Overseer";
 
 interface WorkspaceGateProps {
   /** Chosen workspace path, or "" to request the native folder picker. */
@@ -13,9 +16,27 @@ interface WorkspaceGateProps {
 
 export default function WorkspaceGate({ onPick }: WorkspaceGateProps) {
   const recents = useGui((s) => s.recents);
+  // The overseer's full portrait is the intro splash (Albert, 2026-07-29). He is
+  // part of the arena by default rather than a unit you field, so he is what the
+  // app opens on — before any workspace, before any roster. The Deck chip crops
+  // the same art to 46px; this is the only place it is shown whole.
+  const art = useGui((s) => s.personas[OVERSEER_CLASS]);
+  useEffect(() => {
+    // Swallowed on purpose. The splash is decorative and this is the ONLY way
+    // into the app — a rejected IPC must cost the portrait, never the folder
+    // picker. `shell.test.tsx` renders this gate without mocking the api
+    // module, so the bare `void personaImage(...)` this replaces surfaced as an
+    // unhandled rejection and failed the gate while every test still "passed".
+    if (!art) void personaImage(OVERSEER_CLASS).catch(() => {});
+  }, [art]);
 
   return (
     <div className="gate">
+      {art && (
+        <div className="gate-splash" data-testid="gate-splash" aria-hidden="true">
+          <img src={art} alt="" />
+        </div>
+      )}
       <div className="gate-card chamfer">
         <div className="gate-sig" aria-hidden="true">♛</div>
         <h1 className="gate-title">Open a DROVER workspace</h1>

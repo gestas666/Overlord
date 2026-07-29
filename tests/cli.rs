@@ -121,6 +121,194 @@ fn unknown_subcommand_joins_as_that_role() {
         .stdout(predicate::str::contains("Joined as cto (role: cto)"));
 }
 
+/// E2E-01-7. Measured in the first live run: an operator typed `drover tasks`
+/// against a running four-agent herd and it registered a SIXTH agent. Nothing
+/// failed — `doctor --herd` printed seven OKs with the phantom among them.
+///
+/// The assertion that matters is the ABSENCE: no agent row is created. A
+/// refusal that still joined would pass a message-only test.
+#[test]
+fn a_mistyped_verb_is_refused_instead_of_joining_the_herd() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "worker-1", "worker");
+
+    drover(tmp.path())
+        .arg("tasks")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("did you mean `drover task`"))
+        .stderr(predicate::str::contains("drover join tasks --role"));
+
+    // The herd is exactly as composed — `tasks` is not on it.
+    drover(tmp.path())
+        .arg("agents")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("worker-1"))
+        .stdout(predicate::str::contains("tasks").not());
+}
+
+/// The complement, and the reason the threshold is 1: `drover <role>` is a
+/// shipped feature, and refusing a legitimate role would trade one silent
+/// defect for a loud one.
+#[test]
+fn a_role_that_merely_resembles_a_verb_still_joins() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    for role in ["qa", "ops", "lead", "docs"] {
+        drover(tmp.path())
+            .arg(role)
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(format!("Joined as {role}")));
+    }
+}
+
+/// E2E-01-8. `roles/orchestrator.md` step 6 has said "DO NOT compile further
+/// until the answer arrives" since v0.19.0, and P8 built
+/// `Store::agent_is_awaiting_answer` on the assumption that askers block. In the
+/// live run the orchestrator asked at 23:28:04 and was answered at 23:32:34 —
+/// and in between published a full plan, took two ACKs, and let worker-2 commit
+/// T1 against it. Nothing enforced the wait, so it was advice, and the model
+/// took the other option.
+///
+/// The assertion is the WAIT itself, not the message: the process must still be
+/// running after the answer would have been useful, and must exit only once the
+/// reply lands.
+#[test]
+fn ask_blocks_until_the_operator_answers() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "orch", "orchestrator");
+
+    let bin = assert_cmd::cargo::cargo_bin("drover");
+    let mut child = std::process::Command::new(&bin)
+        .current_dir(tmp.path())
+        .env("HOME", tmp.path())
+        .args([
+            "ask",
+            "arcade physics or realistic?",
+            "--as",
+            "orch",
+            "--default",
+            "arcade",
+            "--timeout",
+            "60",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    // Still blocked well after the old `ask` would have returned. 60s is the
+    // deadline, so this window cannot reach the default.
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "ask returned before the answer — this is the defect"
+    );
+
+    let id = open_question_id(tmp.path());
+    drover(tmp.path())
+        .args(["reply", &id.to_string(), "realistic"])
+        .assert()
+        .success();
+
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("ANSWER: realistic"),
+        "the blocked asker must be handed the answer: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+/// The deadline half. Blocking with no way out is what let one unanswered
+/// question hold the live herd four hours past an agreed 45-minute ceiling, so
+/// the wait always terminates — on the value the asker itself nominated.
+#[test]
+fn an_unanswered_ask_falls_back_to_its_default_and_says_so() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "orch", "orchestrator");
+
+    drover(tmp.path())
+        .args([
+            "ask",
+            "arcade physics or realistic?",
+            "--as",
+            "orch",
+            "--default",
+            "arcade",
+            "--timeout",
+            "1",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("TIMED OUT"))
+        .stdout(predicate::str::contains("arcade"));
+
+    // Resolved, not abandoned: an open question keeps exempting its asker from
+    // every staleness sweep, and lets an operator deliver a decision minutes
+    // after the herd has built on the other one.
+    drover(tmp.path())
+        .args(["inbox"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("arcade physics or realistic?").not());
+
+    // And the chronicle says a TIMER decided it, not a human — the operator has
+    // to be able to find every decision made in their absence. `question_answered`
+    // here would make `drover tail`, the dash and the GUI feed all claim a person
+    // chose something nobody chose.
+    drover(tmp.path())
+        .args(["tail"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("question_defaulted"))
+        .stdout(predicate::str::contains("question_answered").not());
+}
+
+/// A blocking call with no fallback is the failure mode, so the pair is refused
+/// at the CLI rather than left to doctrine — which had already asked for a
+/// default in every carrier, and been ignored.
+#[test]
+fn a_waiting_ask_refuses_to_run_without_a_fallback() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    join(tmp.path(), "orch", "orchestrator");
+
+    drover(tmp.path())
+        .args(["ask", "arcade or realistic?", "--as", "orch"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--default"))
+        .stderr(predicate::str::contains("--no-wait"));
+
+    // Refused means nothing was recorded — no half-asked question left behind.
+    drover(tmp.path())
+        .args(["inbox"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("arcade or realistic?").not());
+}
+
+/// The id of the single open question, read the way an operator would.
+/// `inbox --json` emits NDJSON — one object per line, not an array.
+fn open_question_id(dir: &Path) -> i64 {
+    let out = drover(dir).args(["inbox", "--json"]).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "expected exactly one open question:\n{stdout}"
+    );
+    let v: serde_json::Value = serde_json::from_str(lines[0]).expect("inbox --json shape");
+    v["id"].as_i64().expect("question id")
+}
+
 #[test]
 fn send_receive_cycle() {
     let tmp = tempfile::tempdir().unwrap();
@@ -2128,6 +2316,7 @@ fn ask_attributes_the_question_to_the_named_agent() {
     drover(tmp.path())
         .args([
             "ask",
+            "--no-wait",
             "ship the migration behind a flag?",
             "--as",
             "coder-1",
@@ -2172,7 +2361,7 @@ fn ask_attributes_the_question_to_the_named_agent() {
 
 /// Spec §1.4 / §3.5 — the orphan guard for `herd::ASK_WAIT_LINE`.
 ///
-/// `herd.rs:ask_wait_line_agrees_with_the_brief_it_used_to_contradict` pins the
+/// `herd.rs:the_brief_promises_the_block_and_the_no_wait_line_does_not` pins the
 /// const against `BRIEF_ASK_LINE`, but nothing in the lib proves the BINARY
 /// prints it — and a doctrine const the shipped command never emits teaches
 /// nobody anything. `tests/cli.rs` cannot import from `main.rs` (binary crate),
@@ -2181,13 +2370,13 @@ fn ask_attributes_the_question_to_the_named_agent() {
 /// fire-and-forget line it replaced ("Keep working — the answer arrives on your
 /// next `drover receive <you>`") is gone rather than merely joined.
 #[test]
-fn ask_tells_the_asker_to_wait_for_the_answer() {
+fn ask_no_wait_prints_the_no_wait_line() {
     let tmp = tempfile::tempdir().unwrap();
     init_workspace(tmp.path());
     join(tmp.path(), "coder-1", "coder");
 
     drover(tmp.path())
-        .args(["ask", "flag or block?", "--as", "coder-1"])
+        .args(["ask", "--no-wait", "flag or block?", "--as", "coder-1"])
         .assert()
         .success()
         .stdout(predicate::str::contains(drover::herd::ask_wait_line(
@@ -2204,7 +2393,7 @@ fn ask_defaults_to_the_online_orchestrator_and_errors_when_none_is() {
     // No orchestrator online: refuse rather than silently attributing the
     // question to `drover`, which would make the reply go drover → drover.
     drover(tmp.path())
-        .args(["ask", "who decides this?"])
+        .args(["ask", "--no-wait", "who decides this?"])
         .assert()
         .failure()
         .stderr(predicate::str::contains("no orchestrator online"));
@@ -2220,7 +2409,7 @@ fn ask_defaults_to_the_online_orchestrator_and_errors_when_none_is() {
 
     join(tmp.path(), "orchestrator-1", "orchestrator");
     drover(tmp.path())
-        .args(["ask", "who decides this?"])
+        .args(["ask", "--no-wait", "who decides this?"])
         .assert()
         .success();
 
@@ -2253,6 +2442,7 @@ fn ask_records_default_and_inbox_shows_it() {
     drover(tmp.path())
         .args([
             "ask",
+            "--no-wait",
             "rotate or slide?",
             "--as",
             "orch",
@@ -2289,11 +2479,17 @@ fn inbox_lists_only_unanswered_questions_for_the_supervisor() {
     join(tmp.path(), "coder-1", "coder");
 
     drover(tmp.path())
-        .args(["ask", "flag or block?", "--as", "coder-1"])
+        .args(["ask", "--no-wait", "flag or block?", "--as", "coder-1"])
         .assert()
         .success();
     drover(tmp.path())
-        .args(["ask", "opus or sonnet for the reviewer?", "--as", "coder-1"])
+        .args([
+            "ask",
+            "--no-wait",
+            "opus or sonnet for the reviewer?",
+            "--as",
+            "coder-1",
+        ])
         .assert()
         .success();
     // A plain note to the supervisor and an @all broadcast that reaches it:
@@ -2378,7 +2574,7 @@ fn reply_threads_answers_and_refuses_everything_else() {
     //   #2 a note addressed to coder-1
     //   #3 a note addressed to drover
     drover(tmp.path())
-        .args(["ask", "flag or block?", "--as", "coder-1"])
+        .args(["ask", "--no-wait", "flag or block?", "--as", "coder-1"])
         .assert()
         .success();
     drover(tmp.path())
@@ -2492,7 +2688,7 @@ fn ask_refuses_an_asker_that_is_not_an_active_agent() {
     join(tmp.path(), "orchestrator-1", "orchestrator");
 
     drover(tmp.path())
-        .args(["ask", "flag or block?", "--as", "ghost-1"])
+        .args(["ask", "--no-wait", "flag or block?", "--as", "ghost-1"])
         .assert()
         .failure()
         .stderr(predicate::str::contains("ghost-1 does not exist"));
@@ -2505,7 +2701,7 @@ fn ask_refuses_an_asker_that_is_not_an_active_agent() {
         .assert()
         .success();
     drover(tmp.path())
-        .args(["ask", "flag or block?", "--as", "coder-1"])
+        .args(["ask", "--no-wait", "flag or block?", "--as", "coder-1"])
         .assert()
         .failure()
         .stderr(predicate::str::contains("coder-1 is archived"));
@@ -2534,7 +2730,7 @@ fn ask_and_reply_refuse_empty_input() {
     join(tmp.path(), "coder-1", "coder");
 
     drover(tmp.path())
-        .args(["ask", "   ", "--as", "coder-1"])
+        .args(["ask", "--no-wait", "   ", "--as", "coder-1"])
         .assert()
         .failure()
         .stderr(predicate::str::contains("empty question"));
@@ -2545,7 +2741,7 @@ fn ask_and_reply_refuse_empty_input() {
         .stdout(predicate::str::contains("drover").not());
 
     drover(tmp.path())
-        .args(["ask", "flag or block?", "--as", "coder-1"])
+        .args(["ask", "--no-wait", "flag or block?", "--as", "coder-1"])
         .assert()
         .success();
     drover(tmp.path())
@@ -2579,7 +2775,7 @@ fn ask_refreshes_the_askers_heartbeat() {
     std::thread::sleep(std::time::Duration::from_millis(20));
 
     drover(tmp.path())
-        .args(["ask", "flag or block?", "--as", "coder-1"])
+        .args(["ask", "--no-wait", "flag or block?", "--as", "coder-1"])
         .assert()
         .success();
 
@@ -2610,7 +2806,7 @@ fn concurrent_asks_do_not_leave_phantom_supervisors() {
             std::process::Command::new(&bin)
                 .current_dir(tmp.path())
                 .env("HOME", tmp.path())
-                .args(["ask", "flag or block?", "--as", asker])
+                .args(["ask", "--no-wait", "flag or block?", "--as", asker])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .spawn()
@@ -2640,7 +2836,7 @@ fn receiving_as_the_supervisor_names_reply_not_send_as_the_remedy() {
     init_workspace(tmp.path());
     join(tmp.path(), "coder-1", "coder");
     drover(tmp.path())
-        .args(["ask", "flag or block?", "--as", "coder-1"])
+        .args(["ask", "--no-wait", "flag or block?", "--as", "coder-1"])
         .assert()
         .success();
 
@@ -2668,7 +2864,7 @@ fn receiving_as_the_supervisor_does_not_close_open_questions() {
     join(tmp.path(), "coder-1", "coder");
 
     drover(tmp.path())
-        .args(["ask", "flag or block?", "--as", "coder-1"])
+        .args(["ask", "--no-wait", "flag or block?", "--as", "coder-1"])
         .assert()
         .success();
 
@@ -2728,7 +2924,7 @@ fn a_delivered_answer_quotes_the_question_it_answers() {
 
     for question in ["flag or block?", "opus or sonnet for the reviewer?"] {
         drover(tmp.path())
-            .args(["ask", question, "--as", "coder-1"])
+            .args(["ask", "--no-wait", question, "--as", "coder-1"])
             .assert()
             .success();
     }
@@ -2809,7 +3005,7 @@ fn concurrent_replies_deliver_exactly_one_answer() {
     init_workspace(tmp.path());
     join(tmp.path(), "coder-1", "coder");
     drover(tmp.path())
-        .args(["ask", "flag or block?", "--as", "coder-1"])
+        .args(["ask", "--no-wait", "flag or block?", "--as", "coder-1"])
         .assert()
         .success();
 
@@ -2864,7 +3060,7 @@ fn reply_refuses_a_departed_asker_and_names_close_which_retires_the_question() {
     init_workspace(tmp.path());
     join(tmp.path(), "coder-1", "coder");
     drover(tmp.path())
-        .args(["ask", "flag or block?", "--as", "coder-1"])
+        .args(["ask", "--no-wait", "flag or block?", "--as", "coder-1"])
         .assert()
         .success();
     drover(tmp.path())
@@ -2964,7 +3160,7 @@ fn reply_close_wakes_a_live_asker_without_delivering_an_answer() {
     init_workspace(tmp.path());
     join(tmp.path(), "coder-1", "coder");
     drover(tmp.path())
-        .args(["ask", "flag or block?", "--as", "coder-1"])
+        .args(["ask", "--no-wait", "flag or block?", "--as", "coder-1"])
         .assert()
         .success();
 
@@ -3038,7 +3234,7 @@ fn leave_names_the_question_it_makes_unanswerable() {
     init_workspace(tmp.path());
     join(tmp.path(), "coder-1", "coder");
     drover(tmp.path())
-        .args(["ask", "flag or block?", "--as", "coder-1"])
+        .args(["ask", "--no-wait", "flag or block?", "--as", "coder-1"])
         .assert()
         .success();
 
@@ -3069,7 +3265,7 @@ fn down_counts_the_questions_it_leaves_behind() {
     join(tmp.path(), "manager", "manager");
     join(tmp.path(), "worker-1", "worker");
     drover(tmp.path())
-        .args(["ask", "ship it or hold?", "--as", "worker-1"])
+        .args(["ask", "--no-wait", "ship it or hold?", "--as", "worker-1"])
         .assert()
         .success();
 
@@ -3434,7 +3630,7 @@ fn join_warns_but_succeeds_when_the_backlog_is_unreadable() {
         .stderr(predicate::str::contains("backlog.yml"));
 }
 
-/// P8 ships as v0.19.0 in **both** crates, and adds **no** dependency.
+/// e2e-01 ships as v0.20.0 in **both** crates, and adds **no** dependency.
 ///
 /// Two crates, because `gui/src-tauri` is a separate workspace with its own
 /// lockfile that depends on drover by path (`gui/src-tauri/Cargo.toml:15`,
@@ -3453,8 +3649,8 @@ fn join_warns_but_succeeds_when_the_backlog_is_unreadable() {
 fn version_and_dependency_surface_pinned() {
     assert_eq!(
         env!("CARGO_PKG_VERSION"),
-        "0.19.0",
-        "P8 ships as v0.19.0 — bump [package] version in Cargo.toml"
+        "0.20.0",
+        "e2e-01 ships as v0.20.0 — bump [package] version in Cargo.toml"
     );
 
     let gui_manifest = include_str!("../gui/src-tauri/Cargo.toml");
@@ -3464,7 +3660,7 @@ fn version_and_dependency_surface_pinned() {
         .expect("gui/src-tauri/Cargo.toml declares a [package] version");
     assert_eq!(
         gui_version.trim().trim_matches('"'),
-        "0.19.0",
+        "0.20.0",
         "drover-gui moves with drover (it depends on drover by path) — \
          bump [package] version in gui/src-tauri/Cargo.toml"
     );

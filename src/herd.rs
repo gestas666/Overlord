@@ -217,11 +217,23 @@ pub fn ensure_supervisor_registered(store: &Store) -> Result<()> {
 /// Standing brief line (BACK-F15): the operator return path. Unconditional by
 /// design — an orchestrator briefed through `drover plan` must still know
 /// `drover ask` exists, or D6's return leg is dead for every non-backlog mission.
-pub const BRIEF_ASK_LINE: &str = "BLOCKED on a decision only the human can make? `drover ask \"<question — include a recommended default>\" --as <your agent id> [--default \"<value>\"]`, then WAIT for the reply on `drover receive <you> --wait` before compiling further. Prefer a sensible default over asking; one question, one answer — re-ask for more.";
+pub const BRIEF_ASK_LINE: &str = "BLOCKED on a decision only the human can make? `drover ask \"<question — include a recommended default>\" --as <your agent id> --default \"<value>\"` — it BLOCKS until the operator answers, and falls back to your default if nobody does, so you cannot outrun your own question. Prefer a sensible default over asking; one question, one answer — re-ask for more.";
 
-/// What `drover ask` tells the asker to do next (`main.rs:cmd_ask`), with
+/// What `drover ask --no-wait` tells the asker (`main.rs:cmd_ask`), with
 /// `{agent}` standing in for the asker's id. Build it with `ask_wait_line`;
 /// nothing should print the const directly.
+///
+/// ⚠ **It covers the escape hatch only.** P8 made the CLI and the doctrine agree
+/// on the words; E2E-01-8 showed that agreeing on words is not enough. The live
+/// orchestrator asked at 23:28:04, published a full plan, watched two agents ACK
+/// it and worker-2 commit T1, and was answered at 23:32:34 — every carrier
+/// listed below said WAIT, and `drover ask` returned instantly, so waiting was
+/// something the model had to choose. It did not.
+///
+/// So the wait is now the CLI's behaviour rather than its advice: `cmd_ask`
+/// BLOCKS. This line survives for `--no-wait`, whose whole purpose is to opt out
+/// — and it says so, because the one thing worse than an instruction a model can
+/// decline is one that misdescribes what just happened.
 ///
 /// It is a const so the CLI's own instruction can be pinned against the
 /// doctrine it used to contradict. Until P8 this was an inline `println!` in
@@ -244,11 +256,11 @@ pub const BRIEF_ASK_LINE: &str = "BLOCKED on a decision only the human can make?
 /// reason recorded on `BRIEF_NO_GOAL_LINE`, which is out of the corpus for a
 /// different one — it is CONDITIONAL, so it could never satisfy an
 /// unconditional obligation.) The two tests that stand in for
-/// that scoring are `herd.rs:ask_wait_line_agrees_with_the_brief_it_used_to_contradict`
+/// that scoring are `herd.rs:the_brief_promises_the_block_and_the_no_wait_line_does_not`
 /// (shape agreement with `BRIEF_ASK_LINE`) and, so the const cannot be
-/// orphaned, `tests/cli.rs:ask_tells_the_asker_to_wait_for_the_answer` against
+/// orphaned, `tests/cli.rs:ask_no_wait_prints_the_no_wait_line` against
 /// the real binary's stdout.
-pub const ASK_WAIT_LINE: &str = "WAIT for the answer on `drover receive {agent} --wait` — do not continue past this decision until it arrives. One question, one answer: re-ask if you need more.";
+pub const ASK_WAIT_LINE: &str = "You passed --no-wait, so nothing is blocking: the answer will arrive on your next `drover receive {agent} --wait`, possibly after the work it should have shaped. Doctrine is to WAIT — drop --no-wait and pass `--default \"<value>\"` instead. One question, one answer: re-ask if you need more.";
 
 /// `ASK_WAIT_LINE` with the asker's id substituted for `{agent}`.
 ///
@@ -317,7 +329,7 @@ pub const BRIEF_DISPATCH_LINE: &str = "Under auto/gated dispatch, POOL the ready
 /// already sees `drover goal set` prompted on the dash header
 /// (`tui/mod.rs:draw_header`) and in `drover goal`'s own output
 /// (`main.rs:cmd_goal`).
-pub const BRIEF_NO_GOAL_LINE: &str = "No goal set yet — ask the human to SET one (recording it is their step, not yours): `drover ask \"<what should the herd build? — include a recommended default>\" --as <your agent id> [--default \"<value>\"]`, then WAIT on `drover receive <you> --wait`. A chat reply does NOT record a goal: once they answer, re-read `drover goal`, and if it is still empty ask again rather than starting work.";
+pub const BRIEF_NO_GOAL_LINE: &str = "No goal set yet — ask the human to SET one (recording it is their step, not yours): `drover ask \"<what should the herd build? — include a recommended default>\" --as <your agent id> --default \"<value>\"`, which BLOCKS until they answer. A chat reply does NOT record a goal: once they answer, re-read `drover goal`, and if it is still empty ask again rather than starting work.";
 
 /// Compose the mode-aware brief and send it to the orchestrator if one is
 /// online. Returns whether it was sent. Shared by `drover up` (stage 6), the
@@ -679,14 +691,19 @@ pub struct Policy {
 }
 
 impl Default for Policy {
+    /// Same numbers as [`crate::config::PolicyConfig::default`] — derived, not
+    /// restated, so `dispatch status` and the herder cannot drift the way they
+    /// did after E2E-01-10 (Policy stayed at 120s/90s while PolicyConfig moved
+    /// to 300s/300s).
     fn default() -> Self {
+        let cfg = crate::config::PolicyConfig::default();
         Self {
-            stale_after_ms: 120_000,
-            nudge_cooldown_ms: 90_000,
-            max_nudges_before_restart: 2,
-            restart_cooldown_ms: 300_000,
-            loop_break_after: 2,
-            momentum_cooldown_ms: 300_000,
+            stale_after_ms: cfg.stale_after_s * 1000,
+            nudge_cooldown_ms: cfg.nudge_cooldown_s * 1000,
+            max_nudges_before_restart: cfg.max_nudges_before_restart,
+            restart_cooldown_ms: cfg.restart_cooldown_s * 1000,
+            loop_break_after: cfg.loop_break_after,
+            momentum_cooldown_ms: cfg.momentum_cooldown_s * 1000,
             max_dispatch_attempts: 5,
         }
     }
@@ -3170,7 +3187,7 @@ mod herder_tests {
         let expected_plain = format!(
             "GOAL (plan mode): ship the thing\n\
 Team: orchestrator (orchestrator). PLAN MODE: materialize the COMPLETE roadmap first — `drover task create ... --after <prereq-ids>` for every step so dependencies are ENFORCED, not just noted — BEFORE any dispatch. `drover task ready` shows what is claimable now. Then assign it all and drive to completion without stopping.\n\
-BLOCKED on a decision only the human can make? `drover ask \"<question — include a recommended default>\" --as <your agent id> [--default \"<value>\"]`, then WAIT for the reply on `drover receive <you> --wait` before compiling further. Prefer a sensible default over asking; one question, one answer — re-ask for more.\n\
+BLOCKED on a decision only the human can make? `drover ask \"<question — include a recommended default>\" --as <your agent id> --default \"<value>\"` — it BLOCKS until the operator answers, and falls back to your default if nobody does, so you cannot outrun your own question. Prefer a sensible default over asking; one question, one answer — re-ask for more.\n\
 Adding work to the backlog? Always pass `--as <your agent id>`: `drover backlog add \"<title>\" --file <path> --as <your agent id>`.\n\
 {BRIEF_DISPATCH_LINE}"
         );
@@ -3276,8 +3293,13 @@ line one\nline two"
         );
     }
 
+    /// E2E-01-8 replaced the instruction with the behaviour, so the brief no
+    /// longer sends the orchestrator to a separate blocking `receive` — `drover
+    /// ask` blocks by itself. What the brief must now do is SAY so, and teach
+    /// the `--default` that makes stopping safe: a brief that still described
+    /// the old two-step would be teaching a command `cmd_ask` refuses.
     #[test]
-    fn brief_tells_the_orchestrator_to_wait_for_the_answer() {
+    fn brief_tells_the_orchestrator_the_ask_itself_blocks() {
         let s = tmp_store();
         s.register_agent_unique("orchestrator", Some("orchestrator"), None, None)
             .unwrap();
@@ -3286,34 +3308,48 @@ line one\nline two"
         brief_orchestrator(&s, &dir, None, None).unwrap();
         let brief = s.all_messages(Some("orchestrator")).unwrap().pop().unwrap();
         assert!(
-            brief.content.contains("receive"),
-            "brief must point at the wait channel"
+            brief.content.contains("BLOCKS"),
+            "brief must say the ask itself blocks: {}",
+            brief.content
         );
         assert!(
-            brief.content.contains("wait for the reply") || brief.content.contains("--wait"),
-            "brief must tell it to WAIT, not fire-and-forget: {}",
+            crate::verbs::names_verb_with(&brief.content, "ask", &["--as", "--default"]),
+            "brief must teach the fallback that makes blocking safe: {}",
             brief.content
         );
     }
 
-    /// Spec §1.4 / §3.5. `drover ask`'s trailing line and `BRIEF_ASK_LINE` must
-    /// give the SAME instruction. Until P8 they contradicted each other — the
-    /// CLI said "Keep working", seven model-facing carriers said wait — and an
-    /// agent that believes the CLI walks away from its own question, which is
-    /// how a question outlives its asker (STALL B, spec §1.2).
+    /// Spec §1.4 / §3.5, as amended by E2E-01-8.
     ///
-    /// The SHAPE is pinned, not the wording: `verbs::names_verb_with` demands
-    /// `drover receive … --wait` inside one sentence, which is the only thing
-    /// both carriers must share. Asserting the token "WAIT" would be wrong —
-    /// only two of the seven carriers use it; the four P6-amended role briefs
-    /// say "receive-wait" in lowercase.
+    /// P8 made `drover ask`'s trailing line and `BRIEF_ASK_LINE` give the SAME
+    /// instruction, because they had contradicted each other — the CLI said
+    /// "Keep working", seven model-facing carriers said wait. The live run then
+    /// showed that agreement on words buys nothing: every carrier said WAIT, the
+    /// CLI returned instantly, and the orchestrator published a plan and let
+    /// worker-2 commit against it before the answer arrived.
+    ///
+    /// So the two now have DIFFERENT jobs and the test checks each for its own.
+    /// `BRIEF_ASK_LINE` is what an agent reads before asking, and must promise
+    /// the block. `ask_wait_line` is printed only on `--no-wait`, the explicit
+    /// opt-out, and must not pretend anything is blocking — while still naming
+    /// the channel the answer will actually arrive on, since that is now the
+    /// asker's only route to it.
     #[test]
-    fn ask_wait_line_agrees_with_the_brief_it_used_to_contradict() {
-        for line in [ask_wait_line("w1"), BRIEF_ASK_LINE.to_string()] {
-            assert!(
-                crate::verbs::names_verb_with(&line, "receive", &["--wait"]),
-                "must send the asker to a BLOCKING receive: {line}"
-            );
+    fn the_brief_promises_the_block_and_the_no_wait_line_does_not() {
+        assert!(
+            BRIEF_ASK_LINE.contains("BLOCKS"),
+            "the brief must promise the block: {BRIEF_ASK_LINE}"
+        );
+        let no_wait = ask_wait_line("w1");
+        assert!(
+            crate::verbs::names_verb_with(&no_wait, "receive", &["--wait"]),
+            "--no-wait must still name where the answer lands: {no_wait}"
+        );
+        assert!(
+            no_wait.contains("--no-wait"),
+            "--no-wait's line must say which flag produced it: {no_wait}"
+        );
+        for line in [no_wait.clone(), BRIEF_ASK_LINE.to_string()] {
             assert!(
                 !line.contains("Keep working"),
                 "the fire-and-forget instruction is what P8 removed: {line}"
@@ -5656,15 +5692,31 @@ mod preflight_tests {
         // `resolve_bin` documents exactly that. A PATH-only preflight would hard
         // -bail on every `cargo install`ed drover while the agents, which
         // inherit the herdr SERVER's environment, would have found it fine.
+        //
+        // ⚠ The probe name must be one that CANNOT be on the real PATH.
+        // `resolve_binary_in` searches the live `PATH` first and the home tier
+        // only after (that ordering is deliberate — `path_wins_over_the_home_tier`
+        // pins it). This test used the literal name `drover`, so it asserted a
+        // precondition it never established: that the developer running it has
+        // no `drover` installed. It passed on a clean machine and FAILED the
+        // moment anyone followed the project's own install step
+        // (`cargo install --path .`, QUICKSTART §2 / README) — resolving to the
+        // real `~/.cargo/bin/drover` instead of the fixture. Measured, not
+        // supposed: that is how this was found, on a green CI, by installing
+        // drover to run the GUI E2E.
+        //
+        // The tier logic is name-agnostic, so a unique name measures exactly the
+        // thing under test and nothing about the machine it runs on.
         let home = std::env::temp_dir().join(format!("drover-home-{}", uuid::Uuid::new_v4()));
         let bin_dir = home.join(".local").join("bin");
         std::fs::create_dir_all(&bin_dir).unwrap();
-        std::fs::write(bin_dir.join("drover"), b"#!/bin/sh\n").unwrap();
+        let probe = format!("drover-home-tier-probe-{}", uuid::Uuid::new_v4());
+        std::fs::write(bin_dir.join(&probe), b"#!/bin/sh\n").unwrap();
         let dirs = vec![bin_dir.clone(), home.join(".cargo").join("bin")];
 
         assert_eq!(
-            resolve_binary_in("drover", &dirs).as_deref(),
-            Some(bin_dir.join("drover").as_path()),
+            resolve_binary_in(&probe, &dirs).as_deref(),
+            Some(bin_dir.join(&probe).as_path()),
             "found under the home tier, not reported missing"
         );
         assert!(

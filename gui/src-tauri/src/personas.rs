@@ -30,6 +30,16 @@ fn announcer_asset(key: &str) -> Option<(&'static str, &'static [u8])> {
 /// Bundled defaults — same files `drover/assets/personas/` ships in-repo.
 fn bundled(role: &str) -> Option<(&'static str, &'static [u8])> {
     match role {
+        // The supervisor. It is NOT a crew member — it runs no AI runtime and
+        // claims no tasks (`drover agents` shows a runtime tag on every agent
+        // except this one) — so it is rendered as the arena's overseer rather
+        // than as a bay card. It still needs a face: before this arm existed it
+        // was the only row in the roster with no art at all, which read as
+        // missing rather than deliberate.
+        "drover" => Some((
+            "image/png",
+            include_bytes!("../../../assets/personas/drover.png"),
+        )),
         "orchestrator" => Some((
             "image/jpeg",
             include_bytes!("../../../assets/personas/overlord-2.jpg"),
@@ -86,7 +96,22 @@ pub fn persona_data_url(workspace: &Path, class: &str) -> Option<String> {
             return Some(data_url(mime_for(&candidate), &bytes));
         }
     }
-    bundled(role).map(|(mime, bytes)| data_url(mime, bytes))
+    bundled_data_url(role)
+}
+
+/// The bundled art for `class`, with no workspace consulted at all.
+///
+/// The workspace gate is the FIRST screen the app shows, and it now shows the
+/// overseer's portrait — but on a genuinely first run there is no remembered
+/// workspace for `persona_data_url` to resolve against, so the gate would have
+/// rendered art-less on exactly the launch that most wants it. Bundled bytes
+/// need no workspace by definition; a manifest override is meaningless before a
+/// workspace exists, so nothing is lost by skipping the lookup.
+pub fn bundled_data_url(class: &str) -> Option<String> {
+    if let Some((mime, bytes)) = announcer_asset(class) {
+        return Some(data_url(mime, bytes));
+    }
+    bundled(canonical_role(class)).map(|(mime, bytes)| data_url(mime, bytes))
 }
 
 #[cfg(test)]

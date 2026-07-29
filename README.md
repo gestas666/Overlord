@@ -211,14 +211,22 @@ Full reference: [`docs/backlog.md`](docs/backlog.md).
 The orchestrator can now reach *you*, not just the other way round:
 
 ```bash
-drover ask "ship the migration behind a flag, or block release on it?" --as orchestrator
+drover ask "flag it, or block release?" --as orchestrator --default "behind a flag"
 drover inbox                       # unanswered questions addressed to the drover
 drover reply 412 "behind a flag"   # threaded back to the asker, marks it answered
 ```
 
-Both halves log events (`question_asked` / `question_answered`), so a question
-shows up in `drover tail` and in the GUI chronicle with no extra wiring. Nothing
-blocks on an unanswered question — the herd keeps working.
+**`drover ask` blocks.** It returns when you answer, or falls back to its
+`--default` after `policy.ask_timeout_s` (300s) — so an agent cannot outrun its
+own question, and an unanswered one cannot hold the herd indefinitely. Pass
+`--no-wait` for fire-and-forget; then the answer may arrive after the work it
+should have shaped, which is exactly what the first live run measured.
+
+All three outcomes log events (`question_asked` / `question_answered` /
+`question_defaulted`), so a question shows up in `drover tail` and in the GUI
+chronicle with no extra wiring — and a decision a timer made is never recorded as
+one a person made. Only the asker blocks on an unanswered question — the rest of
+the herd keeps working.
 
 ## The task lifecycle
 
@@ -289,7 +297,7 @@ drover task done worker-1 t-9fk2xq --summary "shipped, tests green"
 drover task pass reviewer t-9fk2xq --note "verified"
 drover send worker-1 orchestrator "BLOCKED: need the API schema"
 drover send orchestrator @all "rebase on main"
-drover ask "which auth scheme?" --as orchestrator   # ask the operator; the answer lands in your inbox
+drover ask "which auth scheme?" --as orchestrator --default "OIDC"   # blocks until you answer
 drover backlog add "Compiler: dep extraction" --file plan.md --as orchestrator   # queues it HELD
 ```
 
@@ -454,9 +462,11 @@ that **reads** `.drover/herd.db` read-only and — with the P3c Command Deck —
 ![Compose — build a squad, name it, set an objective, and deploy a real herd](assets/screens/deck-compose.jpg)
 
 <sub>**Compose.** Pick roles into a 2/4/6/8 grid, name the team, set the objective, choose
-PLAN or CREATE — and DEPLOY runs the `drover up --team … --goal …` shown on the button. The
-squad you draft is written to `.drover/teams/<name>.yaml`, so the CLI and the GUI are looking
-at the same file.</sub>
+PLAN or CREATE — and DEPLOY runs the chain shown on the button, in that order: write the team
+file, record the goal (`drover plan|create`), then launch (`drover up --team …`). The goal goes
+first because `up` briefs the orchestrator the moment it joins, and a brief composed before the
+goal exists tells a herd that has a mission to go and ask for one. The squad you draft is
+written to `.drover/teams/<name>.yaml`, so the CLI and the GUI are looking at the same file.</sub>
 
 ![An irreversible order routes through a confirm modal naming the exact consequence and command](assets/screens/deck-modal.jpg)
 

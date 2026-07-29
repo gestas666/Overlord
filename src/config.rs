@@ -60,17 +60,74 @@ pub struct PolicyConfig {
     pub loop_break_after: i64,
     /// Minimum gap between momentum nudges (queue-unclaimed / review-bottleneck) sent to the same role.
     pub momentum_cooldown_s: i64,
+    /// How long a blocking `drover ask` waits before falling back to its
+    /// `--default` (E2E-01-8). Overridable per call with `--timeout`.
+    ///
+    /// The asker is stopped for this long, and the asker is usually the
+    /// orchestrator — so this is not "how long should a human get", it is "how
+    /// long may the herd starve". 300 s matches `stale_after_s`, which is the
+    /// other place a number stands for *how long silence is still normal*, and
+    /// it bounds the damage: the live run's operator answered in 4m30s, so a
+    /// present operator lands inside it and an absent one costs five minutes,
+    /// not the four hours E2E-01 actually cost.
+    pub ask_timeout_s: u64,
 }
 
 impl Default for PolicyConfig {
+    /// Defaults tuned against a measured live run, not guessed.
+    ///
+    /// The first real 4-agent session (E2E-01, a 4-hour Pong build) produced
+    /// **61 nudge events in a 682-row chronicle — 9% of the entire event log was
+    /// the supervisor poking agents that were working.** worker-1 alone was
+    /// nudged 31 times. The clearest instance, from the chronicle:
+    ///
+    /// ```text
+    /// 23:57:04  send   worker-1 → orchestrator: Confirming the trap and adding a refinement...
+    /// 23:57:29  broadcast orchestrator → @all: REFINEMENT — worker-1 measured the headless throttl...
+    /// 23:59:06  send   drover → worker-1: You have been silent for 2m. Run `drover receive worker-1` now...
+    /// ```
+    ///
+    /// worker-1 had demonstrably been alive 2 minutes earlier, and the whole
+    /// herd was acting on its measurement. `last_seen` only advances when an
+    /// agent touches the drover CLI, so an agent that is *working* — running a
+    /// test suite, editing a file, thinking — is indistinguishable from one that
+    /// has died. At 120 s that is not an edge case, it is the normal case.
+    ///
+    /// The cost is not just noise: every nudge is a message delivered into an
+    /// agent's context (tokens), and `max_nudges_before_restart` meant working
+    /// agents were being queued for respawn.
+    ///
+    /// So the staleness window is the time an agent may legitimately spend
+    /// heads-down, not the time a human is willing to wait. 300 s covers a test
+    /// run or a multi-file edit. `nudge_cooldown_s` rises with it so a stale
+    /// agent is not re-poked three times inside one window.
+    ///
+    /// ⚠ **What this costs, stated plainly.** A genuinely dead agent is caught
+    /// LATER — and by exactly the same amount. There is no independent
+    /// pane-death detector: the only runtime `PaneHost::is_alive` probe on the
+    /// tick path sits INSIDE `for agent in store.stale_agents(stale_after_ms)`
+    /// (`herd.rs:Herder::tick`), so an agent is not even considered for respawn
+    /// until this window has already elapsed. Respawn then additionally needs
+    /// `max_nudges_before_restart` nudges at `nudge_cooldown_s` apart, so the
+    /// floor moves from `120 + 2×90` ≈ 300 s to `300 + 2×300` ≈ 900 s.
+    ///
+    /// That trade is deliberate — E2E-01-10 measured 61 nudges in a 682-row
+    /// chronicle against ZERO agents that were actually dead — but it is a
+    /// trade, not a free win. An earlier version of this comment claimed a dead
+    /// pane was "detected directly, not by this timer"; it is not, and nothing
+    /// in the suite would have caught the claim. If 900 s is too slow, the fix
+    /// is to hoist the `pane_known && !pane_alive` probe out of the staleness
+    /// loop into an unconditional per-tick sweep — not to shrink this window
+    /// back onto working agents.
     fn default() -> Self {
         Self {
-            stale_after_s: 120,
-            nudge_cooldown_s: 90,
+            stale_after_s: 300,
+            nudge_cooldown_s: 300,
             max_nudges_before_restart: 2,
             restart_cooldown_s: 300,
             loop_break_after: 2,
             momentum_cooldown_s: 300,
+            ask_timeout_s: 300,
         }
     }
 }

@@ -444,8 +444,13 @@ fn open_workspace(
 #[tauri::command]
 fn persona_image(gui: State<'_, Gui>, class: String) -> Option<String> {
     let prefs = load_prefs(&gui.data_dir);
-    let workspace = prefs.last.as_deref().map(PathBuf::from)?;
-    personas::persona_data_url(&workspace, &class)
+    match prefs.last.as_deref().map(PathBuf::from) {
+        Some(workspace) => personas::persona_data_url(&workspace, &class),
+        // First run: no workspace is remembered yet, and the gate — the first
+        // screen there is — asks for the overseer's portrait. Bundled art needs
+        // no workspace, and a manifest override cannot exist before one does.
+        None => personas::bundled_data_url(&class),
+    }
 }
 
 /// Persist the GUI-local hero selection (spec GUI-N03 — never in herd.db).
@@ -1172,6 +1177,118 @@ mod dev_server_preflight_tests {
             1420,
             Duration::from_millis(250)
         ));
+    }
+}
+
+/// The two commands that launch this app must actually resolve.
+///
+/// `cargo tauri dev` AND `cargo tauri build` both shipped broken for nine
+/// releases, and the refusal in `require_dev_server` above — added in v0.19.0
+/// precisely so the GUI would stop failing silently — named both of them as the
+/// fix. Measured: each died with `ENOENT ... drover/ui/package.json`, exit 254,
+/// before any window existed.
+///
+/// The cause is that `tauri.conf.json` resolves its two kinds of value against
+/// two DIFFERENT base directories, and nothing checked either one:
+///
+/// | key | resolved against | `../ui` meant |
+/// |---|---|---|
+/// | `frontendDist` | the **config file** (`gui/src-tauri/`) | `gui/ui` ✅ |
+/// | `before*Command` | the **app dir** (`gui/`), as a shell cwd | `drover/ui` ❌ |
+///
+/// No existing test could see it: CI runs `npm run build` with
+/// `working-directory: gui/ui` (`.github/workflows/gate.yml`), and `gate.sh`
+/// does the same with a `cd` — neither ever invokes the tauri CLI, so the whole
+/// launch path was exercised by nobody. These tests read the shipped config and
+/// check that the paths in it point at files that exist, from the directory each
+/// is actually resolved against.
+#[cfg(test)]
+mod launch_command_tests {
+    use std::path::{Path, PathBuf};
+
+    fn config() -> serde_json::Value {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tauri.conf.json");
+        let raw = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        serde_json::from_str(&raw).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()))
+    }
+
+    /// Where Tauri runs `before*Command`: the parent of `src-tauri/`.
+    fn app_dir() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("the crate dir always has a parent")
+            .to_path_buf()
+    }
+
+    /// Pull the `--prefix <dir>` argument out of an npm command.
+    ///
+    /// An unreadable probe is a FAIL, never a skip: if the command stops using
+    /// `--prefix`, this panics and asks for the test to be updated rather than
+    /// silently asserting nothing — which is the failure mode that let the
+    /// original defect live.
+    fn npm_prefix(key: &str, command: &str) -> String {
+        let mut parts = command.split_whitespace();
+        while let Some(tok) = parts.next() {
+            if tok == "--prefix" {
+                return parts
+                    .next()
+                    .unwrap_or_else(|| panic!("{key}: `--prefix` has no argument: {command:?}"))
+                    .to_string();
+            }
+        }
+        panic!(
+            "{key} = {command:?} no longer uses `--prefix`. This test asserts the \
+             frontend directory it names really exists — update the parser to match \
+             the new form rather than deleting the check."
+        );
+    }
+
+    /// The regression. Both hooks run from the app dir, so the directory they
+    /// name must contain a `package.json` **relative to that directory**.
+    #[test]
+    fn before_commands_point_at_the_real_frontend_directory() {
+        let cfg = config();
+        for key in ["beforeDevCommand", "beforeBuildCommand"] {
+            let command = cfg["build"][key]
+                .as_str()
+                .unwrap_or_else(|| panic!("build.{key} missing from tauri.conf.json"));
+            let prefix = npm_prefix(key, command);
+            let manifest = app_dir().join(&prefix).join("package.json");
+            assert!(
+                manifest.is_file(),
+                "build.{key} = {command:?} would run `npm --prefix {prefix}` from {}, \
+                 where it resolves to {} — which does not exist. `cargo tauri dev` and \
+                 `cargo tauri build` both fail with ENOENT before opening a window.",
+                app_dir().display(),
+                manifest.display()
+            );
+        }
+    }
+
+    /// The other half of the asymmetry: path keys ARE config-relative, so
+    /// `frontendDist` legitimately keeps its `../`. Pinning both halves is what
+    /// stops someone "fixing" this one to match the commands and breaking a
+    /// release build instead.
+    #[test]
+    fn frontend_dist_resolves_against_the_config_file_not_the_app_dir() {
+        let cfg = config();
+        let dist = cfg["build"]["frontendDist"]
+            .as_str()
+            .expect("build.frontendDist missing from tauri.conf.json");
+        // `dist/` itself only exists after a frontend build, so assert against
+        // the source directory that produces it.
+        let ui = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(dist)
+            .parent()
+            .expect("frontendDist always has a parent")
+            .to_path_buf();
+        assert!(
+            ui.join("package.json").is_file(),
+            "build.frontendDist = {dist:?} resolves against the config file to {} — \
+             which is not a frontend source directory.",
+            ui.display()
+        );
     }
 }
 
