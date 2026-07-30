@@ -1,5 +1,38 @@
 # Changelog
 
+## [0.22.0] — 2026-07-30 — a ceiling you can read, and change while it runs
+
+v0.21.0 shipped the hard spend ceiling with exactly one writer (`drover up`) and
+no reader at all: it lived in a meta row that appeared in no snapshot, no dash
+and no `doctor` output. The first live run that actually used it hit both halves
+of that gap in a single session — the run needed extending and the only way to do
+it was to edit the database by hand, and nothing anywhere could answer "is this
+run bounded, and for how long". A limit nobody can see is a limit nobody can
+trust.
+
+- **`drover deadline`** prints the remaining ceiling — the read surface the
+  feature shipped without. **`drover deadline 45m`** arms or re-arms it on a herd
+  that is already running, and **`drover deadline --clear`** removes it.
+- **Operator-only, and that is the point of it being a verb** rather than a value
+  an agent can write: an agent able to raise or clear the limit it runs under is
+  not bounded by one. The verb inventory moves 79 → 80 clap paths and 49 → 50
+  operator-only; the 24 agent-facing paths and their 83 obligations are unchanged.
+- **Arming measures from now**, not from when the herd started. "Give it another
+  45 minutes" is what an operator means mid-run, and computing from a start time
+  they cannot see would make the flag's effect unpredictable.
+- **A ceiling already in the past reports as PASSED**, never as "0s remaining",
+  which would read as still running; the supervisor stops the herd on its next
+  tick. **A malformed duration refuses and leaves the armed ceiling untouched** —
+  the same strictness as `up --deadline`, because a typo must never quietly mean
+  "no ceiling", and must not destroy the limit already in force.
+- **Arming and clearing land in the chronicle** as `herd_deadline_set`, labelled
+  `CEILING` in cyan **in the same commit that introduced the kind** — cyan because
+  a person chose it, where `herd_deadline_stop` is red because the clock fired.
+  `question_closed` and then `question_defaulted` each shipped without a label and
+  rendered as the dim anonymous `PULSE`; that is three releases of one defect. The
+  motivating incident is exactly this: a ceiling was extended by hand and nothing
+  recorded that it had happened.
+
 ## [0.21.0] — 2026-07-30 — the mission that finished, and a clock that does not need you
 
 The four-agent GUI mission ran end to end for the first time: composed and
