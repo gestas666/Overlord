@@ -239,6 +239,20 @@ every run, or pass `--deadline` per run (`--deadline 0` disarms a configured
 one). When the ceiling is reached the supervisor archives the crew and closes
 the panes itself, and logs a red `HARD STOP` row saying why.
 
+```bash
+drover deadline            # is this run bounded, and for how much longer?
+drover deadline 45m        # arm or re-arm it on a herd already running
+drover deadline --clear    # remove it
+```
+
+`up` is not the only writer any more, and — more to the point — the ceiling can
+now be **read**. It shipped with no reader at all, living in a row that appeared
+in no snapshot, no dash and no `doctor`; the first live run that used it needed
+extending, and the only way was to edit the database by hand. A limit nobody can
+see is a limit nobody can trust. Arming, re-arming and clearing all land in the
+chronicle as `CEILING`, because extending a spend limit is a decision worth
+finding later.
+
 It exists because the first real four-agent run agreed a 45-minute ceiling and
 ran about five hours. Nothing malfunctioned — a blocking question went
 unanswered overnight, and the only thing enforcing the ceiling was a person who

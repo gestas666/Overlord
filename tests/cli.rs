@@ -3630,7 +3630,7 @@ fn join_warns_but_succeeds_when_the_backlog_is_unreadable() {
         .stderr(predicate::str::contains("backlog.yml"));
 }
 
-/// The Super Pac-Man QA slice ships as v0.21.0 in **both** crates, and adds
+/// The `drover deadline` slice ships as v0.22.0 in **both** crates, and adds
 /// **no** dependency.
 ///
 /// Two crates, because `gui/src-tauri` is a separate workspace with its own
@@ -3650,8 +3650,8 @@ fn join_warns_but_succeeds_when_the_backlog_is_unreadable() {
 fn version_and_dependency_surface_pinned() {
     assert_eq!(
         env!("CARGO_PKG_VERSION"),
-        "0.21.0",
-        "this slice ships as v0.21.0 — bump [package] version in Cargo.toml"
+        "0.22.0",
+        "this slice ships as v0.22.0 — bump [package] version in Cargo.toml"
     );
 
     let gui_manifest = include_str!("../gui/src-tauri/Cargo.toml");
@@ -3661,7 +3661,7 @@ fn version_and_dependency_surface_pinned() {
         .expect("gui/src-tauri/Cargo.toml declares a [package] version");
     assert_eq!(
         gui_version.trim().trim_matches('"'),
-        "0.21.0",
+        "0.22.0",
         "drover-gui moves with drover (it depends on drover by path) — \
          bump [package] version in gui/src-tauri/Cargo.toml"
     );
@@ -5265,4 +5265,155 @@ fn a_refused_up_leaves_the_spend_ceiling_exactly_as_it_found_it() {
         "a launch that refused must not re-arm — or disarm — the ceiling of a \
          herd it did not start"
     );
+}
+
+/// `drover deadline` — the read surface and the live control the ceiling
+/// shipped without.
+///
+/// v0.21.0 gave the ceiling exactly one writer (`drover up`) and no reader at
+/// all: it lived in a meta row absent from every snapshot, the dash and
+/// `doctor`. The first real use hit both halves in one session — a live run
+/// needed extending and the only way was to edit the database by hand, and
+/// nothing could answer "is this run bounded".
+mod deadline_verb {
+    use super::*;
+
+    fn ws() -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        init_workspace(tmp.path());
+        tmp
+    }
+
+    #[test]
+    fn with_no_argument_it_reports_an_unarmed_herd_and_says_how_to_arm_one() {
+        let tmp = ws();
+        drover(tmp.path())
+            .arg("deadline")
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("No spend ceiling armed"))
+            .stdout(predicate::str::contains("drover deadline 45m"));
+    }
+
+    #[test]
+    fn arming_then_reading_back_reports_the_remaining_time() {
+        let tmp = ws();
+        drover(tmp.path())
+            .args(["deadline", "45m"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("Ceiling armed"));
+        // The read surface: the whole reason the verb exists.
+        drover(tmp.path())
+            .arg("deadline")
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("Spend ceiling:"))
+            .stdout(predicate::str::contains("remaining"));
+    }
+
+    #[test]
+    fn clear_disarms_and_is_idempotent() {
+        let tmp = ws();
+        drover(tmp.path())
+            .args(["deadline", "45m"])
+            .assert()
+            .success();
+        drover(tmp.path())
+            .args(["deadline", "--clear"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("Ceiling cleared"));
+        // Typing it twice is how an off switch gets used.
+        drover(tmp.path())
+            .args(["deadline", "--clear"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("Nothing to clear"));
+        drover(tmp.path())
+            .arg("deadline")
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("No spend ceiling armed"));
+    }
+
+    /// A ceiling already in the past is not "0s remaining" — that reads as
+    /// still running. It is the supervisor's next tick.
+    #[test]
+    fn a_passed_ceiling_reports_as_passed_not_as_remaining() {
+        let tmp = ws();
+        {
+            let store = drover::store::Store::open(&tmp.path().join(".drover/herd.db")).unwrap();
+            store
+                .set_meta(
+                    drover::herd::META_DEADLINE_AT,
+                    &(drover::util::now_ms() - 60_000).to_string(),
+                )
+                .unwrap();
+        }
+        drover(tmp.path())
+            .arg("deadline")
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("PASSED"))
+            .stdout(predicate::str::contains("remaining").not());
+    }
+
+    /// Same strictness as `up --deadline`: a typo must refuse, never read as
+    /// "no ceiling", and must not disturb the ceiling already armed.
+    #[test]
+    fn a_malformed_duration_refuses_and_leaves_the_existing_ceiling_alone() {
+        let tmp = ws();
+        drover(tmp.path())
+            .args(["deadline", "45m"])
+            .assert()
+            .success();
+        let before = {
+            let store = drover::store::Store::open(&tmp.path().join(".drover/herd.db")).unwrap();
+            drover::herd::herd_deadline_at(&store)
+        };
+        drover(tmp.path())
+            .args(["deadline", "45x"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("45x"));
+        let store = drover::store::Store::open(&tmp.path().join(".drover/herd.db")).unwrap();
+        assert_eq!(
+            drover::herd::herd_deadline_at(&store),
+            before,
+            "a refused edit must not disturb the ceiling that was already armed"
+        );
+    }
+
+    /// Arming is recorded. The run that motivated this verb had its ceiling
+    /// extended by hand and nothing anywhere said so.
+    #[test]
+    fn arming_and_clearing_both_land_in_the_chronicle() {
+        let tmp = ws();
+        drover(tmp.path())
+            .args(["deadline", "45m"])
+            .assert()
+            .success();
+        drover(tmp.path())
+            .args(["deadline", "--clear"])
+            .assert()
+            .success();
+        let store = drover::store::Store::open(&tmp.path().join(".drover/herd.db")).unwrap();
+        let rows: Vec<_> = store
+            .recent_events(50)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == "herd_deadline_set")
+            .collect();
+        assert_eq!(
+            rows.len(),
+            2,
+            "arm and clear are both operator decisions: {rows:?}"
+        );
+        assert_eq!(
+            drover::snapshot::event_label("herd_deadline_set"),
+            ("CEILING", "v-cyan"),
+            "and neither renders as the anonymous dim PULSE"
+        );
+    }
 }
