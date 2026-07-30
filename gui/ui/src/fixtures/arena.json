@@ -3,7 +3,7 @@
   "alerts": [
     {
       "agent": "researcher-1",
-      "body": "Last seen 10m · relaunch to resume",
+      "body": "Last seen 20m · relaunch to resume",
       "head": "researcher-1 DOWN",
       "kind": "down",
       "severity": "danger"
@@ -20,13 +20,6 @@
       "body": "worker-1 · repeat detected, nudged",
       "head": "Loop guard tripped",
       "kind": "loop",
-      "severity": "warn"
-    },
-    {
-      "agent": "worker-2",
-      "body": "worker-2 · 1m silent · nudged",
-      "head": "Agent idle",
-      "kind": "idle",
       "severity": "warn"
     }
   ],
@@ -750,8 +743,8 @@
       "mission_unit": "missions",
       "missions": 2,
       "name": "Researcher",
-      "seen_ago": "10m",
-      "seen_ts": 1752819400000,
+      "seen_ago": "20m",
+      "seen_ts": 1752818800000,
       "state": "DOWN",
       "task": null,
       "tenure_ms": 3600000,

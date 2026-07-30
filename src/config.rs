@@ -71,6 +71,30 @@ pub struct PolicyConfig {
     /// present operator lands inside it and an absent one costs five minutes,
     /// not the four hours E2E-01 actually cost.
     pub ask_timeout_s: u64,
+    /// A hard wall-clock ceiling on one herd run, in seconds. `None` (the
+    /// default) means no ceiling. Armed at `drover up`, which stamps the
+    /// resulting absolute deadline; `up --deadline <duration>` overrides it for
+    /// one run, and `--deadline 0` disarms it.
+    ///
+    /// **This is a spend limit, and it is here because a spend limit that lives
+    /// in a person's attention is not a limit.** E2E-01 agreed a 45-minute
+    /// ceiling and ran ~5 hours (`23:27:06` → `04:42:13`): a blocking question
+    /// went unanswered, the operator was asleep, and four agents kept running
+    /// against it. Nothing in the system was wrong — nothing in the system was
+    /// watching the clock, because the clock was the human's job.
+    ///
+    /// Off by default because a ceiling that fires on someone who did not ask
+    /// for one destroys work, and because the safe default for a supervisor is
+    /// to supervise, not to kill. Turning it on is the operator saying "stop
+    /// this even if I am not here to say so".
+    /// Absent from a written config when unset, rather than `max_runtime_s:
+    /// null`. The header tells the operator to ADD this line; emitting a null
+    /// one made that instruction produce a DUPLICATE key, which `serde_yaml`
+    /// rejects — and `load` swallows a parse error into `unwrap_or_default()`,
+    /// so the ceiling would be unarmed AND every other tuned policy value
+    /// silently reset, with no output at all. Found by review.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_runtime_s: Option<u64>,
 }
 
 impl Default for PolicyConfig {
@@ -128,6 +152,7 @@ impl Default for PolicyConfig {
             loop_break_after: 2,
             momentum_cooldown_s: 300,
             ask_timeout_s: 300,
+            max_runtime_s: None,
         }
     }
 }
@@ -734,6 +759,10 @@ fn header_comment() -> String {
 # `backlog.mode` (auto|manual) picks whether the next `.drover/backlog.yml`
 # item is briefed automatically when the herd settles the active one, or waits
 # for `drover backlog next`. Override for one run with `drover backlog mode`.
+# `policy.max_runtime_s` is a HARD spend ceiling: the supervisor stops the herd
+# when it is reached, whether or not anyone is watching. Off unless you set it.
+# Add it under `policy:` (e.g. `max_runtime_s: 2700` for 45 minutes), or pass
+# `drover up --deadline 45m` for one run.
 "
     .to_string()
 }
@@ -1367,5 +1396,68 @@ mod dispatch_config_tests {
         .unwrap();
         assert_eq!(declared_backlog_mode(dir.path()).as_deref(), Some("manual"));
         assert_eq!(declared_dispatch_mode(dir.path()).as_deref(), Some("gated"));
+    }
+}
+
+/// The spend ceiling's config surface — specifically, that following the
+/// header's own instruction cannot break the file.
+#[cfg(test)]
+mod ceiling_config_tests {
+    use super::*;
+
+    fn tmp_ws() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".drover")).unwrap();
+        dir
+    }
+
+    /// The header tells the operator to ADD `max_runtime_s:` under `policy:`.
+    /// If `save` also emitted a `max_runtime_s: null` line, doing exactly that
+    /// would produce a DUPLICATE key — which `serde_yaml` rejects, and which
+    /// `load` swallows into `unwrap_or_default()`. The ceiling would be
+    /// unarmed, every other tuned policy value would silently revert, and
+    /// nothing would be printed. Found by review, not by the gate.
+    #[test]
+    fn a_written_config_omits_the_ceiling_so_the_headers_instruction_is_safe() {
+        let ws = tmp_ws();
+        write_default_if_missing(ws.path()).unwrap();
+        let text = std::fs::read_to_string(config_path(ws.path())).unwrap();
+        assert!(
+            text.contains("# Add it under `policy:`"),
+            "the instruction this test exists to protect is gone: {text}"
+        );
+        // The header PROSE names the key on purpose; it is the YAML BODY that
+        // must not already declare it.
+        let body: String = text
+            .lines()
+            .skip_while(|l| l.starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !body.contains("max_runtime_s"),
+            "a written config must not already carry the key the header tells \
+             the operator to add — that is a duplicate-key trap:\n{body}"
+        );
+    }
+
+    /// And following the instruction actually arms a ceiling.
+    #[test]
+    fn adding_the_line_by_hand_parses_and_arms() {
+        let ws = tmp_ws();
+        write_default_if_missing(ws.path()).unwrap();
+        let path = config_path(ws.path());
+        let text = std::fs::read_to_string(&path).unwrap();
+        let edited = text.replace(
+            "  ask_timeout_s: 300",
+            "  ask_timeout_s: 300\n  max_runtime_s: 2700",
+        );
+        assert_ne!(edited, text, "anchor moved — update this test");
+        std::fs::write(&path, edited).unwrap();
+
+        let cfg = load(ws.path());
+        assert_eq!(cfg.policy.max_runtime_s, Some(2700));
+        // and nothing else silently reverted to defaults on the way through
+        assert_eq!(cfg.policy.ask_timeout_s, 300);
+        assert_eq!(cfg.host, "herdr");
     }
 }

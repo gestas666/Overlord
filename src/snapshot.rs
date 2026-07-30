@@ -159,7 +159,12 @@ pub fn status_hex(status: &str) -> &'static str {
 /// exporter and the GUI feed tinting. P4b-2 adds the dispatch/gate kinds.
 pub fn event_severity(kind: &str) -> (i64, &'static str) {
     match kind {
-        "task_fail" | "dispatch_parked" => (17, "ERROR"),
+        // The spend ceiling firing is an ERROR, not a warning, and not because
+        // anything malfunctioned: it means the herd was stopped mid-mission with
+        // work unfinished, by a rule rather than by a person. It is the loudest
+        // thing that can appear in a chronicle nobody was watching, which is
+        // precisely the chronicle it appears in.
+        "task_fail" | "dispatch_parked" | "herd_deadline_stop" => (17, "ERROR"),
         "loop_break" | "lease_expired" | "dispatch_reclaim" | "gate_pending" | "gate_held"
         | "dispatch_strand" | "question_asked" => (13, "WARN"),
         _ => (9, "INFO"),
@@ -200,6 +205,12 @@ pub fn event_label(kind: &str) -> (&'static str, &'static str) {
         // the ones worth revisiting. It shipped without an arm and dimmed to
         // `PULSE`, which is the `question_closed` defect above, one release on.
         "question_defaulted" => ("DEFAULTED", "v-amber"),
+        // The hard spend ceiling. Red, and given an arm in the same commit that
+        // introduced the kind — `question_closed` and then `question_defaulted`
+        // each shipped without one and dimmed to `PULSE`, so the one event
+        // explaining why a whole herd stopped would have been the quietest row
+        // on the board, three releases running.
+        "herd_deadline_stop" => ("HARD STOP", "v-red"),
         "task_unblocked" => ("UNBLOCKED", "v-green"),
         "task_blocked" => ("BLOCKED", "v-amber"),
         "task_dep_removed" => ("EDGE −", "v-cyan"),
@@ -463,6 +474,18 @@ mod tests {
             assert_ne!(event_label(kind).1, "v-green", "{kind}");
             assert_ne!(event_label(kind), ("PULSE", "v-dim"), "{kind}");
         }
+    }
+
+    /// The hard spend ceiling. This is the row that explains why a whole herd
+    /// stopped, written into a chronicle whose defining property is that nobody
+    /// was watching it happen — so it must be the loudest thing there, not the
+    /// dimmest. Pinned on both maps because they are separate matches and the
+    /// last two event kinds added here each got one and not the other.
+    #[test]
+    fn the_hard_spend_stop_is_the_loudest_row_not_the_quietest() {
+        assert_eq!(event_label("herd_deadline_stop"), ("HARD STOP", "v-red"));
+        assert_ne!(event_label("herd_deadline_stop"), ("PULSE", "v-dim"));
+        assert_eq!(event_severity("herd_deadline_stop"), (17, "ERROR"));
     }
 
     #[test]

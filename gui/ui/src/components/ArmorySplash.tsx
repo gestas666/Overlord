@@ -8,15 +8,8 @@
 
 import type { CSSProperties } from "react";
 import type { AgentCard } from "../types";
+import { portraitPos } from "../lib/portrait";
 
-/** Per-class portrait framing, mirroring arena-blend.html `IMG[cls].pos`. */
-const PORTRAIT_POS: Record<string, string> = {
-  orchestrator: "50% 30%",
-  worker: "50% 24%",
-  coder: "50% 24%",
-  reviewer: "50% 24%",
-  researcher: "50% 24%",
-};
 
 export default function ArmorySplash({
   agent,
@@ -25,7 +18,7 @@ export default function ArmorySplash({
   agent: AgentCard;
   image: string | null;
 }) {
-  const pos = PORTRAIT_POS[agent.class] ?? "50% 30%";
+  const pos = portraitPos(agent.class);
   const down = agent.state === "DOWN";
   const role =
     agent.class.toUpperCase() + (agent.class === "orchestrator" ? " · SOLE INTEGRATOR" : "");

@@ -3,22 +3,17 @@
 // `DRV // {ID}` stage HUD and the STRIKE <LowerThird>. Ports the mockup's
 // `#stage` markup and `selectHero` stage wiring. The persona art comes from the
 // store cache (blurred `.plate` backdrop + sharp `.splash`, desaturated when the
-// hero is DOWN). `--accent` follows the selected hero; pointer parallax feeds
-// `--mx/--my` unless reduced motion is requested.
+// hero is DOWN). `--accent` follows the selected hero. Splash framing is
+// per-class (`lib/portrait.ts`) because the art pack is not one aspect ratio.
+// There is NO pointer parallax — see the note in the effect below.
 
 import { useEffect, useRef } from "react";
 import type { CSSProperties } from "react";
 import { useGui } from "../store";
 import { reduceMotion } from "../lib/motion";
+import { portraitPos } from "../lib/portrait";
 import LowerThird from "./LowerThird";
 
-const PORTRAIT_POS: Record<string, string> = {
-  orchestrator: "50% 30%",
-  worker: "50% 24%",
-  coder: "50% 24%",
-  reviewer: "50% 24%",
-  researcher: "50% 24%",
-};
 
 export default function HeroStage() {
   const arena = useGui((s) => s.arena);
@@ -28,7 +23,7 @@ export default function HeroStage() {
 
   const agent = arena?.roster.find((a) => a.id === selected);
 
-  // Pointer parallax → --mx/--my (skipped under reduced motion).
+  // Replay the stage's signature motion when the selected hero changes.
   useEffect(() => {
     const stage = stageRef.current;
     if (!stage || reduceMotion) return;
@@ -45,21 +40,25 @@ export default function HeroStage() {
       void lockring.offsetWidth;
       lockring.classList.add("go");
     }
-    const onMove = (e: PointerEvent) => {
-      const r = stage.getBoundingClientRect();
-      const mx = ((e.clientX - r.left) / r.width - 0.5) * 2;
-      const my = ((e.clientY - r.top) / r.height - 0.5) * 2;
-      stage.style.setProperty("--mx", mx.toFixed(3));
-      stage.style.setProperty("--my", my.toFixed(3));
-    };
-    stage.addEventListener("pointermove", onMove);
-    return () => stage.removeEventListener("pointermove", onMove);
+    // There WAS a pointer parallax here, feeding --mx/--my off pointermove.
+    // It is gone. Undamped, it moved the splash 1:1 with the cursor, and on a
+    // large display the stage is most of the window — so simply moving the
+    // mouse across the screen dragged the artwork with it, with no transition
+    // to soften it. Reported from actual use as "the image moves when the
+    // cursor goes over it", which is exactly what it did. The ken-burns drift
+    // that this comment originally said would stay is gone too — it was the
+    // third report of the same symptom, and the third distinct cause. What
+    // remains is the reveal sweep and `popin`, which fire only when the
+    // operator selects a different hero: a response to an action rather than
+    // motion of the stage's own accord. --mx/--my remain defined
+    // (theme.css :root) at 0. `lib/artwork-motion.test.ts` now enforces all of
+    // this against the stylesheet.
   }, [selected]);
 
   if (!arena || !agent) return null;
 
   const image = personas[agent.class] ?? null;
-  const pos = PORTRAIT_POS[agent.class] ?? "50% 30%";
+  const pos = portraitPos(agent.class);
   const down = agent.state === "DOWN";
   const style = { "--accent": agent.color } as CSSProperties;
 

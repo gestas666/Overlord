@@ -3630,7 +3630,8 @@ fn join_warns_but_succeeds_when_the_backlog_is_unreadable() {
         .stderr(predicate::str::contains("backlog.yml"));
 }
 
-/// e2e-01 ships as v0.20.0 in **both** crates, and adds **no** dependency.
+/// The Super Pac-Man QA slice ships as v0.21.0 in **both** crates, and adds
+/// **no** dependency.
 ///
 /// Two crates, because `gui/src-tauri` is a separate workspace with its own
 /// lockfile that depends on drover by path (`gui/src-tauri/Cargo.toml:15`,
@@ -3649,8 +3650,8 @@ fn join_warns_but_succeeds_when_the_backlog_is_unreadable() {
 fn version_and_dependency_surface_pinned() {
     assert_eq!(
         env!("CARGO_PKG_VERSION"),
-        "0.20.0",
-        "e2e-01 ships as v0.20.0 — bump [package] version in Cargo.toml"
+        "0.21.0",
+        "this slice ships as v0.21.0 — bump [package] version in Cargo.toml"
     );
 
     let gui_manifest = include_str!("../gui/src-tauri/Cargo.toml");
@@ -3660,7 +3661,7 @@ fn version_and_dependency_surface_pinned() {
         .expect("gui/src-tauri/Cargo.toml declares a [package] version");
     assert_eq!(
         gui_version.trim().trim_matches('"'),
-        "0.20.0",
+        "0.21.0",
         "drover-gui moves with drover (it depends on drover by path) — \
          bump [package] version in gui/src-tauri/Cargo.toml"
     );
@@ -5174,5 +5175,94 @@ fn init_in_a_plain_subdirectory_still_creates_its_own_workspace() {
     assert!(
         sub.join(".drover").exists(),
         "a subproject directory still gets its own workspace"
+    );
+}
+
+/// The hard spend ceiling (`up --deadline`), at the command line.
+///
+/// A ceiling exists to bound what a herd spends while nobody is watching, so
+/// the one thing a typo must never do is produce an UNBOUNDED run that reports
+/// itself as protected. `--deadline 45x` has to fail here, in front of the
+/// person who typed it, before a single agent is spawned.
+#[test]
+fn a_malformed_spend_ceiling_refuses_the_launch_and_names_the_flag() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    drover(tmp.path())
+        .args(["up", "--team", "dev", "--deadline", "45x"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("45x"));
+    // and nothing was launched on the way to failing
+    drover(tmp.path())
+        .arg("agents")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("orchestrator").not());
+}
+
+#[test]
+fn the_spend_ceiling_flag_is_documented_in_up_help() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    drover(tmp.path())
+        .args(["up", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("--deadline"))
+        // The help text has to say the part that matters: it fires unattended.
+        .stdout(predicate::str::contains("watching"));
+}
+
+/// A refused `drover up` must not touch the running herd's spend ceiling.
+///
+/// Found by review, not by the gate. The arm/disarm used to sit beside the
+/// `up` event — above the preflight, above `choose_host`, above the tmux and
+/// herdr "already running" bails — so an `up` typed into the wrong window
+/// against a LIVE herd printed its stages, rewrote that herd's ceiling, and
+/// then refused. Silently disarming a 45-minute limit, or arming a 5-minute
+/// one on a herd nobody asked to bound. Nothing surfaces this key — it is in
+/// no snapshot, no dash, no `doctor` — so it could never have been noticed.
+///
+/// ⚠ The refusal has to land INSIDE the window, or the test proves nothing.
+/// An unknown `--team` is refused while loading the roster, which is ABOVE the
+/// old position too — that version of this test passed with the defect fully
+/// restored. A PATH without `drover` fails the PREFLIGHT, which sits between
+/// the old position (beside the `up` event) and the new one (after the host is
+/// resolved, before any pane), so it bites in exactly the right place.
+#[test]
+fn a_refused_up_leaves_the_spend_ceiling_exactly_as_it_found_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    let db = tmp.path().join(".drover").join("herd.db");
+
+    // A ceiling armed by the run that IS live.
+    let armed = drover::util::now_ms() + 45 * 60 * 1000;
+    {
+        let store = drover::store::Store::open(&db).unwrap();
+        store
+            .set_meta(drover::herd::META_DEADLINE_AT, &armed.to_string())
+            .unwrap();
+    }
+
+    // PATH without `drover` on it → preflight refuses the launch.
+    let out = drover(tmp.path())
+        .env("PATH", "/usr/bin:/bin")
+        .args(["up", "--team", "dev", "--deadline", "5m"])
+        .assert()
+        .failure();
+    let stderr = String::from_utf8_lossy(&out.get_output().stderr).to_string();
+    assert!(
+        stderr.contains("cargo install --path ."),
+        "the refusal must be the PREFLIGHT (inside the window), not an earlier \
+         one — otherwise this test cannot see the defect: {stderr}"
+    );
+
+    let store = drover::store::Store::open(&db).unwrap();
+    assert_eq!(
+        drover::herd::herd_deadline_at(&store),
+        Some(armed),
+        "a launch that refused must not re-arm — or disarm — the ceiling of a \
+         herd it did not start"
     );
 }

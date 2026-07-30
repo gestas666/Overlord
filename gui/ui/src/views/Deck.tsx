@@ -9,7 +9,6 @@ import { useGui } from "../store";
 import { herdAction, saveTeam, loadoutOptions, listTeams } from "../api";
 import { LONG, commandLabel, consequence, type ActionDef } from "../lib/actions";
 import SquadGrid from "../components/SquadGrid";
-import Overseer from "../components/Overseer";
 import ComposeSlot from "../components/ComposeSlot";
 import ActionRail from "../components/ActionRail";
 import OrderLedger from "../components/OrderLedger";
@@ -53,8 +52,12 @@ export default function Deck() {
   const pushOrder = useGui((s) => s.pushOrder);
   const setPending = useGui((s) => s.setPending);
   const arena = useGui((s) => s.arena);
-  // Deck-owned grid size (shared with the Compose branch, R6).
-  const [gridSize, setGridSize] = useState(8);
+  // Grid size is shared by both deck grids (R6) and lives in the store for the
+  // same reason the compose draft does: this component is unmounted whenever
+  // the operator looks at another view, and a bay count that silently resets
+  // to 8 puts the grid back to a shape nobody chose (SP-01).
+  const gridSize = useGui((s) => s.gridSize);
+  const setGridSize = useGui((s) => s.setGridSize);
   // Irreversible orders (COMPLETE/FRESH/ABORT/RECALL) route to a confirm seam that
   // <ConfirmModal/> reads; text-taking herd orders (REDIRECT/PROMPT/PLAN/CREATE)
   // open <TextEntry/>. Fire-then-observe never mutates domain state (N04). RE-ARM
@@ -104,13 +107,11 @@ export default function Deck() {
   // Text-taking herd orders (REDIRECT/PROMPT/PLAN/CREATE) open the inline entry.
   const onText = useCallback((action: ActionDef, def = "") => setText({ action, def }), []);
 
-  // The supervisor is present in every herd by default and is not something the
-  // operator composes, so it arrives as arena chrome rather than in the roster.
-  // The split is done in `dto.rs:build_arena_dto`, not here: a client-side
-  // filter has to be repeated by every consumer, and the first view that forgets
-  // puts the supervisor back among the crew. See Overseer.tsx for why.
+  // Crew only. The supervisor is a background process and the UI shows nothing
+  // of it — `dto.rs` keeps it out of `roster`, and the store sanitises the
+  // payload again on the way in (`lib/overseer.ts`), so there is nothing to
+  // filter here and nowhere for it to reappear.
   const crew = useGui((s) => s.arena?.roster ?? []);
-  const overseer = useGui((s) => s.arena?.overseer ?? null);
 
   return (
     <div className="deck-full-inner">
@@ -135,7 +136,6 @@ export default function Deck() {
 
       {deckMode === "command" ? (
         <div className="deckbody" data-testid="deck-command">
-          {overseer && <Overseer card={overseer} watching={crew.length} />}
           <SquadGrid cards={crew} gridSize={gridSize} onGridSize={setGridSize}
             control={<MissionControlBar onText={onText} onOrder={(a, args) => onOrder(a, args)} />}
             renderRail={(c) => (
@@ -212,12 +212,16 @@ export default function Deck() {
   );
 }
 
-// gridSize + onGridSize are the SAME Deck-owned state the command grid uses (R6),
-// passed down so the compose .gridsel shares it. onEditLoadout opens the Deck's
-// loadout drawer in CLASS scope (Deck wires it to setEditorTarget({ cls })). The
-// compose draft + manifest fields are local to this branch. onDeployed records the
-// launched squad name in Deck's deployedTeam (R7) — the DEPLOY button that calls it
-// is wired in Task 12.
+// gridSize + onGridSize are the SAME state the command grid uses (R6), passed
+// down so the compose .gridsel shares it. onEditLoadout opens the Deck's loadout
+// drawer in CLASS scope (Deck wires it to setEditorTarget({ cls })). onDeployed
+// records the launched squad name in Deck's deployedTeam (R7).
+//
+// The draft itself is NOT local to this branch (SP-01): this function is mounted
+// only while deckMode === "compose", so `useState` here meant that clicking
+// COMMAND — or pressing "C", or opening the HUD for a second — destroyed the
+// whole composed squad with nothing on screen to say it was gone. It reads and
+// writes `composeDraft` in the store instead.
 function ComposeBranch({ gridSize, onGridSize, onEditLoadout, onDeployed, onFail }: {
   gridSize: number;
   onGridSize: (n: number) => void;
@@ -226,12 +230,13 @@ function ComposeBranch({ gridSize, onGridSize, onEditLoadout, onDeployed, onFail
   onFail: (t: { label: string; command: string }) => void;
 }) {
   const arena = useGui((s) => s.arena);
-  const [slots, setSlots] = useState<(SlotDraft | null)[]>(() => Array(8).fill(null));
+  const draft = useGui((s) => s.composeDraft);
+  const patchCompose = useGui((s) => s.patchCompose);
+  const { slots, squadName, objective, planMode } = draft;
+  // `opts`/`teams` stay local: they are re-fetched from the backend on every
+  // mount, so losing them costs a round trip, not the operator's work.
   const [opts, setOpts] = useState<OptionSources | null>(null);
   const [teams, setTeams] = useState<string[]>([]);
-  const [squadName, setSquadName] = useState("");
-  const [objective, setObjective] = useState("");
-  const [planMode, setPlanMode] = useState<"plan" | "create">("create");
   const pushOrder = useGui((s) => s.pushOrder);
   const setPending = useGui((s) => s.setPending);
   const setDeckMode = useGui((s) => s.setDeckMode);
@@ -247,7 +252,9 @@ function ComposeBranch({ gridSize, onGridSize, onEditLoadout, onDeployed, onFail
       const [o, t] = await Promise.all([loadoutOptions(), listTeams()]);
       if (!live) return;
       setOpts(o); setTeams(t);
-      setSquadName((n) => n || proposeName(t));
+      // Only ever PROPOSE a name — a remount must not overwrite one the
+      // operator typed, and after SP-01 remounts are routine.
+      patchCompose((d) => ({ squadName: d.squadName || proposeName(t) }));
     })();
     return () => { live = false; };
   }, []);
@@ -271,10 +278,11 @@ function ComposeBranch({ gridSize, onGridSize, onEditLoadout, onDeployed, onFail
     arena?.loadouts.find((l) => l.class === role);
 
   const pick = (i: number, role: string) =>
-    setSlots((s) => s.map((x, k) => (k === i ? { role, runtime: null } : x)));
-  const clear = (i: number) => setSlots((s) => s.map((x, k) => (k === i ? null : x)));
+    patchCompose((d) => ({ slots: d.slots.map((x, k) => (k === i ? { role, runtime: null } : x)) }));
+  const clear = (i: number) =>
+    patchCompose((d) => ({ slots: d.slots.map((x, k) => (k === i ? null : x)) }));
   const setRt = (i: number, rt: string | null) =>
-    setSlots((s) => s.map((x, k) => (k === i && x ? { ...x, runtime: rt } : x)));
+    patchCompose((d) => ({ slots: d.slots.map((x, k) => (k === i && x ? { ...x, runtime: rt } : x)) }));
 
   const order = (label: string, command: string, ok: boolean): Order =>
     ({ ts: Date.now(), label, command, ok });
@@ -395,7 +403,8 @@ function ComposeBranch({ gridSize, onGridSize, onEditLoadout, onDeployed, onFail
           <div className="mfield">
             <label className="fl" htmlFor="mfName">Squad name</label>
             <input id="mfName" aria-label="Squad name" className="rtsel" value={squadName}
-              onChange={(e) => setSquadName(e.target.value)} style={{ width: "100%" } as CSSProperties} />
+              onChange={(e) => patchCompose({ squadName: e.target.value })}
+              style={{ width: "100%" } as CSSProperties} />
             {nameExists && (
               <div data-testid="mf-overwrite" className="applybanner" role="alert">
                 <span className="b">⚠ OVERWRITE</span> — a team named
@@ -406,15 +415,15 @@ function ComposeBranch({ gridSize, onGridSize, onEditLoadout, onDeployed, onFail
           <div className="mfield">
             <label className="fl" htmlFor="mfObj">Objective</label>
             <textarea id="mfObj" aria-label="Objective" value={objective}
-              onChange={(e) => setObjective(e.target.value)} />
+              onChange={(e) => patchCompose({ objective: e.target.value })} />
           </div>
           <div className="mfield">
             <label className="fl">Launch mode</label>
             <div className="planmode" role="group" aria-label="Launch mode">
               <button type="button" className="plan" aria-pressed={planMode === "plan"}
-                onClick={() => setPlanMode("plan")}>PLAN</button>
+                onClick={() => patchCompose({ planMode: "plan" })}>PLAN</button>
               <button type="button" className="create" aria-pressed={planMode === "create"}
-                onClick={() => setPlanMode("create")}>CREATE</button>
+                onClick={() => patchCompose({ planMode: "create" })}>CREATE</button>
             </div>
           </div>
           <div className="mfield">

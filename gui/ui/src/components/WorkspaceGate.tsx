@@ -7,7 +7,7 @@
 import { useEffect } from "react";
 import { useGui } from "../store";
 import { personaImage } from "../api";
-import { OVERSEER_CLASS } from "./Overseer";
+import { OVERSEER_CLASS } from "../lib/overseer";
 
 interface WorkspaceGateProps {
   /** Chosen workspace path, or "" to request the native folder picker. */
@@ -16,10 +16,13 @@ interface WorkspaceGateProps {
 
 export default function WorkspaceGate({ onPick }: WorkspaceGateProps) {
   const recents = useGui((s) => s.recents);
-  // The overseer's full portrait is the intro splash (Albert, 2026-07-29). He is
-  // part of the arena by default rather than a unit you field, so he is what the
-  // app opens on — before any workspace, before any roster. The Deck chip crops
-  // the same art to 46px; this is the only place it is shown whole.
+  // The supervisor's full portrait is the intro splash (Albert, 2026-07-29).
+  // It is not a unit you field — it runs no model and claims no task — so the
+  // app opens on it rather than listing it: before any workspace, before any
+  // roster. This and the application icon are now the ONLY two places its art
+  // appears at all; the 46px Deck chip this comment used to cite went with
+  // `components/Overseer.tsx` when every agent-shaped surface was removed
+  // (`lib/overseer.ts`).
   const art = useGui((s) => s.personas[OVERSEER_CLASS]);
   useEffect(() => {
     // Swallowed on purpose. The splash is decorative and this is the ONLY way

@@ -228,6 +228,22 @@ chronicle with no extra wiring — and a decision a timer made is never recorded
 one a person made. Only the asker blocks on an unanswered question — the rest of
 the herd keeps working.
 
+## The hard spend ceiling
+
+```bash
+drover up --team dev --deadline 45m   # this run stops at 45 minutes, watched or not
+```
+
+Off by default. Set `policy.max_runtime_s` in `.drover/drover.yml` to arm it for
+every run, or pass `--deadline` per run (`--deadline 0` disarms a configured
+one). When the ceiling is reached the supervisor archives the crew and closes
+the panes itself, and logs a red `HARD STOP` row saying why.
+
+It exists because the first real four-agent run agreed a 45-minute ceiling and
+ran about five hours. Nothing malfunctioned — a blocking question went
+unanswered overnight, and the only thing enforcing the ceiling was a person who
+was asleep. **A limit that lives in someone's attention is not a limit.**
+
 ## The task lifecycle
 
 ```

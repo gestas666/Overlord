@@ -777,6 +777,16 @@ impl Herder {
         let mut actions = Vec::new();
         let _ = store.touch_agent(SUPERVISOR_ID);
 
+        // 0. The hard spend ceiling, BEFORE every other sweep. It is the only
+        //    sweep whose action is terminal for all of them: nudging, reclaiming
+        //    or dispatching inside a herd that is being stopped spends tokens on
+        //    work nobody will read. It returns early rather than falling through
+        //    for the same reason.
+        if let Some(line) = self.deadline_check(store) {
+            actions.push(line);
+            return actions;
+        }
+
         // 1. Expired leases → recover and tell the orchestrator (by role, not name).
         //    A ROUTED task (target_role set) returns to the POOL so a live idle
         //    worker re-picks it next tick (DISP-F07 / decision 8); a PINNED task
@@ -1092,6 +1102,85 @@ impl Herder {
         }
 
         actions
+    }
+
+    /// The hard spend ceiling ([`META_DEADLINE_AT`]). `None` while the herd is
+    /// unbounded or still inside its ceiling; otherwise the herd is stopped and
+    /// the action line describing it is returned.
+    ///
+    /// Re-read from the store every tick, never cached in [`Policy`], so a
+    /// supervisor that was already running when `up` armed the ceiling still
+    /// honours it — [`Herder::new`] reads config exactly once, at construction.
+    ///
+    /// Three details are load-bearing, and each of them is a way this could
+    /// fire and still leave a herd running:
+    ///
+    /// · The host comes from [`teardown_host`], not `self.host`. `self.host` is
+    ///   [`observer_host`], which resolves `config.host` and therefore cannot
+    ///   see `up --host tmux`; using it would close nothing over a tmux herd and
+    ///   report a clean stop.
+    /// · The stop runs as [`StopOrigin::Inside`] — rows before panes — because
+    ///   this call is executing in a pane the teardown is about to close.
+    /// · The event is logged BEFORE the stop. Everything after `kill_session` on
+    ///   the tmux arm is code that may never run, and a herd killed by a clock
+    ///   with no record of the clock is indistinguishable from one that crashed.
+    fn deadline_check(&mut self, store: &Store) -> Option<String> {
+        let deadline = herd_deadline_at(store)?;
+        let now = crate::util::now_ms();
+        if now < deadline {
+            return None;
+        }
+        match store.list_agents(false) {
+            // ⚠ A read that FAILED is not an empty herd, and the difference is
+            // the whole feature. `unwrap_or(0)` here treated one busy-database
+            // tick — four agents plus a dash all writing to `herd.db` is
+            // exactly when SQLITE_BUSY happens, and exactly when the deadline
+            // falls — as "nothing to stop", deleted the key, and left the run
+            // unbounded for the rest of the night with no event and no action
+            // line. Disarming is irreversible; retrying costs one tick.
+            Err(_) => return None,
+            // Nothing to stop is still worth clearing: a ceiling that outlives
+            // its run would fire on the next `up` before a token was spent.
+            Ok(agents) if agents.len() <= 1 => {
+                let _ = store.delete_meta(META_DEADLINE_AT);
+                return None;
+            }
+            Ok(_) => {}
+        }
+        // CLAIM the ceiling before acting on it. Two supervisors can tick the
+        // same herd at once — `drover herd` headless and the thread inside
+        // `drover dash` — and both would otherwise read the same deadline,
+        // both log a terminal `herd_deadline_stop`, and both run a teardown,
+        // the second over an already-archived roster. The compare-and-delete
+        // is the only statement that can settle it; the loser does nothing.
+        //
+        // It also moves the removal to BEFORE the stop rather than after,
+        // which is the right order for a one-shot: a teardown that dies
+        // partway must not leave a ceiling armed to fire again. The
+        // unconditional clear inside `stop_herd_from` stays — it is what
+        // `drover down` needs, and by then this key is already gone.
+        match store.claim_meta(META_DEADLINE_AT, &deadline.to_string()) {
+            Ok(true) => {}
+            // Lost the race, or the key changed under us (a fresh `up`).
+            Ok(false) => return None,
+            // Could not claim it — same reasoning as the failed roster read
+            // above: retry next tick rather than act twice or disarm.
+            Err(_) => return None,
+        }
+        let overdue = crate::util::fmt_duration(now - deadline);
+        let detail = format!("hard spend ceiling reached ({overdue} past the deadline)");
+        let _ = store.log_event(
+            "herd_deadline_stop",
+            Some(SUPERVISOR_ID),
+            None,
+            Some(&detail),
+        );
+        let session = crate::session_name(&self.workspace);
+        let host = teardown_host(&self.workspace, store);
+        match stop_herd_from(store, host.as_deref(), &session, StopOrigin::Inside) {
+            Ok(report) => Some(format!("HARD STOP — {detail}; {}", report.summary())),
+            Err(e) => Some(format!("HARD STOP — {detail}; teardown failed: {e}")),
+        }
     }
 
     fn find_by_role(&self, store: &Store, role: &str) -> Option<String> {
@@ -1790,6 +1879,10 @@ pub struct UpOptions {
     /// nothing in-tree needs it, because [`preflight`]'s PATH check is
     /// conditional on a known runtime (spec §3.2).
     pub skip_preflight: bool,
+    /// This run's hard spend ceiling in seconds, overriding
+    /// `policy.max_runtime_s`. `Some(0)` disarms a configured ceiling for one
+    /// run; `None` falls back to config. See [`META_DEADLINE_AT`].
+    pub deadline_s: Option<u64>,
 }
 
 /// Meta key remembering the dashboard's pane, so a teardown can clear it.
@@ -1820,6 +1913,30 @@ const META_SPAWNED_PANES: &str = "spawned_panes";
 /// preference, which can drift from it); readers fall back to `config.host` when
 /// the key is absent, which is how a herd started by an older binary looks.
 pub const META_PANE_HOST: &str = "pane_host";
+
+/// Meta key holding this run's hard spend ceiling as an ABSOLUTE deadline in
+/// epoch milliseconds, or absent when the herd is running unbounded.
+///
+/// Absolute, not "started at + a duration", so the answer to *when does this
+/// stop* is one read with nothing to recompute, and so a supervisor that
+/// restarts mid-run inherits the same instant rather than starting the clock
+/// again — a restarting supervisor extending its own ceiling is the one bug
+/// this feature cannot afford.
+///
+/// Written by [`up`] and by nothing else, cleared by [`stop_herd_from`], so a
+/// ceiling never outlives the run it was armed for. [`Herder::tick`] re-reads it
+/// every tick rather than caching it in [`Policy`]: a supervisor that was
+/// already running when `up` armed the ceiling must still honour it.
+pub const META_DEADLINE_AT: &str = "herd_deadline_at";
+
+/// This run's hard deadline, or `None` when unbounded. A junk value reads as
+/// `None` — [`crate::util::parse_duration_secs`] refuses a malformed ceiling at
+/// the command line, so anything unparseable here is a corrupted DB, and
+/// refusing to supervise a herd at all because one meta row is unreadable would
+/// be worse than running it unbounded.
+pub fn herd_deadline_at(store: &Store) -> Option<i64> {
+    store.meta_timestamp(META_DEADLINE_AT).ok().flatten()
+}
 
 /// Pane ids banked in [`META_SPAWNED_PANES`], newline-separated. Tolerates a
 /// missing/blank key — an absent record means "no pane was banked", never an
@@ -2131,6 +2248,40 @@ impl StopReport {
             && self.panes.unreachable.is_empty()
             && self.retired.failed.is_empty()
     }
+
+    /// One herd-log line for a stop nobody asked for interactively — the spend
+    /// ceiling firing while the operator is asleep. It is the only account of
+    /// that event they will read, so it states what did NOT stop as loudly as
+    /// what did: a ceiling that reports "stopped" over panes still burning
+    /// tokens is the same lie [`StopReport::wholly_stopped`] exists to refuse.
+    pub fn summary(&self) -> String {
+        let mut parts = vec![format!("{} agent(s) archived", self.retired.archived.len())];
+        if self.panes.session_killed {
+            parts.push("tmux session killed".to_string());
+        } else {
+            let closed = self.panes.agent_panes.len() + usize::from(self.panes.dash_pane.is_some());
+            parts.push(format!("{closed} pane(s) closed"));
+        }
+        if !self.panes.survivors.is_empty() {
+            parts.push(format!(
+                "{} pane(s) STILL RUNNING",
+                self.panes.survivors.len()
+            ));
+        }
+        if !self.panes.unreachable.is_empty() {
+            parts.push(format!(
+                "{} pane(s) UNREACHABLE — run `drover down`",
+                self.panes.unreachable.len()
+            ));
+        }
+        if !self.retired.failed.is_empty() {
+            parts.push(format!(
+                "{} agent(s) FAILED to archive",
+                self.retired.failed.len()
+            ));
+        }
+        parts.join(", ")
+    }
 }
 
 /// Agent panes that are still running, as `(agent_id, pane_id)` — what
@@ -2220,10 +2371,68 @@ impl LivePane {
 /// agent is harmless; archiving an agent whose pane is still running is not,
 /// because an archived row is invisible to [`Herder::tick`]'s escalation ladder
 /// and nothing would ever look at that pane again.
+///
+/// That reasoning holds for an operator running `drover down` from outside the
+/// herd. It inverts for a supervisor stopping the herd it is running inside —
+/// see [`StopOrigin`] and [`stop_herd_from`].
 pub fn stop_herd(store: &Store, host: Option<&dyn PaneHost>, session: &str) -> Result<StopReport> {
-    let panes = teardown_panes(store, host, session)?;
-    let retired = retire_herd(store)?;
-    Ok(StopReport { panes, retired })
+    stop_herd_from(store, host, session, StopOrigin::Outside)
+}
+
+/// Who is running a teardown, which decides the ORDER of its two halves.
+///
+/// This is not a preference. `up` spawns the dashboard — and the supervisor
+/// thread inside it — as a pane of the very session it manages, so a
+/// supervisor-initiated stop is a process closing the pane it is executing in.
+/// On the tmux arm [`teardown_panes`] calls `kill_session`, which takes the
+/// whole session down **including the caller**; on the herdr arm it closes the
+/// dash pane in the same loop. Either way the calling process can die partway
+/// through, and whatever had not run yet never runs.
+///
+/// So the two halves are ordered by which one can afford to be the casualty:
+///
+/// · `Outside` — panes, then rows. The classic `drover down`.
+/// · `Inside` — **rows, then panes.** Archiving is the durable record and it
+///   cannot kill anyone; pane teardown is the half that can kill the caller, so
+///   it goes last. If the process does die mid-teardown the DB already says the
+///   herd is retired, which is true, and the surviving panes are still
+///   recoverable: [`teardown_panes`] scans `list_agents(true)` — archived
+///   included, `pane_id` intact — so a later `drover down` finds and closes
+///   exactly them.
+///
+/// Getting this backwards would leave every agent row `active` with its pane
+/// dead, and `doctor --herd` would certify a herd that has already stopped —
+/// the P8 condition, manufactured by the feature meant to end runaway runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopOrigin {
+    /// An operator, in their own process, outside the herd's panes.
+    Outside,
+    /// The supervisor, from inside a pane this teardown is about to close.
+    Inside,
+}
+
+/// Stop the herd, ordering the teardown by who is asking ([`StopOrigin`]).
+/// Always clears [`META_DEADLINE_AT`] — a ceiling belongs to one run, and a
+/// stale one would fire on the next `up` before anything had a chance to spend.
+pub fn stop_herd_from(
+    store: &Store,
+    host: Option<&dyn PaneHost>,
+    session: &str,
+    origin: StopOrigin,
+) -> Result<StopReport> {
+    let _ = store.delete_meta(META_DEADLINE_AT);
+    match origin {
+        StopOrigin::Outside => {
+            let panes = teardown_panes(store, host, session)?;
+            let retired = retire_herd(store)?;
+            Ok(StopReport { panes, retired })
+        }
+        StopOrigin::Inside => {
+            let retired = retire_herd(store)?;
+            let panes = teardown_panes(store, host, session)?;
+            Ok(StopReport { panes, retired })
+        }
+    }
 }
 
 /// The runtime command each agent will actually be spawned with, resolved the
@@ -2652,6 +2861,53 @@ pub fn up(workspace: &Path, opts: UpOptions) -> Result<()> {
         }
     }
     stage(&format!("pane host: {}", host.name()), s);
+
+    // Arm (or explicitly disarm) this run's hard spend ceiling.
+    //
+    // ⚠ Position is load-bearing, and it is HERE rather than beside the `up`
+    // event for a reason found by review. Every refusal that can still abort a
+    // launch is above this line — the preflight `?`, `choose_host`'s `?`, the
+    // tmux "session already exists" bail and the herdr "already running" bail.
+    // Written earlier, a `drover up` typed into the wrong window against an
+    // ALREADY-LIVE herd would print its stages, rewrite that herd's ceiling,
+    // and then bail: silently disarming a running 45-minute limit, or arming a
+    // 5-minute one on a herd nobody asked to bound, which minutes later
+    // archives every agent and closes every pane. Nothing surfaces this key
+    // (it is in no snapshot, no dash, no `doctor`), so it could never be
+    // noticed. `up` must not touch the ceiling until it is committed to
+    // launching.
+    //
+    // Still before any pane is spawned, which is the other half of the
+    // invariant: a herd is never briefly alive and unbounded.
+    let ceiling_s = opts.deadline_s.or(config.policy.max_runtime_s);
+    match ceiling_s.filter(|s| *s > 0) {
+        Some(secs) => {
+            // Checked, because `parse_duration_secs` promises an overflowing
+            // ceiling is REFUSED and never silently becomes "no ceiling": an
+            // unchecked `secs * 1000` wraps negative in release, and
+            // `meta_timestamp`'s `> 0` filter then reads it back as None — an
+            // unbounded run that printed a ceiling line.
+            let span_ms = i64::try_from(secs)
+                .ok()
+                .and_then(|s| s.checked_mul(1_000))
+                .and_then(|ms| crate::util::now_ms().checked_add(ms).map(|at| (ms, at)));
+            let (span_ms, at) = span_ms.ok_or_else(|| {
+                anyhow::anyhow!("--deadline {secs}s is too far in the future to represent")
+            })?;
+            store.set_meta(META_DEADLINE_AT, &at.to_string())?;
+            println!(
+                "    · hard spend ceiling: {} (stops the herd at {})",
+                crate::util::fmt_duration(span_ms),
+                crate::util::fmt_clock(at)
+            );
+        }
+        // Unconditional: an absent flag must CLEAR a previous run's ceiling,
+        // not inherit it. `up` is the only writer, so this is the only place
+        // that can guarantee a run starts with the ceiling it was given.
+        None => {
+            let _ = store.delete_meta(META_DEADLINE_AT);
+        }
+    }
 
     // 5. Dashboard pane first, so the human sees the herd wake up.
     let drover_bin = std::env::current_exe()
@@ -5877,6 +6133,425 @@ mod up_verdict_tests {
             joined_count(&store, &team),
             1,
             "an archived agent is not a joined one"
+        );
+    }
+}
+
+/// The hard spend ceiling (`policy.max_runtime_s` / `up --deadline`).
+///
+/// E2E-01 agreed a 45-minute ceiling and ran ~5 hours. Nothing malfunctioned:
+/// the ceiling lived in a person's attention, a blocking question went
+/// unanswered overnight, and four agents kept spending against it. These tests
+/// pin the two things that make a clock an actual limit — that it fires with
+/// nobody watching, and that the herd it stops is left in a state the database
+/// agrees with.
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+
+    fn tmp_ws() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".drover")).unwrap();
+        dir
+    }
+
+    /// A herd with a supervisor and three crew, and a store on disk (the pane
+    /// host stub below opens its own connection to it).
+    fn live_herd(ws: &std::path::Path) -> (Store, std::path::PathBuf) {
+        let db = ws.join(".drover").join("herd.db");
+        let store = Store::open(&db).unwrap();
+        ensure_supervisor_registered(&store).unwrap();
+        for id in ["orchestrator", "worker-1", "worker-2"] {
+            store
+                .register_agent_unique(id, Some("worker"), None, None)
+                .unwrap();
+        }
+        (store, db)
+    }
+
+    fn active_ids(store: &Store) -> Vec<String> {
+        let mut ids: Vec<String> = store
+            .list_agents(false)
+            .unwrap()
+            .into_iter()
+            .map(|a| a.id)
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    #[test]
+    fn an_unarmed_herd_has_no_deadline_and_the_tick_does_nothing_about_it() {
+        let ws = tmp_ws();
+        let (store, _) = live_herd(ws.path());
+        assert_eq!(herd_deadline_at(&store), None);
+        let mut herder = Herder::new(ws.path(), None);
+        herder.tick(&store);
+        assert_eq!(active_ids(&store).len(), 4, "nothing may be stopped");
+    }
+
+    #[test]
+    fn a_deadline_in_the_future_does_not_fire() {
+        let ws = tmp_ws();
+        let (store, _) = live_herd(ws.path());
+        store
+            .set_meta(
+                META_DEADLINE_AT,
+                &(crate::util::now_ms() + 600_000).to_string(),
+            )
+            .unwrap();
+        let mut herder = Herder::new(ws.path(), None);
+        herder.tick(&store);
+        assert_eq!(active_ids(&store).len(), 4, "still inside the ceiling");
+        assert!(
+            herd_deadline_at(&store).is_some(),
+            "and the ceiling is still armed"
+        );
+    }
+
+    /// The whole feature, in one pass: the clock runs out with nobody watching
+    /// and the herd is stopped.
+    #[test]
+    fn a_passed_deadline_stops_the_herd_and_says_so_in_the_chronicle() {
+        let ws = tmp_ws();
+        let (store, _) = live_herd(ws.path());
+        store
+            .set_meta(
+                META_DEADLINE_AT,
+                &(crate::util::now_ms() - 1_000).to_string(),
+            )
+            .unwrap();
+
+        let mut herder = Herder::new(ws.path(), None);
+        let actions = herder.tick(&store);
+
+        assert_eq!(
+            active_ids(&store),
+            vec![SUPERVISOR_ID.to_string()],
+            "every crew member is archived; the supervisor is not crew"
+        );
+        assert!(
+            actions.iter().any(|a| a.contains("HARD STOP")),
+            "the herd log must name it: {actions:?}"
+        );
+        // The event is the durable record — the action line is scrollback.
+        let stops: Vec<_> = store
+            .recent_events(50)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == "herd_deadline_stop")
+            .collect();
+        assert_eq!(stops.len(), 1, "exactly one, and it exists: {stops:?}");
+        assert_eq!(
+            crate::snapshot::event_label(&stops[0].kind),
+            ("HARD STOP", "v-red"),
+            "and it is not a dim PULSE row"
+        );
+        assert_eq!(
+            herd_deadline_at(&store),
+            None,
+            "the ceiling is consumed — it belongs to the run it stopped"
+        );
+    }
+
+    /// Firing once is the point. A ceiling that re-fires every tick would log a
+    /// HARD STOP row per tick forever over an already-stopped herd.
+    #[test]
+    fn it_fires_once_then_leaves_the_stopped_herd_alone() {
+        let ws = tmp_ws();
+        let (store, _) = live_herd(ws.path());
+        store
+            .set_meta(
+                META_DEADLINE_AT,
+                &(crate::util::now_ms() - 1_000).to_string(),
+            )
+            .unwrap();
+        let mut herder = Herder::new(ws.path(), None);
+        herder.tick(&store);
+        herder.tick(&store);
+        herder.tick(&store);
+        let stops = store
+            .recent_events(200)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == "herd_deadline_stop")
+            .count();
+        assert_eq!(stops, 1, "one stop, not one per tick");
+    }
+
+    /// A ceiling that outlived its run would stop the NEXT herd before it had
+    /// spent anything — the failure mode that makes people turn a safety off.
+    #[test]
+    fn a_ceiling_over_an_already_empty_herd_is_cleared_not_fired() {
+        let ws = tmp_ws();
+        let db = ws.path().join(".drover").join("herd.db");
+        let store = Store::open(&db).unwrap();
+        ensure_supervisor_registered(&store).unwrap();
+        store
+            .set_meta(
+                META_DEADLINE_AT,
+                &(crate::util::now_ms() - 1_000).to_string(),
+            )
+            .unwrap();
+        let mut herder = Herder::new(ws.path(), None);
+        herder.tick(&store);
+        assert_eq!(herd_deadline_at(&store), None, "cleared");
+        assert!(
+            store
+                .recent_events(50)
+                .unwrap()
+                .iter()
+                .all(|e| e.kind != "herd_deadline_stop"),
+            "there was no herd to stop, so nothing was stopped"
+        );
+    }
+
+    /// A pane host that answers by opening its OWN connection to the herd DB,
+    /// so a test can see what the DATABASE said at the moment pane teardown
+    /// ran. It is the only way to observe the order of `stop_herd_from`'s two
+    /// halves from outside: archiving leaves no trace on a pane host, and a
+    /// stub holding a `&Store` cannot be a `PaneHost` at all (the trait is
+    /// `Send`; `Store` is not `Sync`).
+    struct DbPeekingHost {
+        db: std::path::PathBuf,
+        alive: std::sync::Mutex<std::collections::HashSet<String>>,
+        /// Active agents at the FIRST pane this host was asked about.
+        active_at_first_touch: std::sync::Mutex<Option<usize>>,
+    }
+
+    impl DbPeekingHost {
+        fn new(db: &std::path::Path, alive: &[&str]) -> Self {
+            Self {
+                db: db.to_path_buf(),
+                alive: std::sync::Mutex::new(alive.iter().map(|p| p.to_string()).collect()),
+                active_at_first_touch: std::sync::Mutex::new(None),
+            }
+        }
+        fn peek(&self) {
+            let mut slot = self.active_at_first_touch.lock().unwrap();
+            if slot.is_none() {
+                let store = Store::open(&self.db).unwrap();
+                *slot = Some(store.list_agents(false).unwrap().len());
+            }
+        }
+    }
+
+    impl crate::host::PaneHost for DbPeekingHost {
+        fn name(&self) -> &'static str {
+            "herdr"
+        }
+        fn spawn_agent(&self, _spec: &crate::host::SpawnSpec) -> Result<String> {
+            unimplemented!("a teardown never spawns")
+        }
+        fn inject(&self, _pane_id: &str, _text: &str) -> Result<()> {
+            unimplemented!("a teardown never injects")
+        }
+        fn is_alive(&self, pane_id: &str) -> Result<bool> {
+            self.peek();
+            Ok(self.alive.lock().unwrap().contains(pane_id))
+        }
+        fn close(&self, pane_id: &str) -> Result<()> {
+            self.peek();
+            self.alive.lock().unwrap().remove(pane_id);
+            Ok(())
+        }
+        fn read_tail(&self, _pane_id: &str, _lines: u32) -> Result<String> {
+            Ok(String::new())
+        }
+        fn is_ready(&self, _pane_id: &str) -> Result<bool> {
+            Ok(true)
+        }
+        fn attach_hint(&self) -> String {
+            String::new()
+        }
+    }
+
+    fn herd_with_panes(ws: &std::path::Path) -> (Store, std::path::PathBuf) {
+        let (store, db) = live_herd(ws);
+        for (id, pane) in [
+            ("orchestrator", "pane-o"),
+            ("worker-1", "pane-w1"),
+            ("worker-2", "pane-w2"),
+        ] {
+            store.set_agent_pane(id, pane).unwrap();
+        }
+        (store, db)
+    }
+
+    /// `drover down`, run by an operator from their own shell: panes first,
+    /// rows second. The rows are still active when the panes are touched.
+    #[test]
+    fn an_outside_stop_closes_panes_before_it_archives_rows() {
+        let ws = tmp_ws();
+        let (store, db) = herd_with_panes(ws.path());
+        let host = DbPeekingHost::new(&db, &["pane-o", "pane-w1", "pane-w2"]);
+
+        stop_herd_from(&store, Some(&host), "sess", StopOrigin::Outside).unwrap();
+
+        assert_eq!(
+            *host.active_at_first_touch.lock().unwrap(),
+            Some(4),
+            "supervisor + 3 crew: the rows had not been archived yet"
+        );
+        assert_eq!(active_ids(&store), vec![SUPERVISOR_ID.to_string()]);
+    }
+
+    /// The supervisor stopping the herd it lives in: rows FIRST.
+    ///
+    /// `up` spawns the dashboard — and the supervisor thread inside it — as a
+    /// pane of the session it manages, so this teardown closes the pane the
+    /// caller is executing in (on the tmux arm, `kill_session` takes the whole
+    /// session including the caller). Whatever had not run when that happens
+    /// never runs. If panes went first, the process could die with every agent
+    /// row still `active` over dead panes — and `doctor --herd` would then
+    /// certify a herd that had already stopped, which is precisely the
+    /// condition P8 exists to make impossible.
+    #[test]
+    fn an_inside_stop_archives_rows_before_it_touches_a_single_pane() {
+        let ws = tmp_ws();
+        let (store, db) = herd_with_panes(ws.path());
+        let host = DbPeekingHost::new(&db, &["pane-o", "pane-w1", "pane-w2"]);
+
+        stop_herd_from(&store, Some(&host), "sess", StopOrigin::Inside).unwrap();
+
+        assert_eq!(
+            *host.active_at_first_touch.lock().unwrap(),
+            Some(1),
+            "only the supervisor was left: the durable record landed FIRST, so a \
+             teardown that kills its own caller still leaves a truthful database"
+        );
+        assert_eq!(active_ids(&store), vec![SUPERVISOR_ID.to_string()]);
+    }
+
+    /// Archived rows keep their `pane_id`, and `teardown_panes` scans
+    /// `list_agents(true)` — so the panes an interrupted inside-stop leaves
+    /// behind are still findable by a later `drover down`. This is what makes
+    /// rows-first recoverable and panes-first not.
+    #[test]
+    fn panes_survive_an_archive_and_a_later_down_still_finds_them() {
+        let ws = tmp_ws();
+        let (store, db) = herd_with_panes(ws.path());
+        // The inside-stop's first half only, as if the process died right after.
+        retire_herd(&store).unwrap();
+
+        let host = DbPeekingHost::new(&db, &["pane-o", "pane-w1", "pane-w2"]);
+        let report = teardown_panes(&store, Some(&host), "sess").unwrap();
+        let mut closed = report.agent_panes.clone();
+        closed.sort();
+        assert_eq!(
+            closed,
+            vec!["pane-o", "pane-w1", "pane-w2"],
+            "every pane of an archived herd is still reachable"
+        );
+    }
+
+    #[test]
+    fn any_stop_clears_the_ceiling_so_it_cannot_outlive_its_run() {
+        for origin in [StopOrigin::Outside, StopOrigin::Inside] {
+            let ws = tmp_ws();
+            let (store, _) = live_herd(ws.path());
+            store
+                .set_meta(
+                    META_DEADLINE_AT,
+                    &(crate::util::now_ms() + 600_000).to_string(),
+                )
+                .unwrap();
+            stop_herd_from(&store, None, "sess", origin).unwrap();
+            assert_eq!(herd_deadline_at(&store), None, "{origin:?}");
+        }
+    }
+}
+
+/// Two supervisors, one ceiling.
+#[cfg(test)]
+mod deadline_race_tests {
+    use super::*;
+
+    fn tmp_ws() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".drover")).unwrap();
+        dir
+    }
+
+    /// `drover herd` (headless) and the herder thread inside `drover dash` both
+    /// tick the same database, from separate processes with separate
+    /// connections. Without the claim both read the same deadline, both log a
+    /// terminal `herd_deadline_stop`, and both run a teardown — the second over
+    /// a roster the first had already archived.
+    ///
+    /// ⚠ This has to run them CONCURRENTLY. A sequential version passes with
+    /// the claim deleted, because the first tick's `stop_herd_from` removes the
+    /// key and the second then returns at `herd_deadline_at(store)?` — the race
+    /// window only exists when both read before either writes. Two threads,
+    /// each with its own `Store`, released together by a barrier.
+    #[test]
+    fn only_one_of_two_concurrent_supervisors_fires_the_ceiling() {
+        let ws = tmp_ws();
+        let db = ws.path().join(".drover").join("herd.db");
+        {
+            let store = Store::open(&db).unwrap();
+            ensure_supervisor_registered(&store).unwrap();
+            for id in ["orchestrator", "worker-1", "worker-2"] {
+                store
+                    .register_agent_unique(id, Some("worker"), None, None)
+                    .unwrap();
+            }
+            store
+                .set_meta(
+                    META_DEADLINE_AT,
+                    &(crate::util::now_ms() - 1_000).to_string(),
+                )
+                .unwrap();
+        }
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let ws_path = ws.path().to_path_buf();
+                let db = db.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    let store = Store::open(&db).unwrap();
+                    let mut herder = Herder::new(&ws_path, None);
+                    barrier.wait();
+                    herder.tick(&store).iter().any(|l| l.contains("HARD STOP"))
+                })
+            })
+            .collect();
+        let fired: Vec<bool> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+
+        assert_eq!(
+            fired.iter().filter(|f| **f).count(),
+            1,
+            "exactly one supervisor may fire the ceiling, got {fired:?}"
+        );
+        let store = Store::open(&db).unwrap();
+        let stops = store
+            .recent_events(200)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == "herd_deadline_stop")
+            .count();
+        assert_eq!(stops, 1, "one terminal event, not one per supervisor");
+    }
+
+    /// The claim is a compare-and-delete: a ceiling re-armed by a fresh `up`
+    /// between the read and the claim must not be consumed by the stale tick.
+    #[test]
+    fn a_ceiling_rearmed_under_the_tick_is_not_consumed() {
+        let ws = tmp_ws();
+        let store = Store::open(&ws.path().join(".drover").join("herd.db")).unwrap();
+        let stale = (crate::util::now_ms() - 1_000).to_string();
+        let fresh = (crate::util::now_ms() + 600_000).to_string();
+        store.set_meta(META_DEADLINE_AT, &fresh).unwrap();
+        assert!(
+            !store.claim_meta(META_DEADLINE_AT, &stale).unwrap(),
+            "claiming a value that is no longer there must fail"
+        );
+        assert_eq!(
+            store.get_meta(META_DEADLINE_AT).unwrap().as_deref(),
+            Some(fresh.as_str()),
+            "and must leave the new ceiling intact"
         );
     }
 }

@@ -26,3 +26,7 @@ Thumbs.db
 
 # transient visual-companion mockups
 .superpowers/brainstorm/
+
+# tauri mobile icon sets — drover is desktop-only; `tauri icon` regenerates them
+gui/src-tauri/icons/android/
+gui/src-tauri/icons/ios/

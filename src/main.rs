@@ -61,6 +61,11 @@ enum Command {
         /// Spawn without verifying the environment first (last resort)
         #[arg(long)]
         skip_preflight: bool,
+        /// Hard spend ceiling for this run (45m, 2h, 900s). The supervisor stops
+        /// the herd when it is reached, whether or not anyone is watching.
+        /// `--deadline 0` disarms a ceiling configured in drover.yml.
+        #[arg(long, value_name = "DURATION")]
+        deadline: Option<String>,
     },
     // Declared next to `Up` on purpose: `--help` lists subcommands in
     // declaration order, not alphabetically, so the two read as the pair they
@@ -527,8 +532,16 @@ fn main() -> Result<()> {
             no_attach,
             no_isolation,
             skip_preflight,
+            deadline,
         } => {
             let workspace = std::env::current_dir()?;
+            // Parsed BEFORE the workspace is touched: a malformed ceiling must
+            // stop the command while a human is still reading its output, not
+            // after four agents are live (util::parse_duration_secs).
+            let deadline_s = deadline
+                .as_deref()
+                .map(drover::util::parse_duration_secs)
+                .transpose()?;
             drover::herd::up(
                 &workspace,
                 drover::herd::UpOptions {
@@ -540,6 +553,7 @@ fn main() -> Result<()> {
                     attach: !no_attach,
                     no_isolation,
                     skip_preflight,
+                    deadline_s,
                 },
             )
         }

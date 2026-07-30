@@ -1,10 +1,16 @@
-// The supervisor is the arena's overseer, not a crew bay.
+// The supervisor is a BACKGROUND PROCESS, and the UI shows nothing of it.
 //
-// ⚠ Why this file exists at all: when the split was written, the entire
+// It runs no model, spends no tokens and claims no task, yet it used to arrive
+// as a roster card with a level, a loadout badge, a hero splash and a permanent
+// "idle — awaiting task" — true forever, because there is no task it could be
+// waiting for. Owner's call (Albert, 2026-07-29): remove every surface that
+// presents it as a unit of the herd. Its art stays in exactly two places, and
+// neither is a roster: the workspace gate's intro splash, and the app icon.
+//
+// ⚠ Why this file exists at all: when the first split was written the entire
 // 164-test suite stayed green — because NO fixture contains a `drover`-class
-// agent, so `splitOverseer` was a no-op everywhere and the change was invisible
-// to every existing test. A suite that cannot see the change cannot defend it.
-// These cases inject the supervisor deliberately.
+// agent, so the change was invisible to every existing test. A suite that
+// cannot see the change cannot defend it. These cases inject one deliberately.
 import { render, screen } from "@testing-library/react";
 import Deck from "../views/Deck";
 import WorkspaceGate from "./WorkspaceGate";
@@ -12,7 +18,7 @@ import { useGui } from "../store";
 import arenaFixture from "../fixtures/arena.json";
 import type { Arena, AgentCard } from "../types";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { OVERSEER_CLASS } from "./Overseer";
+import { OVERSEER_CLASS } from "../lib/overseer";
 
 vi.mock("../api", () => ({
   initListeners: vi.fn(async () => () => {}),
@@ -49,54 +55,50 @@ function supervisor(over: Partial<AgentCard> = {}): AgentCard {
   };
 }
 
-// The split now happens in `dto.rs:build_arena_dto`, which partitions the
-// supervisor out of `roster` into its own `overseer` field, so every consumer —
-// the Deck grid, the HUD flow-graph, the roster rail, the engine roster — gets a
-// crew-only roster without doing anything. A client-side filter had to be
-// repeated by each of them, and the first one that forgot put the supervisor
-// back among the crew.
-describe("Deck COMMAND mode", () => {
+// The store sanitises every arena payload on the way in (`lib/overseer.ts`),
+// so no view can put the supervisor back. That seam is deliberate: a per-view
+// filter has to be repeated by each consumer, and the first one that forgets
+// undoes it — which is exactly what happened when `dto.rs` alone stopped
+// emitting it into `roster` and it kept appearing on the Arena rail anyway.
+describe("the supervisor is invisible", () => {
+  const withSupervisor = {
+    ...arena,
+    roster: [supervisor(), ...arena.roster.slice(0, 2)] as AgentCard[],
+    overseer: supervisor(),
+  };
+
   beforeEach(() => {
-    useGui.setState({
+    useGui.getState().reset();
+    useGui.getState().applyInitial({
       workspace: "/ws",
-      arena: {
-        ...arena,
-        roster: arena.roster.slice(0, 2) as AgentCard[],
-        overseer: supervisor(),
-      },
-      deckMode: "command",
-      personas: {},
-    } as never);
+      arena: withSupervisor as Arena,
+      feed: [],
+      selected: null,
+    });
+    useGui.setState({ deckMode: "command", personas: {} } as never);
   });
 
-  it("keeps the supervisor out of the roster the views iterate", () => {
-    // The property the Rust projection now guarantees, asserted where the
-    // frontend can see it: nothing downstream has to filter.
-    const { roster, overseer } = useGui.getState().arena!;
-    expect(overseer?.class).toBe(OVERSEER_CLASS);
-    expect(roster.some((c) => c.class === OVERSEER_CLASS)).toBe(false);
+  it("is stripped from the roster AND the overseer slot, even when the DTO carries both", () => {
+    const a = useGui.getState().arena!;
+    expect(a.roster.some((c) => c.class === OVERSEER_CLASS)).toBe(false);
+    expect(a.overseer).toBeNull();
+    // the crew it was mixed in with survives — this is a filter, not a wipe
+    expect(a.roster.length).toBe(2);
   });
 
-  it("renders the supervisor as the overseer and keeps it out of the bay grid", () => {
+  it("is never auto-selected as the hero, even when it is listed first", () => {
+    // `anchorSelection` falls back to roster[0]; with the supervisor at the
+    // head of the list that used to make it the hero on the splash screen.
+    expect(useGui.getState().selected).not.toBe("drover");
+    expect(useGui.getState().selected).toBe(withSupervisor.roster[1].id);
+  });
+
+  it("has no bay, no overseer chrome, and no card anywhere on the Deck", () => {
     render(<Deck />);
-
-    const overseer = screen.getByTestId("overseer");
-    expect(overseer).toBeTruthy();
-    // It reports what it actually does — watching the two crew units — rather
-    // than the bay card's "idle — awaiting task", which was true forever.
-    expect(overseer.textContent).toContain("OVERSEER");
-    expect(overseer.textContent).toContain("watching 2 units");
-
-    // The grid holds only the composed crew. BayCard renders `bay-<id>`
-    // (BayCard.tsx:26), so this is the assertion that actually bites: drop the
-    // `cards={crew}` prop and `bay-drover` reappears.
-    //
-    // ⚠ The first version of this check queried `.baycard *`, a class that does
-    // not exist — it matched nothing, passed, and SURVIVED the mutation. Every
-    // assertion here was run against a deliberately broken build before being
-    // trusted.
     expect(screen.queryByTestId("bay-drover")).toBeNull();
-    // and the crew IS on the grid, so the check above is not passing merely
+    expect(screen.queryByTestId("overseer")).toBeNull();
+    expect(screen.queryByText(/OVERSEER/i)).toBeNull();
+    // and the crew IS on the grid, so the checks above are not passing merely
     // because nothing rendered at all.
     const crewBays = screen
       .getByTestId("deck-command")
@@ -104,26 +106,14 @@ describe("Deck COMMAND mode", () => {
     expect(crewBays.length).toBe(2);
   });
 
-  it("says so loudly when the supervisor itself is down", () => {
-    useGui.setState({
-      arena: {
-        ...arena,
-        roster: arena.roster.slice(0, 2) as AgentCard[],
-        overseer: supervisor({ state: "DOWN" }),
-      },
-    } as never);
-    render(<Deck />);
-
-    const overseer = screen.getByTestId("overseer");
-    expect(overseer.className).toContain("down");
-    expect(overseer.textContent).toContain("nothing is watching the herd");
+  it("survives a live snapshot too — not just the initial payload", () => {
+    useGui.getState().applySnapshot(withSupervisor as Arena);
+    const a = useGui.getState().arena!;
+    expect(a.roster.some((c) => c.class === OVERSEER_CLASS)).toBe(false);
+    expect(a.overseer).toBeNull();
   });
 });
 
-// The overseer's portrait is the intro splash (Albert, 2026-07-29): he is part
-// of the arena by default rather than a unit you field, so he is what the app
-// opens on — before any workspace, before any roster. The Deck chip crops the
-// same art to 46px; the gate is the only place it is shown whole.
 describe("the intro splash", () => {
   beforeEach(() => {
     useGui.setState({ workspace: null, recents: [], personas: {} } as never);

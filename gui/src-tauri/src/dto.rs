@@ -104,8 +104,12 @@ pub struct CommDto {
 
 /// The canonical role the supervisor registers under (`herd.rs:SUPERVISOR_ID`
 /// is the id; this is the class). Mirrored in the frontend as
-/// `Overseer.tsx:OVERSEER_CLASS` — the two are pinned together by
-/// `overseer.test.tsx`, which reads it off the DTO rather than restating it.
+/// `lib/overseer.ts:OVERSEER_CLASS`, which also carries the client-side
+/// sanitiser; `overseer.test.tsx` reads the class off that module rather than
+/// restating it. Partitioning here is still the load-bearing half — a
+/// per-view filter has to be repeated by every consumer — but it is no longer
+/// the only half, because the DTO alone stopped emitting the supervisor into
+/// `roster` and it kept appearing on the Arena rail anyway.
 const OVERSEER_CLASS: &str = "drover";
 
 const TASK_LEASE_MS: i64 = 15 * 60_000; // mirror the supervisor lease window
@@ -332,15 +336,48 @@ pub struct QuestionDto {
 const LEASE_WARN_MS: i64 = 3 * 60_000; // surface a lease within 3 min of expiry
 const REVIEW_BOTTLENECK: usize = 2; // >=2 review-lane tasks on one reviewer
 
+/// Silence before an agent is called **DOWN** in the alert rail.
+///
+/// Deliberately NOT `snapshot::presence(..) == "dead"` (300 s). `last_seen`
+/// only advances when an agent touches the drover CLI, so an agent that is
+/// *working* — running a suite, editing several files, thinking — is
+/// indistinguishable from one that has died. E2E-01-10 measured the cost of
+/// treating those as the same thing: 61 nudge events in a 682-row chronicle,
+/// 9% of the entire log, against ZERO agents that were actually dead.
+///
+/// 300 s is where the SUPERVISOR starts *nudging*, not where it gives up:
+/// respawn additionally needs `max_nudges_before_restart` (2) nudges at
+/// `nudge_cooldown_s` (300 s) apart, so drover itself does not treat an agent
+/// as gone until ~900 s (`config.rs:PolicyConfig::default`). Raising a red
+/// "DOWN · relaunch to resume" at 300 s asserted, three times over, something
+/// the engine did not believe — and an alert that cries wolf on healthy agents
+/// is worse than no alert, because it trains the operator to ignore the one
+/// that matters.
+const DOWN_ALERT_MS: i64 = 900_000;
+
+/// How recently the supervisor must have nudged an agent for the `idle` warn
+/// to stand.
+///
+/// The rule read "a stale agent that was recently nudged" and implemented
+/// "…that has EVER been nudged inside the retained event window", which is not
+/// the same sentence. Once any nudge landed, the warn re-armed every time the
+/// agent went 15 s without a CLI call — i.e. permanently, for a working agent.
+/// One nudge cooldown is the honest window: past it, the supervisor has itself
+/// declined to nudge again, so there is nothing current to report.
+const IDLE_NUDGE_WINDOW_MS: i64 = 300_000;
+
 /// Health alerts derived from real state, ordered danger-first (spec HUD-F08).
 pub fn alerts_of(snap: &Snapshot) -> Vec<AlertDto> {
     let now = snap.now;
     let mut out: Vec<AlertDto> = Vec::new();
 
-    // DOWN agents (danger)
+    // DOWN agents (danger) — at DOWN_ALERT_MS, the point drover itself stops
+    // nudging and starts respawning, not the 300s where it merely starts to
+    // wonder. See DOWN_ALERT_MS.
     for a in &snap.agents {
-        if snapshot::presence(a.last_seen, a.joined_at, now) == "dead" {
-            let ago = fmt_ago(a.last_seen.unwrap_or(a.joined_at), now);
+        let seen = a.last_seen.unwrap_or(a.joined_at);
+        if now - seen >= DOWN_ALERT_MS {
+            let ago = fmt_ago(seen, now);
             out.push(AlertDto {
                 severity: "danger".into(),
                 agent: a.id.clone(),
@@ -412,15 +449,26 @@ pub fn alerts_of(snap: &Snapshot) -> Vec<AlertDto> {
             }
         }
     }
-    // idle/nudged (warn): a stale agent that was recently nudged
+    // idle/nudged (warn): an agent the supervisor is nudging RIGHT NOW.
+    //
+    // Both halves are time-bounded on purpose. The nudge must be recent
+    // (IDLE_NUDGE_WINDOW_MS) or the warn outlives the condition it reports;
+    // and the agent must be past the same silence the supervisor acts on, not
+    // the 15s `presence` "stale" tier, which a working agent crosses between
+    // any two CLI calls. Suppressed once DOWN_ALERT_MS has passed so an agent
+    // never carries the amber "idle" and the red "DOWN" at the same time,
+    // saying two different things about one silence.
     for a in &snap.agents {
-        let stale = snapshot::presence(a.last_seen, a.joined_at, now) == "stale";
-        let nudged = snap
-            .events
-            .iter()
-            .any(|e| e.kind == "nudge" && e.agent.as_deref() == Some(a.id.as_str()));
-        if stale && nudged {
-            let ago = fmt_ago(a.last_seen.unwrap_or(a.joined_at), now);
+        let seen = a.last_seen.unwrap_or(a.joined_at);
+        let silent = now - seen;
+        let quiet_enough = (snapshot::STALE_MS..DOWN_ALERT_MS).contains(&silent);
+        let nudged = snap.events.iter().any(|e| {
+            e.kind == "nudge"
+                && e.agent.as_deref() == Some(a.id.as_str())
+                && now - e.ts <= IDLE_NUDGE_WINDOW_MS
+        });
+        if quiet_enough && nudged {
+            let ago = fmt_ago(seen, now);
             out.push(AlertDto {
                 severity: "warn".into(),
                 agent: a.id.clone(),
@@ -1031,7 +1079,12 @@ mod tests {
                 agent("coder-1", "coder", 8_000),
                 agent("reviewer-1", "reviewer", 30_000),
                 agent("coder-2", "coder", 45_000),
-                agent("researcher-1", "researcher", 600_000),
+                // 20 min silent: past DOWN_ALERT_MS, so this is an agent drover
+                // has actually given up on rather than one it is still nudging.
+                // It was 600_000 — "dead" by `presence`, but inside the window
+                // where the supervisor is only nudging, which is exactly the
+                // state that must NOT raise a red DOWN alert any more.
+                agent("researcher-1", "researcher", 1_200_000),
                 agent("worker-2", "worker", 90_000),
             ],
             unread: HashMap::from([("worker-1".to_string(), 2_i64)]),
@@ -1258,6 +1311,97 @@ mod tests {
             .any(|x| x.kind == "bottleneck" && x.agent == "reviewer-1"));
         // a loop-guard warn exists (fixture logs loop_break for worker-1)
         assert!(a.iter().any(|x| x.kind == "loop" && x.agent == "worker-1"));
+    }
+
+    /// E2E-01-10, in the surface that shouts about it.
+    ///
+    /// `last_seen` advances only when an agent touches the drover CLI, so a
+    /// *working* agent looks exactly like a dead one. The old rules raised a
+    /// red DOWN at 300s and an amber "Agent idle" at 15s-with-any-nudge, which
+    /// on a healthy herd meant both fired more or less continuously. Reported
+    /// from actual use as the alerts being "way too repetitive", and that is
+    /// the damage: an alert that cries wolf on working agents trains the
+    /// operator to ignore the one that matters.
+    #[test]
+    fn a_working_agent_past_the_nudge_threshold_is_nudged_amber_not_dead_red() {
+        let mut snap = fixture_snapshot();
+        let now = snap.now;
+        // Silent for 10 minutes and nudged 3s ago: past `presence` "dead"
+        // (300s) and inside the supervisor's own nudge ladder, which does not
+        // reach respawn until ~900s. drover has NOT given up on this agent.
+        snap.agents[1].last_seen = Some(now - 600_000);
+        let id = snap.agents[1].id.clone();
+        snap.events.push(EventRecord {
+            id: 999,
+            ts: now - 3_000,
+            kind: "nudge".into(),
+            agent: Some(id.clone()),
+            task_id: None,
+            detail: None,
+        });
+
+        let alerts = alerts_of(&snap);
+        assert!(
+            !alerts.iter().any(|x| x.kind == "down" && x.agent == id),
+            "600s is where the supervisor NUDGES, not where it gives up — a red \
+             'relaunch to resume' there asserts something the engine does not \
+             believe: {alerts:?}"
+        );
+        // It IS the state the amber warn is for: silent past the supervisor's
+        // threshold and being nudged right now.
+        assert!(
+            alerts.iter().any(|x| x.kind == "idle" && x.agent == id),
+            "got: {alerts:?}"
+        );
+    }
+
+    #[test]
+    fn the_idle_warn_expires_with_the_nudge_that_justified_it() {
+        let mut snap = fixture_snapshot();
+        let now = snap.now;
+        snap.agents[1].last_seen = Some(now - 600_000);
+        let id = snap.agents[1].id.clone();
+        // A nudge older than one cooldown: the supervisor has itself declined
+        // to nudge again, so there is nothing current to report. Before this,
+        // any nudge still in the retained event window re-armed the warn every
+        // time the agent went 15s without a CLI call — i.e. permanently.
+        snap.events.push(EventRecord {
+            id: 999,
+            ts: now - (IDLE_NUDGE_WINDOW_MS + 1),
+            kind: "nudge".into(),
+            agent: Some(id.clone()),
+            task_id: None,
+            detail: None,
+        });
+        assert!(
+            !alerts_of(&snap)
+                .iter()
+                .any(|x| x.kind == "idle" && x.agent == id),
+            "a stale nudge must not keep an alert standing forever"
+        );
+    }
+
+    #[test]
+    fn an_agent_drover_has_given_up_on_is_down_and_not_also_idle() {
+        let mut snap = fixture_snapshot();
+        let now = snap.now;
+        snap.agents[1].last_seen = Some(now - (DOWN_ALERT_MS + 60_000));
+        let id = snap.agents[1].id.clone();
+        snap.events.push(EventRecord {
+            id: 999,
+            ts: now - 3_000,
+            kind: "nudge".into(),
+            agent: Some(id.clone()),
+            task_id: None,
+            detail: None,
+        });
+        let alerts = alerts_of(&snap);
+        assert!(alerts.iter().any(|x| x.kind == "down" && x.agent == id));
+        assert!(
+            !alerts.iter().any(|x| x.kind == "idle" && x.agent == id),
+            "one silence must not be reported twice, in two colours, saying two \
+             different things: {alerts:?}"
+        );
     }
 
     /// A snapshot with the supervisor row `drover up` actually registers.
@@ -1750,5 +1894,54 @@ mod tests {
         let next =
             serde_json::to_string_pretty(&serde_json::to_value(&dto).unwrap()).unwrap() + "\n";
         std::fs::write(dir.join("arena.json"), next).unwrap();
+    }
+}
+
+/// The GUI's alert thresholds are DERIVED from drover's own policy, and the
+/// derivation is asserted rather than described.
+///
+/// `DOWN_ALERT_MS`'s doc comment says 900 s is where the supervisor gives up:
+/// `stale_after_s` plus `max_nudges_before_restart` nudges at
+/// `nudge_cooldown_s` apart. Nothing enforced that — the sibling constant
+/// `STALE_MS` has a test pinning it to `PolicyConfig::default`, this one did
+/// not, and a future tune of the engine's defaults would have left the GUI
+/// quietly asserting a number the engine no longer believes. Review caught the
+/// asymmetry; this closes it.
+#[cfg(test)]
+mod alert_threshold_tests {
+    use super::*;
+
+    #[test]
+    fn down_alert_is_the_engines_own_give_up_point_not_a_hardcoded_guess() {
+        let p = drover::config::PolicyConfig::default();
+        let respawn_floor_ms =
+            (p.stale_after_s + p.max_nudges_before_restart * p.nudge_cooldown_s) * 1000;
+        assert_eq!(
+            DOWN_ALERT_MS, respawn_floor_ms,
+            "DOWN must fire where drover stops nudging and starts respawning \
+             ({respawn_floor_ms}ms), not at a number the GUI invented"
+        );
+    }
+
+    /// The amber warn tracks the supervisor's nudge cadence for the same reason.
+    #[test]
+    fn the_idle_window_is_one_nudge_cooldown() {
+        let p = drover::config::PolicyConfig::default();
+        assert_eq!(
+            IDLE_NUDGE_WINDOW_MS,
+            p.nudge_cooldown_s * 1000,
+            "past one cooldown the supervisor has itself declined to nudge \
+             again, so there is nothing current to report"
+        );
+    }
+
+    /// And the two tiers must not overlap or leave a hole.
+    #[test]
+    fn the_amber_window_ends_exactly_where_the_red_one_begins() {
+        const { assert!(snapshot::STALE_MS < DOWN_ALERT_MS) };
+        assert_eq!(
+            snapshot::STALE_MS,
+            drover::config::PolicyConfig::default().stale_after_s * 1000
+        );
     }
 }
