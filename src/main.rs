@@ -73,6 +73,18 @@ enum Command {
     // the `down` row there sits between `doctor` and `export`.)
     /// Stop the herd: close its panes and archive its agents (state is kept)
     Down,
+    /// Show, arm or clear the herd's hard spend ceiling
+    ///
+    /// With no argument it PRINTS the ceiling — the only way to ask "is this
+    /// run bounded, and for how much longer". `drover deadline 45m` arms or
+    /// re-arms it on a herd that is already running; `--clear` removes it.
+    Deadline {
+        /// New ceiling measured from now (45m, 2h, 900s). Omit to show.
+        duration: Option<String>,
+        /// Remove the ceiling — the herd runs unbounded until `up` re-arms it
+        #[arg(long, conflicts_with = "duration")]
+        clear: bool,
+    },
     /// Live mission-control dashboard (embeds the supervisor)
     Dash {
         /// Watch only — do not nudge/restart/requeue
@@ -558,6 +570,7 @@ fn main() -> Result<()> {
             )
         }
         Command::Down => cmd_down(),
+        Command::Deadline { duration, clear } => cmd_deadline(duration, clear),
         Command::Dash { no_herd } => {
             let workspace = drover::find_workspace()?;
             drover::tui::run(&workspace, !no_herd)
@@ -1205,6 +1218,104 @@ fn cmd_leave(id: &str) -> Result<()> {
 /// herd of nobody.
 ///
 /// Thin wiring by design (the plan's testability contract): the whole verb is
+/// Show, arm or clear the herd's hard spend ceiling.
+///
+/// The ceiling shipped in v0.21.0 with exactly one writer (`drover up`) and NO
+/// reader at all — it lives in a meta row that appears in no snapshot, no dash
+/// and no `doctor` output. The first real use found both halves of that gap in
+/// one session: a live run needed extending, and the only way to do it was to
+/// edit the database by hand; and nothing anywhere could answer "is this run
+/// bounded". A limit nobody can see is a limit nobody can trust.
+///
+/// Operator-only, and that is the point of the verb existing rather than the
+/// value being agent-writable: an agent that could raise or clear its own
+/// herd's spend ceiling is not bounded by one.
+///
+/// Arming here is deliberately measured FROM NOW rather than from when the herd
+/// started — "give it another 45 minutes" is the thing an operator actually
+/// means when a run is going well, and computing it from a start time they
+/// cannot see would make the flag's effect unpredictable.
+fn cmd_deadline(duration: Option<String>, clear: bool) -> Result<()> {
+    let workspace = drover::find_workspace()?;
+    let store = drover::open_store(&workspace)?;
+
+    if clear {
+        let had = drover::herd::herd_deadline_at(&store).is_some();
+        store.delete_meta(drover::herd::META_DEADLINE_AT)?;
+        let _ = store.log_event(
+            "herd_deadline_set",
+            None,
+            None,
+            Some("cleared by the operator"),
+        );
+        println!(
+            "{}",
+            if had {
+                "Ceiling cleared — this herd now runs unbounded."
+            } else {
+                "No ceiling was armed. Nothing to clear."
+            }
+        );
+        return Ok(());
+    }
+
+    if let Some(text) = duration {
+        let secs = drover::util::parse_duration_secs(&text)?;
+        if secs == 0 {
+            store.delete_meta(drover::herd::META_DEADLINE_AT)?;
+            println!("Ceiling cleared (0) — this herd now runs unbounded.");
+            return Ok(());
+        }
+        let span_ms = i64::try_from(secs)
+            .ok()
+            .and_then(|s| s.checked_mul(1_000))
+            .and_then(|ms| drover::util::now_ms().checked_add(ms).map(|at| (ms, at)))
+            .ok_or_else(|| anyhow::anyhow!("{text} is too far in the future to represent"))?;
+        let (span_ms, at) = span_ms;
+        store.set_meta(drover::herd::META_DEADLINE_AT, &at.to_string())?;
+        let _ = store.log_event(
+            "herd_deadline_set",
+            None,
+            None,
+            Some(&drover::util::fmt_duration(span_ms)),
+        );
+        println!(
+            "Ceiling armed: {} from now — the herd stops at {}.",
+            drover::util::fmt_duration(span_ms),
+            drover::util::fmt_clock(at)
+        );
+        return Ok(());
+    }
+
+    // No argument: report. This is the read surface the feature shipped without.
+    match drover::herd::herd_deadline_at(&store) {
+        None => {
+            println!("No spend ceiling armed — this herd runs until someone stops it.");
+            println!("  Arm one: drover deadline 45m   (or `policy.max_runtime_s` in drover.yml)");
+        }
+        Some(at) => {
+            let left = at - drover::util::now_ms();
+            if left > 0 {
+                println!(
+                    "Spend ceiling: {} remaining — the herd stops at {}.",
+                    drover::util::fmt_duration(left),
+                    drover::util::fmt_clock(at)
+                );
+            } else {
+                // Armed but already passed: the supervisor stops the herd on its
+                // next tick. Saying "0s remaining" would read as still-running.
+                println!(
+                    "Spend ceiling PASSED {} ago (deadline {}) — the supervisor \
+                     stops the herd on its next tick.",
+                    drover::util::fmt_duration(-left),
+                    drover::util::fmt_clock(at)
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `herd.rs:stop_herd` — panes, agent rows, and the "may I say it stopped"
 /// verdict — unit-tested against a recording fake host and a real store. What
 /// is left here is a workspace, a host handle, and printing.
@@ -3931,7 +4042,7 @@ mod tests {
         );
         assert_eq!(
             paths.len(),
-            79,
+            80,
             "clap path count changed — classify it in src/verbs.rs"
         );
     }

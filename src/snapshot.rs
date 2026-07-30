@@ -205,6 +205,13 @@ pub fn event_label(kind: &str) -> (&'static str, &'static str) {
         // the ones worth revisiting. It shipped without an arm and dimmed to
         // `PULSE`, which is the `question_closed` defect above, one release on.
         "question_defaulted" => ("DEFAULTED", "v-amber"),
+        // The operator arming, re-arming or clearing the ceiling. Cyan: it is a
+        // deliberate act, not an anomaly — unlike `herd_deadline_stop` below,
+        // which is the clock firing. Labelled in the SAME commit that
+        // introduces the kind, because `question_closed`, then
+        // `question_defaulted`, each shipped without one and rendered as the
+        // dim anonymous PULSE.
+        "herd_deadline_set" => ("CEILING", "v-cyan"),
         // The hard spend ceiling. Red, and given an arm in the same commit that
         // introduced the kind — `question_closed` and then `question_defaulted`
         // each shipped without one and dimmed to `PULSE`, so the one event
@@ -481,6 +488,18 @@ mod tests {
     /// was watching it happen — so it must be the loudest thing there, not the
     /// dimmest. Pinned on both maps because they are separate matches and the
     /// last two event kinds added here each got one and not the other.
+    /// Arming a ceiling is an operator decision and must be findable in the
+    /// chronicle — the run that motivated the verb had its ceiling extended by
+    /// hand, and nothing recorded that it had happened.
+    #[test]
+    fn arming_the_ceiling_is_a_named_row_not_a_pulse() {
+        assert_eq!(event_label("herd_deadline_set"), ("CEILING", "v-cyan"));
+        assert_ne!(event_label("herd_deadline_set"), ("PULSE", "v-dim"));
+        // INFO: a person chose this. Only the clock FIRING is an error.
+        assert_eq!(event_severity("herd_deadline_set"), (9, "INFO"));
+        assert_eq!(event_severity("herd_deadline_stop"), (17, "ERROR"));
+    }
+
     #[test]
     fn the_hard_spend_stop_is_the_loudest_row_not_the_quietest() {
         assert_eq!(event_label("herd_deadline_stop"), ("HARD STOP", "v-red"));

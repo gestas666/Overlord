@@ -206,6 +206,14 @@ pub const ALL_VERBS: &[Verb] = &[
         },
     },
     Verb {
+        path: "deadline",
+        terminal_aliases: &[],
+        required_flags: &[],
+        audience: Audience::Operator {
+            reason: "Sets or removes the hard wall-clock ceiling on the herd's own spend — an agent able to raise or clear the limit it runs under is not bounded by one (`herd.rs:META_DEADLINE_AT`).",
+        },
+    },
+    Verb {
         path: "digest",
         terminal_aliases: &[],
         required_flags: &[],
@@ -1242,10 +1250,10 @@ mod tests {
             .iter()
             .filter(|v| matches!(v.audience, Audience::Agents { .. }))
             .count();
-        assert_eq!(ALL_VERBS.len(), 79, "clap path count");
+        assert_eq!(ALL_VERBS.len(), 80, "clap path count");
         assert_eq!(ns, 6, "namespace parents");
         assert_eq!(ag, 24, "agent-facing paths");
-        assert_eq!(op, 49, "operator-only paths");
+        assert_eq!(op, 50, "operator-only paths");
         assert_eq!(EXTRA_INVOCABLE_FORMS.len(), 2);
     }
 
