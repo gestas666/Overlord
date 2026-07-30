@@ -1,5 +1,72 @@
 # Changelog
 
+## [0.21.0] — 2026-07-30 — the mission that finished, and a clock that does not need you
+
+The four-agent GUI mission ran end to end for the first time: composed and
+DEPLOYed from the Deck, 5/5 tasks, reviewer verdict GREEN. The part that had
+never been shown to work closed too — the goal was deliberately ambiguous, the
+orchestrator ASKED, the question surfaced in the QuestionsTray, it was answered
+in the UI, and the plan then named and built the element the operator chose. An
+answer nobody acts on is the failure P4d and P8 exist to prevent; this is the
+first evidence the whole loop closes.
+
+Everything below is what that run forced.
+
+- **A hard spend ceiling** (`policy.max_runtime_s`, `drover up --deadline 45m`).
+  E2E-01 agreed 45 minutes and ran about five hours — nothing malfunctioned, the
+  limit simply lived in a person's attention and that person was asleep. `up`
+  stamps an absolute deadline and CLEARS it when none is given, so a ceiling
+  never outlives the run it was armed for; the supervisor re-reads it every tick
+  and stops the herd itself. Off by default: a ceiling that fires on someone who
+  did not ask for one destroys work. A malformed `--deadline` is refused at the
+  command line rather than treated as "no ceiling" — that would be an unbounded
+  run wearing a flag that says it is bounded.
+- **A teardown that survives killing its own caller** (`StopOrigin`). `up` spawns
+  the dashboard, and the supervisor thread inside it, as a pane of the session it
+  manages — so a supervisor-initiated stop closes the pane it is executing in.
+  `drover down` keeps panes-then-rows; a self-stop inverts to **rows-then-panes**,
+  because archiving is the durable record and pane teardown is the half that can
+  kill the caller. Backwards, a supervisor dying mid-teardown would leave every
+  agent row `active` over dead panes and `doctor --herd` would certify a herd
+  that had already stopped — the P8 condition, manufactured by the feature meant
+  to end runaway runs.
+- **`cargo tauri build` produces a distributable `.app`** (`bundle.active`), with
+  a real icon set instead of a 32×32 104-byte placeholder. The previous release
+  could only be driven by hand-assembling a bundle around the release binary.
+- **The COMPOSE draft survives navigation.** It was React state inside a
+  component unmounted by every COMMAND/COMPOSE flip and every view change, so one
+  stray click discarded a whole composed squad in silence. Draft and bay count
+  now live in the store; a workspace swap clears them, because a squad composed
+  against one workspace must never be offered for DEPLOY into another.
+- **Alerts stop crying wolf.** `last_seen` only advances when an agent touches
+  the CLI, so a *working* agent is indistinguishable from a dead one — E2E-01-10
+  measured 61 nudges in a 682-row chronicle against zero agents that were
+  actually dead. AGENT DOWN moved from 300 s (where the supervisor starts
+  *nudging*) to 900 s (where it actually gives up), and `idle` is bounded on both
+  halves instead of re-arming forever off a single historical nudge.
+- **The supervisor shows nothing.** It runs no model, spends no tokens and claims
+  no task, yet it had a roster card, a level, a loadout badge, a hero splash and
+  a permanent "idle — awaiting task" — true forever. No card, no bay, no hero, no
+  chrome; its art stays only on the intro splash and the app icon. Filtered at
+  the store seam, because the DTO alone had already stopped emitting it into the
+  roster and it kept appearing anyway.
+- **The artwork holds still.** Pointer parallax tracked the cursor 1:1, hover
+  rules translated the cards, and a 26 s ken-burns loop drifted the splash while
+  you were simply looking at it. Three reports, three different causes, so the
+  ban is now a test over the stylesheet rather than a fourth fix.
+- **What the pre-release review found.** Four independent lenses, every finding
+  handed to a verifier told to refute it: 35 raised, 18 confirmed, 17 refuted —
+  against a green gate. One BLOCKER: the ceiling was armed ABOVE every guard
+  that can still refuse a launch, so an `up` typed at an already-live herd
+  rewrote that herd's limit and then bailed. Also a failed roster read that
+  silently disarmed the ceiling, a bare-seconds path that skipped the overflow
+  refusal its own doc promised, a config header instructing operators into a
+  duplicate-key trap that reverted every policy value, and two supervisors able
+  to fire the same ceiling twice. Three of the regression tests written for
+  these passed against the defect fully restored before being retargeted; each
+  is now mutation-checked.
+
+
 ## [0.20.0] — 2026-07-29 — E2E-01: the live proving run, and what it forced
 
 The first full live run (four real agents, GUI-driven, building Pong) finally
