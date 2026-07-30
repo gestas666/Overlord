@@ -104,8 +104,12 @@ pub struct CommDto {
 
 /// The canonical role the supervisor registers under (`herd.rs:SUPERVISOR_ID`
 /// is the id; this is the class). Mirrored in the frontend as
-/// `Overseer.tsx:OVERSEER_CLASS` — the two are pinned together by
-/// `overseer.test.tsx`, which reads it off the DTO rather than restating it.
+/// `lib/overseer.ts:OVERSEER_CLASS`, which also carries the client-side
+/// sanitiser; `overseer.test.tsx` reads the class off that module rather than
+/// restating it. Partitioning here is still the load-bearing half — a
+/// per-view filter has to be repeated by every consumer — but it is no longer
+/// the only half, because the DTO alone stopped emitting the supervisor into
+/// `roster` and it kept appearing on the Arena rail anyway.
 const OVERSEER_CLASS: &str = "drover";
 
 const TASK_LEASE_MS: i64 = 15 * 60_000; // mirror the supervisor lease window
@@ -1319,7 +1323,7 @@ mod tests {
     /// the damage: an alert that cries wolf on working agents trains the
     /// operator to ignore the one that matters.
     #[test]
-    fn a_working_agent_is_neither_down_nor_idle_however_long_it_stays_off_the_cli() {
+    fn a_working_agent_past_the_nudge_threshold_is_nudged_amber_not_dead_red() {
         let mut snap = fixture_snapshot();
         let now = snap.now;
         // Silent for 10 minutes and nudged 3s ago: past `presence` "dead"
@@ -1890,5 +1894,54 @@ mod tests {
         let next =
             serde_json::to_string_pretty(&serde_json::to_value(&dto).unwrap()).unwrap() + "\n";
         std::fs::write(dir.join("arena.json"), next).unwrap();
+    }
+}
+
+/// The GUI's alert thresholds are DERIVED from drover's own policy, and the
+/// derivation is asserted rather than described.
+///
+/// `DOWN_ALERT_MS`'s doc comment says 900 s is where the supervisor gives up:
+/// `stale_after_s` plus `max_nudges_before_restart` nudges at
+/// `nudge_cooldown_s` apart. Nothing enforced that — the sibling constant
+/// `STALE_MS` has a test pinning it to `PolicyConfig::default`, this one did
+/// not, and a future tune of the engine's defaults would have left the GUI
+/// quietly asserting a number the engine no longer believes. Review caught the
+/// asymmetry; this closes it.
+#[cfg(test)]
+mod alert_threshold_tests {
+    use super::*;
+
+    #[test]
+    fn down_alert_is_the_engines_own_give_up_point_not_a_hardcoded_guess() {
+        let p = drover::config::PolicyConfig::default();
+        let respawn_floor_ms =
+            (p.stale_after_s + p.max_nudges_before_restart * p.nudge_cooldown_s) * 1000;
+        assert_eq!(
+            DOWN_ALERT_MS, respawn_floor_ms,
+            "DOWN must fire where drover stops nudging and starts respawning \
+             ({respawn_floor_ms}ms), not at a number the GUI invented"
+        );
+    }
+
+    /// The amber warn tracks the supervisor's nudge cadence for the same reason.
+    #[test]
+    fn the_idle_window_is_one_nudge_cooldown() {
+        let p = drover::config::PolicyConfig::default();
+        assert_eq!(
+            IDLE_NUDGE_WINDOW_MS,
+            p.nudge_cooldown_s * 1000,
+            "past one cooldown the supervisor has itself declined to nudge \
+             again, so there is nothing current to report"
+        );
+    }
+
+    /// And the two tiers must not overlap or leave a hole.
+    #[test]
+    fn the_amber_window_ends_exactly_where_the_red_one_begins() {
+        const { assert!(snapshot::STALE_MS < DOWN_ALERT_MS) };
+        assert_eq!(
+            snapshot::STALE_MS,
+            drover::config::PolicyConfig::default().stale_after_s * 1000
+        );
     }
 }

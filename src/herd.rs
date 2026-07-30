@@ -1130,11 +1130,42 @@ impl Herder {
         if now < deadline {
             return None;
         }
-        // Nothing to stop is still worth clearing: a ceiling that outlives its
-        // run would fire on the next `up` before a single token was spent.
-        if store.list_agents(false).map(|a| a.len()).unwrap_or(0) <= 1 {
-            let _ = store.delete_meta(META_DEADLINE_AT);
-            return None;
+        match store.list_agents(false) {
+            // ⚠ A read that FAILED is not an empty herd, and the difference is
+            // the whole feature. `unwrap_or(0)` here treated one busy-database
+            // tick — four agents plus a dash all writing to `herd.db` is
+            // exactly when SQLITE_BUSY happens, and exactly when the deadline
+            // falls — as "nothing to stop", deleted the key, and left the run
+            // unbounded for the rest of the night with no event and no action
+            // line. Disarming is irreversible; retrying costs one tick.
+            Err(_) => return None,
+            // Nothing to stop is still worth clearing: a ceiling that outlives
+            // its run would fire on the next `up` before a token was spent.
+            Ok(agents) if agents.len() <= 1 => {
+                let _ = store.delete_meta(META_DEADLINE_AT);
+                return None;
+            }
+            Ok(_) => {}
+        }
+        // CLAIM the ceiling before acting on it. Two supervisors can tick the
+        // same herd at once — `drover herd` headless and the thread inside
+        // `drover dash` — and both would otherwise read the same deadline,
+        // both log a terminal `herd_deadline_stop`, and both run a teardown,
+        // the second over an already-archived roster. The compare-and-delete
+        // is the only statement that can settle it; the loser does nothing.
+        //
+        // It also moves the removal to BEFORE the stop rather than after,
+        // which is the right order for a one-shot: a teardown that dies
+        // partway must not leave a ceiling armed to fire again. The
+        // unconditional clear inside `stop_herd_from` stays — it is what
+        // `drover down` needs, and by then this key is already gone.
+        match store.claim_meta(META_DEADLINE_AT, &deadline.to_string()) {
+            Ok(true) => {}
+            // Lost the race, or the key changed under us (a fresh `up`).
+            Ok(false) => return None,
+            // Could not claim it — same reasoning as the failed roster read
+            // above: retry next tick rather than act twice or disarm.
+            Err(_) => return None,
         }
         let overdue = crate::util::fmt_duration(now - deadline);
         let detail = format!("hard spend ceiling reached ({overdue} past the deadline)");
@@ -2762,27 +2793,6 @@ pub fn up(workspace: &Path, opts: UpOptions) -> Result<()> {
         println!("    · resuming backlog item {id}");
     }
     let _ = store.log_event("up", None, None, Some(&team.name));
-    // Arm (or explicitly disarm) this run's hard spend ceiling. Done here —
-    // before the preflight, before a single pane — so a herd is never briefly
-    // alive and unbounded, and so an aborted launch leaves no ceiling behind.
-    let ceiling_s = opts.deadline_s.or(config.policy.max_runtime_s);
-    match ceiling_s.filter(|s| *s > 0) {
-        Some(secs) => {
-            let at = crate::util::now_ms() + (secs as i64) * 1000;
-            store.set_meta(META_DEADLINE_AT, &at.to_string())?;
-            println!(
-                "    · hard spend ceiling: {} (stops the herd at {})",
-                crate::util::fmt_duration((secs as i64) * 1000),
-                crate::util::fmt_clock(at)
-            );
-        }
-        // Unconditional: an absent flag must CLEAR a previous run's ceiling,
-        // not inherit it. `up` is the only writer, so this is the only place
-        // that can guarantee a run starts with the ceiling it was given.
-        None => {
-            let _ = store.delete_meta(META_DEADLINE_AT);
-        }
-    }
     stage(
         &format!("team '{}' loaded — {} agents", team.name, team.agents.len()),
         s,
@@ -2851,6 +2861,53 @@ pub fn up(workspace: &Path, opts: UpOptions) -> Result<()> {
         }
     }
     stage(&format!("pane host: {}", host.name()), s);
+
+    // Arm (or explicitly disarm) this run's hard spend ceiling.
+    //
+    // ⚠ Position is load-bearing, and it is HERE rather than beside the `up`
+    // event for a reason found by review. Every refusal that can still abort a
+    // launch is above this line — the preflight `?`, `choose_host`'s `?`, the
+    // tmux "session already exists" bail and the herdr "already running" bail.
+    // Written earlier, a `drover up` typed into the wrong window against an
+    // ALREADY-LIVE herd would print its stages, rewrite that herd's ceiling,
+    // and then bail: silently disarming a running 45-minute limit, or arming a
+    // 5-minute one on a herd nobody asked to bound, which minutes later
+    // archives every agent and closes every pane. Nothing surfaces this key
+    // (it is in no snapshot, no dash, no `doctor`), so it could never be
+    // noticed. `up` must not touch the ceiling until it is committed to
+    // launching.
+    //
+    // Still before any pane is spawned, which is the other half of the
+    // invariant: a herd is never briefly alive and unbounded.
+    let ceiling_s = opts.deadline_s.or(config.policy.max_runtime_s);
+    match ceiling_s.filter(|s| *s > 0) {
+        Some(secs) => {
+            // Checked, because `parse_duration_secs` promises an overflowing
+            // ceiling is REFUSED and never silently becomes "no ceiling": an
+            // unchecked `secs * 1000` wraps negative in release, and
+            // `meta_timestamp`'s `> 0` filter then reads it back as None — an
+            // unbounded run that printed a ceiling line.
+            let span_ms = i64::try_from(secs)
+                .ok()
+                .and_then(|s| s.checked_mul(1_000))
+                .and_then(|ms| crate::util::now_ms().checked_add(ms).map(|at| (ms, at)));
+            let (span_ms, at) = span_ms.ok_or_else(|| {
+                anyhow::anyhow!("--deadline {secs}s is too far in the future to represent")
+            })?;
+            store.set_meta(META_DEADLINE_AT, &at.to_string())?;
+            println!(
+                "    · hard spend ceiling: {} (stops the herd at {})",
+                crate::util::fmt_duration(span_ms),
+                crate::util::fmt_clock(at)
+            );
+        }
+        // Unconditional: an absent flag must CLEAR a previous run's ceiling,
+        // not inherit it. `up` is the only writer, so this is the only place
+        // that can guarantee a run starts with the ceiling it was given.
+        None => {
+            let _ = store.delete_meta(META_DEADLINE_AT);
+        }
+    }
 
     // 5. Dashboard pane first, so the human sees the herd wake up.
     let drover_bin = std::env::current_exe()
@@ -6402,5 +6459,99 @@ mod deadline_tests {
             stop_herd_from(&store, None, "sess", origin).unwrap();
             assert_eq!(herd_deadline_at(&store), None, "{origin:?}");
         }
+    }
+}
+
+/// Two supervisors, one ceiling.
+#[cfg(test)]
+mod deadline_race_tests {
+    use super::*;
+
+    fn tmp_ws() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".drover")).unwrap();
+        dir
+    }
+
+    /// `drover herd` (headless) and the herder thread inside `drover dash` both
+    /// tick the same database, from separate processes with separate
+    /// connections. Without the claim both read the same deadline, both log a
+    /// terminal `herd_deadline_stop`, and both run a teardown — the second over
+    /// a roster the first had already archived.
+    ///
+    /// ⚠ This has to run them CONCURRENTLY. A sequential version passes with
+    /// the claim deleted, because the first tick's `stop_herd_from` removes the
+    /// key and the second then returns at `herd_deadline_at(store)?` — the race
+    /// window only exists when both read before either writes. Two threads,
+    /// each with its own `Store`, released together by a barrier.
+    #[test]
+    fn only_one_of_two_concurrent_supervisors_fires_the_ceiling() {
+        let ws = tmp_ws();
+        let db = ws.path().join(".drover").join("herd.db");
+        {
+            let store = Store::open(&db).unwrap();
+            ensure_supervisor_registered(&store).unwrap();
+            for id in ["orchestrator", "worker-1", "worker-2"] {
+                store
+                    .register_agent_unique(id, Some("worker"), None, None)
+                    .unwrap();
+            }
+            store
+                .set_meta(
+                    META_DEADLINE_AT,
+                    &(crate::util::now_ms() - 1_000).to_string(),
+                )
+                .unwrap();
+        }
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let ws_path = ws.path().to_path_buf();
+                let db = db.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    let store = Store::open(&db).unwrap();
+                    let mut herder = Herder::new(&ws_path, None);
+                    barrier.wait();
+                    herder.tick(&store).iter().any(|l| l.contains("HARD STOP"))
+                })
+            })
+            .collect();
+        let fired: Vec<bool> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+
+        assert_eq!(
+            fired.iter().filter(|f| **f).count(),
+            1,
+            "exactly one supervisor may fire the ceiling, got {fired:?}"
+        );
+        let store = Store::open(&db).unwrap();
+        let stops = store
+            .recent_events(200)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == "herd_deadline_stop")
+            .count();
+        assert_eq!(stops, 1, "one terminal event, not one per supervisor");
+    }
+
+    /// The claim is a compare-and-delete: a ceiling re-armed by a fresh `up`
+    /// between the read and the claim must not be consumed by the stale tick.
+    #[test]
+    fn a_ceiling_rearmed_under_the_tick_is_not_consumed() {
+        let ws = tmp_ws();
+        let store = Store::open(&ws.path().join(".drover").join("herd.db")).unwrap();
+        let stale = (crate::util::now_ms() - 1_000).to_string();
+        let fresh = (crate::util::now_ms() + 600_000).to_string();
+        store.set_meta(META_DEADLINE_AT, &fresh).unwrap();
+        assert!(
+            !store.claim_meta(META_DEADLINE_AT, &stale).unwrap(),
+            "claiming a value that is no longer there must fail"
+        );
+        assert_eq!(
+            store.get_meta(META_DEADLINE_AT).unwrap().as_deref(),
+            Some(fresh.as_str()),
+            "and must leave the new ceiling intact"
+        );
     }
 }

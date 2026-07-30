@@ -516,6 +516,25 @@ impl Store {
         Ok(())
     }
 
+    /// Delete `key` only if it still holds `expected`, returning whether THIS
+    /// caller was the one that removed it.
+    ///
+    /// A compare-and-delete, for meta rows that represent a one-shot claim
+    /// rather than a setting. Two supervisors can tick the same herd at once
+    /// (`drover herd` headless and the thread inside `drover dash`), so a
+    /// read-then-act on a key like the spend ceiling is a race: both read the
+    /// same deadline, both decide to stop the herd, and the second logs a
+    /// duplicate terminal event over an already-archived roster. Whoever wins
+    /// this single statement owns the action; the loser sees `false` and does
+    /// nothing.
+    pub fn claim_meta(&self, key: &str, expected: &str) -> Result<bool> {
+        let removed = self.conn.execute(
+            "DELETE FROM meta WHERE key = ?1 AND value = ?2",
+            [key, expected],
+        )?;
+        Ok(removed > 0)
+    }
+
     /// Millisecond timestamp stored under `key`, tolerating missing/empty/junk.
     pub fn meta_timestamp(&self, key: &str) -> Result<Option<i64>> {
         Ok(self

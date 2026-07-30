@@ -45,10 +45,14 @@ export default function HeroStage() {
     // large display the stage is most of the window — so simply moving the
     // mouse across the screen dragged the artwork with it, with no transition
     // to soften it. Reported from actual use as "the image moves when the
-    // cursor goes over it", which is exactly what it did. The reveal sweep and
-    // the ken-burns drift stay: those are the stage's own motion, on the
-    // stage's own timing, and neither asks the operator to hold still to look
-    // at a picture. --mx/--my remain defined (theme.css :root) at 0.
+    // cursor goes over it", which is exactly what it did. The ken-burns drift
+    // that this comment originally said would stay is gone too — it was the
+    // third report of the same symptom, and the third distinct cause. What
+    // remains is the reveal sweep and `popin`, which fire only when the
+    // operator selects a different hero: a response to an action rather than
+    // motion of the stage's own accord. --mx/--my remain defined
+    // (theme.css :root) at 0. `lib/artwork-motion.test.ts` now enforces all of
+    // this against the stylesheet.
   }, [selected]);
 
   if (!arena || !agent) return null;

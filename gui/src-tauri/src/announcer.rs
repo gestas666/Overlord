@@ -21,12 +21,18 @@ pub const VOX_MAX_PER_MIN: usize = 12;
 pub const VOX_TITLE_WORDS: usize = 8;
 /// Minimum continuous absence before a cleared alert onset actually releases
 /// (VOX-F03 hysteresis). Must comfortably exceed the agent heartbeat cadence
-/// (`src/watch.rs::HEARTBEAT_INTERVAL` = 30s): a presence-derived alert like
-/// `idle`/`down` (`dto.rs::alerts_of`, keyed off `snapshot::presence`, whose
-/// `stale` window starts at `FRESH_MS` = 15s in `src/snapshot.rs`) crosses
-/// its threshold and back once per heartbeat for a perfectly healthy agent —
-/// releasing on the very first tick it disappears would re-announce it every
-/// ~30s, forever.
+/// (`src/watch.rs::HEARTBEAT_INTERVAL` = 30s), so a condition that blips off
+/// for a tick is not re-announced as a fresh occurrence every ~30s forever.
+///
+/// ⚠ The original justification here described `idle`/`down` as keyed off
+/// `snapshot::presence` with a `stale` boundary at `FRESH_MS` = 15s, which is
+/// what made a healthy agent cross the threshold and back once per heartbeat.
+/// That mechanism is GONE: `dto.rs::alerts_of` no longer calls `presence` for
+/// either alert, and both are now bounded on silence the supervisor itself
+/// acts on (`DOWN_ALERT_MS`, `IDLE_NUDGE_WINDOW_MS`), which flap far less.
+/// The hysteresis is kept anyway — it is cheap, and it still guards the
+/// remaining alert kinds (`lease`, `bottleneck`, `loop`), whose underlying
+/// conditions do come and go between ticks.
 pub const VOX_ONSET_HYSTERESIS_MS: u64 = 45_000;
 /// Hard ceiling on the backlog (Critical review finding): `pending` used to
 /// grow without bound across an arbitrarily long muted/offline/disabled

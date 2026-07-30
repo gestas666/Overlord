@@ -5212,3 +5212,56 @@ fn the_spend_ceiling_flag_is_documented_in_up_help() {
         // The help text has to say the part that matters: it fires unattended.
         .stdout(predicate::str::contains("watching"));
 }
+
+/// A refused `drover up` must not touch the running herd's spend ceiling.
+///
+/// Found by review, not by the gate. The arm/disarm used to sit beside the
+/// `up` event — above the preflight, above `choose_host`, above the tmux and
+/// herdr "already running" bails — so an `up` typed into the wrong window
+/// against a LIVE herd printed its stages, rewrote that herd's ceiling, and
+/// then refused. Silently disarming a 45-minute limit, or arming a 5-minute
+/// one on a herd nobody asked to bound. Nothing surfaces this key — it is in
+/// no snapshot, no dash, no `doctor` — so it could never have been noticed.
+///
+/// ⚠ The refusal has to land INSIDE the window, or the test proves nothing.
+/// An unknown `--team` is refused while loading the roster, which is ABOVE the
+/// old position too — that version of this test passed with the defect fully
+/// restored. A PATH without `drover` fails the PREFLIGHT, which sits between
+/// the old position (beside the `up` event) and the new one (after the host is
+/// resolved, before any pane), so it bites in exactly the right place.
+#[test]
+fn a_refused_up_leaves_the_spend_ceiling_exactly_as_it_found_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_workspace(tmp.path());
+    let db = tmp.path().join(".drover").join("herd.db");
+
+    // A ceiling armed by the run that IS live.
+    let armed = drover::util::now_ms() + 45 * 60 * 1000;
+    {
+        let store = drover::store::Store::open(&db).unwrap();
+        store
+            .set_meta(drover::herd::META_DEADLINE_AT, &armed.to_string())
+            .unwrap();
+    }
+
+    // PATH without `drover` on it → preflight refuses the launch.
+    let out = drover(tmp.path())
+        .env("PATH", "/usr/bin:/bin")
+        .args(["up", "--team", "dev", "--deadline", "5m"])
+        .assert()
+        .failure();
+    let stderr = String::from_utf8_lossy(&out.get_output().stderr).to_string();
+    assert!(
+        stderr.contains("cargo install --path ."),
+        "the refusal must be the PREFLIGHT (inside the window), not an earlier \
+         one — otherwise this test cannot see the defect: {stderr}"
+    );
+
+    let store = drover::store::Store::open(&db).unwrap();
+    assert_eq!(
+        drover::herd::herd_deadline_at(&store),
+        Some(armed),
+        "a launch that refused must not re-arm — or disarm — the ceiling of a \
+         herd it did not start"
+    );
+}
