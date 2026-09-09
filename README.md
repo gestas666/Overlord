@@ -1,4 +1,4 @@
-# ⚡ drover
+# ⚡ drover - overlord
 
 **Herd a team of AI CLI agents at full gallop.**
 
